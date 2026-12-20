@@ -132,20 +132,6 @@ pub(crate) fn next_probe_wait(since_last: Duration, interval: Duration, nudged: 
     target.saturating_sub(since_last)
 }
 
-/// Whether `e` says a statement may or may not have taken effect: a write
-/// deadline of [`deadline_error`], or the SDK's own timeout / ambiguous
-/// answer. Nothing else proves it (CB-60).
-pub(crate) fn is_unknown_outcome(e: &StorageError) -> bool {
-    let StorageError::Internal(m) = e else {
-        return false;
-    };
-    let m = crate::conn::untag(m).to_ascii_lowercase();
-    m.contains("the outcome is unknown")
-        || m.starts_with("timeout")
-        || m.contains("ambiguous")
-        || m.contains("timed out")
-}
-
 /// Parse a duration knob: a number of seconds, or a number with an `ms`, `s` or
 /// `m` suffix. Unlike the older timeout knobs this refuses garbage, zero and
 /// out-of-range values with an error that names the knob, so a typo stops
@@ -561,30 +547,6 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Resilience::from_getter(&move |n| env.get(n).cloned())
-    }
-
-    #[test]
-    fn unknown_outcome_is_a_write_deadline_or_an_sdk_timeout_only() {
-        assert!(is_unknown_outcome(&deadline_error(
-            CallKind::Write,
-            "query",
-            secs(12)
-        )));
-        assert!(is_unknown_outcome(&StorageError::Internal(
-            "timeout: ambiguous".into()
-        )));
-        // A read deadline proves nothing changed; a refusal is a plain failure.
-        assert!(!is_unknown_outcome(&deadline_error(
-            CallKind::Read,
-            "get",
-            secs(12)
-        )));
-        assert!(!is_unknown_outcome(&StorageError::Internal(
-            "quota limited failure: x".into()
-        )));
-        assert!(!is_unknown_outcome(&StorageError::Validation(
-            "timeout".into()
-        )));
     }
 
     #[test]

@@ -14,7 +14,6 @@
 //! Unknown means Enterprise: that is what the backend always assumed, so reading
 //! nothing changes nothing.
 
-use extenddb_storage::error::StorageError;
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -121,33 +120,6 @@ pub(crate) fn effective_index_replicas(
             )),
         ),
     }
-}
-
-/// The answer for a vector index on a cluster that cannot build one.
-pub(crate) fn vector_index_unsupported() -> String {
-    "Vector indexes need Couchbase Enterprise Edition; this cluster is Community Edition \
-     (create the table without VectorIndexes, or connect to an Enterprise cluster)"
-        .to_string()
-}
-
-/// Whether the backend offers vector search at all: only where Couchbase can build a
-/// vector index (Enterprise). Where it cannot, `as_vector_search()` is `None`, and the
-/// shared engine refuses the vector requests itself with its standard messages, as it
-/// does for every backend without vector search.
-pub(crate) fn vector_search_available(caps: CbCapabilities) -> bool {
-    caps.enterprise
-}
-
-/// Refuse a request that needs a vector index on a cluster that cannot build one,
-/// before anything is created (a half-made table would otherwise be left behind).
-pub(crate) fn require_vector_support(
-    caps: CbCapabilities,
-    wants_vector: bool,
-) -> Result<(), StorageError> {
-    if wants_vector && !caps.enterprise {
-        return Err(StorageError::Validation(vector_index_unsupported()));
-    }
-    Ok(())
 }
 
 /// Whether `GET /whoami` lists the `admin` role; `None` when it lists no roles at all.
@@ -362,25 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn the_vector_engine_is_offered_only_where_vector_indexes_can_be_built() {
-        // ExtendDB's engine answers "Vector indexes are not supported by this storage
-        // backend" (and the SearchVectors twin) itself when `as_vector_search()` is
-        // None; its own suite probes for exactly that text.
-        assert!(vector_search_available(CbCapabilities::ENTERPRISE));
-        assert!(!vector_search_available(CE));
-    }
-
-    #[test]
-    fn a_vector_request_is_refused_up_front_on_community_edition_only() {
-        assert!(matches!(
-            require_vector_support(CE, true),
-            Err(StorageError::Validation(m)) if m.contains("Enterprise Edition")
-        ));
-        assert!(require_vector_support(CE, false).is_ok());
-        assert!(require_vector_support(CbCapabilities::ENTERPRISE, true).is_ok());
-    }
-
-    #[test]
     fn a_missing_role_message_says_what_community_edition_offers() {
         let base = "bucket `b` does not exist, or user `app` has no role on it";
         // Enterprise: unchanged.
@@ -442,12 +395,6 @@ mod tests {
         assert_eq!(missing_role_hint(&[13014], select), None);
         assert_eq!(missing_role_hint(&[12003], ddl), None);
         assert_eq!(missing_role_hint(&[], ddl), None);
-    }
-
-    #[test]
-    fn the_vector_message_names_the_edition_and_the_way_out() {
-        let m = vector_index_unsupported();
-        assert!(m.contains("Enterprise Edition") && m.contains("Community"));
     }
 
     #[test]

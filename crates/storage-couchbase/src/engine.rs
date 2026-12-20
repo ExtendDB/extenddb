@@ -21,9 +21,6 @@ use extenddb_storage::*;
 use futures::future::BoxFuture;
 use serde_json::Value;
 
-mod vector_update;
-use vector_update::{vector_slot_for, vector_slots_of};
-
 /// True when `cond` is exactly `attribute_not_exists(<key attribute>)`. For a
 /// key attribute, attribute-existence is item-existence, so the condition maps
 /// onto the transaction's fail-if-exists insert.
@@ -2634,32 +2631,6 @@ mod write_guard_tests {
             ]))
             .is_ok()
         );
-    }
-
-    #[test]
-    fn update_validates_changed_vectors_against_the_table_indexes() {
-        let v8: Vec<AttributeValue> = (0..8).map(|_| n("0.1")).collect();
-        let base = item(&[
-            ("pk", s("p")),
-            ("sk", s("s")),
-            ("emb", AttributeValue::L(v8.clone())),
-        ]);
-        let e = msg(update(
-            &base,
-            "SET emb = :v",
-            &[("v", AttributeValue::L(v8[..7].to_vec()))],
-        ));
-        assert!(e.contains("Expected: 8, Actual: 7 IndexName: vidx"), "{e}");
-        let e = msg(update(
-            &base,
-            "SET emb = list_append(emb, :x)",
-            &[("x", AttributeValue::L(vec![n("0.5")]))],
-        ));
-        assert!(e.contains("Expected: 8, Actual: 9"), "{e}");
-        assert!(update(&base, "REMOVE emb[0]", &[]).is_err());
-        let e = msg(update(&base, "SET emb[1] = :s", &[("s", s("x"))]));
-        assert!(e.contains("Actual: S. IndexName: vidx"), "{e}");
-        assert!(update(&base, "SET emb = :v", &[("v", AttributeValue::L(v8))]).is_ok());
     }
 
     #[test]
@@ -7235,43 +7206,9 @@ impl CouchbaseEngine {
             })
             .collect();
 
-        crate::capabilities::require_vector_support(
-            crate::capabilities::capabilities(),
-            input.vector_indexes.as_ref().is_some_and(|v| !v.is_empty()),
-        )?;
-        // Vector indexes. The engine's capability gate guarantees these
-        // only arrive when `as_vector_search()` returns Some, so reaching
-        // here with specs means we have promised to serve them.
-        let vector_descs: Vec<VectorIndexDescription> = input
-            .vector_indexes
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|spec| VectorIndexDescription {
-                // The service's (and upstream `util::index_arn`'s) form, the
-                // same as a GSI's — not `/vectorindex/` (VS-14).
-                index_arn: format!("{}/index/{}", desc.table_arn, spec.index_name),
-                index_name: spec.index_name,
-                vector_attribute: spec.vector_attribute,
-                dimensions: spec.dimensions,
-                search_schema: spec.search_schema.filter(|s| !s.is_empty()),
-                distance_function: spec.distance_function,
-                // Reported ACTIVE immediately: Couchbase builds (and, for
-                // IVF, *trains*) the index in the background, and the
-                // search path falls back to an exact scan until it can
-                // serve — so ACTIVE never returns incomplete results.
-                index_status: IndexStatus::Active,
-                backfilling: None,
-                index_size_bytes: 0,
-                item_count: 0,
-                projection: spec.projection,
-            })
-            .collect();
-
         let desc = TableDescription {
             global_secondary_indexes: (!gsis.is_empty()).then(|| gsis.clone()),
             local_secondary_indexes: (!lsis.is_empty()).then(|| lsis.clone()),
-            vector_indexes: (!vector_descs.is_empty()).then_some(vector_descs),
             ..desc
         };
 
@@ -7325,10 +7262,9 @@ impl CouchbaseEngine {
             }
         }
 
-        let pending_vectors = match self.create_table_indexes(&placement, &desc).await {
-            Ok(p) => p,
-            Err(e) => return Err(rollback.undo(index_ddl_failure(e)).await),
-        };
+        if let Err(e) = self.create_table_indexes(&placement, &desc).await {
+            return Err(rollback.undo(index_ddl_failure(e)).await);
+        }
 
         // DynamoDB requires ResourceInUseException on a duplicate name, so
         // this must be an insert rather than an upsert.
@@ -7356,13 +7292,6 @@ impl CouchbaseEngine {
                 .await);
         }
         rollback.disarm();
-        // CB-60: finish any vector index whose build stalled (the table exists now).
-        self.spawn_vector_index_finish(
-            table_key(account_id, &input.table_name),
-            placement.clone(),
-            table_id.clone(),
-            pending_vectors,
-        );
         // Defensive: clear any deletion-expiry on this table's stream sequence
         // counter so it can't lapse mid-life. With per-incarnation `TableId`s a
         // recreated table gets a fresh id (and thus a fresh `seq#<shard>` key),
@@ -8087,19 +8016,6 @@ fn parse_table_arn(arn: &str) -> Result<(String, String), StorageError> {
     Ok((account.to_string(), name.to_string()))
 }
 
-/// ExtendDB's distance function → the Couchbase vector index `similarity`.
-///
-/// Direction lines up in every case: Couchbase orders `APPROX_VECTOR_DISTANCE`
-/// ascending-is-most-similar for all three (`DOT` is reported negated), so one
-/// `ORDER BY ... LIMIT k` serves any of them.
-fn couchbase_similarity(f: DistanceFunction) -> &'static str {
-    match f {
-        DistanceFunction::Cosine => "COSINE",
-        DistanceFunction::Euclidean => "EUCLIDEAN",
-        DistanceFunction::DotProduct => "DOT",
-    }
-}
-
 /// The result of the tombstone query: the first row, none for no row or for a
 /// collection that does not exist yet (no table was deleted since the upgrade), and
 /// the error for any other failure.
@@ -8290,26 +8206,6 @@ mod desc_twin_tests {
 fn deferred_index_ddl(name: &str, ks: &str, cols: &str, where_clause: &str) -> String {
     format!(
         "CREATE INDEX `{name}` ON {ks} ({cols}){where_clause} WITH {{\"defer_build\": true{}}}",
-        crate::conn::index_replica_frag()
-    )
-}
-
-/// A table's vector index `name` over its derived array field `field` (`_v{i}`),
-/// partial on the table. Couchbase builds it straight away (and trains IVF
-/// centroids from the data).
-fn vector_index_ddl(
-    name: &str,
-    ks: &str,
-    tid: &str,
-    field: &str,
-    dims: impl std::fmt::Display,
-    sim: &str,
-) -> String {
-    format!(
-        "CREATE INDEX `{name}` ON {ks} (`_xdb`.`tid`, `_xdb`.`{field}` VECTOR) \
-         WHERE `_xdb`.`tid` = '{}' WITH {{\"dimension\": {dims}, \"similarity\": \"{sim}\", \
-         \"description\": \"IVF,SQ8\"{}}}",
-        crate::conn::escape(tid),
         crate::conn::index_replica_frag()
     )
 }
@@ -8582,24 +8478,7 @@ impl CouchbaseEngine {
         )))
     }
 
-    /// [`Self::create_index`] for the request path of CreateTable, with a ceiling
-    /// on the whole call (CB-77). `create_index` waits out Couchbase's one-build-
-    /// per-keyspace rule (up to six attempts, 20 s listed waits), which is right
-    /// in the background and far past a client's 30 s read timeout in a request.
-    /// At the ceiling the statement's fate is unknown, which CreateTable already
-    /// handles (CB-60): look for the index, else finish it after the table exists.
-    async fn create_vector_index_bounded(
-        &self,
-        placement: &Placement,
-        name: &str,
-        ddl: &str,
-        budget: Duration,
-    ) -> Result<(), StorageError> {
-        within_create_budget(budget, self.create_index(placement, name, ddl)).await
-    }
-
-    /// A new table's Couchbase indexes: its vector indexes (built straight
-    /// away), then every GSI/LSI created deferred and built together — one
+    /// A new table's Couchbase indexes: every GSI/LSI created deferred and built together — one
     /// non-deferred CREATE INDEX per index scanned the collection once per
     /// index, serially, so 20 GSIs held CreateTable for ~97 s, past the AWS
     /// SDKs' 60 s default read timeout. The table is still ACTIVE with its
@@ -8611,37 +8490,9 @@ impl CouchbaseEngine {
         &self,
         placement: &Placement,
         desc: &TableDescription,
-    ) -> Result<Vec<PendingVectorIndex>, StorageError> {
+    ) -> Result<(), StorageError> {
         let ks = self.items_ks(placement);
         let tid = &desc.table_id;
-        let mut pending = Vec::new();
-        for (i, vd) in desc.vector_indexes.iter().flatten().enumerate() {
-            let name = format!("idx_{tid}_v{i}");
-            let sim = couchbase_similarity(vd.distance_function);
-            let ddl = vector_index_ddl(&name, &ks, tid, &format!("_v{i}"), vd.dimensions, sim);
-            let r = self
-                .create_vector_index_bounded(placement, &name, &ddl, VECTOR_CREATE_BUDGET)
-                .await;
-            match vector_create_outcome(tid, &name, r) {
-                VectorCreate::Created => {}
-                VectorCreate::Failed(e) => return Err(e),
-                // CB-60: the build stalled and the statement's fate is unknown.
-                // It is usually still running at the query service. If the
-                // index is listed, it exists and is building; if not, finish it
-                // after the table exists. Neither fails the CreateTable.
-                VectorCreate::Unknown(e) => {
-                    tracing::warn!(
-                        "CreateTable: index {name} outcome unknown ({e}); checking whether it exists"
-                    );
-                    if !self
-                        .wait_index_listed(placement, &name, VECTOR_LISTED_WAIT)
-                        .await
-                    {
-                        pending.push(PendingVectorIndex { name, ddl });
-                    }
-                }
-            }
-        }
 
         let index_defs = desc
             .global_secondary_indexes
@@ -8676,159 +8527,9 @@ impl CouchbaseEngine {
             }
         }
         self.build_indexes_and_wait(placement, &index_names).await?;
-        Ok(pending)
-    }
-
-    /// Whether index `name` is listed (in any state) within `wait`; a failed
-    /// look counts as not listed.
-    async fn wait_index_listed(&self, placement: &Placement, name: &str, wait: Duration) -> bool {
-        let listed = self.index_states_stmt(placement, &[name.to_string()], "s.name");
-        let until = std::time::Instant::now() + wait;
-        loop {
-            if matches!(self.conn.rows(&listed).await, Ok(r) if !r.is_empty()) {
-                return true;
-            }
-            if std::time::Instant::now() >= until {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-
-    /// The detached finish of a CreateTable whose vector index build stalled
-    /// with an unknown outcome and was not listed (CB-60). Runs only after the
-    /// catalog row exists, so a failed CreateTable never starts it. It re-issues
-    /// the CREATE until the index is there, and stops when the table is gone
-    /// (dropping what it built). If this process dies first, the table stays
-    /// usable (search falls back to an exact scan) and the vector worker
-    /// recreates a missing index once a search finds vectors (VS-26).
-    fn spawn_vector_index_finish(
-        &self,
-        catalog_key: String,
-        placement: Placement,
-        tid: String,
-        pending: Vec<PendingVectorIndex>,
-    ) {
-        if pending.is_empty() {
-            return;
-        }
-        let this = self.clone();
-        tokio::spawn(async move {
-            for p in pending {
-                for attempt in 0..VECTOR_FINISH_ATTEMPTS {
-                    match this
-                        .conn
-                        .kv_get(crate::conn::CATALOG_SCOPE, "tables", &catalog_key)
-                        .await
-                    {
-                        Ok(Some(d))
-                            if d.get("TableId").and_then(Value::as_str) == Some(tid.as_str()) => {}
-                        // Deleted (or replaced) meanwhile: drop what this made.
-                        Ok(_) => {
-                            let _ = this.drop_table_indexes(&placement, &tid).await;
-                            break;
-                        }
-                        // Not a proof of anything: look again next attempt.
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            continue;
-                        }
-                    }
-                    let r = this.create_index(&placement, &p.name, &p.ddl).await;
-                    match vector_create_outcome(&tid, &p.name, r) {
-                        VectorCreate::Created => break,
-                        VectorCreate::Unknown(_)
-                            if this
-                                .wait_index_listed(&placement, &p.name, VECTOR_LISTED_WAIT)
-                                .await =>
-                        {
-                            break;
-                        }
-                        VectorCreate::Unknown(e) | VectorCreate::Failed(e) => {
-                            tracing::warn!(
-                                "vector index {} of {tid}: background create attempt {} failed: {e}",
-                                p.name,
-                                attempt + 1
-                            );
-                            tokio::time::sleep(Duration::from_secs(5 * (attempt as u64 + 1))).await;
-                        }
-                    }
-                }
-            }
-        });
+        Ok(())
     }
 }
-
-/// A vector index whose CREATE stalled in CreateTable and was not listed
-/// afterwards (CB-60): finished in the background.
-struct PendingVectorIndex {
-    name: String,
-    ddl: String,
-}
-
-/// What a vector CREATE INDEX answer means for CreateTable.
-#[derive(Debug)]
-enum VectorCreate {
-    /// The index exists or is training (empty table), or this request's own
-    /// earlier attempt created it.
-    Created,
-    /// The statement's fate is unknown (deadline, SDK timeout): look.
-    Unknown(StorageError),
-    /// A real failure; CreateTable rolls back and answers it.
-    Failed(StorageError),
-}
-
-fn vector_create_outcome(tid: &str, name: &str, r: Result<(), StorageError>) -> VectorCreate {
-    match r {
-        Ok(()) => VectorCreate::Created,
-        // An IVF index trains its centroids from the data, so creating it on an
-        // empty table reports a training error while the index sits in `pending`
-        // and retrains in the background as vectors arrive. That is creation
-        // succeeding slowly, not failing.
-        Err(e) if e.to_string().contains("ErrTraining") || e.to_string().contains("centroids") => {
-            VectorCreate::Created
-        }
-        // Code 4300 on this request's own fresh-id index name: the statement
-        // took effect and only its answer was lost (CB-30).
-        Err(e) if is_own_index_exists(tid, name, &e.to_string()) => VectorCreate::Created,
-        // Community Edition (or a server that says so): not a fault of the request's
-        // table, and not an internal error either.
-        Err(e) if crate::capabilities::is_enterprise_only_error(&e.to_string()) => {
-            VectorCreate::Failed(StorageError::Validation(
-                crate::capabilities::vector_index_unsupported(),
-            ))
-        }
-        Err(e) if crate::resilience::is_unknown_outcome(&e) => VectorCreate::Unknown(e),
-        Err(e) => VectorCreate::Failed(e),
-    }
-}
-
-/// How long CreateTable looks for a vector index whose CREATE stalled. Short:
-/// the stalled call already used the query deadline, and a client's own timeout
-/// can be 30 s.
-const VECTOR_LISTED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// `create` under `budget`; past it, the unknown outcome of a write deadline.
-async fn within_create_budget<F>(budget: Duration, create: F) -> Result<(), StorageError>
-where
-    F: std::future::Future<Output = Result<(), StorageError>>,
-{
-    match tokio::time::timeout(budget, create).await {
-        Ok(r) => r,
-        Err(_) => Err(crate::resilience::deadline_error(
-            crate::resilience::CallKind::Write,
-            "vector CREATE INDEX",
-            budget,
-        )),
-    }
-}
-
-/// The longest CreateTable spends on one vector CREATE INDEX before treating its
-/// outcome as unknown (CB-77). With [`VECTOR_LISTED_WAIT`] it keeps a vector
-/// CreateTable near 17 s plus the table's own steps, under a 30 s client timeout.
-const VECTOR_CREATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
-/// Background re-issues of a vector CREATE before the vector worker is left to
-/// repair it.
-const VECTOR_FINISH_ATTEMPTS: usize = 8;
 
 /// CREATE INDEX attempts against Couchbase's index-DDL contention.
 const INDEX_DDL_ATTEMPTS: usize = 6;
@@ -9189,21 +8890,17 @@ impl TableEngine for CouchbaseEngine {
                 }
                 // The stream history drops the streams that ended 24 h ago: the
                 // row's next catalog write (here) is where they go.
-                let mut doc = vector_update::with_vector_change(
-                    prune_stream_history(
-                        with_stream_change(
-                            with_gsi_reconcile(
-                                merge_desc_into_doc(&raw, &plan.desc)?,
-                                &plan,
-                                due,
-                                &generation,
-                            ),
-                            extras.stream.as_ref(),
+                let mut doc = prune_stream_history(
+                    with_stream_change(
+                        with_gsi_reconcile(
+                            merge_desc_into_doc(&raw, &plan.desc)?,
+                            &plan,
+                            due,
+                            &generation,
                         ),
-                        now_epoch_secs(),
+                        extras.stream.as_ref(),
                     ),
-                    extras.vector.as_ref(),
-                    due,
+                    now_epoch_secs(),
                 );
                 written_history = stream_history_of(&doc);
                 // The UPDATING window: the stored status stays ACTIVE and the
@@ -9353,20 +9050,6 @@ impl TableEngine for CouchbaseEngine {
                 drop(_create.take());
                 let names: Vec<String> = plan.created.iter().map(|(n, _)| n.clone()).collect();
                 this.wait_gsis_active(&key, &names, gsi_add_wait()).await;
-            }
-            // A vector index goes the same way: built detached after the fence. A
-            // deleted one loses its Couchbase index now that the catalog no longer
-            // lists it (its derived fields stay, as a deleted GSI's do).
-            if let Some(v) = &extras.vector {
-                vector_update::note_vector_slots(&v.slots_row(&tid));
-                match &v.change {
-                    vector_update::VectorChange::Create { name, slot } => {
-                        this.spawn_vector_build(&key, &tid, name, *slot)
-                    }
-                    vector_update::VectorChange::Delete { slot, .. } => {
-                        this.drop_vector_cb_index(&tid, *slot).await
-                    }
-                }
             }
             // D3: a stream change reaches the other servers only as their catalog
             // views age out. Not under the create lock: it must not queue
@@ -9886,8 +9569,6 @@ impl CouchbaseEngine {
         doc: Value,
     ) -> Result<TableKeyInfo, StorageError> {
         let placement = Self::placement_from_doc(&doc);
-        // The slots the derived `_v{slot}` fields follow come from this same read.
-        vector_update::note_vector_slots(&doc);
         let d: TableDescription = serde_json::from_value(doc)
             .map_err(|e| StorageError::Internal(format!("corrupt table catalog entry: {e}")))?;
         // Cache-if-absent: a table's placement is immutable for its lifetime
@@ -10939,7 +10620,6 @@ fn shape_billing_for_response(mut desc: TableDescription) -> TableDescription {
 /// A table's catalog document as a `TableDescription`.
 fn table_desc_from_doc(doc: &Value) -> Result<TableDescription, StorageError> {
     let mut desc = serde_json::from_value(doc.clone())
-        .map(normalize_vector_index_arns)
         .map(without_restore_summary_once_settled)
         .map_err(|e| StorageError::Internal(format!("corrupt table catalog entry: {e}")))?;
     // The warm throughput records are not part of the serialised description
@@ -10959,18 +10639,6 @@ fn table_desc_from_doc(doc: &Value) -> Result<TableDescription, StorageError> {
 fn without_restore_summary_once_settled(mut d: TableDescription) -> TableDescription {
     if d.table_status != TableStatus::Creating {
         d.restore_summary = None;
-    }
-    d
-}
-
-/// Tables created before VS-14 carry vector IndexArns of the form
-/// `<table ARN>/vectorindex/<name>` in their catalog entry; report them in the
-/// service's `<table ARN>/index/<name>` form (a later catalog write persists it).
-fn normalize_vector_index_arns(mut d: TableDescription) -> TableDescription {
-    for v in d.vector_indexes.iter_mut().flatten() {
-        if let Some((table_arn, name)) = v.index_arn.rsplit_once("/vectorindex/") {
-            v.index_arn = format!("{table_arn}/index/{name}");
-        }
     }
     d
 }
@@ -11761,7 +11429,6 @@ fn stream_key_expiry(before: &Value, written: &[StreamHistoryEntry]) -> Vec<u64>
 #[derive(Debug, Default)]
 struct UpdateExtras {
     stream: Option<StreamChange>,
-    vector: Option<vector_update::VectorPlan>,
     /// The request changes capacity, class or stream, so it opens an UPDATING
     /// window (CB-33, [`crate::update_window`]).
     opens_window: bool,
@@ -11836,7 +11503,6 @@ fn plan_update_gated(
     now: f64,
     new_generation: bool,
 ) -> Result<(TablePlan, UpdateExtras), StorageError> {
-    vector_update::check_vector_billing(current, input)?;
     let mut plan = plan_table_update(current, input, now)?;
     // After request validation, as DynamoDB orders it: a malformed request on a
     // CREATING table is a ValidationException, a valid one is refused.
@@ -11845,7 +11511,6 @@ fn plan_update_gated(
     // capacity changes sent together one applies (CB-33).
     crate::update_window::check_capacity_change(raw, current, input, now)?;
     let mut extras = UpdateExtras {
-        vector: vector_update::plan_vector_update(&mut plan.desc, raw, input)?,
         opens_window: crate::update_window::enters_updating(input, current),
         switches_to_provisioned: crate::update_window::switches_to_provisioned(input, current),
         ..Default::default()
@@ -13075,36 +12740,6 @@ fn held_retry_delay(attempt: usize) -> Duration {
 /// How often the GSI worker looks for due reconcile marks.
 const GSI_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Catalog key (beside the `TableDescription`) tracking each vector index's IVF build:
-/// `{DynamoDB index name: due epoch seconds | "online"}`. A search that finds vectors
-/// marks an index it has not seen confirmed serving (never doing DDL itself, #118); the
-/// vector-reconcile worker rebuilds a stuck index off the hot path and clears the mark,
-/// or records [`VECTOR_INDEX_SERVING`] once Couchbase reports it online.
-const VECTOR_RECONCILE_KEY: &str = "XVectorReconcile";
-
-/// `XVectorReconcile` value for an index the worker saw online: searches stop
-/// marking it, except on an ANN miss (VS-26).
-const VECTOR_INDEX_SERVING: &str = "online";
-
-/// What the vector worker found for one marked index — and so what becomes of the mark.
-#[derive(Debug, PartialEq, Eq)]
-enum VectorRepair {
-    /// Gone from the catalog: drop the mark.
-    Gone,
-    /// Couchbase reports it online: record it serving.
-    Serving,
-    /// Still building, or nothing to train on yet: keep the mark, re-check next pass.
-    Waiting,
-    /// Rebuilt: drop the mark; the next search that finds it unconfirmed re-marks it,
-    /// and the worker then records it serving.
-    Rebuilt,
-}
-
-/// Backoff before the vector-reconcile worker retries a mark — long enough that a
-/// still-building index is given time, short enough that a genuinely stuck one is
-/// rebuilt promptly.
-const VECTOR_RECONCILE_DELAY_SECS: u64 = 30;
-
 /// Items a GSI backfill rewrites at once.
 const BACKFILL_CONCURRENCY: usize = 16;
 
@@ -13236,10 +12871,6 @@ pub(crate) async fn gsi_reconcile_worker(
                 engine.drop_orphan_gsi_indexes(&mut orphans, grace).await;
             }
             engine.reconcile_due_gsis().await;
-            // The final backfill of vector indexes UpdateTable created (CB-28).
-            engine.reconcile_due_vector_backfills().await;
-            // Same leader lease: rebuild vector indexes a search found stuck (#118).
-            engine.reconcile_due_vectors().await;
         }
     }
     lease.release().await;
@@ -13284,55 +12915,6 @@ mod gsi_lifecycle_tests {
             assert!(!is_retryable_build_error(m), "{m}");
         }
         assert!(is_index_exists_error("The index idx_x already exists."));
-    }
-
-    /// CB-60: a stalled vector CREATE is an unknown outcome to look into, never
-    /// a failure of the CreateTable; real failures still are.
-    #[test]
-    fn a_stalled_vector_create_is_unknown_not_failed() {
-        let stall = || {
-            Err(StorageError::Internal(
-                "storage query made no progress within 12000ms; the outcome is unknown".into(),
-            ))
-        };
-        assert!(matches!(
-            vector_create_outcome("T1", "idx_T1_v0", stall()),
-            VectorCreate::Unknown(_)
-        ));
-        assert!(matches!(
-            vector_create_outcome("T1", "idx_T1_v0", Ok(())),
-            VectorCreate::Created
-        ));
-        let own = Err(StorageError::Internal(
-            "Index idx_T1_v0 already exists".into(),
-        ));
-        assert!(matches!(
-            vector_create_outcome("T1", "idx_T1_v0", own),
-            VectorCreate::Created
-        ));
-        let train = Err(StorageError::Internal("ErrTraining".into()));
-        assert!(matches!(
-            vector_create_outcome("T1", "idx_T1_v0", train),
-            VectorCreate::Created
-        ));
-        for m in [
-            "quota limited failure: x",
-            "Limit for number of indexes that can be created per scope has been reached",
-        ] {
-            let r = Err(StorageError::Internal(m.into()));
-            assert!(matches!(
-                vector_create_outcome("T1", "idx_T1_v0", r),
-                VectorCreate::Failed(_)
-            ));
-        }
-        // Another table's name that already exists is still a failure.
-        let other = Err(StorageError::Internal(
-            "Index idx_T2_v0 already exists".into(),
-        ));
-        assert!(matches!(
-            vector_create_outcome("T1", "idx_T2_v0", other),
-            VectorCreate::Failed(_)
-        ));
     }
 
     #[test]
@@ -13393,10 +12975,6 @@ mod gsi_lifecycle_tests {
         assert!(!is_index_not_found(&tag(
             ErrorKind::InternalServerFailure,
             "internal server failure: {}"
-        )));
-        assert!(crate::resilience::is_unknown_outcome(&tag(
-            ErrorKind::OtherFailure("x".into()),
-            "timeout: {}"
         )));
     }
 
@@ -13496,16 +13074,6 @@ mod gsi_lifecycle_tests {
                 "CREATE INDEX `idx_tid1_{id}` ON `b`.`data`.`items` (`_xdb`.`_{id}pk`, `_xdb`.`_{id}sk`) \
                  WHERE `_xdb`.`tid` = 'tid1' WITH {{\"defer_build\": true}}"
             )
-        );
-    }
-
-    #[test]
-    fn vector_index_ddl_is_unchanged_without_replicas() {
-        assert_eq!(
-            vector_index_ddl("idx_t_v0", "`b`.`data`.`items`", "t'1", "_v0", 4, "COSINE"),
-            "CREATE INDEX `idx_t_v0` ON `b`.`data`.`items` (`_xdb`.`tid`, `_xdb`.`_v0` VECTOR) \
-             WHERE `_xdb`.`tid` = 't''1' WITH {\"dimension\": 4, \"similarity\": \"COSINE\", \
-             \"description\": \"IVF,SQ8\"}"
         );
     }
 
@@ -14984,43 +14552,6 @@ mod table_lifecycle_tests {
         // The latest stream is disabled; DescribeStream stops answering for it 24 h on.
         assert!(s.closed && !s.expired(1_020.0 + STREAM_ENDED_RETENTION_SECS - 1.0));
         assert!(s.expired(1_020.0 + STREAM_ENDED_RETENTION_SECS));
-    }
-
-    /// `table()` plus one vector index, as the catalog stores it.
-    fn table_with_vector_index() -> TableDescription {
-        let mut raw = serde_json::to_value(table()).unwrap();
-        raw["VectorIndexes"] = json!([{
-            "IndexName": "vidx", "VectorAttribute": {"AttributeName": "emb"}, "Dimensions": 2,
-            "DistanceFunction": "COSINE", "IndexStatus": "ACTIVE", "IndexSizeBytes": 0,
-            "ItemCount": 0,
-            "IndexArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/t/vectorindex/vidx"
-        }]);
-        serde_json::from_value(raw).unwrap()
-    }
-
-    #[test]
-    fn switch_to_provisioned_is_refused_while_a_vector_index_exists() {
-        // CB-29: the state CreateTable refuses must not be reachable via UpdateTable.
-        let body = json!({"BillingMode": "PROVISIONED",
-            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
-        match plan(&table_with_vector_index(), body.clone()) {
-            Err(StorageError::Validation(m)) => assert_eq!(
-                m,
-                "One or more parameter values were invalid: Vector indexes are only \
-                 supported for PAY_PER_REQUEST tables"
-            ),
-            other => panic!("expected Validation, got {:?}", other.map(|_| ())),
-        }
-        // Without a vector index the same request is fine.
-        assert!(plan(&table(), body).is_ok());
-        // A vector-index table may stay on-demand and change other settings.
-        assert!(
-            plan(
-                &table_with_vector_index(),
-                json!({"DeletionProtectionEnabled": true})
-            )
-            .is_ok()
-        );
     }
 
     #[test]
@@ -18785,51 +18316,6 @@ impl CouchbaseEngine {
         }
     }
 
-    /// Derived plain-array fields for the table's vector indexes.
-    ///
-    /// The envelope stores a vector as `{"L":[{"N":"0.12"},…]}` —
-    /// self-describing, but not what a vector index can cover. Each vector
-    /// index `i` therefore gets a derived field `_v{i}` holding the same
-    /// values as a bare JSON array of floats, maintained on every write
-    /// exactly like the GSI key fields. An item without the attribute gets no
-    /// field and is simply absent from the index — sparse, like a GSI.
-    fn vector_fields(key_info: &TableKeyInfo, item: &Item) -> Vec<(String, Value)> {
-        let mut out = Vec::new();
-        for (i, vi) in key_info.vector_indexes.iter().enumerate() {
-            // The slot is the position unless UpdateTable changed the table's vector
-            // indexes; an index without a slot is a deleted one in a stale key info.
-            let Some(slot) = vector_slot_for(&key_info.table_id, &vi.index_name, i) else {
-                continue;
-            };
-            if let Some(arr) = Self::vector_array(item, &vi.vector_attribute_name) {
-                out.push((vector_update::vector_field(slot), arr));
-            }
-        }
-        out
-    }
-
-    /// The bare array of floats a vector attribute is stored as in `_v{slot}`; `None`
-    /// when the item has no such attribute or it is not a list of numbers.
-    fn vector_array(item: &Item, attr: &str) -> Option<Value> {
-        let Some(AttributeValue::L(list)) = item.get(attr) else {
-            return None;
-        };
-        let mut arr = Vec::with_capacity(list.len());
-        for av in list {
-            let AttributeValue::N(n) = av else {
-                return None;
-            };
-            let Ok(f) = n.parse::<f32>() else {
-                return None;
-            };
-            arr.push(serde_json::json!(f));
-        }
-        // The engine validates vector-valued writes before they get here, so a
-        // malformed list means the attribute is not this index's vector — skip
-        // rather than reject.
-        (!arr.is_empty()).then_some(Value::Array(arr))
-    }
-
     /// Attach the engine-maintained derived fields to a freshly built (format-3)
     /// document. The partition discriminator (`tid`), the GSI keys and the vector
     /// keys all nest into the single `_xdb` machinery object, so the items body
@@ -18844,9 +18330,6 @@ impl CouchbaseEngine {
             xdb.insert(cbitem::XK_TID.into(), serde_json::json!(key_info.table_id));
             for (f, v) in Self::gsi_fields(key_info, item) {
                 xdb.insert(f, serde_json::json!(v));
-            }
-            for (f, v) in Self::vector_fields(key_info, item) {
-                xdb.insert(f, v);
             }
         }
     }
@@ -19774,259 +19257,6 @@ impl CouchbaseEngine {
         Err(StorageError::Internal(format!(
             "GSI reconcile mark {name}: catalog kept changing"
         )))
-    }
-
-    /// Record (CAS, idempotent) that vector index `index_name` on this table needs the
-    /// worker — set by a search that found vectors on an index not confirmed serving, or
-    /// (`repair`) whose ANN pool came back short (#118, VS-26). Leaves an existing due
-    /// untouched so repeated searches don't keep pushing it out; a serving record is
-    /// replaced only for a `repair`.
-    async fn mark_vector_reconcile(
-        &self,
-        account_id: &str,
-        table_name: &str,
-        index_name: &str,
-        repair: bool,
-    ) -> Result<(), StorageError> {
-        let key = table_key(account_id, table_name);
-        // Whole seconds, like the GSI marks: the worker reads the mark back through the
-        // query service and settles it only if it still equals the KV value.
-        let due = now_epoch_secs() as u64;
-        for attempt in 0..CATALOG_CAS_ATTEMPTS {
-            let Some((mut doc, cas)) = self
-                .conn
-                .kv_get_cas(crate::conn::CATALOG_SCOPE, "tables", &key)
-                .await?
-            else {
-                return Ok(());
-            };
-            let Some(obj) = doc.as_object_mut() else {
-                return Ok(());
-            };
-            let current = obj
-                .get(VECTOR_RECONCILE_KEY)
-                .and_then(|m| m.get(index_name));
-            if current.is_some() && !vector_mark_needed(current, repair) {
-                return Ok(()); // already marked (or serving, and this is no repair)
-            }
-            let Some(marks) = obj
-                .entry(VECTOR_RECONCILE_KEY)
-                .or_insert_with(|| Value::Object(serde_json::Map::new()))
-                .as_object_mut()
-            else {
-                return Ok(()); // not an object: leave a foreign value alone
-            };
-            marks.insert(index_name.to_string(), serde_json::json!(due));
-            if self
-                .conn
-                .kv_replace_cas(crate::conn::CATALOG_SCOPE, "tables", &key, &doc, cas)
-                .await?
-            {
-                return Ok(());
-            }
-            cas_backoff(attempt).await;
-        }
-        Ok(()) // best-effort: a lost mark just means the next search re-marks
-    }
-
-    /// Settle one vector-reconcile mark (CAS), only if it is still the `due` we
-    /// handled: remove it (`to: None`) or replace it (the serving record).
-    async fn settle_vector_mark(
-        &self,
-        key: &str,
-        index_name: &str,
-        due: &Value,
-        to: Option<Value>,
-    ) -> Result<(), StorageError> {
-        for attempt in 0..CATALOG_CAS_ATTEMPTS {
-            let Some((mut doc, cas)) = self
-                .conn
-                .kv_get_cas(crate::conn::CATALOG_SCOPE, "tables", key)
-                .await?
-            else {
-                return Ok(());
-            };
-            let Some(obj) = doc.as_object_mut() else {
-                return Ok(());
-            };
-            let Some(marks) = obj
-                .get_mut(VECTOR_RECONCILE_KEY)
-                .and_then(Value::as_object_mut)
-            else {
-                return Ok(());
-            };
-            if marks.get(index_name).and_then(Value::as_f64) != due.as_f64() {
-                return Ok(());
-            }
-            match &to {
-                Some(v) => {
-                    marks.insert(index_name.to_string(), v.clone());
-                }
-                None => {
-                    marks.remove(index_name);
-                    if marks.is_empty() {
-                        obj.remove(VECTOR_RECONCILE_KEY);
-                    }
-                }
-            }
-            if self
-                .conn
-                .kv_replace_cas(crate::conn::CATALOG_SCOPE, "tables", key, &doc, cas)
-                .await?
-            {
-                return Ok(());
-            }
-            cas_backoff(attempt).await;
-        }
-        Ok(())
-    }
-
-    /// The vector worker's pass over every due mark: rebuild an index whose IVF build
-    /// is stuck now that vectors exist (then clear the mark), record one Couchbase
-    /// reports online as serving, and leave the mark for one still building or with
-    /// nothing to train on. Idempotent; the leader lease only trims redundant work.
-    async fn reconcile_due_vectors(&self) {
-        let now = now_epoch_secs();
-        let rows = match self
-            .conn
-            .rows(&format!(
-                "SELECT META(t).id AS id, t.`TableId` AS tid, t.`{VECTOR_RECONCILE_KEY}` AS marks \
-                 FROM {} t WHERE ANY v IN OBJECT_VALUES(t.`{VECTOR_RECONCILE_KEY}`) \
-                 SATISFIES IS_NUMBER(v) END LIMIT 100",
-                self.tables()
-            ))
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("vector worker: catalog scan failed: {e}");
-                return;
-            }
-        };
-        for r in rows {
-            let (Some(key), Some(tid), Some(marks)) = (
-                r.get("id").and_then(Value::as_str),
-                r.get("tid").and_then(Value::as_str),
-                r.get("marks").and_then(Value::as_object),
-            ) else {
-                continue;
-            };
-            let (d, slots) = match self
-                .conn
-                .kv_get(crate::conn::CATALOG_SCOPE, TABLES_COLLECTION, key)
-                .await
-            {
-                Ok(Some(doc)) => match table_desc_from_doc(&doc) {
-                    Ok(d) => {
-                        let slots = vector_slots_of(&doc, &d);
-                        (d, slots)
-                    }
-                    Err(_) => continue,
-                },
-                _ => continue,
-            };
-            for (index_name, due) in marks {
-                let Some(dd) = due.as_f64() else {
-                    continue; // recorded serving — nothing to do
-                };
-                if dd > now - VECTOR_RECONCILE_DELAY_SECS as f64 {
-                    continue; // still within backoff — give the build time
-                }
-                let settle = match self
-                    .reconcile_vector_index(&d, &slots, tid, index_name)
-                    .await
-                {
-                    Ok(VectorRepair::Waiting) => continue, // re-checked next pass
-                    Ok(VectorRepair::Serving) => Some(serde_json::json!(VECTOR_INDEX_SERVING)),
-                    Ok(VectorRepair::Rebuilt | VectorRepair::Gone) => None,
-                    Err(e) => {
-                        tracing::warn!(
-                            "vector worker: rebuild of {index_name} on {tid} failed, will retry: {e}"
-                        );
-                        continue;
-                    }
-                };
-                if let Err(e) = self.settle_vector_mark(key, index_name, due, settle).await {
-                    tracing::debug!(
-                        "vector worker: settling the {index_name} mark on {tid} failed: {e}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Check one marked vector index and rebuild it if its IVF build is stuck. Only an
-    /// index Couchbase reports `pending`/`error` (or lost) is rebuilt, and only when
-    /// there is something to train on: at least one vector, and for Cosine a non-zero
-    /// one (distance is undefined for all-zero vectors, so a rebuild buys nothing).
-    async fn reconcile_vector_index(
-        &self,
-        d: &TableDescription,
-        slots: &[usize],
-        tid: &str,
-        index_name: &str,
-    ) -> Result<VectorRepair, StorageError> {
-        let Some((pos, vd)) = slots
-            .iter()
-            .copied()
-            .zip(d.vector_indexes.as_deref().unwrap_or(&[]))
-            .find(|(_, v)| v.index_name == index_name)
-        else {
-            return Ok(VectorRepair::Gone); // index removed from the catalog meanwhile
-        };
-        let placement = self.placement_for(tid).await;
-        let ks = self.items_ks(&placement);
-        let field = vector_update::vector_field(pos);
-        let idx = vector_update::vector_cb_index(tid, pos);
-
-        // A failed state read is retried next pass, never taken for a lost index.
-        let state = self
-            .conn
-            .rows(&format!(
-                "SELECT RAW state FROM system:indexes WHERE name = '{}'",
-                crate::conn::escape(&idx)
-            ))
-            .await?
-            .first()
-            .and_then(|v| v.as_str().map(str::to_string));
-        match state.as_deref() {
-            Some("online") => {
-                tracing::info!("vector worker: index `{idx}` is online");
-                return Ok(VectorRepair::Serving);
-            }
-            Some("pending" | "error") | None => {}
-            Some(_) => return Ok(VectorRepair::Waiting), // building/deferred: give it time
-        }
-        let nonzero = if matches!(vd.distance_function, DistanceFunction::Cosine) {
-            format!(" AND ANY v IN t.`_xdb`.`{field}` SATISFIES v != 0 END")
-        } else {
-            String::new()
-        };
-        let has_vectors = !self
-            .conn
-            .rows(&format!(
-                "SELECT RAW 1 FROM {ks} t WHERE t.`_xdb`.`tid` = '{}' \
-                 AND t.`_xdb`.`{field}` IS NOT MISSING{nonzero} LIMIT 1",
-                crate::conn::escape(tid)
-            ))
-            .await?
-            .is_empty();
-        if !has_vectors {
-            return Ok(VectorRepair::Waiting); // nothing (non-zero, for Cosine) to train on yet
-        }
-        tracing::info!("vector worker: rebuilding stuck index `{idx}` ({state:?})");
-        let _ = self.conn.exec(&format!("DROP INDEX `{idx}` ON {ks}")).await;
-        self.conn
-            .exec(&vector_index_ddl(
-                &idx,
-                &ks,
-                tid,
-                &field,
-                vd.dimensions,
-                couchbase_similarity(vd.distance_function),
-            ))
-            .await?;
-        Ok(VectorRepair::Rebuilt)
     }
 
     async fn read_item(
@@ -25766,16 +24996,6 @@ impl DataEngine for CouchbaseEngine {
             )
         })
     }
-
-    /// Opting in is the implementation: returning `Some` is what makes the
-    /// engine accept vector indexes at `CreateTable` and route `SearchVectors`
-    /// here.
-    fn as_vector_search(&self) -> Option<&dyn VectorSearchEngine> {
-        // None on Community Edition: the engine then refuses vector indexes and
-        // SearchVectors with its standard messages (see `crate::capabilities`).
-        crate::capabilities::vector_search_available(crate::capabilities::capabilities())
-            .then_some(self as &dyn VectorSearchEngine)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -25803,1189 +25023,6 @@ impl DataEngine for CouchbaseEngine {
 // top-k documents are fetched (KV) and re-scored in Rust, and the returned
 // vector is the index's own f32 copy (VS-15).
 // ---------------------------------------------------------------------------
-
-/// Candidate-count ceiling under which vector search scores every matching row
-/// exactly in Rust rather than trusting the ANN index (#117). Override with
-/// `EXTENDDB_VECTOR_EXACT_MAX`.
-const VECTOR_EXACT_MAX_DEFAULT: usize = 10_000;
-
-fn vector_exact_max() -> usize {
-    std::env::var("EXTENDDB_VECTOR_EXACT_MAX")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(VECTOR_EXACT_MAX_DEFAULT)
-}
-
-/// IVF cells probed on the ANN path. Couchbase's default probes too few cells for
-/// reliable recall; more cells trade scan cost for recall. Override with
-/// `EXTENDDB_VECTOR_NPROBES`.
-const VECTOR_NPROBES_DEFAULT: usize = 20;
-
-fn vector_nprobes() -> usize {
-    std::env::var("EXTENDDB_VECTOR_NPROBES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or(VECTOR_NPROBES_DEFAULT)
-}
-
-/// Score every candidate exactly (not via the ANN index) when the query is
-/// filtered/partition-scoped, or the candidate pool is small enough to scan in
-/// full — the recall guarantee for the common case (#117).
-fn vector_use_exact(filtered: bool, candidate_count: usize, exact_max: usize) -> bool {
-    filtered || candidate_count <= exact_max
-}
-
-/// Whether the search carries a condition beyond the partition scope that the
-/// scan must not leave to the ANN index: an equality, or an item filter.
-fn vector_is_filtered(equalities: usize, has_item_filter: bool) -> bool {
-    equalities > 0 || has_item_filter
-}
-
-/// Rank by the index's own function: ascending for the distances (0.0 identical),
-/// descending for the inner product (higher is more similar).
-fn vector_score_ordering(f: DistanceFunction, a: f64, b: f64) -> std::cmp::Ordering {
-    let ord = a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
-    match f {
-        DistanceFunction::DotProduct => ord.reverse(),
-        _ => ord,
-    }
-}
-
-/// SQL++ for the exact distance of `t._xdb.<field>` from `query`, computed by the
-/// query service (`VECTOR_DISTANCE`, Couchbase 8.0+) so a search ships (id,
-/// distance) pairs rather than whole documents (VS-25). It only ranks candidates:
-/// the Score returned is re-computed in Rust by [`exact_score`]. Ascending is
-/// most-similar-first for every metric (Couchbase reports `DOT` negated). A zero
-/// vector has no cosine distance (NULL); `exact_score` defines it as 1.0, so it
-/// ranks there too.
-fn vector_distance_expr(
-    f: DistanceFunction,
-    field: &str,
-    query: &[f32],
-) -> Result<String, StorageError> {
-    // The f32 components widened to f64 — exactly what `exact_score` computes
-    // with — so the two rankings differ by rounding only.
-    let wide: Vec<f64> = query.iter().map(|&x| f64::from(x)).collect();
-    let q = serde_json::to_string(&wide).map_err(|e| StorageError::Internal(e.to_string()))?;
-    let d = format!(
-        "VECTOR_DISTANCE(t.`{}`.`{field}`, {q}, '{}')",
-        cbitem::F_XDB,
-        couchbase_similarity(f)
-    );
-    Ok(match f {
-        DistanceFunction::Cosine => format!("IFMISSINGORNULL({d}, 1)"),
-        _ => d,
-    })
-}
-
-/// The cheap pre-check for the exact-vs-ANN decision: the matching-row count
-/// under the SAME predicate as the scan, bounded at `exact_max + 1` (all the
-/// decision needs), so it never computes a distance and never counts past the
-/// bound.
-fn vector_count_stmt(ks: &str, where_clause: &str, exact_max: usize) -> String {
-    format!(
-        "SELECT RAW COUNT(*) FROM (SELECT 1 FROM {ks} t WHERE {where_clause} LIMIT {}) c",
-        exact_max.saturating_add(1)
-    )
-}
-
-/// The exact candidate scan: the best `limit` matching rows by exact distance as
-/// `{id, d}`. ORDER BY applies BEFORE the LIMIT, so when more rows match than
-/// `limit` the result is the true top `limit`, never an arbitrary subset (an
-/// unordered inner LIMIT, as this statement once had, kept whichever rows the
-/// scan met first). The price is that the distance is computed for every
-/// matching row.
-fn vector_exact_stmt(ks: &str, where_clause: &str, dist: &str, limit: usize) -> String {
-    format!(
-        "SELECT META(t).id AS id, {dist} AS d FROM {ks} t WHERE {where_clause} \
-         ORDER BY d NULLS LAST LIMIT {limit}"
-    )
-}
-
-/// `{id, d}` candidate rows, most similar first (a NULL distance — a vector of
-/// the wrong size — last).
-fn vector_candidates(rows: &[Value]) -> Vec<(String, Option<f64>)> {
-    let mut out: Vec<(String, Option<f64>)> = rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r.get("id")?.as_str()?.to_string(),
-                r.get("d").and_then(Value::as_f64),
-            ))
-        })
-        .collect();
-    out.sort_by(|a, b| match (a.1, b.1) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    out
-}
-
-/// Is a candidate at query-service distance `d` close enough to the k-th hit's
-/// `cutoff` that Rust's re-score could rank it inside the top-k? The two
-/// computations see the same f32 inputs, so they differ by rounding only; the
-/// margin is generous because a false "near" only costs one extra fetch.
-fn vector_near_tie(d: Option<f64>, cutoff: f64) -> bool {
-    match d {
-        Some(d) if cutoff.is_finite() => d <= cutoff + 1e-6 * cutoff.abs().max(1.0),
-        _ => false,
-    }
-}
-
-/// Should this search mark the index for the vector worker (VS-26)? `mark` is the
-/// index's current `XVectorReconcile` entry: absent — never confirmed serving, so
-/// mark it (the worker builds it once vectors exist); a number — already due, leave
-/// it; [`VECTOR_INDEX_SERVING`] — the worker saw it online, so only an ANN miss
-/// (`needs_repair`) re-marks it.
-fn vector_mark_needed(mark: Option<&Value>, needs_repair: bool) -> bool {
-    match mark {
-        None => true,
-        Some(v) if v.is_number() => false,
-        Some(_) => needs_repair,
-    }
-}
-
-/// One hit from a fetched item document: the exact score of the index's derived
-/// `_xdb._v<pos>` vector, the item decoded, the #119 exact equality re-check, the
-/// vector attribute reinstated from those stored f32s (VS-15: upstream's contract
-/// is the index's narrowed value, `vector_item::vector_attribute`, not the decimal
-/// text the client wrote — and it is the vector the Score was computed from), then
-/// the index projection. `None` skips the document: no or wrong-sized vector,
-/// malformed, or a filter near-miss.
-#[cfg(test)]
-fn vector_hit_from_doc(
-    doc: &Value,
-    field: &str,
-    query: &[f32],
-    vd: &VectorIndexDescription,
-    equalities: &[(String, AttributeValue)],
-    table_keys: &[String],
-) -> Option<VectorHit> {
-    vector_hit_checked(doc, field, query, vd, equalities, table_keys, &|_| Ok(true))
-        .ok()
-        .flatten()
-}
-
-/// What decides whether a fetched item satisfies the search condition beyond the
-/// equalities the SQL++ scan applied (CB-77): upstream's `VectorItemFilter` on a
-/// build that has one, always-true otherwise.
-type ItemKeep<'a> = &'a (dyn Fn(&Item) -> Result<bool, StorageError> + Sync);
-
-/// [`vector_hit_from_doc`] with the condition `keep` applied to the decoded item
-/// before it is scored. `Err` is the condition failing to evaluate, which the
-/// engine treats as a defect (it validated the condition), so it is surfaced.
-fn vector_hit_checked(
-    doc: &Value,
-    field: &str,
-    query: &[f32],
-    vd: &VectorIndexDescription,
-    equalities: &[(String, AttributeValue)],
-    table_keys: &[String],
-    keep: ItemKeep<'_>,
-) -> Result<Option<VectorHit>, StorageError> {
-    // The derived vector lives under `_xdb` (format 3).
-    let Some(stored) = doc
-        .get(cbitem::F_XDB)
-        .and_then(|x| x.get(field))
-        .and_then(Value::as_array)
-    else {
-        return Ok(None);
-    };
-    let vec: Vec<f32> = stored
-        .iter()
-        .filter_map(Value::as_f64)
-        .map(|f| f as f32)
-        .collect();
-    if vec.len() != query.len() {
-        return Ok(None);
-    }
-    let score = exact_score(vd.distance_function, query, &vec);
-    // Skip rather than fail on a malformed document: one stray doc must not
-    // take down every search on the table.
-    let Ok(mut item) = crate::item::document_to_item(doc) else {
-        return Ok(None);
-    };
-    // #119: re-check every equality filter EXACTLY in Rust. The N1QL `TONUMBER`
-    // compare over-matches numerically-close values (1 vs 1.00000000000000001).
-    if !equalities
-        .iter()
-        .all(|(n, w)| equality_filter_matches(&item, n, w))
-    {
-        return Ok(None);
-    }
-    // Any other condition (a range, IN, OR, NOT, a function, a Number equality):
-    // `top_k` applies to the items that satisfy it, so a failing item is skipped
-    // and the walk takes the next candidate.
-    if !keep(&item)? {
-        return Ok(None);
-    }
-    item.insert(
-        vd.vector_attribute.attribute_name.clone(),
-        extenddb_core::validation::vector_item::vector_attribute(&vec),
-    );
-    Ok(Some(VectorHit {
-        item: project_vector_hit(item, table_keys, vd),
-        score,
-    }))
-}
-
-impl VectorSearchEngine for CouchbaseEngine {
-    fn search_vectors(&self, req: VectorSearch<'_>) -> BoxFuture<'_, VectorSearchResult> {
-        // The request borrows from the caller's frame; own what the future needs.
-        let this = self.clone();
-        let account_id = req.key_info.account_id.clone();
-        let table_name = req.key_info.table_name.clone();
-        let table_id = req.key_info.table_id.clone();
-        let table_keys: Vec<String> = req
-            .key_info
-            .key_schema
-            .iter()
-            .map(|k| k.attribute_name.clone())
-            .collect();
-        let index_name = req.index_name.to_string();
-        let query: Vec<f32> = req.query_vector.to_vec();
-        let top_k = req.top_k.clamp(1, 100) as usize;
-        let mut equalities: Vec<(String, AttributeValue)> = Vec::new();
-        if let Some((n, v)) = req.hash_key {
-            // The engine mandates the scope when the index declares a HASH
-            // element, so this is a predicate, not a hint.
-            equalities.push((n.to_string(), v.clone()));
-        }
-        for (n, v) in req.filters {
-            equalities.push(((*n).to_string(), (*v).clone()));
-        }
-        // CB-77: upstream's extended search condition (ranges, IN, OR, NOT) arrives
-        // as a predicate over the item. Ignoring it returned every item of the
-        // partition. The default build's pinned ExtendDB has no such field.
-        let item_filter = req.item_filter.clone();
-
-        Box::pin(async move {
-            // Distance function and index position come from the catalog: the
-            // cached key info carries neither, and the position names the
-            // derived field. One KV read, whose raw document also carries the
-            // index's reconcile mark (below).
-            let catalog = this
-                .conn
-                .kv_get(
-                    crate::conn::CATALOG_SCOPE,
-                    "tables",
-                    &table_key(&account_id, &table_name),
-                )
-                .await?
-                .ok_or_else(|| StorageError::TableNotFound(table_name.clone()))?;
-            let d = table_desc_from_doc(&catalog)?;
-            let slots = vector_slots_of(&catalog, &d);
-            let (slot, vd) = slots
-                .iter()
-                .copied()
-                .zip(d.vector_indexes.as_deref().unwrap_or(&[]))
-                // An index UpdateTable is still building serves nothing: a search
-                // answers as for an index the table does not have (CB-28).
-                .find(|(_, v)| v.index_name == index_name && v.index_status.is_active())
-                .ok_or_else(|| StorageError::IndexNotFound(index_name.clone()))?;
-            let field = vector_update::vector_field(slot);
-            // VK2: strict. A transient catalog error is an error, not a 200 with no hits.
-            let placement = this.placement_for_strict(&table_id).await?;
-            let ks = this.items_ks(&placement);
-
-            let mut preds = vec![
-                format!("t.`_xdb`.`tid` = '{}'", crate::conn::escape(&table_id)),
-                format!("t.`_xdb`.`{field}` IS NOT MISSING"),
-            ];
-            for (name, value) in &equalities {
-                preds.push(envelope_eq_pred(name, value)?);
-            }
-            let where_clause = preds.join(" AND ");
-            let query_json =
-                serde_json::to_string(&query).map_err(|e| StorageError::Internal(e.to_string()))?;
-
-            // Exact-vs-ANN decision (#117). A cheap bounded COUNT(*) under the same
-            // predicate decides first; the VECTOR_DISTANCE scan runs only when it
-            // will be used. A filtered/partition-scoped query, or a candidate pool
-            // of at most `exact_max`, is scored by the exact scan (guaranteed recall
-            // for the whole pool: ORDER BY precedes LIMIT, so a filtered pool above
-            // `exact_max` still returns the true top rows). A large unfiltered query goes through the ANN index, and the
-            // exact scan runs only as its fallback.
-            //
-            // What crosses the wire (VS-25): the query service computes each
-            // candidate's exact distance (`VECTOR_DISTANCE`) and ships only
-            // (id, distance) for the best `pool`; the documents of the top-k alone
-            // are then KV-fetched and re-scored in Rust.
-            let exact_max = vector_exact_max();
-            let has_item_filter = item_filter.is_some();
-            // A condition the scan cannot apply is a filter too: the exact scan
-            // guarantees recall for it, where the ANN index would rank all rows.
-            let filtered = vector_is_filtered(equalities.len(), has_item_filter);
-            let keep = |item: &Item| match &item_filter {
-                Some(f) => f.matches(item),
-                None => Ok(true),
-            };
-            let pool = top_k.saturating_mul(10).max(200);
-            let dist = vector_distance_expr(vd.distance_function, &field, &query)?;
-            let candidate_count = this
-                .conn
-                .rows(&vector_count_stmt(&ks, &where_clause, exact_max))
-                .await?
-                .first()
-                .and_then(Value::as_u64)
-                .map_or(0, |n| n as usize);
-            let mut cands: Vec<(String, Option<f64>)> = Vec::new();
-            let mut exact = true;
-            let mut exact_scanned = false;
-            if vector_use_exact(filtered, candidate_count, exact_max) {
-                let rows = this
-                    .conn
-                    .rows(&vector_exact_stmt(&ks, &where_clause, &dist, pool))
-                    .await?;
-                cands = vector_candidates(&rows);
-                exact_scanned = true;
-            }
-
-            // The request path does NO index DDL (#118). When the ANN index does not
-            // serve a full pool, the request still answers correctly from the exact
-            // candidates, and records that the index needs repair; a leader-leased
-            // worker (`reconcile_due_vectors`) recreates it off the hot path.
-            let mut needs_repair = false;
-            if !exact_scanned {
-                // ANN through the vector index. Over-fetch a wide pool (the true
-                // nearest can rank outside a tight top_k under a quantised distance)
-                // and probe more cells than the default for recall; the pool is
-                // re-ranked by its exact distance. If the ANN pool comes back short
-                // of top_k (too few cells had points, or the index cannot serve),
-                // run the exact scan so recall is never lost.
-                let approx = format!(
-                    "SELECT META(t).id AS id, {dist} AS d FROM {ks} t WHERE {where_clause} \
-                     ORDER BY APPROX_VECTOR_DISTANCE(t.`_xdb`.`{field}`, {query_json}, '{}', {}) \
-                     LIMIT {pool}",
-                    couchbase_similarity(vd.distance_function),
-                    vector_nprobes(),
-                );
-                let ann_ok = match this.conn.rows(&approx).await {
-                    Ok(rows) if rows.len() >= top_k => {
-                        cands = vector_candidates(&rows);
-                        exact = false;
-                        true
-                    }
-                    Ok(short) => {
-                        tracing::debug!(
-                            "ANN pool {} < top_k {top_k}; exact fallback for recall",
-                            short.len()
-                        );
-                        needs_repair = true;
-                        false
-                    }
-                    Err(e) => {
-                        tracing::debug!("APPROX query failed ({e}); exact fallback");
-                        needs_repair = true;
-                        false
-                    }
-                };
-                if !ann_ok {
-                    let rows = this
-                        .conn
-                        .rows(&vector_exact_stmt(&ks, &where_clause, &dist, pool))
-                        .await?;
-                    cands = vector_candidates(&rows);
-                }
-            }
-
-            // An IVF index trains its centroids from the data, so one created before
-            // the data existed (CreateTable on an empty table — the normal case) sits
-            // `pending` with zero centroids. We never recreate it inline: the first
-            // search that finds vectors marks it, whichever path served it (VS-26 —
-            // the exact path serves every table up to `exact_max`, so marking only
-            // on an ANN miss left every index untrained), and so does an ANN miss on
-            // an index the worker had recorded serving. The vector-reconcile worker
-            // checks state, rebuilds, and records the index serving so later
-            // searches stop marking. This search already answered exactly.
-            let mark = catalog
-                .get(VECTOR_RECONCILE_KEY)
-                .and_then(|m| m.get(&index_name));
-            if !cands.is_empty() && vector_mark_needed(mark, needs_repair) {
-                let _ = this
-                    .mark_vector_reconcile(&account_id, &table_name, &index_name, needs_repair)
-                    .await;
-            }
-
-            // Walk the ranked candidates, fetching documents only for the top-k
-            // (plus any near-tie with the k-th, so the Rust re-score decides the
-            // boundary). A candidate is skipped when its document is gone since
-            // the candidate query, malformed, or fails the #119 exact re-check —
-            // the walk then simply takes the next one.
-            let mut hits: Vec<VectorHit> = Vec::with_capacity(top_k);
-            let mut seen = 0usize;
-            let mut cutoff: Option<f64> = None;
-            let mut reread = false;
-            loop {
-                let end = match cutoff {
-                    None => (seen + (top_k - hits.len())).min(cands.len()),
-                    Some(c) => {
-                        seen + cands[seen..]
-                            .iter()
-                            .take_while(|(_, d)| vector_near_tie(*d, c))
-                            .count()
-                    }
-                };
-                if end == seen {
-                    // Out of candidates short of top_k while the exact scan held
-                    // more than the pool it shipped: read the rest once.
-                    if cutoff.is_none() && exact && !reread && candidate_count > cands.len() {
-                        reread = true;
-                        let have: std::collections::HashSet<String> =
-                            cands.iter().map(|(id, _)| id.clone()).collect();
-                        let rest = this
-                            .conn
-                            .rows(&vector_exact_stmt(
-                                &ks,
-                                &where_clause,
-                                &dist,
-                                exact_max.saturating_add(1),
-                            ))
-                            .await?;
-                        cands.extend(
-                            vector_candidates(&rest)
-                                .into_iter()
-                                .filter(|(id, _)| !have.contains(id)),
-                        );
-                        continue;
-                    }
-                    break;
-                }
-                let docs = futures::future::try_join_all(cands[seen..end].iter().map(|(id, _)| {
-                    this.conn
-                        .kv_get(&placement.scope, &placement.collection, id)
-                }))
-                .await?;
-                for ((_, d), doc) in cands[seen..end].iter().zip(docs) {
-                    let Some(doc) = doc else { continue };
-                    let Some(hit) = vector_hit_checked(
-                        &doc,
-                        &field,
-                        &query,
-                        vd,
-                        &equalities,
-                        &table_keys,
-                        &keep,
-                    )?
-                    else {
-                        continue;
-                    };
-                    hits.push(hit);
-                    if hits.len() == top_k && cutoff.is_none() {
-                        cutoff = Some(d.unwrap_or(f64::INFINITY));
-                    }
-                }
-                seen = end;
-            }
-
-            // Most-relevant-first under the index's own function.
-            hits.sort_by(|a, b| vector_score_ordering(vd.distance_function, a.score, b.score));
-            hits.truncate(top_k);
-
-            Ok(VectorSearchOutput {
-                hits,
-                distance_function: vd.distance_function,
-            })
-        })
-    }
-}
-
-/// Exact score with ExtendDB's documented semantics: cosine *distance* and L2
-/// distance (lower is more similar, 0.0 identical), raw inner product (higher
-/// is more similar).
-fn exact_score(f: DistanceFunction, a: &[f32], b: &[f32]) -> f64 {
-    let dot: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| f64::from(*x) * f64::from(*y))
-        .sum();
-    match f {
-        DistanceFunction::DotProduct => dot,
-        DistanceFunction::Euclidean => a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
-            .sum::<f64>()
-            .sqrt(),
-        DistanceFunction::Cosine => {
-            let na: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-            let nb: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-            if na == 0.0 || nb == 0.0 {
-                1.0
-            } else {
-                1.0 - dot / (na * nb)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod vector_search_tests {
-    use super::{
-        DistanceFunction, VECTOR_INDEX_SERVING, dynamodb_number_eq, equality_filter_matches,
-        exact_score, normalize_vector_index_arns, settle_images_agree, table_desc_from_doc,
-        vector_candidates, vector_count_stmt, vector_distance_expr, vector_exact_stmt,
-        vector_hit_from_doc, vector_mark_needed, vector_near_tie, vector_score_ordering,
-        vector_use_exact,
-    };
-    use extenddb_core::types::{
-        AttributeValue, IndexStatus, Item, KeySchemaElement, KeyType, Projection, ProjectionType,
-        ScalarAttributeType, VectorAttribute, VectorIndexDescription,
-    };
-    use serde_json::{Value, json};
-    use std::cmp::Ordering;
-
-    // ---- CB-77 ----
-
-    #[test]
-    fn the_item_filter_decides_which_items_are_hits() {
-        let doc = stored(&["1", "0"], "7");
-        let keys = vec!["pk".to_string()];
-        let vd = vindex(DistanceFunction::Cosine, None);
-        let hit = |keep: super::ItemKeep<'_>| {
-            super::vector_hit_checked(&doc, "_v0", &[1.0, 0.0], &vd, &[], &keys, keep)
-        };
-        // n > 5 holds for n = 7; n > 9 does not.
-        let gt = |bound: i64| {
-            move |item: &Item| {
-                Ok(
-                    matches!(item.get("n"), Some(AttributeValue::N(n)) if n.parse::<i64>().unwrap() > bound),
-                )
-            }
-        };
-        assert!(hit(&gt(5)).unwrap().is_some());
-        assert!(hit(&gt(9)).unwrap().is_none());
-        // A condition that fails to evaluate is surfaced, not read as "no match".
-        let broken = |_: &Item| {
-            Err(extenddb_storage::error::StorageError::Internal(
-                "defect".into(),
-            ))
-        };
-        assert!(hit(&broken).is_err());
-    }
-
-    #[test]
-    fn a_search_with_only_an_item_filter_is_still_scanned_exactly() {
-        assert!(super::vector_is_filtered(0, true));
-        assert!(super::vector_is_filtered(1, false));
-        assert!(!super::vector_is_filtered(0, false));
-    }
-
-    #[test]
-    fn the_scan_predicate_reads_both_stored_layouts() {
-        let s = super::envelope_eq_pred("Country", &AttributeValue::S("US".into())).unwrap();
-        assert_eq!(
-            s,
-            "IFMISSING(t.`Country`, DECODE_JSON(t.`_xdb`.`body`).`Country`) = \"US\""
-        );
-        let n = super::envelope_eq_pred("Price", &AttributeValue::N("5".into())).unwrap();
-        assert_eq!(
-            n,
-            "TONUMBER(IFMISSING(t.`Price`, DECODE_JSON(t.`_xdb`.`body`).`Price`)) = TONUMBER('5')"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_vector_create_past_its_budget_is_an_unknown_outcome() {
-        let never = std::future::pending::<Result<(), extenddb_storage::error::StorageError>>();
-        // The outer timeout makes a missing budget fail the test, not hang it.
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            super::within_create_budget(std::time::Duration::from_millis(20), never),
-        )
-        .await
-        .expect("the budget cuts a CREATE that never answers");
-        let e = r.unwrap_err();
-        assert!(crate::resilience::is_unknown_outcome(&e), "{e}");
-        let ok = super::within_create_budget(
-            std::time::Duration::from_millis(20),
-            std::future::ready(Ok(())),
-        )
-        .await;
-        assert!(ok.is_ok());
-    }
-
-    fn vindex(f: DistanceFunction, projection: Option<Projection>) -> VectorIndexDescription {
-        VectorIndexDescription {
-            index_name: "vidx".into(),
-            vector_attribute: VectorAttribute {
-                attribute_name: "emb".into(),
-            },
-            dimensions: 2,
-            search_schema: None,
-            distance_function: f,
-            index_status: IndexStatus::Active,
-            backfilling: None,
-            index_size_bytes: 0,
-            item_count: 0,
-            index_arn: "arn:aws:dynamodb:us-east-1:123456789012:table/t/index/vidx".into(),
-            projection,
-        }
-    }
-
-    /// A stored item document carrying `emb` as the client wrote it and the derived
-    /// `_xdb._v0` the write path keeps (f32 components, as `vector_fields` stores them).
-    fn stored(emb: &[&str], n: &str) -> Value {
-        let mut item = Item::new();
-        item.insert("pk".into(), AttributeValue::S("a".into()));
-        item.insert("n".into(), AttributeValue::N(n.into()));
-        item.insert("note".into(), AttributeValue::S("x".into()));
-        item.insert(
-            "emb".into(),
-            AttributeValue::L(emb.iter().map(|c| AttributeValue::N((*c).into())).collect()),
-        );
-        let ks = [KeySchemaElement {
-            attribute_name: "pk".into(),
-            key_type: KeyType::Hash,
-        }];
-        let at = [("pk".to_string(), ScalarAttributeType::S)];
-        let (_k, mut doc) = crate::item::item_to_document(&item, &ks, &at).unwrap();
-        let v: Vec<Value> = emb
-            .iter()
-            .map(|c| json!(c.parse::<f32>().unwrap()))
-            .collect();
-        doc["_xdb"]["_v0"] = Value::Array(v);
-        doc
-    }
-
-    #[ignore = "vector search is removed in the next commit"]
-    #[test]
-    fn hit_returns_the_index_f32_vector_and_scores_it() {
-        // VS-15: the vector comes back as the index's f32, not the decimal text written.
-        let doc = stored(&["0.1234567890123456789", "0"], "1");
-        let keys = vec!["pk".to_string()];
-        let hit = vector_hit_from_doc(
-            &doc,
-            "_v0",
-            &[1.0, 0.0],
-            &vindex(DistanceFunction::Cosine, None),
-            &[],
-            &keys,
-        )
-        .expect("hit");
-        assert_eq!(
-            hit.item.get("emb"),
-            Some(&AttributeValue::L(vec![
-                AttributeValue::N("0.12345679".into()),
-                AttributeValue::N("0".into())
-            ]))
-        );
-        assert!(
-            hit.score.abs() < 1e-9,
-            "same direction → cosine distance 0, got {}",
-            hit.score
-        );
-        assert_eq!(hit.item.get("note"), Some(&AttributeValue::S("x".into())));
-        // KEYS_ONLY keeps the vector attribute too (the engine withholds it unless projected).
-        let ko = Projection {
-            projection_type: ProjectionType::KeysOnly,
-            non_key_attributes: None,
-        };
-        let hit = vector_hit_from_doc(
-            &doc,
-            "_v0",
-            &[1.0, 0.0],
-            &vindex(DistanceFunction::Cosine, Some(ko)),
-            &[],
-            &keys,
-        )
-        .unwrap();
-        let mut names: Vec<&str> = hit.item.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["emb", "pk"]);
-    }
-
-    #[test]
-    fn hit_skips_wrong_size_missing_vector_and_filter_near_miss() {
-        let doc = stored(&["1", "0"], "1");
-        let keys = vec!["pk".to_string()];
-        let vd = vindex(DistanceFunction::Euclidean, None);
-        assert!(
-            vector_hit_from_doc(&doc, "_v0", &[1.0, 0.0, 0.0], &vd, &[], &keys).is_none(),
-            "wrong size"
-        );
-        assert!(
-            vector_hit_from_doc(&doc, "_v1", &[1.0, 0.0], &vd, &[], &keys).is_none(),
-            "no derived field"
-        );
-        // #119: the exact re-check still applies to every fetched candidate.
-        let near = [(
-            "n".to_string(),
-            AttributeValue::N("1.00000000000000001".into()),
-        )];
-        assert!(vector_hit_from_doc(&doc, "_v0", &[1.0, 0.0], &vd, &near, &keys).is_none());
-        let eq = [("n".to_string(), AttributeValue::N("1.0".into()))];
-        assert!(vector_hit_from_doc(&doc, "_v0", &[1.0, 0.0], &vd, &eq, &keys).is_some());
-        // A derived vector with a non-numeric component is skipped, not an error.
-        let mut bad = doc.clone();
-        bad["_xdb"]["_v0"] = json!([1.0, "x"]);
-        assert!(vector_hit_from_doc(&bad, "_v0", &[1.0, 0.0], &vd, &[], &keys).is_none());
-    }
-
-    #[test]
-    fn distance_expr_and_exact_stmt_ship_only_ids_and_distances() {
-        // VS-25: the query vector is the f32s widened (what Rust scores), cosine ranks
-        // a zero vector at exact_score's 1.0, DOT is Couchbase's negated product.
-        let cos = vector_distance_expr(DistanceFunction::Cosine, "_v0", &[0.1, 1.0]).unwrap();
-        assert_eq!(
-            cos,
-            "IFMISSINGORNULL(VECTOR_DISTANCE(t.`_xdb`.`_v0`, [0.10000000149011612,1.0], 'COSINE'), 1)"
-        );
-        let dot = vector_distance_expr(DistanceFunction::DotProduct, "_v2", &[1.0]).unwrap();
-        assert_eq!(dot, "VECTOR_DISTANCE(t.`_xdb`.`_v2`, [1.0], 'DOT')");
-        let euc = vector_distance_expr(DistanceFunction::Euclidean, "_v0", &[1.0]).unwrap();
-        assert_eq!(euc, "VECTOR_DISTANCE(t.`_xdb`.`_v0`, [1.0], 'EUCLIDEAN')");
-        let stmt = vector_exact_stmt("`b`.`data`.`items`", "t.`_xdb`.`tid` = 'x'", &dot, 200);
-        assert_eq!(
-            stmt,
-            "SELECT META(t).id AS id, VECTOR_DISTANCE(t.`_xdb`.`_v2`, [1.0], 'DOT') AS d \
-             FROM `b`.`data`.`items` t WHERE t.`_xdb`.`tid` = 'x' ORDER BY d NULLS LAST LIMIT 200"
-        );
-        // Top-k is exact: nothing bounds the rows before the ORDER BY.
-        assert!(stmt.find("ORDER BY").unwrap() < stmt.find("LIMIT").unwrap());
-        assert_eq!(stmt.matches("LIMIT").count(), 1, "no unordered inner LIMIT");
-        assert!(!stmt.contains("RAW t"), "no whole documents");
-    }
-
-    #[test]
-    fn count_precheck_decides_exact_vs_ann_without_a_distance_scan() {
-        let stmt = vector_count_stmt("`b`.`data`.`items`", "t.`_xdb`.`tid` = 'x'", 10_000);
-        assert_eq!(
-            stmt,
-            "SELECT RAW COUNT(*) FROM (SELECT 1 FROM `b`.`data`.`items` t \
-             WHERE t.`_xdb`.`tid` = 'x' LIMIT 10001) c"
-        );
-        assert!(!stmt.contains("VECTOR_DISTANCE"));
-        // Unfiltered: exact up to the bound, ANN above it.
-        assert!(vector_use_exact(false, 10_000, 10_000));
-        assert!(!vector_use_exact(false, 10_001, 10_000));
-        // Filtered always takes the (bounded) exact scan.
-        assert!(vector_use_exact(true, 10_001, 10_000));
-    }
-
-    #[test]
-    fn candidates_sorted_nulls_last_and_tie_margin() {
-        let rows = vec![
-            json!({"id": "b", "d": 0.5, "n": 4}),
-            json!({"id": "bad", "d": null, "n": 4}),
-            json!({"id": "a", "d": -1.0, "n": 4}),
-            json!({"d": 0.1, "n": 4}), // no id: dropped
-            json!({"id": "c", "d": 0.5, "n": 4}),
-        ];
-        let c = vector_candidates(&rows);
-        let ids: Vec<&str> = c.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "c", "bad"]);
-        assert!(vector_near_tie(Some(0.5), 0.5));
-        assert!(vector_near_tie(Some(0.5 + 1e-9), 0.5));
-        assert!(!vector_near_tie(Some(0.51), 0.5));
-        assert!(!vector_near_tie(None, 0.5));
-        assert!(!vector_near_tie(Some(1.0), f64::INFINITY));
-        // The margin scales with large DOT magnitudes.
-        assert!(vector_near_tie(Some(-50.0 + 1e-5), -50.0));
-    }
-
-    #[test]
-    fn mark_needed_whichever_path_served() {
-        // VS-26: an index never confirmed serving is marked by any search that found vectors.
-        assert!(vector_mark_needed(None, false));
-        assert!(vector_mark_needed(None, true));
-        // Already due: leave the due alone.
-        assert!(!vector_mark_needed(Some(&json!(1_700_000_000.5)), false));
-        assert!(!vector_mark_needed(Some(&json!(1_700_000_000.5)), true));
-        // Recorded serving: only an ANN miss re-marks it.
-        assert!(!vector_mark_needed(
-            Some(&json!(VECTOR_INDEX_SERVING)),
-            false
-        ));
-        assert!(vector_mark_needed(Some(&json!(VECTOR_INDEX_SERVING)), true));
-    }
-
-    #[test]
-    fn vector_index_arn_normalized_on_read() {
-        // VS-14: a catalog entry written before the fix reports the service's form.
-        let mut d = json!({
-            "TableName": "t", "TableArn": "arn:aws:dynamodb:us-east-1:123456789012:table/t",
-            "TableId": "tid", "TableStatus": "ACTIVE", "CreationDateTime": 0.0,
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "ItemCount": 0, "TableSizeBytes": 0,
-            "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0, "NumberOfDecreasesToday": 0},
-            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false,
-            "VectorIndexes": [serde_json::to_value(vindex(DistanceFunction::Cosine, None)).unwrap()],
-        });
-        d["VectorIndexes"][0]["IndexArn"] =
-            json!("arn:aws:dynamodb:us-east-1:123456789012:table/t/vectorindex/vidx");
-        let desc = table_desc_from_doc(&d).unwrap();
-        let arn = &desc.vector_indexes.as_ref().unwrap()[0].index_arn;
-        assert_eq!(
-            arn,
-            "arn:aws:dynamodb:us-east-1:123456789012:table/t/index/vidx"
-        );
-        // Already in the service's form: unchanged.
-        let again = normalize_vector_index_arns(desc.clone());
-        assert_eq!(again.vector_indexes, desc.vector_indexes);
-    }
-
-    /// The two decimal spellings of one double: 17 significant digits in
-    /// exponent form (`1.2345678901234567e-5`) and in plain positional form.
-    fn double_texts(x: f64) -> (String, String) {
-        let exp = format!("{x:.16e}");
-        let e10: i32 = exp.split('e').nth(1).unwrap().parse().unwrap();
-        let plain = format!("{x:.*}", (16 - e10).max(0) as usize);
-        (exp, plain)
-    }
-
-    /// The settle compares two reads parsed by serde_json (KV: the SDK's
-    /// `serde_json::from_slice`; query: reqwest's `resp.json`), so the parse
-    /// must be correctly rounded (`float_roundtrip`): the plain and exponent
-    /// texts of one double give that double, in both spellings. Without the
-    /// feature about 15% of random 17-digit doubles fail here (RFC: 52/350).
-    #[test]
-    fn json_parse_of_both_spellings_of_a_double_is_correctly_rounded() {
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let (mut n, mut checked) = (0, 0);
-        while checked < 5000 {
-            let x = f64::from_bits(next());
-            // Normal doubles that print with an exponent in a plain-able range.
-            if !x.is_finite() || x == 0.0 || x.abs() < 1e-250 || x.abs() > 1e250 {
-                continue;
-            }
-            checked += 1;
-            let (exp, plain) = double_texts(x);
-            for text in [&exp, &plain] {
-                let v: Value = serde_json::from_str(text).unwrap();
-                let got = v.as_f64().unwrap();
-                assert_eq!(
-                    got.to_bits(),
-                    x.to_bits(),
-                    "{text} parsed to {got:e}, want {x:e}"
-                );
-                n += 1;
-            }
-            // The adjacent double: a one-ulp change must parse to its own value.
-            let y = f64::from_bits(x.to_bits() + 1);
-            if y.is_finite() {
-                let (yexp, yplain) = double_texts(y);
-                for text in [&yexp, &yplain] {
-                    let got: f64 = serde_json::from_str::<Value>(text)
-                        .unwrap()
-                        .as_f64()
-                        .unwrap();
-                    assert_eq!(
-                        got.to_bits(),
-                        y.to_bits(),
-                        "{text} parsed to {got:e}, want {y:e}"
-                    );
-                }
-            }
-        }
-        assert!(n >= 10_000);
-    }
-
-    /// The settle's verdict, end to end on parsed reads: the KV image holds the
-    /// old double (plain text), the transactional image the committed one-ulp
-    /// neighbour (exponent text), and the reverse spelling. They must DIFFER
-    /// (the commit is not unstaged); one double in two spellings must AGREE.
-    #[test]
-    fn settle_images_agree_is_exact_across_spellings() {
-        // |x| < 1e15 so the plain spelling keeps a fractional part (an integral
-        // token parses as an integer, a different case, covered by exact_number_eq).
-        let doc = |n: &str| -> Value {
-            serde_json::from_str(&format!(r#"{{"id":"k","n":{n}}}"#)).unwrap()
-        };
-        let mut state = 0xD1B5_4A32_D192_ED03_u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut seen_different = 0;
-        for _ in 0..2000 {
-            let mant = 1.0 + (next() >> 12) as f64 / (1u64 << 52) as f64;
-            let x = mant * 10f64.powi((next() % 44) as i32 - 30);
-            let y = f64::from_bits(x.to_bits() + 1);
-            let (xe, xp) = double_texts(x);
-            let (ye, yp) = double_texts(y);
-            // One double, two spellings: agree, in every pairing.
-            assert!(
-                settle_images_agree(Some(&doc(&xp)), Some(&doc(&xe))),
-                "{xp} vs {xe}"
-            );
-            assert!(
-                settle_images_agree(Some(&doc(&xe)), Some(&doc(&xp))),
-                "{xe} vs {xp}"
-            );
-            // A one-ulp change, in every spelling pairing: the settle says no.
-            for (a, b) in [(&xp, &yp), (&xp, &ye), (&xe, &yp), (&xe, &ye)] {
-                assert!(
-                    !settle_images_agree(Some(&doc(a)), Some(&doc(b))),
-                    "{a} vs {b} settled"
-                );
-                seen_different += 1;
-            }
-        }
-        assert!(seen_different > 4000);
-        // Absent vs present never settles; two absent do.
-        assert!(settle_images_agree(None, None));
-        assert!(!settle_images_agree(Some(&doc("1")), None));
-        assert!(!settle_images_agree(None, Some(&doc("1"))));
-    }
-
-    #[test]
-    fn number_eq_is_exact_not_float() {
-        // Equal numeric values in different textual forms (#119: 1 == 1.0 == 1e0).
-        for (a, b) in [
-            ("1", "1"),
-            ("1", "1.0"),
-            ("1", "1e0"),
-            ("100", "1e2"),
-            ("1.50", "1.5"),
-            ("-0", "0"),
-            ("0", "0.0"),
-            ("-1.5", "-1.5"),
-        ] {
-            assert!(dynamodb_number_eq(a, b), "{a} should equal {b}");
-        }
-        // Close but NOT equal — the bug `TONUMBER`'s float compare let through.
-        for (a, b) in [
-            ("1", "1.00000000000000001"),
-            ("1", "2"),
-            ("1.5", "1.6"),
-            ("-1", "1"),
-            ("10", "1"),
-        ] {
-            assert!(!dynamodb_number_eq(a, b), "{a} should NOT equal {b}");
-        }
-    }
-
-    #[test]
-    fn equality_filter_drops_close_numeric_mismatch() {
-        let mut item = Item::new();
-        item.insert("n".into(), AttributeValue::N("1".into()));
-        item.insert("s".into(), AttributeValue::S("x".into()));
-        assert!(equality_filter_matches(
-            &item,
-            "n",
-            &AttributeValue::N("1".into())
-        ));
-        assert!(equality_filter_matches(
-            &item,
-            "n",
-            &AttributeValue::N("1.0".into())
-        ));
-        // #119: an item whose n is 1.00000000000000001 must NOT match a filter n = 1.
-        assert!(!equality_filter_matches(
-            &item,
-            "n",
-            &AttributeValue::N("1.00000000000000001".into())
-        ));
-        assert!(!equality_filter_matches(
-            &item,
-            "missing",
-            &AttributeValue::N("1".into())
-        ));
-        assert!(equality_filter_matches(
-            &item,
-            "s",
-            &AttributeValue::S("x".into())
-        ));
-        assert!(!equality_filter_matches(
-            &item,
-            "s",
-            &AttributeValue::S("y".into())
-        ));
-    }
-
-    #[test]
-    fn exact_score_identical_and_orthogonal() {
-        let a = [1.0_f32, 2.0, 3.0];
-        // Distances are 0.0 for an identical vector.
-        assert!(exact_score(DistanceFunction::Cosine, &a, &a).abs() < 1e-9);
-        assert!(exact_score(DistanceFunction::Euclidean, &a, &a).abs() < 1e-9);
-        // Dot product is the raw inner product.
-        assert!((exact_score(DistanceFunction::DotProduct, &a, &a) - 14.0).abs() < 1e-9);
-        // Orthogonal vectors → cosine distance 1.0.
-        assert!(
-            (exact_score(DistanceFunction::Cosine, &[1.0, 0.0], &[0.0, 1.0]) - 1.0).abs() < 1e-9
-        );
-        // Euclidean distance of a unit step is 1.0.
-        assert!(
-            (exact_score(DistanceFunction::Euclidean, &[0.0, 0.0], &[0.0, 1.0]) - 1.0).abs() < 1e-9
-        );
-    }
-
-    #[test]
-    fn exact_score_zero_vector_cosine_is_max_distance() {
-        // A zero vector has no direction → defined as maximal cosine distance.
-        assert!(
-            (exact_score(DistanceFunction::Cosine, &[0.0, 0.0], &[1.0, 1.0]) - 1.0).abs() < 1e-9
-        );
-    }
-
-    #[test]
-    fn score_ordering_distance_asc_dotproduct_desc() {
-        // Distances: smaller score is more relevant → Less sorts first.
-        assert_eq!(
-            vector_score_ordering(DistanceFunction::Cosine, 0.1, 0.9),
-            Ordering::Less
-        );
-        assert_eq!(
-            vector_score_ordering(DistanceFunction::Euclidean, 2.0, 1.0),
-            Ordering::Greater
-        );
-        // Dot product: larger score is more relevant → the larger sorts first.
-        assert_eq!(
-            vector_score_ordering(DistanceFunction::DotProduct, 0.9, 0.1),
-            Ordering::Less
-        );
-        assert_eq!(
-            vector_score_ordering(DistanceFunction::DotProduct, 0.1, 0.9),
-            Ordering::Greater
-        );
-    }
-
-    #[test]
-    fn use_exact_decision() {
-        // Filtered/partition-scoped → always exact (recall guarantee), count ignored.
-        assert!(vector_use_exact(true, usize::MAX, 10_000));
-        // Unfiltered: exact iff the pool fits the ceiling (inclusive).
-        assert!(vector_use_exact(false, 10_000, 10_000));
-        assert!(vector_use_exact(false, 1, 10_000));
-        assert!(!vector_use_exact(false, 10_001, 10_000));
-        assert!(!vector_use_exact(false, usize::MAX, 10_000));
-    }
-}
-
-/// SQL++ equality over a native-stored attribute, typed where it matters.
-///
-/// `N` compares numerically (values are stored as native numbers, or as strings
-/// when too wide for a double, and "1" must equal "1.0"); everything else
-/// compares the native JSON value, which is exact for `S`/`BOOL` and conservative
-/// for the rest.
-fn envelope_eq_pred(attr: &str, value: &AttributeValue) -> Result<String, StorageError> {
-    crate::conn::guard_ident(attr, "attribute")?;
-    let col = attr_both_layouts(attr);
-    Ok(match value {
-        AttributeValue::N(n) => format!("TONUMBER({col}) = TONUMBER('{}')", crate::conn::escape(n)),
-        other => {
-            let native = crate::item::to_native_json(other);
-            let lit = serde_json::to_string(&native)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            format!("{col} = {lit}")
-        }
-    })
-}
-
-/// SQL++ reading attribute `attr` of an item in either stored layout (CB-77).
-/// The attribute sits at the top level of a current document. A document written
-/// by the round 1 build and not yet lifted (CB-14) holds every attribute in the
-/// JSON string `_xdb.body`; `IFMISSING` falls back to decoding it, and only
-/// when the top-level field is absent, so a document with no body costs one
-/// MISSING test. `attr` must have passed `guard_ident`.
-fn attr_both_layouts(attr: &str) -> String {
-    format!(
-        "IFMISSING(t.`{attr}`, DECODE_JSON(t.`{}`.`body`).`{attr}`)",
-        cbitem::F_XDB
-    )
-}
-
-/// Exact decimal equality of two DynamoDB number strings, WITHOUT routing through
-/// `f64` — so `1` ≠ `1.00000000000000001` (the #119 bug) while `1` == `1.0` == `1e0`.
-/// `envelope_eq_pred`'s `TONUMBER = TONUMBER` is an IEEE-754 compare that over-matches;
-/// it stays a coarse pre-filter and this re-checks each candidate exactly. On any parse
-/// surprise it falls back to byte-equality (never reports a false "equal").
-fn dynamodb_number_eq(a: &str, b: &str) -> bool {
-    // Normalize to (negative, significant-digit string with no leading/trailing zeros,
-    // power-of-ten of the least-significant digit). Zero canonicalizes sign-less.
-    fn norm(s: &str) -> Option<(bool, String, i64)> {
-        let s = s.trim();
-        let (neg, rest) = match s.strip_prefix('-') {
-            Some(r) => (true, r),
-            None => (false, s.strip_prefix('+').unwrap_or(s)),
-        };
-        let (mant, exp) = match rest.split_once(['e', 'E']) {
-            Some((m, e)) => (m, e.parse::<i64>().ok()?),
-            None => (rest, 0),
-        };
-        let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
-        if (int_part.is_empty() && frac_part.is_empty())
-            || !int_part.bytes().all(|c| c.is_ascii_digit())
-            || !frac_part.bytes().all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-        // value = <int_part frac_part digits> × 10^(exp − frac_len)
-        let mut digits: String = format!("{int_part}{frac_part}");
-        let mut scale = exp - frac_part.len() as i64;
-        let lead = digits.len() - digits.trim_start_matches('0').len();
-        digits.drain(..lead);
-        while digits.ends_with('0') {
-            digits.pop();
-            scale += 1;
-        }
-        if digits.is_empty() {
-            return Some((false, String::new(), 0)); // zero
-        }
-        Some((neg, digits, scale))
-    }
-    match (norm(a), norm(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
-    }
-}
-
-/// Does `item`'s `attr` EXACTLY equal the requested equality-filter `want`? Numbers
-/// are compared with [`dynamodb_number_eq`] (exact, non-float); other scalars by
-/// value. A missing attribute never matches. This is the #119 re-check that drops
-/// the false numeric matches `envelope_eq_pred`'s `TONUMBER` compare lets through.
-fn equality_filter_matches(item: &Item, attr: &str, want: &AttributeValue) -> bool {
-    match (item.get(attr), want) {
-        (Some(AttributeValue::N(stored)), AttributeValue::N(w)) => dynamodb_number_eq(stored, w),
-        (Some(got), w) => got == w,
-        (None, _) => false,
-    }
-}
-
-/// Serve the index's own projection; the engine applies any request
-/// projection on top and withholds the vector attribute unless asked for it.
-fn project_vector_hit(item: Item, table_keys: &[String], vd: &VectorIndexDescription) -> Item {
-    let projection_type = vd
-        .projection
-        .as_ref()
-        .map(|p| p.projection_type)
-        .unwrap_or(ProjectionType::All);
-    match projection_type {
-        ProjectionType::All => item,
-        ProjectionType::KeysOnly | ProjectionType::Include => {
-            let mut keep: Vec<&str> = table_keys.iter().map(String::as_str).collect();
-            keep.push(&vd.vector_attribute.attribute_name);
-            for s in vd.search_schema.iter().flatten() {
-                keep.push(&s.attribute_name);
-            }
-            if projection_type == ProjectionType::Include
-                && let Some(extra) = vd
-                    .projection
-                    .as_ref()
-                    .and_then(|p| p.non_key_attributes.as_ref())
-            {
-                keep.extend(extra.iter().map(String::as_str));
-            }
-            item.into_iter()
-                .filter(|(k, _)| keep.contains(&k.as_str()))
-                .collect()
-        }
-    }
-}
 
 // -------------------------------------------------------------- MetadataEngine (14)
 impl MetadataEngine for CouchbaseEngine {
@@ -27939,25 +25976,6 @@ fn lsi_inputs(lsis: &[LsiDescription]) -> Vec<LsiInput> {
         .collect()
 }
 
-/// The CreateTable shape of a table's vector indexes, as recorded in a backup,
-/// in CATALOG order. A vector index's derived field is `_v{position}` and the
-/// snapshot's documents carry those fields, so the restored table must declare
-/// its vector indexes in the same order for the copied `_v{i}` to line up
-/// (VS-23), unless the backup's `vector_slots` say they are not, and then the
-/// restore renames them.
-fn vector_inputs(vis: &[VectorIndexDescription]) -> Vec<VectorIndexSpecification> {
-    vis.iter()
-        .map(|v| VectorIndexSpecification {
-            index_name: v.index_name.clone(),
-            dimensions: v.dimensions,
-            distance_function: v.distance_function,
-            vector_attribute: v.vector_attribute.clone(),
-            search_schema: v.search_schema.clone(),
-            projection: v.projection.clone(),
-        })
-        .collect()
-}
-
 /// The table-level features a backup records beside its keys and indexes, as
 /// additive members of the backup document (CB-76): the table class, the SSE
 /// specification, the on-demand throughput, the TTL description and the stream
@@ -28138,75 +26156,6 @@ mod backup_index_tests {
         assert!(backup_index_inputs(&serde_json::json!({"global_secondary_indexes": 7})).is_err());
         assert!(backup_index_inputs(&serde_json::json!({"vector_indexes": "x"})).is_err());
     }
-
-    /// A catalog vector index description, as DescribeTable reports it.
-    fn vector_desc(
-        name: &str,
-        attr: &str,
-        dims: u32,
-        f: &str,
-        extra: Value,
-    ) -> VectorIndexDescription {
-        let mut d = serde_json::json!({
-            "IndexName": name,
-            "VectorAttribute": {"AttributeName": attr},
-            "Dimensions": dims,
-            "DistanceFunction": f,
-            "IndexStatus": "ACTIVE",
-            "IndexSizeBytes": 0,
-            "ItemCount": 0,
-            "IndexArn": format!("arn:aws:dynamodb:us-east-1:1:table/t/vectorindex/{name}"),
-        });
-        d.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().cloned().unwrap_or_default());
-        serde_json::from_value(d).unwrap()
-    }
-
-    #[test]
-    fn backup_records_and_restores_vector_indexes_in_catalog_order() {
-        // The derived field is `_v{position}`, so the restored table must declare its
-        // vector indexes in the source catalog's order — never sorted (VS-23).
-        let src = vec![
-            vector_desc(
-                "zeta",
-                "emb",
-                4,
-                "COSINE",
-                serde_json::json!({
-                    "SearchSchema": [{"AttributeName": "cat", "SearchSchemaElementType": "INLINE_FILTER"}],
-                    "Projection": {"ProjectionType": "KEYS_ONLY"},
-                }),
-            ),
-            vector_desc("alpha", "emb2", 2, "EUCLIDEAN", serde_json::json!({})),
-        ];
-        let doc = serde_json::json!({ "vector_indexes": serde_json::to_value(vector_inputs(&src)).unwrap() });
-        let (_, _, v) = backup_index_inputs(&doc).unwrap();
-        let v = v.expect("vector indexes recorded");
-        assert_eq!(
-            v.iter().map(|s| s.index_name.as_str()).collect::<Vec<_>>(),
-            ["zeta", "alpha"]
-        );
-        // Every CreateTable member a vector index needs survives the round trip.
-        assert_eq!(v[0].dimensions, 4);
-        assert_eq!(v[0].distance_function, DistanceFunction::Cosine);
-        assert_eq!(v[0].vector_attribute.attribute_name, "emb");
-        assert_eq!(
-            v[0].search_schema
-                .as_ref()
-                .map(|s| s[0].attribute_name.as_str()),
-            Some("cat")
-        );
-        assert_eq!(v[0].projection, src[0].projection);
-        assert!(v[0].projection.is_some());
-        assert_eq!(
-            (v[1].dimensions, v[1].distance_function),
-            (2, DistanceFunction::Euclidean)
-        );
-        assert_eq!(v[1].search_schema, None);
-        // And it is exactly the CreateTable input the source was declared with.
-        assert_eq!(v, vector_inputs(&src));
-    }
 }
 
 impl CouchbaseEngine {
@@ -28282,14 +26231,6 @@ impl CouchbaseEngine {
             // names the `_v{i}` fields the snapshot's documents carry.
             let (global_secondary_indexes, local_secondary_indexes, vector_indexes) =
                 backup_index_inputs(&doc)?;
-            // The recreated indexes are positional; the snapshot's items carry each
-            // vector in the slot its source index had (older backups: positional).
-            let vector_renames = vector_update::restore_renames(
-                &serde_json::from_value::<Vec<usize>>(
-                    doc.get("vector_slots").cloned().unwrap_or(Value::Null),
-                )
-                .unwrap_or_default(),
-            );
             // Recreate with the SOURCE table's billing mode + throughput, not a blind
             // PAY_PER_REQUEST (#115). (Honoring BillingModeOverride/ProvisionedThroughputOverride
             // on the Restore request needs upstream request-type fields — UPSTREAM-ONLY.)
@@ -28411,7 +26352,6 @@ impl CouchbaseEngine {
                             &desc.table_id,
                             &desc.key_schema,
                             &desc.attribute_definitions,
-                            &vector_renames,
                         )
                         .await;
                     beat.abort();
@@ -28557,7 +26497,6 @@ impl CouchbaseEngine {
         to_tid: &str,
         key_schema: &[KeySchemaElement],
         attr_defs: &[AttributeDefinition],
-        vector_renames: &[(String, String)],
     ) -> Result<CopyStats, StorageError> {
         let attr_types: Vec<(String, ScalarAttributeType)> = attr_defs
             .iter()
@@ -28629,7 +26568,6 @@ impl CouchbaseEngine {
                 {
                     xdb.insert(cbitem::XK_TID.into(), serde_json::json!(to_tid));
                 }
-                vector_update::rename_vector_fields(&mut new_doc, vector_renames);
                 self.conn
                     .kv_upsert(
                         &to_placement.scope,
@@ -29734,18 +27672,6 @@ impl BackupEngine for CouchbaseEngine {
             if let Some(r) = raw_row.as_ref() {
                 this.cache_placement(&desc.table_id, Self::placement_from_doc(r));
             }
-            let all_slots = raw_row
-                .as_ref()
-                .map(|r| vector_slots_of(r, &desc))
-                .unwrap_or_default();
-            let (backup_vectors, backup_vector_slots): (Vec<VectorIndexDescription>, Vec<usize>) =
-                desc.vector_indexes
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .zip(all_slots)
-                    .filter(|(v, _)| v.index_status.is_active())
-                    .unzip();
             let backup_gsis = backup_active_gsis(&desc);
             let backup_attr_defs = backup_attribute_definitions(&desc, &backup_gsis);
             // TTL as DescribeTimeToLive reports it now, for DescribeBackup (CB-76).
@@ -29792,11 +27718,6 @@ impl BackupEngine for CouchbaseEngine {
                     desc.local_secondary_indexes.as_deref().unwrap_or_default(),
                 ))
                 .map_err(|e| StorageError::Internal(e.to_string()))?,
-                // In catalog order: the copied `_v{i}` fields are positional (VS-23).
-                "vector_indexes": serde_json::to_value(vector_inputs(&backup_vectors))
-                    .map_err(|e| StorageError::Internal(e.to_string()))?,
-                // Slot of each recorded vector index, in the same order.
-                "vector_slots": backup_vector_slots,
                 // The SOURCE table's billing mode + throughput + creation time, so a
                 // restore recreates the table faithfully and DescribeBackup reports the
                 // real source details rather than a hardcoded PAY_PER_REQUEST (#115).
@@ -29865,7 +27786,6 @@ impl BackupEngine for CouchbaseEngine {
                         &snapshot_tid,
                         &desc.key_schema,
                         &desc.attribute_definitions,
-                        &[],
                     )
                     .await
                 {
@@ -30496,27 +28416,6 @@ impl WorkerStore for CouchbaseEngine {
 /// cluster's index count: none when the index already exists.
 fn ttl_index_new_definitions(exists: bool) -> usize {
     usize::from(!exists)
-}
-
-#[cfg(test)]
-mod edition_tests {
-    use super::*;
-
-    #[test]
-    fn an_enterprise_only_vector_error_is_a_clear_validation_not_an_internal_one() {
-        // What Couchbase Community 8.0.2 answers to CREATE VECTOR INDEX (live probe).
-        let raw = StorageError::Internal(
-            "code 5000: cause code 3230 indexing.enterprise_only_feature: \
-             'Index with vector key' is an enterprise level feature."
-                .into(),
-        );
-        match vector_create_outcome("t1", "emb", Err(raw)) {
-            VectorCreate::Failed(StorageError::Validation(m)) => {
-                assert!(m.contains("Enterprise Edition"), "{m}")
-            }
-            other => panic!("expected a Validation failure, got {other:?}"),
-        }
-    }
 }
 
 #[cfg(test)]
