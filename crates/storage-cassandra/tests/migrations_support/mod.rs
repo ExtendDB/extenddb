@@ -25,12 +25,19 @@ pub const CATALOG_MIGRATION_6: &str =
 pub const CATALOG_MIGRATION_10: &str =
     include_str!("../fixtures/0010_account_metrics.expected.json");
 
+/// The columns of `login_attempts_by_principal` and
+/// `login_attempts_by_source`, which migration 17 creates in the catalog
+/// keyspace in place of `login_attempts`, which it drops.
+pub const CATALOG_MIGRATION_17: &str =
+    include_str!("../fixtures/0017_login_attempts_by_source.expected.json");
+
 /// The definitions a keyspace of `dir` (`catalog` or `account`) holds after
 /// every migration: migration 1's, without `continuous_backups`, which
 /// migration 5 drops, and in the catalog with what migration 6 adds, the
 /// `warm_throughput` column migration 9 adds to `tables` and `indexes`,
-/// `account_metrics` in place of `metrics` (migration 10), and the
-/// `table_class_updates` column migration 15 adds to `tables`.
+/// `account_metrics` in place of `metrics` (migration 10), the
+/// `table_class_updates` column migration 15 adds to `tables`, and the two
+/// tables of failed logins in place of `login_attempts` (migration 17).
 ///
 /// # Panics
 ///
@@ -58,6 +65,13 @@ pub fn expected_definitions(dir: &str) -> postcheck::Definitions {
             serde_json::from_str(CATALOG_MIGRATION_10).expect("migration 10");
         expected.columns.extend(added.columns);
         expected.indexes.extend(added.indexes);
+        expected
+            .columns
+            .retain(|name, _| !name.starts_with("login_attempts."));
+        let added: postcheck::Definitions =
+            serde_json::from_str(CATALOG_MIGRATION_17).expect("migration 17");
+        expected.columns.extend(added.columns);
+        expected.indexes.extend(added.indexes);
         for column in [
             "tables.warm_throughput",
             "indexes.warm_throughput",
@@ -75,6 +89,51 @@ pub fn expected_definitions(dir: &str) -> postcheck::Definitions {
         }
     }
     expected
+}
+
+/// Add IAM user `name` to `account` of the catalog of `prefix`, with the
+/// columns and the self-service policy `create_user` writes. The row is a
+/// plain insert: `create_user` also clears the failed logins of the name, in
+/// tables that a catalog before migration 17 does not have, and inserts the
+/// row with a lightweight transaction, which contends with others on the
+/// account's partition on a loaded node.
+pub async fn add_user(
+    store: &extenddb_storage_cassandra::CassandraCatalogStore,
+    prefix: &str,
+    account: &str,
+    name: &str,
+) {
+    use extenddb_storage::management_store::ManagementStore as _;
+    let arn = format!("arn:aws:iam::{account}:user/{name}");
+    store
+        .session()
+        .query_with_values(
+            format!(
+                "INSERT INTO {prefix}_catalog.iam_users \
+                 (account_id, user_name, user_arn, password_hash, created_at) \
+                 VALUES (?, ?, ?, ?, toTimestamp(now()))"
+            ),
+            cdrs_tokio::query_values!(account, name, arn.as_str(), None::<&str>),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("user {name}: {e}"));
+    let self_service = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": [
+                "iam:CreateAccessKey",
+                "iam:DeleteAccessKey",
+                "iam:ListAccessKeys",
+                "iam:ChangePassword"
+            ],
+            "Resource": arn
+        }]
+    });
+    store
+        .put_policy(account, "user", name, "SelfServicePolicy", &self_service)
+        .await
+        .expect("self-service policy");
 }
 
 pub async fn session() -> Arc<CassandraSession> {
