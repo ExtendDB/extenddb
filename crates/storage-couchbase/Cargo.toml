@@ -1,0 +1,54 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "extenddb-storage-couchbase"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Couchbase storage backend of the ExtendDB server (experimental). Internal crate of the extenddb binary, with no API stability promise."
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+extenddb-core = { workspace = true }
+extenddb-storage = { workspace = true }
+extenddb-auth = { workspace = true }
+extenddb-app = { workspace = true }
+extenddb-config = { workspace = true }
+serde = { workspace = true }
+# float_roundtrip: parse every JSON number correctly rounded. The takeover settle
+# (item_unstaged) compares a KV read and a query read exactly, so the plain-decimal and
+# exponent texts of one double must parse alike; the default fast path is up to 1 ulp off.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+time = { workspace = true }
+toml = { workspace = true }
+bcrypt = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+couchbase = { version = "1.1.2", default-features = false, features = ["rustls-tls"] }
+# AES-256-GCM for session secrets, with the same format the server hands the store.
+aes-gcm = "0.10"
+# OS CSPRNG for generated credentials (access-key secrets, initial passwords).
+getrandom = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
+
+[features]
+# Test-only fault hooks (pause named points, inject an ambiguous COMMIT; see
+# src/fault.rs). Off by default and absent from release builds.
+fault-hooks = []
+# CB-46: report `Backfilling` on a CREATING GSI. ExtendDB main has no `backfilling`
+# field on `GsiDescription` yet (the field it has is on the vector index description),
+# so the code stays off until a patch adds it.
+gsi-backfilling = []
+
+[dev-dependencies]
+# Property-based testing for the native-JSON item mapping: arbitrary nested DynamoDB
+# items must round-trip through the document form.
+proptest = { workspace = true, features = ["std"] }
