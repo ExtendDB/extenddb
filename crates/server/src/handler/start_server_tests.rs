@@ -273,13 +273,18 @@ async fn start_server_mounts_extensions_behind_the_security_layer() {
     }
 
     // Body limits: an extension route is bounded by axum's default (2 MiB);
-    // the request handler at `/` by the 16 MB DynamoDB limit. The body is one
+    // the request handler at `/` by the 16 MiB DynamoDB limit. The body is one
     // byte past the default, so the extension route refuses it only after it
     // has read the last byte: the client has no write left to fail, and the
     // server closes with no unread bytes, so the close sends no reset.
     let past_default = vec![b'a'; 2 * 1024 * 1024 + 1];
     let echo = raw(addr, &post_req("/_probe/echo", "", &past_default)).await;
     assert_eq!(echo.status, 413, "{}", echo.body);
+    // A body of exactly the default is accepted. With a lower limit, the
+    // route would refuse the body above before it reads the last byte.
+    let at_default = vec![b'a'; 2 * 1024 * 1024];
+    let echo = raw(addr, &post_req("/_probe/echo", "", &at_default)).await;
+    assert_eq!(echo.status, 200, "{}", echo.body);
     let root = raw(addr, &post_req("/", "", &past_default)).await;
     assert_eq!(root.status, 400, "{}", root.body);
     assert!(
