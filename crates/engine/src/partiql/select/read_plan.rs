@@ -382,9 +382,13 @@ pub(super) fn check_reads<'a, 'b>(
     }
 }
 
-/// The refusal a disjunct read by key gets when it is read: a key value
-/// longer than the key may be (see [`check_key_sizes`]), else a key
-/// attribute compared with another path in its filter.
+/// The refusal a disjunct read by key gets when it is read: a key attribute
+/// compared with another path in its filter, else a key value longer than
+/// the key may be (see [`check_key_sizes`]). Measured 2026-12-20: `pk =
+/// '<2049 bytes>' AND sk = samesk`, `pk = 'p' AND sk = '<1025 bytes>' AND
+/// samesk = sk` and the same with `(NOT sk = 'r1' OR a = 'x')` in place of
+/// the comparison get the filter refusal, alone, when every disjunct fails,
+/// and on the page that visits the disjunct.
 fn read_refusal(
     read: &KeyRead<'_>,
     keys: KeyNames<'_>,
@@ -392,10 +396,10 @@ fn read_refusal(
     limits: &LimitsConfig,
     params: &[AttributeValue],
 ) -> Option<DynamoDbError> {
-    if let Err(error) = check_key_sizes(read, schema, limits, params) {
-        return Some(error);
+    if let Some(message) = filter_key_refusal(&read.filter, keys) {
+        return Some(DynamoDbError::ValidationException(message));
     }
-    filter_key_refusal(&read.filter, keys).map(DynamoDbError::ValidationException)
+    check_key_sizes(read, schema, limits, params).err()
 }
 
 /// Refuse a key read whose values do not fit the key: on the sort key a

@@ -1285,6 +1285,47 @@ def test_several_disjuncts_return_the_other_items_before_the_size_check(
     assert "NextToken" in response
 
 
+BIG_Z = "z" * 2049
+
+
+# Measured 2026-12-20. A key attribute in the filter of a disjunct is refused
+# ahead of its key value sizes: at once, and on the page that visits it.
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"pk = '{BIG_Z}' AND (NOT sk = 'r1' OR a = 'x')",
+        f"pk = 'p' AND sk = '{'z' * 1025}' AND (NOT sk = 'r1' OR a = 'x')",
+        f"pk = '{BIG_Z}' AND sk = samesk",
+        f"pk = 'p' AND sk = '{'z' * 1025}' AND samesk = sk",
+        f"(pk = '{BIG_Z}' AND sk = samesk) OR (pk = '{'y' * 2049}' AND sk = samesk)",
+    ],
+    ids=["hash-negated-key", "range-negated-key", "hash", "range", "every-disjunct"],
+)
+def test_a_key_attribute_in_the_filter_comes_before_the_key_sizes(
+    dynamodb_client, ixtable, condition
+):
+    statement = f'SELECT * FROM "{ixtable}" WHERE {condition}'
+    assert _message(dynamodb_client, statement) == FILTER_KEY.format("sk")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"(pk = '{BIG_Z}' AND sk = samesk) OR pk = 'q'",
+        f"(pk = '{BIG_Z}' AND (NOT sk = 'r1' OR a = 'x')) OR pk = 'q'",
+    ],
+    ids=["key-and-path", "negated-key"],
+)
+def test_a_disjunct_past_the_size_limit_held_back_gets_the_filter_refusal(
+    dynamodb_client, ixtable, condition
+):
+    statement = f'SELECT * FROM "{ixtable}" WHERE {condition}'
+    first = dynamodb_client.execute_statement(Statement=statement)
+    assert [(i["pk"]["S"], i["sk"]["S"]) for i in first["Items"]] == [("q", "r1")]
+    later = _message(dynamodb_client, statement, NextToken=first["NextToken"])
+    assert later == FILTER_KEY.format("sk")
+
+
 @pytest.mark.parametrize(
     "template",
     [

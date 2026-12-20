@@ -201,6 +201,11 @@ fn a_read_of_one_disjunct_has_its_key_sizes_checked() {
          exceeded the size limit of 1024 bytes"
             .to_owned(),
     );
+    let filter = Some(
+        "Filter Expression can only contain non-primary key attributes: Primary key \
+         attribute: sk"
+            .to_owned(),
+    );
     let (h_over, h_max) = ("a".repeat(2049), "a".repeat(2048));
     let (r_over, r_max) = ("a".repeat(1025), "a".repeat(1024));
     for (condition, want) in [
@@ -219,6 +224,21 @@ fn a_read_of_one_disjunct_has_its_key_sizes_checked() {
         ),
         (format!("pk = 'a' AND sk = '{r_max}'"), None),
         (format!("pk = '{h_over}' AND sk = '{r_over}'"), hash.clone()),
+        // A key attribute in the filter comes first (measured 2026-12-20).
+        (format!("pk = '{h_over}' AND sk = a"), filter.clone()),
+        (format!("pk = 'a' AND sk = '{r_over}' AND a = sk"), filter.clone()),
+        (
+            format!("pk = '{h_over}' AND (NOT sk = 's0' OR x = 0)"),
+            filter.clone(),
+        ),
+        (
+            format!("pk = 'a' AND sk = '{r_over}' AND (NOT sk = 's0' OR x = 0)"),
+            filter.clone(),
+        ),
+        (
+            format!("(pk = '{h_over}' AND sk = a) OR (pk = 'b{h_over}' AND sk = a)"),
+            filter.clone(),
+        ),
         // Every disjunct fails, so the statement is refused at once.
         (format!("pk IN ['{h_over}']"), hash.clone()),
         (format!("pk = '{h_over}' OR pk = 'b{h_over}'"), hash.clone()),
@@ -394,6 +414,16 @@ fn a_disjunct_that_fails_when_read_is_left_for_later() {
         (
             "(pk = 'a' AND sk = a) OR pk = 'b' OR pk = 'c'".to_owned(),
             later(2, filter),
+        ),
+        // A disjunct past the size limit with a key attribute in its filter
+        // gets the filter refusal (measured 2026-12-20).
+        (
+            format!("(pk = '{h}' AND sk = a) OR pk = 'b'"),
+            later(1, filter),
+        ),
+        (
+            format!("(pk = '{h}' AND (NOT sk = 's0' OR x = 0)) OR pk = 'b'"),
+            later(1, filter),
         ),
         // A path into a key attribute is refused at once, ahead of the
         // overlap and key type refusals, and when a later disjunct makes
