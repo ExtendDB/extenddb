@@ -19,9 +19,9 @@ waits until each class change has applied before it sends the next request,
 unless the row sends that request at once. On ExtendDB a class change applies
 for control_plane_delay_seconds (0.05 s in the test runs). There a row is
 skipped when its request sent at once was served after that time. ExtendDB
-serves a class outside its set (#1052) and a TableClass beside another member
-(#2348), and does not count them. On ExtendDB, a row with such a request
-checks every other answer and reports an expected failure.
+serves a TableClass beside another member (#2348), and does not count it. On
+ExtendDB, a row with such a request checks every other answer and reports an
+expected failure.
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ ROWS = {
     "class_outside_its_set": (
         None,
         [
-            ({"TableClass": "BOGUS"}, VALUE, "#1052"),
+            ({"TableClass": "BOGUS"}, VALUE),
             ({"TableClass": IA}, SERVED),
             ({"TableClass": STANDARD}, SERVED),
             ({"TableClass": IA}, LIMIT),

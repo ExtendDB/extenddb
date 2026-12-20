@@ -113,7 +113,7 @@ where
     }
     let wrong_type = |value: &Value| match kind {
         MapKind::Names => !value.is_string() && !value.is_null(),
-        MapKind::Values => !value.is_null() && check_types(value).is_err(),
+        MapKind::Values => !value.is_null() && check_types(value, decode_padded_base64).is_err(),
     };
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
@@ -255,15 +255,27 @@ where
 /// model cannot read: a value that is not a JSON object, or a member with a
 /// payload of the wrong JSON type.
 pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
-    parameters.iter().try_for_each(check_types)
+    parameters
+        .iter()
+        .try_for_each(|parameter| check_types(parameter, decode_padded_base64))
 }
 
-/// A `B` text and each `BS` member must carry their `=` padding. A PartiQL
-/// parameter without it is refused (measured 2026-11-21). An expression
-/// attribute value without it is readable, but it goes to the attribute value
-/// model ahead of the key checks, so a second fault in the same value, such as
-/// a `BS` whose members decode alike, is refused first (measured 2026-12-13).
-fn check_types(value: &Value) -> Result<(), String> {
+/// [`check_parameter_types`] of one wire attribute value, with `decode` for
+/// each `B` text and `BS` member. The `PartiQL` checks decode them with their
+/// `=` padding: a parameter without it is refused (measured 2026-11-21). An
+/// expression attribute value without it is readable, but it goes to the
+/// attribute value model ahead of the key checks, so a second fault in the
+/// same value, such as a `BS` whose members decode alike, is refused first
+/// (measured 2026-12-13).
+///
+/// # Errors
+///
+/// The refusal of `decode`, or the description of the first payload of the
+/// wrong JSON type.
+pub fn check_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -273,7 +285,7 @@ fn check_types(value: &Value) -> Result<(), String> {
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => drop(decode_padded_base64(text)?),
+            ("B", Value::String(text)) => drop(decode(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
                     .iter()
@@ -285,7 +297,7 @@ fn check_types(value: &Value) -> Result<(), String> {
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => drop(decode_padded_base64(text)?),
+                        Value::String(text) => drop(decode(text)?),
                         Value::Null => {}
                         _ => return Err("BS member must be a base64 string".to_owned()),
                     }
@@ -293,12 +305,12 @@ fn check_types(value: &Value) -> Result<(), String> {
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member)?;
+                    check_types(member, decode)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item)?;
+                    check_types(item, decode)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),
@@ -744,13 +756,13 @@ mod tests {
                     .to_owned(),
             ),
             // A `BS` whose members decode alike once a missing padding is
-            // read, ahead of a malformed key (2026-12-13). The service writes
-            // the members padded and quoted (#1312).
+            // read, ahead of a malformed key (2026-12-13). The service also
+            // quotes the members (#1312).
             (
                 "values",
                 r#""b":{"S":"p"}"#,
                 r#"":c":{"BS":["YQ","YQ=="]}"#,
-                "One or more parameter values were invalid: Input collection [YQ, YQ==]of \
+                "One or more parameter values were invalid: Input collection [YQ==, YQ==]of \
                  type BS contains duplicates."
                     .to_owned(),
             ),

@@ -7,7 +7,8 @@
 //! `mongodb://127.0.0.1:27105/?directConnection=true`. Without the variable
 //! every test here reports a skip and passes, unless
 //! `EXTENDDB_TEST_MONGODB_REQUIRED` is set, as in CI. Each test uses its own
-//! catalog and data databases and drops them when it passes.
+//! catalog and data databases and drops them when it passes. The `creating`
+//! tests use the fixture for the GSIs of a table that is `CREATING`.
 //!
 //! Amazon DynamoDB answers a second `DeleteTable` and an `UpdateTable` in that
 //! window with `ResourceInUseException` and the sentence `Attempt to change a
@@ -19,6 +20,8 @@
 //! is finished by the call's own task or by the control plane, never left
 //! `DELETING`.
 
+#[path = "deleting_window_creating_tests.rs"]
+mod creating;
 #[path = "deleting_window_finish_tests.rs"]
 mod finish;
 #[path = "deleting_window_ttl_tests.rs"]
@@ -347,10 +350,10 @@ async fn update_table_during_the_window_is_table_being_deleted() {
     f.finish().await;
 }
 
-/// A CREATING table keeps the existing answer: the new sentence is for
-/// DELETING only.
+/// A CREATING table that is not a restore target is refused as being
+/// created, from the read that refuses it.
 #[tokio::test]
-async fn update_table_on_a_creating_table_keeps_table_not_active() {
+async fn update_table_on_a_creating_table_is_table_being_created() {
     let Some(f) = Fixture::new().await else {
         return;
     };
@@ -363,8 +366,8 @@ async fn update_table_on_a_creating_table_keeps_table_not_active() {
         .await
         .expect_err("UpdateTable on a CREATING table");
     assert!(
-        matches!(&err, StorageError::TableNotActive(name) if name == TABLE),
-        "expected TableNotActive({TABLE:?}), got {err:?}"
+        matches!(&err, StorageError::TableBeingCreated(name) if name == TABLE),
+        "expected TableBeingCreated({TABLE:?}), got {err:?}"
     );
 
     f.finish().await;

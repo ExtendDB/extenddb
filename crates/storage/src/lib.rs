@@ -47,6 +47,7 @@ pub mod password;
 pub mod policy_migration;
 pub mod read_rows;
 pub mod request_clock;
+pub mod request_scope;
 pub mod restore_engine;
 pub mod secret_cipher;
 pub mod secret_keys;
@@ -70,6 +71,7 @@ pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;
+pub mod vector_score;
 
 pub use backend::{Backend, BackendAlreadySet, backend_name, set_backend, try_backend};
 pub use backup_catalog::{
@@ -78,6 +80,7 @@ pub use backup_catalog::{
 pub use backup_definition::{
     BackupRestoreSource, RestoreRequest, RestoreSource, RestoreTableOverrides,
 };
+pub use request_scope::RequestScope;
 pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 

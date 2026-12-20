@@ -46,69 +46,16 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // Request-time checks on the raw body, in the service's order; see `scan_request`.
+    crate::scan_request::validate_scan_request_body(&body)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
-    // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
-    // enums with Select's clause ahead of ReturnConsumedCapacity's, the
-    // opposite of Query on both counts (Query stops at the first, RCC-first).
-    // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
-    // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "Select",
-                valid: &[
-                    "SPECIFIC_ATTRIBUTES",
-                    "COUNT",
-                    "ALL_ATTRIBUTES",
-                    "ALL_PROJECTED_ATTRIBUTES",
-                ],
-                clause: crate::EnumClause::Named("select"),
-            },
-            crate::EnumField {
-                json_name: "ReturnConsumedCapacity",
-                valid: &["INDEXES", "TOTAL", "NONE"],
-                clause: crate::EnumClause::Named("returnConsumedCapacity"),
-            },
-        ],
-    )?;
-    let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
-    // Limit and the Segment range checks come first, then the Filter and
-    // Projection expressions and the Segment pairing checks, all before the
-    // existence check; index resolution, the Select checks that need the index
-    // and the key checks stay after it.
-
-    // --- Legacy vs expression mutual exclusivity checks ---
-    let has_fe = input.filter_expression.is_some();
-    let has_sf = input.scan_filter.as_ref().is_some_and(|m| !m.is_empty());
-    let has_pe = input.projection_expression.is_some();
-    let has_atg = input
-        .attributes_to_get
-        .as_ref()
-        .is_some_and(|a| !a.is_empty());
+    // The Filter and Projection expressions and the Segment pairing checks
+    // come before the existence check; index resolution, the Select checks
+    // that need the index and the key checks stay after it.
     let has_cond_op = input.conditional_operator.is_some();
 
-    // The range checks on Limit, Segment and TotalSegments are parameter-level
-    // checks the service runs ahead of every expression check (measured
-    // 2026-10-14: a Scan with an undefined filter value and Limit 0 reports the
-    // limit; see `validate_scan_ranges`). That Segment and TotalSegments go
-    // together, and Segment is below TotalSegments, is checked after the
-    // expressions (see below).
-    validate_scan_ranges(&input)?;
-    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
-
-    extenddb_core::validation::validate_no_expression_param_mixing(
-        &[
-            ("AttributesToGet", has_atg),
-            ("ScanFilter", has_sf),
-            ("ConditionalOperator", has_cond_op),
-        ],
-        &[
-            ("ProjectionExpression", has_pe),
-            ("FilterExpression", has_fe),
-        ],
-    )?;
     // Values over the size limit come next, ahead of an empty
     // FilterExpression (measured 2026-12-15).
     extenddb_core::expression::check_expression_values_size(
@@ -547,9 +494,10 @@ pub async fn handle_scan(
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::read_capacity(
+        consumed_capacity: capacity_helpers::page_read_capacity(
             input.return_consumed_capacity,
             &input.table_name,
+            index_info.as_ref(),
             rcu,
         ),
     };
@@ -566,49 +514,4 @@ pub async fn handle_scan(
             ..Default::default()
         },
     })
-}
-
-/// Refuse a Limit, Segment or TotalSegments value outside its range. Each
-/// field is checked when it is present, with or without its partner
-/// (measured 2026-10-25 and 2026-11-23: `TotalSegments: 0` alone, or
-/// `Segment: -1` alone, answers that field's range, not the missing
-/// partner). For values inside the int32 range the service lists every
-/// fault of one request in the order Limit, Segment, TotalSegments; this
-/// check reports the first of them. A missing partner is reported by the
-/// pairing check in `handle_scan`.
-fn validate_scan_ranges(input: &ScanInput) -> Result<(), DynamoDbError> {
-    // The service's Limit text carries neither the value nor a lower-case
-    // member name, for Scan as for Query (measured 2026-10-27).
-    if let Some(limit) = input.limit
-        && limit < 1
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
-        ));
-    }
-    if let Some(seg) = input.segment {
-        if seg < 0 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value greater than or equal to 0"
-            )));
-        }
-        if seg > 999_999 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value less than or equal to 999999"
-            )));
-        }
-    }
-    if let Some(total) = input.total_segments {
-        if total < 1 {
-            return Err(DynamoDbError::ValidationException(
-                "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
-            ));
-        }
-        if total > 1_000_000 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have value less than or equal to 1000000"
-            )));
-        }
-    }
-    Ok(())
 }

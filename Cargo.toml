@@ -32,7 +32,7 @@ members = [
 # release-please updates the version between these two markers
 # (release-please-config.json).
 # x-release-please-start-version
-version = "1.2.0"
+version = "1.3.0"
 # x-release-please-end
 edition = "2024"
 rust-version = "1.94.0"
@@ -53,9 +53,9 @@ homepage = "https://extenddb.org/"
 # release-please updates the first version on each line between the two
 # markers, so only internal crates belong between them.
 # x-release-please-start-version
-extenddb-core = { path = "crates/core", version = "=1.2.0" }
-extenddb-cache = { path = "crates/cache", version = "=1.2.0" }
-extenddb-backup-store = { path = "crates/backup-store", version = "=1.2.0" }
+extenddb-core = { path = "crates/core", version = "=1.3.0" }
+extenddb-cache = { path = "crates/cache", version = "=1.3.0" }
+extenddb-backup-store = { path = "crates/backup-store", version = "=1.3.0" }
 # The engine entry turns default features off so that each member names the
 # features it uses in its own entry: the server names `backup` and `partiql`,
 # the app names `backup`, and the WebAssembly adapter names `backup` in its
@@ -69,16 +69,16 @@ extenddb-backup-store = { path = "crates/backup-store", version = "=1.2.0" }
 # UnknownOperationException, and built off wasm32 without `backup` it answers
 # the four store-backed backup operations the same way, with a message that
 # names `backup`.
-extenddb-engine = { path = "crates/engine", version = "=1.2.0", default-features = false }
-extenddb-storage = { path = "crates/storage", version = "=1.2.0" }
-extenddb-config = { path = "crates/config", version = "=1.2.0" }
-extenddb-storage-cassandra = { path = "crates/storage-cassandra", version = "=1.2.0" }
-extenddb-storage-mongodb = { path = "crates/storage-mongodb", version = "=1.2.0" }
-extenddb-storage-postgres = { path = "crates/storage-postgres", version = "=1.2.0" }
-extenddb-storage-sqlite = { path = "crates/storage-sqlite", version = "=1.2.0" }
-extenddb-auth = { path = "crates/auth", version = "=1.2.0" }
-extenddb-server = { path = "crates/server", version = "=1.2.0", default-features = false }
-extenddb-app = { path = "crates/app", version = "=1.2.0" }
+extenddb-engine = { path = "crates/engine", version = "=1.3.0", default-features = false }
+extenddb-storage = { path = "crates/storage", version = "=1.3.0" }
+extenddb-config = { path = "crates/config", version = "=1.3.0" }
+extenddb-storage-cassandra = { path = "crates/storage-cassandra", version = "=1.3.0" }
+extenddb-storage-mongodb = { path = "crates/storage-mongodb", version = "=1.3.0" }
+extenddb-storage-postgres = { path = "crates/storage-postgres", version = "=1.3.0" }
+extenddb-storage-sqlite = { path = "crates/storage-sqlite", version = "=1.3.0" }
+extenddb-auth = { path = "crates/auth", version = "=1.3.0" }
+extenddb-server = { path = "crates/server", version = "=1.3.0", default-features = false }
+extenddb-app = { path = "crates/app", version = "=1.3.0" }
 # x-release-please-end
 
 # Serialization
@@ -87,6 +87,8 @@ serde = { version = "1", features = ["derive"] }
 # calls.
 serde_json = "1.0.129"
 toml = "0.8"
+# The text SearchVectors returns for each component of a vector.
+ryu = "1"
 
 # Error handling
 thiserror = "2"

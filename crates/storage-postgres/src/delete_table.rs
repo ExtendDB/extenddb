@@ -109,7 +109,11 @@ impl PostgresEngine {
         // whose process died, or that never started, keeps the row in flight
         // until recovery rebuilds it: the stuck-build sweep of a peer (about
         // six minutes) or the startup reconcile.
-        if index_rows.iter().any(|idx| idx.index_status == "CREATING")
+        //
+        // A `CREATING` GSI of a `CREATING` table was created with the table
+        // and has no build: it becomes ACTIVE with the table.
+        if (row.table_status == "ACTIVE"
+            && index_rows.iter().any(|idx| idx.index_status == "CREATING"))
             || vector_index_build_in_flight(&mut tx, &row.table_id).await?
         {
             return Err(extenddb_storage::util::delete_table_index_build_in_flight());
