@@ -789,6 +789,52 @@ def _pairs(n):
         ("ctable", "pk = 'a' AND (NOT begins_with(sk, 's') OR x = 0)", FILTER_KEY.format("sk")),
         ("ctable", "pk = 'a' AND (NOT sk = 's0' OR NOT sk = 's1')", FILTER_KEY.format("sk")),
         ("ctable", "pk = 'a' AND (NOT pk = 'b' OR x = 0)", FILTER_KEY.format("pk")),
+        # Measured 2026-12-20. One key for the whole filter, as above, with
+        # several such ORs, both keys in one, and beside a key after another
+        # attribute.
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT pk = 'v' OR a = 'x') AND (NOT sk = 'w' OR a = 'x')",
+            FILTER_KEY.format("sk"),
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'w' OR a = 'x') AND (NOT pk = 'v' OR a = 'x')",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable", "pk = 'p' AND (NOT pk = 'v' OR NOT sk = 'w')", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR a = sk)", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND (a = sk OR NOT sk = 'r1')", FILTER_KEY.format("sk")),
+        (
+            "ixtable",
+            "pk = 'p' AND (a = 'y' OR NOT (sk = 'r1' AND a = 'x'))",
+            FILTER_KEY.format("sk"),
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY sk",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable.lix", "pk = 'p' AND (NOT lsk = 'l1' OR a = 'x')", FILTER_KEY.format("lsk")),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (NOT pk = 'v' OR a = 'x') AND (NOT lsk = 'w' OR a = 'x')",
+            FILTER_KEY.format("lsk"),
+        ),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR a = 'x')", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR NOT gk = 'h')", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gk = 'h' OR NOT gs = 's1')", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "(NOT gs = 's1' OR NOT gk = 'h') AND gk = 'g'", FILTER_KEY.format("gk")),
+        (
+            "ixtable.gix",
+            "gk = 'g' AND (NOT gs = 'w' OR a = 'x') AND (NOT gk = 'v' OR a = 'x')",
+            FILTER_KEY.format("gk"),
+        ),
+        ("ixtable.pgix", "pk = 'p' AND (NOT gs = 's1' OR NOT pk = 'q')", FILTER_KEY.format("pk")),
+        # With a path into the key, the refusal of the path.
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR sk.q = 1)", SCALAR_KEY.format("sk")),
+        ("ixtable.lix", "pk = 'p' AND (NOT lsk = 'l1' OR lsk.q = 1)", SCALAR_KEY.format("lsk")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR gs.q = 1)", SCALAR_KEY.format("gs")),
     ],
 )
 def test_a_keyed_filter_naming_a_key_attribute_is_refused(
@@ -1103,6 +1149,27 @@ def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(
         ("ixtable", "pk = 'p' AND sk = samesk AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
         ("ixtable", "pk = 'p' AND sk = samesk AND size(a, b) = 1", None, SIZE_OPERANDS),
         ("ixtable", "pk = 'p' AND sk.q = 1 AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+        # An OR with a key attribute under a NOT leaves its disjunct read by
+        # key, which gets the checks of its keys first.
+        ("ixtable", "pk = 1 AND (NOT sk = 'r1' OR a = 'x')", None, KEY_TYPE.format("pk")),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY a",
+            None,
+            "Attribute a in ORDER BY clause must be part of the primary key",
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') OR pk = 'p' AND sk = 'r2'",
+            None,
+            OVERLAP,
+        ),
+        (
+            "ixtable",
+            f"pk IN {_listed('v0', 'v', 51)} AND (NOT sk = 'r1' OR a = 'x')",
+            None,
+            "Too many decomposed read operations for a given query.",
+        ),
     ],
 )
 def test_the_refusals_ahead_of_the_key_refusals_of_a_filter(
@@ -1134,6 +1201,8 @@ def otable(dynamodb_client):
         ("pk = 'P' AND NOT sk > '5' OR pk = 'P' AND sk = '2'", ["1", "2"]),
         ("pk = 'P' AND NOT (sk = '1') OR pk = 'P' AND sk = '2'", ["2", "6", "x"]),
         ("pk = 'P' OR pk = 'P' AND NOT sk = '1'", ["1", "2", "6", "x"]),
+        # Measured 2026-12-20. Outside a NOT it splits the OR.
+        ("pk = 'P' AND (sk <> '1' OR x = 0)", ["2", "6", "x"]),
     ],
 )
 def test_a_negated_sort_key_outside_an_or_kept_whole_runs(
