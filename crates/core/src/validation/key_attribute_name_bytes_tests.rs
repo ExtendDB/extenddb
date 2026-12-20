@@ -161,6 +161,7 @@ fn the_earlier_checks_answer_first() {
         v["Dimensions"] = json!(0);
         v
     };
+    let keys_e_u = format!("Keys: [{e}, u], AttributeDefinitions: [{e}, x]");
     let rows: Vec<(Value, &str)> = vec![
         // A vector index member constraint, beside a long table, GSI or LSI
         // key.
@@ -290,7 +291,7 @@ fn the_earlier_checks_answer_first() {
         // A table key with no definition; more definitions than key names.
         (
             table(json!([hash(&e), range("u")]), &[&e, "x"], json!({})),
-            "Keys: [u]",
+            &keys_e_u,
         ),
         (
             table(json!([hash(&e)]), &[&e, "x"], json!({})),
@@ -304,6 +305,44 @@ fn the_earlier_checks_answer_first() {
                 json!({ "VectorIndexes": [vector(json!([search(&e, "HASH")]))] }),
             ),
             "One element in SearchSchema is not defined",
+        ),
+        // A table key schema that names one long attribute as HASH and
+        // RANGE, before that name defined twice.
+        (
+            table(json!([hash(&e), range(&e)]), &[&e, &e], json!({})),
+            "Both the Hash Key and the Range Key element in the KeySchema have the same name",
+        ),
+        // An empty LSI key schema, before a long name defined twice.
+        (
+            table(
+                json!([hash("pk"), range(&e)]),
+                &["pk", &e, &e],
+                json!({ "LocalSecondaryIndexes": [index("ls1", json!([]))] }),
+            ),
+            "No defined key schema for index: ls1",
+        ),
+        // An empty GSI key schema, before the turn of a long LSI or GSI key.
+        (
+            table(
+                json!([hash("pk"), range("sk")]),
+                &["pk", "sk", &e],
+                json!({
+                    "LocalSecondaryIndexes": [index("ls1", json!([hash("pk"), range(&e)]))],
+                    "GlobalSecondaryIndexes": [index("gsi1", json!([]))],
+                }),
+            ),
+            "No defined key schema for index: gsi1",
+        ),
+        (
+            table(
+                json!([hash("pk")]),
+                &["pk", &e],
+                json!({ "GlobalSecondaryIndexes": [
+                    index("gs1", json!([hash(&e)])),
+                    index("gs2", json!([])),
+                ] }),
+            ),
+            "No defined key schema for index: gs2",
         ),
     ];
     for (n, (body, wanted)) in rows.into_iter().enumerate() {

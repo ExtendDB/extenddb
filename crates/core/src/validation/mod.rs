@@ -420,7 +420,13 @@ fn validate_create_table_definition_with(
     // 2026-12-13).
     if !recorded {
         validate_distinct_key_attributes(&input.key_schema)?;
-        validate_unique_attribute_definitions(&input.attribute_definitions)?;
+        // Beside a key attribute name over the UTF-8 byte bound, an empty
+        // index key schema answers first (`key_attribute_name_bytes`).
+        if !(name_bytes == NameBytes::On
+            && key_attribute_name_bytes::repeated_definition_waits(input))
+        {
+            validate_unique_attribute_definitions(&input.attribute_definitions)?;
+        }
     }
     // Order of the new rule, from rows measured against the service
     // (us-east-1, 2026-12-05 and 2026-12-08): the table's billing check is

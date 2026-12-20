@@ -20,11 +20,15 @@
 //! handler calls before storage, at these points of its order:
 //!
 //! - First, when any such name is present: the vector index member
-//!   constraints, then an attribute defined twice in `AttributeDefinitions`,
-//!   which the service answers with `Attribute Name is duplicated: <name>`
-//!   after the member constraints on the length of the table and index key
-//!   schemas and before the other key schema checks. ExtendDB does not
-//!   refuse a repeated definition without such a name.
+//!   constraints. An attribute defined twice in `AttributeDefinitions` comes
+//!   next, refused as for every `CreateTable` by
+//!   `validate_unique_attribute_definitions` with `Attribute Name is
+//!   duplicated: <name>`, after the length of the table key schema, the count
+//!   of definitions against it and a table key schema that names one
+//!   attribute twice, and before the other key schema checks.
+//!   When such a name is present, an empty local or global secondary index
+//!   key schema, a member constraint, answers before the repeated definition
+//!   ([`repeated_definition_waits`]).
 //! - `validate_table_key_names`, right after the table's key schema
 //!   shape and before every index check: a table key with no definition,
 //!   then, without an index list or a vector index, more definitions than
@@ -125,8 +129,8 @@ fn any_name_over_bound(input: &CreateTableInput) -> bool {
 
 /// Whether a local or global secondary index has an empty key schema, a
 /// member constraint the service answers before the bound and before a
-/// repeated definition (measured 2026-12-16 for a GSI). The index key schema
-/// checks that follow answer it.
+/// repeated definition (measured 2026-12-16 for a GSI, 2026-12-20 for an
+/// LSI). The index key schema checks that follow answer it.
 fn an_index_key_schema_is_empty(input: &CreateTableInput) -> bool {
     let lsis = input.local_secondary_indexes.iter().flatten();
     let gsis = input.global_secondary_indexes.iter().flatten();
@@ -136,36 +140,28 @@ fn an_index_key_schema_is_empty(input: &CreateTableInput) -> bool {
 }
 
 /// When a key schema or search schema names an attribute over the bound:
-/// the vector index member constraints, then, when the table key schema has
-/// one or two elements and no index key schema is empty, an attribute defined
-/// twice, named at its second definition. A request without such a name
-/// passes unchanged.
+/// the vector index member constraints, which the service answers before the
+/// table key schema checks and a repeated definition (measured 2026-12-16
+/// and 2026-12-20). A request without such a name passes unchanged.
 ///
 /// # Errors
 ///
-/// `ValidationException` from the vector member constraints, or `Attribute
-/// Name is duplicated: <name>`.
+/// `ValidationException` from the vector member constraints.
 pub(super) fn validate_before_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     if !any_name_over_bound(input) {
         return Ok(());
     }
-    validate_vector_index_member_constraints(input)?;
-    // The member constraints on the length of the table key schema and of a
-    // GSI key schema answer before a repeated definition (measured
-    // 2026-12-16); they keep their place in the checks that follow.
-    if !(1..=2).contains(&input.key_schema.len()) || an_index_key_schema_is_empty(input) {
-        return Ok(());
-    }
-    let mut seen = HashSet::with_capacity(input.attribute_definitions.len());
-    for definition in &input.attribute_definitions {
-        if !seen.insert(definition.attribute_name.as_str()) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Attribute Name is duplicated: {}",
-                definition.attribute_name
-            )));
-        }
-    }
-    Ok(())
+    validate_vector_index_member_constraints(input)
+}
+
+/// Whether `validate_unique_attribute_definitions` leaves a repeated
+/// definition to the index key schema checks: when a key schema or search
+/// schema names an attribute over the bound and a local or global secondary
+/// index key schema is empty, a member constraint the service answers first
+/// (measured 2026-12-16 and 2026-12-20, each request twice). An empty index
+/// key schema always fails those checks.
+pub(super) fn repeated_definition_waits(input: &CreateTableInput) -> bool {
+    any_name_over_bound(input) && an_index_key_schema_is_empty(input)
 }
 
 /// Refuse a table key attribute name over the bound, after a table key with
@@ -174,7 +170,7 @@ pub(super) fn validate_before_definitions(input: &CreateTableInput) -> Result<()
 /// than table key attribute names (measured 2026-12-16, and 2026-12-18 for
 /// an empty `VectorIndexes` list). A request with an empty index key schema
 /// passes, for the index checks to answer. The definitions are distinct here:
-/// [`validate_before_definitions`] refused a repeated one.
+/// `validate_unique_attribute_definitions` refused a repeated one.
 ///
 /// # Errors
 ///

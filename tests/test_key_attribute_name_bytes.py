@@ -25,8 +25,10 @@ name that the index or a later one repeats and the count of projected
 attributes in all indexes answer after. It comes
 before the stream specification, a vector attribute that is also defined, a
 definition no key uses beside a vector index, and an existing table of the
-same name. Each row was sent to the service in us-east-1 on 2026-12-16,
-twice.
+same name. Each row was sent to the service in us-east-1 twice, on
+2026-12-16, and on 2026-12-20 for a table key schema that names one long
+attribute as HASH and RANGE and for the empty index key schemas beside an
+LSI key or a second GSI.
 
 Dual-target against Amazon DynamoDB and ExtendDB.
 """
@@ -230,6 +232,11 @@ ROWS = [
         table(key(E), rng("pk"), names=[E, "pk", "pk"]),
         "Attribute Name is duplicated: pk",
         id="after_another_definition_repeated",
+    ),
+    pytest.param(
+        table(key(E), rng(E), names=[E, E]),
+        "Both the Hash Key and the Range Key element in the KeySchema have the same name",
+        id="after_its_hash_and_range_key_on_one_name_defined_twice",
     ),
     pytest.param(
         table(
@@ -1138,6 +1145,23 @@ EARLIER = [
     pytest.param(
         table(key(E), names=[E, E], GlobalSecondaryIndexes=[index("gs1")]),
         id="an_empty_gsi_key_schema_and_a_repeated_definition",
+    ),
+    pytest.param(
+        table(key("pk"), rng(E), names=["pk", E, E], LocalSecondaryIndexes=[index("ls1")]),
+        id="an_empty_lsi_key_schema_and_a_repeated_definition",
+    ),
+    # An empty GSI key schema, before the turn of a long LSI or GSI key.
+    pytest.param(
+        table(
+            *PK_SK, names=["pk", "sk", E],
+            LocalSecondaryIndexes=[index("ls1", key("pk"), rng(E))],
+            GlobalSecondaryIndexes=[index("gsi1")],
+        ),
+        id="an_empty_gsi_key_schema_beside_a_long_lsi_key",
+    ),
+    pytest.param(
+        table(key("pk"), names=["pk", E], GlobalSecondaryIndexes=[index("gs1", key(E)), index("gs2")]),
+        id="an_empty_second_gsi_key_schema_beside_a_long_gsi_key",
     ),
     # The count of LSIs, before any index's turn; a key with no definition
     # in an earlier index or in the index itself, before the bound.
