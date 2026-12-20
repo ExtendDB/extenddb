@@ -180,6 +180,7 @@ trap cleanup EXIT
 
 echo "=== Starting MongoDB 7 replica set on host port $MONGO_PORT ==="
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+devtools/pull-image mongo:7
 # Published on the loopback interface only: the replica set has no
 # authentication, and everything that connects to it (the printed URI, the
 # server config below, the CI job) uses 127.0.0.1. `--bind_ip_all` applies
