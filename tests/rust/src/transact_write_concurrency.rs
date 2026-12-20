@@ -299,6 +299,33 @@ fn assert_losers_saw_winner(
     }
 }
 
+/// The stored item of the raced key is the winner's: a loser's write that
+/// landed after the winner's fails this, whatever the loser answered.
+async fn assert_stored_winner(
+    c: &Client,
+    table: &str,
+    key: &str,
+    with_sort_key: bool,
+    round: usize,
+    winner: usize,
+) {
+    let mut get = c
+        .get_item()
+        .table_name(table)
+        .key("pk", s(key))
+        .consistent_read(true);
+    if with_sort_key {
+        get = get.key("sk", s("row"));
+    }
+    let got = get.send().await.unwrap();
+    let item = got.item().expect("winner's item must exist");
+    assert_eq!(
+        item.get("writer"),
+        Some(&n(winner as i64)),
+        "round {round}: stored item must be the winner's, not a silent overwrite"
+    );
+}
+
 /// Conditional transactional puts racing on a fresh key of a plain table:
 /// exactly one winner per round, losers cancel having seen the winner's item
 /// or with TransactionConflict, and the stored item is the winner's.
@@ -315,20 +342,7 @@ async fn concurrent_conditional_transact_puts_one_winner() {
         let key = format!("k{round}");
         let (winners, loser_items) = race_conditional_puts(&c, &table, &key, false).await;
         assert_losers_saw_winner(round, &winners, &loser_items);
-        let got = c
-            .get_item()
-            .table_name(&table)
-            .key("pk", s(&key))
-            .consistent_read(true)
-            .send()
-            .await
-            .unwrap();
-        let item = got.item().expect("winner's item must exist");
-        assert_eq!(
-            item.get("writer"),
-            Some(&n(winners[0] as i64)),
-            "round {round}: stored item must be the winner's, not a silent overwrite"
-        );
+        assert_stored_winner(&c, &table, &key, false, round, winners[0]).await;
     }
 
     let _ = c.delete_table().table_name(&table).send().await;
@@ -351,17 +365,7 @@ async fn concurrent_conditional_transact_puts_index_stays_consistent() {
         let (winners, loser_items) = race_conditional_puts(&c, &table, &key, true).await;
         assert_losers_saw_winner(round, &winners, &loser_items);
         // The base row is the winner's.
-        let got = c
-            .get_item()
-            .table_name(&table)
-            .key("pk", s(&key))
-            .key("sk", s("row"))
-            .consistent_read(true)
-            .send()
-            .await
-            .unwrap();
-        let item = got.item().expect("winner's item must exist");
-        assert_eq!(item.get("writer"), Some(&n(winners[0] as i64)));
+        assert_stored_winner(&c, &table, &key, true, round, winners[0]).await;
         // The LSI holds exactly one row for the key, and it is the winner's.
         let q = c
             .query()
@@ -520,6 +524,7 @@ async fn concurrent_conditional_transact_updates_one_winner() {
             }
         }
         assert_losers_saw_winner(round, &winners, &loser_items);
+        assert_stored_winner(&c, &table, &key, false, round, winners[0]).await;
     }
 
     let _ = c.delete_table().table_name(&table).send().await;
