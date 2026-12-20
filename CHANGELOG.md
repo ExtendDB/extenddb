@@ -6,7 +6,6 @@
 ### Features
 
 * **engine:** serve a batch partially when a backend throttles some entries ([#536](https://github.com/ExtendDB/extenddb/issues/536)) ([3bf0503](https://github.com/ExtendDB/extenddb/commit/3bf05037c8f4861e751092a221ea96106c187c25))
-* **server/app:** console tabs a thin binary adds ([#557](https://github.com/ExtendDB/extenddb/issues/557)) ([f4762f6](https://github.com/ExtendDB/extenddb/commit/f4762f6e0257fa8d4325e9c48f4eeb7930c65d1b))
 * **server/app:** console tabs a thin binary adds ([#557](https://github.com/ExtendDB/extenddb/issues/557)) ([f962a88](https://github.com/ExtendDB/extenddb/commit/f962a8810b965c9feb85d116c9028c10af7aa2eb))
 * **server/app:** thin-bin Extensions: HTTP routers and a request observer ([#549](https://github.com/ExtendDB/extenddb/issues/549)) ([76da372](https://github.com/ExtendDB/extenddb/commit/76da372e09dff79db37255b746384a99fba0a714))
 * **server:** a request scope carries the request id to the engine's fault log lines ([#547](https://github.com/ExtendDB/extenddb/issues/547)) ([2535129](https://github.com/ExtendDB/extenddb/commit/2535129711c990227f6b36f29739ec9992d0316e))
