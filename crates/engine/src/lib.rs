@@ -32,9 +32,9 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
-    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
-    store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_backup_arn,
+    check_restore_override_kinds, maintenance, migrate_legacy, read_identity_bounded, reconciler,
+    store_identity, store_maintenance, sync,
 };
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
@@ -105,6 +105,7 @@ mod request_limits;
 #[cfg(test)]
 mod request_scope_log_tests;
 mod scan;
+pub mod scan_request;
 mod search_vectors;
 mod search_vectors_extended;
 mod search_vectors_params;
@@ -436,8 +437,10 @@ pub(crate) const COLLECTION_METRICS_VALUES: &[&str] = &["SIZE", "NONE"];
 /// Pre-validate enum fields in a JSON body and return a combined error if
 /// multiple are invalid, in the order listed. Whether an operation aggregates
 /// its enum violations or stops at the first is per operation on the service
-/// (PutItem/DeleteItem/Scan aggregate; UpdateItem and Query stop at the
-/// first), so callers choose by passing one list or several sequential calls.
+/// (`PutItem` and `DeleteItem` aggregate; `UpdateItem` stops at the first, and
+/// so do `Query` and `Scan` for a body whose `ExpressionAttributeValues` the
+/// service can read), so callers choose by passing one list or several
+/// sequential calls.
 pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
