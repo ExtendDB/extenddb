@@ -370,65 +370,101 @@ def test_sort_key_values_of_one_partition_take_a_place_each(dynamodb_client, c3t
 
 # ---- a key with no item under Limit ------------------------------------------
 
+MISSING = "pk = 'or-page-missing' AND "
+LIMIT_1 = {"Limit": 1}
 
+
+def _sk(item):
+    return item["sk"]["S"]
+
+
+# Each page is the sort keys of its items, its LastEvaluatedKey as _key
+# writes an item, whether it has a NextToken and its capacity units. A Query
+# that meets Limit on the last item of its partition gets a NextToken in some
+# requests and none in others (measured 2026-12-19), so no walk here ends a
+# range disjunct that way.
 @pytest.mark.parametrize(
-    ("partition", "condition", "limit", "pages"),
+    ("condition", "read", "pages"),
     [
-        ("or-page-missing", "(sk = 'row-0' OR sk = 'row-2')", 1, [(["row-2"], False, 1.0)]),
         (
-            "or-page-missing",
-            "(sk = 'row-1' OR sk = 'row-9') ORDER BY sk DESC",
-            1,
-            [(["row-1"], False, 1.0)],
+            MISSING + "(sk = 'row-0' OR sk = 'row-2')",
+            LIMIT_1,
+            [(["row-2"], "or-page-missing/row-2", False, 1.0)],
         ),
         (
-            "or-page-missing",
-            "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2')",
-            1,
-            [(["row-1"], True, 0.5), (["row-2"], False, 1.0)],
+            MISSING + "(sk = 'row-1' OR sk = 'row-9') ORDER BY sk DESC",
+            LIMIT_1,
+            [(["row-1"], "or-page-missing/row-1", False, 1.0)],
         ),
         (
-            "or-page-missing",
-            "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2') ORDER BY sk DESC",
-            1,
-            [(["row-2"], True, 0.5), (["row-1"], False, 1.0)],
+            MISSING + "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2')",
+            LIMIT_1,
+            [
+                (["row-1"], "or-page-missing/row-1", True, 0.5),
+                (["row-2"], "or-page-missing/row-2", False, 1.0),
+            ],
         ),
         (
-            "or-page-missing",
-            "(sk = 'row-1' OR sk = 'row-9')",
-            1,
-            [(["row-1"], True, 0.5), ([], False, 0.5)],
+            MISSING + "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2') ORDER BY sk DESC",
+            LIMIT_1,
+            [
+                (["row-2"], "or-page-missing/row-2", True, 0.5),
+                (["row-1"], "or-page-missing/row-1", False, 1.0),
+            ],
         ),
         (
-            "or-page-missing",
-            "(sk = 'row-0' OR sk = 'row-2') ORDER BY sk DESC",
-            1,
-            [(["row-2"], True, 0.5), ([], False, 0.5)],
-        ),
-        ("or-page-missing", "(sk = 'row-0' OR sk = 'row-9')", 1, [([], False, 1.0)]),
-        (
-            "or-page-missing",
-            "(sk = 'row-0' OR sk = 'row-05' OR sk = 'row-1')",
-            1,
-            [(["row-1"], False, 1.5)],
+            MISSING + "(sk = 'row-1' OR sk = 'row-9')",
+            LIMIT_1,
+            [(["row-1"], "or-page-missing/row-1", True, 0.5), ([], None, False, 0.5)],
         ),
         (
-            "or-page-missing",
-            "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2' OR sk = 'row-3')",
-            2,
-            [(["row-1", "row-2"], True, 1.5), (["row-3"], False, 0.5)],
+            MISSING + "(sk = 'row-0' OR sk = 'row-2') ORDER BY sk DESC",
+            LIMIT_1,
+            [(["row-2"], "or-page-missing/row-2", True, 0.5), ([], None, False, 0.5)],
+        ),
+        (MISSING + "(sk = 'row-0' OR sk = 'row-9')", LIMIT_1, [([], None, False, 1.0)]),
+        (
+            MISSING + "(sk = 'row-0' OR sk = 'row-05' OR sk = 'row-1')",
+            LIMIT_1,
+            [(["row-1"], "or-page-missing/row-1", False, 1.5)],
         ),
         (
-            "or-page-filter",
-            "(sk = 'row-1' OR sk = 'row-2') AND v = 1",
-            1,
-            [([], True, 0.5), (["row-2"], False, 0.5)],
+            MISSING + "(sk = 'row-1' OR sk = 'row-15' OR sk = 'row-2' OR sk = 'row-3')",
+            {"Limit": 2},
+            [
+                (["row-1", "row-2"], "or-page-missing/row-2", True, 1.5),
+                (["row-3"], None, False, 0.5),
+            ],
         ),
         (
-            "or-page-filter",
-            "(sk = 'row-0' OR sk = 'row-1' OR sk = 'row-2') AND v = 1",
-            1,
-            [([], True, 1.0), (["row-2"], False, 0.5)],
+            MISSING + "(sk = 'row-0' OR sk > 'row-1')",
+            {"Limit": 2},
+            [
+                (["row-2", "row-3"], "or-page-missing/row-3", True, 1.0),
+                (["row-4"], None, False, 0.5),
+            ],
+        ),
+        (
+            MISSING + "(sk = 'row-0' OR sk > 'row-2')",
+            {"Limit": 3},
+            [(["row-3", "row-4"], None, False, 1.0)],
+        ),
+        (
+            MISSING + "(sk = 'row-0' OR sk = 'row-2')",
+            {"Limit": 1, "ConsistentRead": True},
+            [(["row-2"], "or-page-missing/row-2", False, 2.0)],
+        ),
+        (
+            "(pk = 'or-page-missing' AND sk = 'row-9') "
+            "OR (pk = 'or-page-filter' AND sk = 'row-9')",
+            LIMIT_1,
+            [([], None, False, 1.0)],
+        ),
+        (
+            "(pk = 'or-page-filter' AND sk = 'row-0') "
+            "OR (pk = 'or-page-missing' AND sk = 'row-2')",
+            LIMIT_1,
+            [(["row-2"], "or-page-missing/row-2", False, 1.0)],
         ),
     ],
     ids=[
@@ -441,22 +477,60 @@ def test_sort_key_values_of_one_partition_take_a_place_each(dynamodb_client, c3t
         "none-found",
         "two-missing-first",
         "limit-2",
-        "filter-drops-first",
-        "missing-then-filter-drops",
+        "range-after-missing-limit-2",
+        "range-after-missing-limit-3",
+        "consistent-read",
+        "partitions-none-found",
+        "partitions-missing-first",
     ],
 )
 def test_only_a_key_that_has_an_item_takes_a_unit_of_limit(
-    dynamodb_client, rows, partition, condition, limit, pages
+    dynamodb_client, rows, condition, read, pages
 ):
-    statement = f"SELECT * FROM \"{rows}\" WHERE pk = '{partition}' AND {condition}"
-    got = _read(
-        dynamodb_client,
-        statement,
-        key=lambda item: item["sk"]["S"],
-        Limit=limit,
-        ReturnConsumedCapacity="TOTAL",
-    )
+    statement = f'SELECT * FROM "{rows}" WHERE {condition}'
+    got = _read(dynamodb_client, statement, key=_sk, ReturnConsumedCapacity="TOTAL", **read)
+    assert [(keys, lek and _key(lek), more, units) for keys, lek, more, units in got] == pages
+
+
+@pytest.mark.parametrize(
+    ("condition", "pages"),
+    [
+        ("(sk = 'row-1' OR sk = 'row-2') AND v = 1", [([], True, 0.5), (["row-2"], False, 0.5)]),
+        (
+            "(sk = 'row-0' OR sk = 'row-1' OR sk = 'row-2') AND v = 1",
+            [([], True, 1.0), (["row-2"], False, 0.5)],
+        ),
+    ],
+    ids=["filter-drops-first", "missing-then-filter-drops"],
+)
+def test_an_item_the_filter_drops_takes_a_unit_of_limit(dynamodb_client, rows, condition, pages):
+    statement = f"SELECT * FROM \"{rows}\" WHERE pk = 'or-page-filter' AND {condition}"
+    got = _read(dynamodb_client, statement, key=_sk, ReturnConsumedCapacity="TOTAL", **LIMIT_1)
+    # DynamoDB sends no LastEvaluatedKey on the last page, and ExtendDB sends
+    # the key of row-2 (#1141), so the LastEvaluatedKeys are not compared.
     assert [(keys, more, units) for keys, _, more, units in got] == pages
+
+
+@pytest.mark.parametrize(
+    ("condition", "pages"),
+    [
+        (f"pk IN [{_values(11, 'zz')}]", [([], None, True, 5.0), ([], None, False, 0.5)]),
+        (
+            "pk IN ['v000', 'v001', 'v0015', 'v002']",
+            [
+                (["v000"], "v000", True, 0.5),
+                (["v001"], "v001", True, 0.5),
+                (["v002"], "v002", False, 1.0),
+            ],
+        ),
+        ("pk IN ['v0005', 'v001']", [(["v001"], "v001", False, 1.0)]),
+    ],
+    ids=["none-found", "missing-third", "missing-first"],
+)
+def test_a_hash_key_with_no_item_takes_no_unit_of_limit(dynamodb_client, htable, condition, pages):
+    statement = f'SELECT * FROM "{htable}" WHERE {condition}'
+    got = _read(dynamodb_client, statement, ReturnConsumedCapacity="TOTAL", **LIMIT_1)
+    assert [(keys, lek and _key(lek), more, units) for keys, lek, more, units in got] == pages
 
 
 # ---- a disjunct held back for a refusal --------------------------------------
