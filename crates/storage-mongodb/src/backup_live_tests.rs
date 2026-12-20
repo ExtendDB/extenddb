@@ -4535,6 +4535,65 @@ async fn live_the_two_orderings_against_delete_backup_on_the_backup_index_row() 
     fx.finish().await;
 }
 
+/// A restore's registration and the decision of `DeleteBackup`, for an
+/// in-catalog and for a store-backed backup, run in transactions that read
+/// at `majority` and commit at `w: majority`, whatever
+/// `transaction_read_concern` says. The engine here is configured with
+/// `available`, which MongoDB refuses in a transaction (`InvalidOptions`), so
+/// each of the four transactions fails if it reads at the configured level.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_registrations_and_delete_decisions_do_not_read_at_the_configured_level() {
+    let options = crate::data_engine::catalog_transaction_options();
+    assert_eq!(
+        options.read_concern,
+        Some(mongodb::options::ReadConcern::majority())
+    );
+    assert_eq!(
+        options.write_concern,
+        Some(
+            mongodb::options::WriteConcern::builder()
+                .w(mongodb::options::Acknowledgment::Majority)
+                .build()
+        )
+    );
+    let fx = Fixture::new().await;
+    let (deleted, _) = legacy_backup(&fx.engine, "src1", 20).await;
+    let (restored, _) = legacy_backup(&fx.engine, "src2", 20).await;
+    let request = restore_request(&fx.engine, &restored, "dst1").await;
+    let row = available_backup(&fx.engine, "src3", "b").await;
+    let (engine, _copy_gate) = gated(&MongoEngine {
+        tx_read_concern: mongodb::options::ReadConcern::available(),
+        ..fx.engine.clone()
+    });
+
+    // `start_legacy_delete` and `register_restore`.
+    let desc = engine
+        .delete(ACCOUNT, &deleted)
+        .await
+        .expect("in-catalog DeleteBackup");
+    assert_eq!(desc.backup_details.backup_status, "DELETED");
+    let target = engine
+        .restore(ACCOUNT, request, JobPermit::detached())
+        .await
+        .expect("in-catalog restore");
+    assert_eq!(target.table_status, TableStatus::Creating);
+    // `claim_restore_tx` and `start_backup_delete_tx`.
+    let (_, claim) = engine
+        .claim_restore(ACCOUNT, manifest_input("dst2"), &registration(&row, None))
+        .await
+        .expect("store-backed restore");
+    assert_eq!(
+        engine
+            .start_backup_delete(&row.key())
+            .await
+            .expect("store-backed DeleteBackup"),
+        DeleteStart::InUse("dst2".to_owned())
+    );
+    drop(claim);
+    fx.finish().await;
+}
+
 /// Two concurrent registrations of one backup leave one CREATING target and
 /// answer `BackupInUse` to the other (the in-use rule under the lock).
 #[tokio::test(flavor = "multi_thread")]

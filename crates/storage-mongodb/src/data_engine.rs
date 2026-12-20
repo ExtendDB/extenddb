@@ -4889,26 +4889,6 @@ transaction_read_concern = "majority""#,
         );
     }
 
-    /// A restore's registration and the decision of `DeleteBackup` read at
-    /// `majority`, not at the configured `transaction_read_concern`, and
-    /// commit at `w: majority`.
-    #[test]
-    fn catalog_transactions_read_and_commit_at_majority() {
-        let options = catalog_transaction_options();
-        assert_eq!(
-            options.read_concern,
-            Some(mongodb::options::ReadConcern::majority())
-        );
-        assert_eq!(
-            options.write_concern,
-            Some(
-                mongodb::options::WriteConcern::builder()
-                    .w(mongodb::options::Acknowledgment::Majority)
-                    .build()
-            )
-        );
-    }
-
     #[test]
     fn between_low_gt_high_string() {
         assert!(sk_between_low_gt_high(
