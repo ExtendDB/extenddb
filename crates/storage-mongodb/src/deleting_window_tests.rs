@@ -350,10 +350,10 @@ async fn update_table_during_the_window_is_table_being_deleted() {
     f.finish().await;
 }
 
-/// A CREATING table keeps the existing answer: the new sentence is for
-/// DELETING only.
+/// A CREATING table that is not a restore target is refused as being
+/// created, from the read that refuses it.
 #[tokio::test]
-async fn update_table_on_a_creating_table_keeps_table_not_active() {
+async fn update_table_on_a_creating_table_is_table_being_created() {
     let Some(f) = Fixture::new().await else {
         return;
     };
@@ -366,8 +366,8 @@ async fn update_table_on_a_creating_table_keeps_table_not_active() {
         .await
         .expect_err("UpdateTable on a CREATING table");
     assert!(
-        matches!(&err, StorageError::TableNotActive(name) if name == TABLE),
-        "expected TableNotActive({TABLE:?}), got {err:?}"
+        matches!(&err, StorageError::TableBeingCreated(name) if name == TABLE),
+        "expected TableBeingCreated({TABLE:?}), got {err:?}"
     );
 
     f.finish().await;

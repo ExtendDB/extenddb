@@ -243,6 +243,8 @@ jobs:
             runner: ubuntu-24.04-arm      # native arm64, no qemu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
     steps:
       - name: Check out the tagged commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -312,12 +314,21 @@ jobs:
             | gzip > "dev-image-${{ matrix.arch }}.tar.gz"
           ls -lh "dev-image-${{ matrix.arch }}.tar.gz"
 
+      - name: Pull the scanner image
+        # Same pull and retries as release-image.yml (#2602).
+        run: |
+          set -euo pipefail
+          for delay in 15 30 60 120; do
+            docker pull -q "$TRIVY_IMAGE" && exit 0
+            echo "Pulling the scanner image failed; retrying in ${delay} seconds"
+            sleep "$delay"
+          done
+          docker pull -q "$TRIVY_IMAGE"
+
       - name: Fail on fixable high or critical vulnerabilities
         # Same gate as release-image.yml: scans the saved tarball with no
         # Docker socket, ignores findings that have no fixed version, and
         # keeps the extenddb binary's crate list out of the gate.
-        env:
-          TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
         run: |
           set -euo pipefail
           docker run --rm \
@@ -335,7 +346,6 @@ jobs:
         # copy, and crates are required only when the tagged commit's
         # Dockerfile.dev builds with cargo-auditable.
         env:
-          TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail

@@ -12,6 +12,7 @@ and INDEXES granularity — it does NOT emit granular ``ReadCapacityUnits`` /
 from __future__ import annotations
 
 import pytest
+from botocore.exceptions import ClientError
 
 
 @pytest.fixture()
@@ -127,6 +128,51 @@ def test_delete_billed_on_missing_or_stored_item(
     capacity = {"TableName": gsi_table, **expected}
     assert resp["ConsumedCapacity"] == ([capacity] if operation == "BatchExecuteStatement"
                                         else capacity)
+
+
+# A write whose condition fails answers no ConsumedCapacity under TOTAL, on an
+# item of 3,000 bytes and on a key with no item, though it consumes write units
+# (measured on Amazon DynamoDB in us-east-1 on 19 Dec 2026, each request
+# twice). (id, an item of 3,000 bytes stored first, operation, request members)
+FAILED_CONDITION_ROWS = [
+    ("deleteitem-stored", True, "DeleteItem", {"ConditionExpression": "attribute_not_exists(pk)"}),
+    ("deleteitem-missing", False, "DeleteItem", {"ConditionExpression": "attribute_exists(pk)"}),
+    ("putitem-stored", True, "PutItem", {"ConditionExpression": "attribute_not_exists(pk)"}),
+    ("putitem-missing", False, "PutItem", {"ConditionExpression": "attribute_exists(pk)"}),
+    ("updateitem-stored", True, "UpdateItem",
+     {"UpdateExpression": "REMOVE d", "ConditionExpression": "attribute_not_exists(pk)"}),
+    ("updateitem-missing", False, "UpdateItem",
+     {"UpdateExpression": "SET d = :v", "ExpressionAttributeValues": {":v": {"S": "x" * 1486}},
+      "ConditionExpression": "attribute_exists(pk)"}),
+]
+
+
+@pytest.mark.parametrize(
+    "case, stored, operation, members",
+    [pytest.param(*row, id=row[0]) for row in FAILED_CONDITION_ROWS],
+)
+def test_failed_condition_answers_no_consumed_capacity(
+    dynamodb_client, gsi_table, case, stored, operation, members
+):
+    key = case.ljust(1511, "k")
+    item = {"pk": {"S": key}, "d": {"S": "x" * (3000 - len("pk" + key + "d"))}}
+    if stored:
+        dynamodb_client.put_item(TableName=gsi_table, Item=item)
+    request = {"TableName": gsi_table, "ReturnConsumedCapacity": "TOTAL", **members}
+    if operation == "PutItem":
+        request["Item"] = {"pk": {"S": key}, "n": {"S": "1"}} if stored else item
+    else:
+        request["Key"] = {"pk": {"S": key}}
+    send = {"DeleteItem": dynamodb_client.delete_item, "PutItem": dynamodb_client.put_item,
+            "UpdateItem": dynamodb_client.update_item}[operation]
+    with pytest.raises(ClientError) as failed:
+        send(**request)
+    answer = failed.value.response
+    assert answer["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert answer["Error"] == {"Code": "ConditionalCheckFailedException",
+                               "Message": "The conditional request failed"}
+    assert "ConsumedCapacity" not in answer
+    assert "Item" not in answer
 
 
 @pytest.mark.parametrize("granularity", ["TOTAL", "INDEXES"])
