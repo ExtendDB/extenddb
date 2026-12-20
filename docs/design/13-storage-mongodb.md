@@ -18,9 +18,12 @@ transactions on replica sets).
 **Minimum MongoDB version:** 7.0 (multi-document transactions, snapshot reads).
 
 **Transaction read concern:** `storage.mongodb.transaction_read_concern`
-(default `"snapshot"`) controls the read concern applied to every
-multi-document transaction this backend opens (conditional writes,
-`TransactWriteItems`, `TransactGetItems`, idempotency-token checks). The only
+(default `"snapshot"`) controls the read concern of the multi-document
+transactions behind conditional writes, `TransactWriteItems`,
+`TransactGetItems` and idempotency-token checks. A restore's registration
+and the decision of `DeleteBackup` read the catalog at `"majority"`, which
+in a transaction reads the newest committed data, as `DescribeBackup` and
+`DescribeTable` do at `"local"`. The setting's only
 accepted values are `"snapshot"`, `"majority"`, and `"local"`. Snapshot is
 the default and fidelity-preserving mode. Some MongoDB-wire-compatible
 servers (e.g. DocumentDB) reject `readConcern: snapshot` transactions with

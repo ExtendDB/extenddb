@@ -158,6 +158,22 @@ fn transaction_options(
     }
 }
 
+/// The options of the catalog transactions of a restore's registration and
+/// of the decision of `DeleteBackup`. They read at `majority`, whatever
+/// `transaction_read_concern` says, and commit at `w: majority`.
+///
+/// At `snapshot` the read point trails a write that a `local` read already
+/// returns while an earlier write is still in progress. At `majority` a
+/// transaction reads the newest committed data, as `DescribeBackup` and
+/// `DescribeTable` do at `local` (`catalog_database`), and a commit at
+/// `w: majority` returns once that data is majority-committed.
+pub(crate) fn catalog_transaction_options() -> mongodb::options::TransactionOptions {
+    transaction_options(
+        mongodb::options::ReadConcern::majority(),
+        TransactionKind::Write,
+    )
+}
+
 impl DataEngine for MongoEngine {
     fn put_item(
         &self,
@@ -4865,6 +4881,26 @@ transaction_read_concern = "majority""#,
         );
         assert_eq!(
             write_options.write_concern,
+            Some(
+                mongodb::options::WriteConcern::builder()
+                    .w(mongodb::options::Acknowledgment::Majority)
+                    .build()
+            )
+        );
+    }
+
+    /// A restore's registration and the decision of `DeleteBackup` read at
+    /// `majority`, not at the configured `transaction_read_concern`, and
+    /// commit at `w: majority`.
+    #[test]
+    fn catalog_transactions_read_and_commit_at_majority() {
+        let options = catalog_transaction_options();
+        assert_eq!(
+            options.read_concern,
+            Some(mongodb::options::ReadConcern::majority())
+        );
+        assert_eq!(
+            options.write_concern,
             Some(
                 mongodb::options::WriteConcern::builder()
                     .w(mongodb::options::Acknowledgment::Majority)

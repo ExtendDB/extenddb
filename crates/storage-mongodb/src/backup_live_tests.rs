@@ -301,24 +301,6 @@ async fn restore_request_for(
     }
 }
 
-/// The `tables` collection read at `majority`: the state a registration's or
-/// a DeleteBackup's transaction will see. The engine's transactions read at
-/// its `tx_read_concern` (`snapshot` here), which is majority-committed data;
-/// a read at the collection's default (`local`) sees the backfill worker's
-/// ACTIVE flip as soon as it is applied on the primary, while the majority
-/// commit point still waits for the journal and for any concurrent batch
-/// write holding an earlier oplog slot (another test's 3,000-item seed), so
-/// a test that observed ACTIVE at `local` and then issued a request could be
-/// answered `BackupInUse` by a transaction that still saw CREATING.
-fn tables_majority(engine: &MongoEngine) -> mongodb::Collection<Document> {
-    engine.catalog_db.collection_with_options(
-        "tables",
-        mongodb::options::CollectionOptions::builder()
-            .read_concern(mongodb::options::ReadConcern::majority())
-            .build(),
-    )
-}
-
 async fn table_doc(engine: &MongoEngine, name: &str) -> Option<Document> {
     table_doc_for(engine, ACCOUNT, name).await
 }
@@ -3687,7 +3669,9 @@ async fn live_create_backup_captures_ttl_stream_and_table_id() {
 }
 
 async fn table_doc_for(engine: &MongoEngine, account: &str, name: &str) -> Option<Document> {
-    tables_majority(engine)
+    engine
+        .catalog_db
+        .collection::<Document>("tables")
         .find_one(doc! { "_id": { "account_id": account, "table_name": name } })
         .await
         .expect("read table")

@@ -429,10 +429,15 @@ pub struct MongoEngine {
     /// so GSI additions/removals on other ExtendDB instances converge within
     /// the TTL window.
     gsi_cache: Arc<GsiCache>,
-    /// Read concern applied to every multi-document transaction this engine
-    /// opens. Defaults to `snapshot` (real MongoDB); configurable via
+    /// Read concern of the multi-document transactions of the data path
+    /// (conditional writes, `TransactWriteItems`, `TransactGetItems`,
+    /// idempotency tokens), of the restore's `bulk_load` fence and index
+    /// backfill, of the key repair, and of the replacement that
+    /// `backup migrate-legacy` writes. Defaults to `snapshot`; configurable via
     /// [`crate::config::MongoStorageConfig::transaction_read_concern`] for
     /// MongoDB-wire-compatible backends that don't support snapshot reads.
+    /// A restore's registration and the decision of `DeleteBackup` use
+    /// [`crate::data_engine::catalog_transaction_options`] instead.
     tx_read_concern: mongodb::options::ReadConcern,
     /// Heartbeat timing of a restore's job record (see [`backup_engine`]).
     pub(crate) backup_liveness: backup_engine::BackupLiveness,
@@ -682,9 +687,7 @@ impl MongoEngine {
         )
     }
 
-    /// Read concern to use for a newly-opened multi-document transaction.
-    /// See [`MongoEngine::tx_read_concern`] / `transaction_read_concern`
-    /// config for why this isn't always `snapshot`.
+    /// Read concern of the transactions [`MongoEngine::tx_read_concern`] names.
     pub(crate) fn transaction_read_concern(&self) -> mongodb::options::ReadConcern {
         self.tx_read_concern.clone()
     }
