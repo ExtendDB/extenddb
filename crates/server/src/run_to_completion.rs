@@ -4,21 +4,26 @@
 //! Run each request to its end, whether or not the client is still there.
 //!
 //! hyper polls a request's future inside the connection's future, so a
-//! client that closes the connection drops the handler at whatever `await`
-//! it has reached. A request that has written part of its effect then stops
-//! there: a BatchWriteItem stores the items before that point and not the
-//! rest, and on Cassandra a PutItem stores its base row with one statement
-//! and its index rows and stream record with the next. This layer runs the
-//! inner service on a task of its own and waits for it, so a dropped
-//! connection drops only the wait.
+//! connection that ends drops the handler at whatever `await` it has
+//! reached: on HTTP/2 when the client resets the stream or closes the
+//! connection, and on either protocol when the stop's drain bound closes
+//! the connection. A request that has written part of its effect then
+//! stops there: a BatchWriteItem stores the items before that point and
+//! not the rest, and on Cassandra a PutItem stores its base row with one
+//! statement and its index rows and stream record with the next. On
+//! HTTP/1 a client's close does not end a connection while its request is
+//! in flight (`half_close` in `listener::with_request_timeouts`). This
+//! layer runs the inner service on a task of its own and waits for it, so
+//! a dropped connection drops only the wait.
 //!
 //! The tasks are counted by [`Requests`]. At most
 //! [`MAX_REQUESTS_IN_FLIGHT`] run at once; a request beyond that waits for a
 //! slot, for up to the request timeout, before its task starts, and is then
 //! answered `ServiceUnavailable`. A client that sends and closes in a loop
-//! cannot pile up work, and a request whose client leaves while it waits
-//! never starts. After the listener stops, the server waits for the tasks
-//! with [`Requests::ended_within`] before it releases its serving
+//! runs at most that many requests at once. On HTTP/1 each of its requests
+//! beyond that keeps its connection while it waits, and starts if a slot
+//! frees within the wait. After the listener stops, the server waits for the
+//! tasks with [`Requests::ended_within`] before it releases its serving
 //! registration.
 
 use std::sync::Arc;

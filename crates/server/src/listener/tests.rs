@@ -427,6 +427,43 @@ async fn plaintext_listener_serves_a_request_that_arrives_before_the_deadline() 
     assert!(text.ends_with("ok"), "{text}");
 }
 
+/// A client that closes the connection right after it sent a whole request
+/// still has the request run. The client writes and closes before the server
+/// task first runs, so the server reads the request and the end of the
+/// stream in one pass. Without `half_close` the handler never started.
+#[tokio::test]
+async fn a_request_whose_client_closed_right_after_sending_it_runs() {
+    let (listener, mut client) = bind_and_connect().await;
+    let ran = Arc::new(Notify::new());
+    let signal = ran.clone();
+    let app = Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                "ok"
+            }
+        }),
+    );
+    let server = tokio::spawn(serve_app(
+        listener,
+        app,
+        Duration::from_secs(5),
+        None,
+        None,
+        Admission::default(),
+    ));
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .expect("write request");
+    drop(client);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), ran.notified()).await;
+    server.abort();
+    assert!(outcome.is_ok(), "the handler did not run within 5 s");
+}
+
 /// The deadline is dropped exactly where the auto builder stops sniffing: a
 /// byte that differs from the preface, or the whole preface; a prefix of it
 /// keeps the deadline armed.
