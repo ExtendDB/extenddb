@@ -481,13 +481,46 @@ fn bson_datetime_to_rfc3339(dt: &mongodb::bson::DateTime) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use mongodb::bson::{Binary, doc, oid::ObjectId, spec::BinarySubtype};
+    use std::sync::{Arc, Mutex};
 
-    use super::{logged, owner};
+    use mongodb::bson::{Binary, Document, doc, oid::ObjectId, spec::BinarySubtype};
 
-    /// The log line gives a stored `_id` as `logged` writes it: a string
-    /// quoted and escaped, an `ObjectId` in a form that `mongosh` accepts,
-    /// and the BSON type of any other value.
+    use super::{owner, unreadable};
+
+    /// The output of the subscriber that [`log_of_unreadable`] sets up.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the log buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The text that `unreadable` logs for `d`, as a fmt subscriber without
+    /// colors writes it.
+    fn log_of_unreadable(d: &Document) -> String {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || unreadable("iam_policies", d, "a fault"));
+        String::from_utf8_lossy(&logs.0.lock().expect("the log buffer")).into_owned()
+    }
+
+    /// The log line of `unreadable` gives a stored `_id` as `logged` writes
+    /// it: a string quoted and escaped, an `ObjectId` in a form that
+    /// `mongosh` accepts, and the BSON type of any other value.
     #[test]
     fn the_log_line_gives_the_id_of_an_unreadable_document() {
         let id = ObjectId::parse_str("6b0603127c34ca3ce12a6bdf").expect("an ObjectId");
@@ -501,7 +534,8 @@ mod tests {
             (doc! { "_id": { "a": "b\"" } }, "<EmbeddedDocument>"),
         ];
         for (d, want) in rows {
-            assert_eq!(logged(d.get("_id").expect("an _id")), want, "{d}");
+            let log = log_of_unreadable(&d);
+            assert!(log.contains(&format!(" id={want} ")), "{d}: {log}");
         }
     }
 
