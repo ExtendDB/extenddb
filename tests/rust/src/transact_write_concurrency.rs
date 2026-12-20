@@ -299,6 +299,17 @@ fn assert_losers_saw_winner(
     }
 }
 
+/// Over the rounds of a create race, at least one loser cancelled with
+/// ConditionalCheckFailed. `assert_losers_saw_winner` checks the ALL_OLD item
+/// of those losers only, so a server that answered every loser with
+/// TransactionConflict would pass each round.
+fn assert_some_ccf_loser(ccf_losers: usize) {
+    assert!(
+        ccf_losers > 0,
+        "no loser cancelled with ConditionalCheckFailed in {ROUNDS} rounds"
+    );
+}
+
 /// The stored item of the raced key is the winner's: a loser's write that
 /// landed after the winner's fails this, whatever the loser answered.
 async fn assert_stored_winner(
@@ -338,12 +349,15 @@ async fn concurrent_conditional_transact_puts_one_winner() {
     let table = format!("TxPutCreateRace_{}", ts());
     make_hash_table(&c, &table).await;
 
+    let mut ccf_losers = 0;
     for round in 0..ROUNDS {
         let key = format!("k{round}");
         let (winners, loser_items) = race_conditional_puts(&c, &table, &key, false).await;
         assert_losers_saw_winner(round, &winners, &loser_items);
+        ccf_losers += loser_items.len();
         assert_stored_winner(&c, &table, &key, false, round, winners[0]).await;
     }
+    assert_some_ccf_loser(ccf_losers);
 
     let _ = c.delete_table().table_name(&table).send().await;
 }
@@ -360,10 +374,12 @@ async fn concurrent_conditional_transact_puts_index_stays_consistent() {
     let table = format!("TxPutCreateRaceLsi_{}", ts());
     make_lsi_table(&c, &table).await;
 
+    let mut ccf_losers = 0;
     for round in 0..ROUNDS {
         let key = format!("k{round}");
         let (winners, loser_items) = race_conditional_puts(&c, &table, &key, true).await;
         assert_losers_saw_winner(round, &winners, &loser_items);
+        ccf_losers += loser_items.len();
         // The base row is the winner's.
         assert_stored_winner(&c, &table, &key, true, round, winners[0]).await;
         // The LSI holds exactly one row for the key, and it is the winner's.
@@ -384,6 +400,7 @@ async fn concurrent_conditional_transact_puts_index_stays_consistent() {
         );
         assert_eq!(q.items()[0].get("writer"), Some(&n(winners[0] as i64)));
     }
+    assert_some_ccf_loser(ccf_losers);
 
     let _ = c.delete_table().table_name(&table).send().await;
 }
@@ -478,6 +495,7 @@ async fn concurrent_conditional_transact_updates_one_winner() {
     let table = format!("TxUpdCondCreateRace_{}", ts());
     make_hash_table(&c, &table).await;
 
+    let mut ccf_losers = 0;
     for round in 0..ROUNDS {
         let key = format!("k{round}");
         let barrier = Arc::new(Barrier::new(WRITERS));
@@ -524,8 +542,10 @@ async fn concurrent_conditional_transact_updates_one_winner() {
             }
         }
         assert_losers_saw_winner(round, &winners, &loser_items);
+        ccf_losers += loser_items.len();
         assert_stored_winner(&c, &table, &key, false, round, winners[0]).await;
     }
+    assert_some_ccf_loser(ccf_losers);
 
     let _ = c.delete_table().table_name(&table).send().await;
 }
