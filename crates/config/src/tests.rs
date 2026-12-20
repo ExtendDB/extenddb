@@ -294,3 +294,132 @@ fn server_foreground_refuses_a_value_that_is_not_a_boolean() {
         );
     }
 }
+
+/// The `[storage]` table of a TOML file body.
+fn storage_table(file: &str) -> toml::Table {
+    let root: toml::Table = file.parse().expect("the file is TOML");
+    root["storage"].as_table().expect("[storage] table").clone()
+}
+
+/// Issue #1638: `[storage.tls]`, the Cassandra TLS section written one level
+/// too high, is refused with the key and the section it was meant to be,
+/// rather than dropped so that the sessions connect in plaintext.
+#[test]
+fn a_table_under_storage_that_names_no_backend_is_refused() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"cassandra\"\n\
+         [storage.cassandra]\ncontact_points = [\"127.0.0.1:9042\"]\n\
+         [storage.tls]\nca_path = \"/etc/ca.pem\"\nserver_name = \"node1\"\n",
+    );
+    assert_eq!(
+        check_storage_keys(&storage, "cassandra"),
+        Err(
+            "unknown key `tls` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections; \
+             did you mean [storage.cassandra.tls]?"
+                .to_owned()
+        )
+    );
+}
+
+/// An unknown key that is not a table, such as a top-level key placed after
+/// the `[storage]` header, is refused without the section hint.
+#[test]
+fn a_scalar_under_storage_other_than_backend_is_refused() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"sqlite\"\ndocs_dir = \"/docs\"\n\
+         [storage.sqlite]\npath = \":memory:\"\n",
+    );
+    assert_eq!(
+        check_storage_keys(&storage, "sqlite"),
+        Err(
+            "unknown key `docs_dir` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections"
+                .to_owned()
+        )
+    );
+}
+
+/// `backend` and the sections of all four backends stay accepted, so one
+/// file can carry every backend's section; so does a file without `backend`.
+#[test]
+fn storage_accepts_backend_and_every_backend_section() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"postgres\"\n\
+         [storage.postgres]\nconnection_string = \"postgresql://localhost/c\"\n\
+         [storage.sqlite]\npath = \":memory:\"\n\
+         [storage.mongodb]\nconnection_string = \"mongodb://localhost\"\n\
+         [storage.cassandra]\ncontact_points = [\"127.0.0.1:9042\"]\n\
+         [storage.cassandra.tls]\nca_path = \"/etc/ca.pem\"\n",
+    );
+    assert_eq!(check_storage_keys(&storage, "postgres"), Ok(()));
+    let storage = storage_table("[storage.sqlite]\npath = \":memory:\"\n");
+    assert_eq!(check_storage_keys(&storage, "sqlite"), Ok(()));
+}
+
+/// An environment variable that names a table outside the backend sections
+/// reaches `[storage]` as that table and is refused like the file form.
+#[test]
+fn a_storage_table_from_the_environment_that_names_no_backend_is_refused() {
+    let cfg = config_from(
+        "[storage.cassandra]\ncontact_points = \"127.0.0.1:9042\"\n",
+        &[("EXTENDDB__STORAGE__TLS__CA_PATH", "/etc/ca.pem")],
+    );
+    let storage: toml::Table = cfg.get("storage").expect("storage table");
+    let err = check_storage_keys(&storage, "cassandra").expect_err("`tls` is refused");
+    assert!(
+        err.contains("unknown key `tls`") && err.contains("[storage.cassandra.tls]"),
+        "{err}"
+    );
+    let cfg = config_from(
+        "[storage.cassandra]\ncontact_points = \"127.0.0.1:9042\"\n",
+        &[("EXTENDDB__STORAGE__CASSANDRA__TLS__CA_PATH", "/etc/ca.pem")],
+    );
+    let storage: toml::Table = cfg.get("storage").expect("storage table");
+    assert_eq!(check_storage_keys(&storage, "cassandra"), Ok(()));
+}
+
+/// The installed backend's own section is accepted when its name is not one
+/// of the four in-tree backends, as for a backend built out of tree.
+#[test]
+fn storage_accepts_the_installed_backend_section_by_its_own_name() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"foodb\"\n[storage.foodb]\nendpoint = \"x\"\n\
+         [storage.postgres]\nconnection_string = \"postgresql://localhost/c\"\n",
+    );
+    assert_eq!(check_storage_keys(&storage, "foodb"), Ok(()));
+    // The name is accepted only as the installed backend's.
+    assert_eq!(
+        check_storage_keys(&storage, "postgres"),
+        Err(
+            "unknown key `foodb` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections; \
+             did you mean [storage.postgres.foodb]?"
+                .to_owned()
+        )
+    );
+}
+
+/// A misspelled backend section is pointed at the installed backend's
+/// section, not nested under it.
+#[test]
+fn a_misspelled_backend_section_is_pointed_at_the_installed_one() {
+    for (key, backend) in [
+        ("postgresql", "postgres"),
+        ("mongo", "mongodb"),
+        ("sqlite3", "sqlite"),
+        ("cass", "cassandra"),
+        ("Postgresql", "postgres"),
+    ] {
+        let storage = storage_table(&format!("[storage.{key}]\nx = 1\n"));
+        assert_eq!(
+            check_storage_keys(&storage, backend),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections; \
+                 did you mean [storage.{backend}]?"
+            )),
+            "{key}"
+        );
+    }
+}

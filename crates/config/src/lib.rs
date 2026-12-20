@@ -299,6 +299,10 @@ impl<'de> serde::Deserialize<'de> for StorageConfig {
             )));
         }
 
+        if let Some(table) = value.as_table() {
+            check_storage_keys(table, backend).map_err(D::Error::custom)?;
+        }
+
         // Get the backend-specific table (e.g., [storage.postgres])
         let backend_table: &toml::Table = value
             .get(backend)
@@ -316,6 +320,46 @@ impl<'de> serde::Deserialize<'de> for StorageConfig {
             config,
         })
     }
+}
+
+/// The section names a `[storage]` table may hold besides `backend`: one
+/// for each storage backend. A file carries the sections of the other
+/// backends too, and the installed backend reads only its own.
+const STORAGE_BACKEND_SECTIONS: [&str; 4] = ["postgres", "sqlite", "mongodb", "cassandra"];
+
+/// Refuse a key of `[storage]` that is neither `backend` nor the section of a
+/// backend (issue #1638). A table written one level too high, such as
+/// `[storage.tls]` for `[storage.cassandra.tls]`, would otherwise be dropped
+/// without a word.
+fn check_storage_keys(table: &toml::Table, backend: &str) -> Result<(), String> {
+    for (key, value) in table {
+        if key == "backend" || key == backend || STORAGE_BACKEND_SECTIONS.contains(&key.as_str()) {
+            continue;
+        }
+        let hint = if looks_like_backend_name(key, backend) {
+            format!("; did you mean [storage.{backend}]?")
+        } else if value.is_table() {
+            format!("; did you mean [storage.{backend}.{key}]?")
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "unknown key `{key}` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections{hint}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `key` reads as a misspelled backend section name, such as
+/// `postgresql`, `mongo`, `sqlite3` or `cass`: it starts with a backend name,
+/// or is a prefix of one at least four characters long.
+fn looks_like_backend_name(key: &str, backend: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    STORAGE_BACKEND_SECTIONS
+        .iter()
+        .chain(std::iter::once(&backend))
+        .any(|name| key.starts_with(name) || (key.len() >= 4 && name.starts_with(key.as_str())))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
