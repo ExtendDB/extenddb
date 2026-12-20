@@ -69,6 +69,17 @@ jobs:
           [[ $(wc -l <<< "$PINS") == 1 ]] \
             || { echo "::error::actions/attest pins differ between the release workflows and this selftest: ${PINS}"; exit 1; }
 
+      - name: Pull the scanner image
+        # Same pull and retries as release-image.yml (#2602).
+        run: |
+          set -euo pipefail
+          for delay in 15 30 60 120; do
+            docker pull -q "$TRIVY_IMAGE" && exit 0
+            echo "Pulling the scanner image failed; retrying in ${delay} seconds"
+            sleep "$delay"
+          done
+          docker pull -q "$TRIVY_IMAGE"
+
       - name: Save an image tarball and generate its SBOM, as the release build jobs do
         run: |
           set -euo pipefail
