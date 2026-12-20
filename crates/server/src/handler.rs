@@ -253,62 +253,46 @@ pub(crate) async fn handle_request(
                 &result.metrics.throttled_tables,
             );
 
-            let m = &result.metrics;
-            if let Some(ref tn) = metric_table {
-                if m.read_capacity_units > 0.0 {
-                    state.metrics.record(
-                        extenddb_core::metrics::MetricName::ConsumedReadCapacityUnits,
-                        m.read_capacity_units,
-                        Some(&account_id),
-                        Some(tn),
-                        m.index_name.as_deref(),
-                        Some(&operation),
-                    );
-                }
-                if m.write_capacity_units > 0.0 {
-                    state.metrics.record(
-                        extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits,
-                        m.write_capacity_units,
-                        Some(&account_id),
-                        Some(tn),
-                        m.index_name.as_deref(),
-                        Some(&operation),
-                    );
-                }
-                if m.returned_item_count > 0 {
-                    state.metrics.record_returned_items(
-                        &account_id,
-                        tn,
-                        &operation,
-                        m.returned_item_count,
-                    );
-                }
-                if m.returned_bytes > 0 {
-                    state.metrics.record_returned_bytes(
-                        &account_id,
-                        tn,
-                        &operation,
-                        m.returned_bytes,
-                    );
-                }
-            }
-            // Throttle buckets stay keyed by the name the request sent, which
-            // is the name they were registered under above.
-            if let Some(ref tn) = table_name {
-                state.throttle.consume_with_partition(
-                    &account_id,
-                    tn,
-                    m.read_capacity_units,
-                    m.write_capacity_units,
-                    partition_value.as_deref(),
-                );
-            }
+            record_consumed(
+                &state,
+                &account_id,
+                &operation,
+                metric_table.as_deref(),
+                table_name.as_deref(),
+                partition_value.as_deref(),
+                &result.metrics,
+            );
 
             succeeded = true;
             extenddb_core::types::order_answer(&operation, &mut result.body);
             success_response(&result.body, &request_id)
         }
         Err(e) => {
+            // A write whose condition failed consumed the write units of the
+            // item the condition was checked on, with or without
+            // `ReturnConsumedCapacity`, though the answer carries none. They
+            // count in the metrics of `metric_table`, the `TableName` of a
+            // DeleteItem, PutItem or UpdateItem, which is empty for
+            // ExecuteStatement. The write throttle takes none of them: on a
+            // table of 1 write unit, the service refused none of 300 back to
+            // back DeleteItems whose condition failed on an item of 2,996
+            // bytes, nor 100 such PutItems and 100 such UpdateItems (measured
+            // 2026-12-19).
+            let units = e.condition_check_write_units();
+            if units > 0.0 {
+                record_consumed(
+                    &state,
+                    &account_id,
+                    &operation,
+                    metric_table.as_deref(),
+                    None,
+                    None,
+                    &extenddb_engine::DispatchMetrics {
+                        write_capacity_units: units,
+                        ..Default::default()
+                    },
+                );
+            }
             // A batch whose every entry was throttled counts in
             // `ThrottledRequests` under its table when it names one table,
             // and under the operation alone when it names more (measured
@@ -928,6 +912,62 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Record the units, items and bytes `m` counts in the metrics of
+/// `metric_table`, and take its units from the throttle buckets of
+/// `table_name`. The buckets stay keyed by the name the request sent, which is
+/// the name the throttle segment registered them under.
+fn record_consumed(
+    state: &AppState,
+    account_id: &str,
+    operation: &str,
+    metric_table: Option<&str>,
+    table_name: Option<&str>,
+    partition_value: Option<&str>,
+    m: &extenddb_engine::DispatchMetrics,
+) {
+    if let Some(tn) = metric_table {
+        if m.read_capacity_units > 0.0 {
+            state.metrics.record(
+                extenddb_core::metrics::MetricName::ConsumedReadCapacityUnits,
+                m.read_capacity_units,
+                Some(account_id),
+                Some(tn),
+                m.index_name.as_deref(),
+                Some(operation),
+            );
+        }
+        if m.write_capacity_units > 0.0 {
+            state.metrics.record(
+                extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits,
+                m.write_capacity_units,
+                Some(account_id),
+                Some(tn),
+                m.index_name.as_deref(),
+                Some(operation),
+            );
+        }
+        if m.returned_item_count > 0 {
+            state
+                .metrics
+                .record_returned_items(account_id, tn, operation, m.returned_item_count);
+        }
+        if m.returned_bytes > 0 {
+            state
+                .metrics
+                .record_returned_bytes(account_id, tn, operation, m.returned_bytes);
+        }
+    }
+    if let Some(tn) = table_name {
+        state.throttle.consume_with_partition(
+            account_id,
+            tn,
+            m.read_capacity_units,
+            m.write_capacity_units,
+            partition_value,
+        );
+    }
+}
+
 mod expected_nesting;
 
 #[cfg(test)]
@@ -942,3 +982,6 @@ mod throttle_wire_tests;
 #[cfg(test)]
 #[path = "handler_member_order_tests.rs"]
 mod member_order_tests;
+
+#[cfg(test)]
+mod failed_condition_tests;

@@ -43,7 +43,8 @@ mod condition_values;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
-use unreadable::{has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks};
+use unreadable::has_null_name;
+pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -65,8 +66,8 @@ const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 const TYPE_DESCRIPTORS: [&str; 10] = ["SS", "S", "N", "B", "NS", "BS", "M", "L", "NULL", "BOOL"];
 
 /// The members of the two enums the request-time checks read.
-const RETURN_CONSUMED_CAPACITY: &[&str] = &["INDEXES", "TOTAL", "NONE"];
-const SELECT: &[&str] = &[
+pub(crate) const RETURN_CONSUMED_CAPACITY: &[&str] = &["INDEXES", "TOTAL", "NONE"];
+pub(crate) const SELECT: &[&str] = &[
     "SPECIFIC_ATTRIBUTES",
     "COUNT",
     "ALL_ATTRIBUTES",
@@ -196,10 +197,12 @@ fn shape_fault_ahead_of(
 ///   `Limit` `ValidationException` (measured 2026-10-25 and 2026-11-23);
 /// - a member the service reads from a JSON type that `T` refuses: a string
 ///   in `ConsistentRead` or `ScanIndexForward` that the service reads as a
-///   boolean (see [`BOOLEAN_TEXTS`]), and any number in `Limit`. Measured
-///   2026-11-23: `ConsistentRead: "true"` or `"T"`, `ScanIndexForward:
-///   "true"` or `"0"`, and `Limit: 1.5` beside `Select: "NOPE"` answer the
-///   `Select` text on `Query`, as `ConsistentRead: "true"` does on `Scan`, and
+///   boolean (see [`BOOLEAN_TEXTS`]), and any number in `Limit`, `Segment` or
+///   `TotalSegments`. Measured 2026-11-23, beside `Select: "NOPE"`:
+///   `ConsistentRead: "true"` or `"T"`, `ScanIndexForward: "true"` or `"0"`,
+///   and `Limit: 1.5` answer the `Select` text on `Query`, and
+///   `ConsistentRead: "true"`, `Segment: 1.5` with `TotalSegments: 2`, and
+///   `TotalSegments: 2.5` with `Segment: 0` answer it on `Scan`.
 ///   `ConsistentRead: "yes"` with a table that does not exist answers
 ///   `ResourceNotFoundException`. `ConsistentRead: "on"` answers
 ///   `SerializationException: Unexpected token received from parser`, and
@@ -268,6 +271,20 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
         })
 }
 
+/// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
+/// its refusal of a string it does not read as one.
+pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
+    let at = BOOLEAN_TEXTS
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(text))
+        .ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+    Ok(at < 5)
+}
+
 /// The strings the service reads as a boolean, in any ASCII case: the first
 /// five as true, the others as false. It refuses every other string with
 /// `SerializationException`. Measured 2026-11-10 for each of them in
@@ -277,12 +294,10 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
 /// refused `"on"`.
 const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
 
-/// Whether the service reads the string `text` as a boolean, one of
-/// [`BOOLEAN_TEXTS`] in any ASCII case.
+/// Whether the service reads the string `text` as a boolean (see
+/// [`boolean_text`]).
 pub(crate) fn reads_as_boolean(text: &str) -> bool {
-    BOOLEAN_TEXTS
-        .iter()
-        .any(|word| word.eq_ignore_ascii_case(text))
+    boolean_text(text).is_ok()
 }
 
 /// The deserializer's `SerializationException` for `body` as a `T`, unless it
@@ -310,7 +325,11 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
     if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
-        return unreadable_value_checks(body, values.unwrap_or(&Map::new()));
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            validate_no_parameter_mix,
+        );
     }
 
     if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
@@ -414,12 +433,12 @@ fn validate_name_keys(body: &Value) -> Result<(), DynamoDbError> {
 
 /// Whether `field` is in the body with a value other than `null`, as a typed
 /// `Option` field would deserialize to `Some`.
-fn present(body: &Value, field: &str) -> bool {
+pub(crate) fn present(body: &Value, field: &str) -> bool {
     body.get(field).is_some_and(|v| !v.is_null())
 }
 
 /// Whether `field` is a non-empty JSON object or array in the body.
-fn non_empty(body: &Value, field: &str) -> bool {
+pub(crate) fn non_empty(body: &Value, field: &str) -> bool {
     match body.get(field) {
         Some(Value::Object(map)) => !map.is_empty(),
         Some(Value::Array(items)) => !items.is_empty(),
@@ -429,7 +448,7 @@ fn non_empty(body: &Value, field: &str) -> bool {
 
 /// The entries of `values` by placeholder, so the reported value is
 /// deterministic when several are invalid.
-fn sorted_entries(values: &Map<String, Value>) -> Vec<(&String, &Value)> {
+pub(crate) fn sorted_entries(values: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut entries: Vec<(&String, &Value)> = values.iter().collect();
     entries.sort_by_key(|(key, _)| *key);
     entries
@@ -611,7 +630,7 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
-fn validate_expression_attribute_value_numbers(
+pub(crate) fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
     refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))

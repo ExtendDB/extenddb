@@ -29,7 +29,19 @@ pub async fn handle_update_table(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     // Per-member enum validation precedes everything else, including the table
-    // lookup, matching the measured service ordering.
+    // lookup, matching the measured service ordering. A member of the wrong
+    // JSON type answers first, then the table name, as on CreateTable
+    // (measured 2026-12-02). Then a TableClass outside its set, ahead of the
+    // rest of the request: the BillingMode fault, a missing StreamEnabled,
+    // and a KeyType or AttributeType outside its set, which the typed read
+    // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
+    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body)
+        && let Some(name) = body.get("TableName").and_then(Value::as_str)
+    {
+        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+        return Err(fault);
+    }
     crate::validate_enum_fields(
         &body,
         &[
@@ -47,7 +59,6 @@ pub async fn handle_update_table(
     )?;
 
     crate::require_stream_enabled_member(&body)?;
-    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
     enum_faults.check()?;
@@ -504,8 +515,12 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// UPDATING tables). The other is an index `Create` naming an index the table
 /// holds. The backend makes its own checks again when it applies the change.
 ///
-/// - A CREATING table gets `TableNotActive` and a DELETING table gets
-///   `TableBeingDeleted`, the backend's answers to those stored statuses.
+/// - A CREATING table gets `TableBeingCreated`, a CREATING restore target
+///   `TableNotActive`, and a DELETING table `TableBeingDeleted`, the
+///   backend's answers to those stored statuses. The service answers a
+///   CREATING restore target `ResourceNotFoundException` for its first
+///   seconds (3 s on one table, more than 20 s on another), then a refusal
+///   whose text depends on the change (#2157).
 /// - An UPDATING table is inside the window of an earlier change, and storage
 ///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
 ///   or `BillingMode` beside it gets the text that the service gave it while
@@ -587,6 +602,7 @@ fn refuse_provisioned_create_without_throughput(
 }
 
 /// Refuse a table that is CREATING or DELETING, with the store's sentences.
+/// A CREATING restore target keeps `TableNotActive` (#2157).
 fn refuse_while_creating_or_deleting(
     existing: &extenddb_core::types::TableDescription,
     table: &str,
@@ -594,6 +610,9 @@ fn refuse_while_creating_or_deleting(
     use extenddb_core::types::TableStatus;
     use extenddb_storage::error::StorageError;
     let refusal = match existing.table_status {
+        TableStatus::Creating if crate::create_table::is_being_created(existing) => {
+            StorageError::TableBeingCreated(table.to_owned())
+        }
         TableStatus::Creating => StorageError::TableNotActive(table.to_owned()),
         TableStatus::Deleting => StorageError::TableBeingDeleted(table.to_owned()),
         TableStatus::Active | TableStatus::Updating => return Ok(()),
@@ -620,9 +639,11 @@ pub(crate) fn update_table_err_to_dynamo(
         StorageError::TableNotActive(name) => {
             DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
-        // The service words a DELETING table differently from the other
-        // non-ACTIVE statuses (measured 2026-10-24).
+        // The service words a DELETING table (measured 2026-10-24) and a
+        // table that CreateTable is still creating (measured 2026-12-18)
+        // differently from the other non-ACTIVE statuses.
         StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
+        StorageError::TableBeingCreated(name) => crate::create_table::table_being_created(&name),
         // The service gives a global secondary index `Create` of a name that
         // an ACTIVE index holds the text of a vector index `Create` of one,
         // whichever index family holds the name (measured 2026-12-18). A name

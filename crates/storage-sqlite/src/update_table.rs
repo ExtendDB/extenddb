@@ -15,13 +15,14 @@
 
 use extenddb_core::types::{
     AttributeDefinition, BillingMode, KeySchemaElement, ProvisionedThroughputDescription,
-    TableDescription, UpdateTableInput, VectorIndexSpecification,
+    TableDescription, TableStatus, UpdateTableInput, VectorIndexSpecification,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::sqlite_util::{format_timestamp, timestamp_epoch_seconds};
@@ -163,14 +164,11 @@ impl SqliteEngine {
             stored_table_class,
             stored_transition_at,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-        // A DELETING table has its own sentence on the service (measured
-        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
-        if status == "DELETING" {
-            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
-        }
-        if status != "ACTIVE" {
-            return Err(StorageError::TableNotActive(input.table_name.clone()));
-        }
+        let restore_target = status == "CREATING"
+            && Self::restore_summary_on(&mut tx, &table_id, &TableStatus::Creating)
+                .await?
+                .is_some();
+        refuse_unless_active(&status, restore_target, &input.table_name)?;
 
         // A table holding vector indexes cannot leave PAY_PER_REQUEST. Same
         // message as CreateTable's rejection; measured 2026-08-13 by switching
