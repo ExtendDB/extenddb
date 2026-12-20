@@ -121,12 +121,11 @@ async fn unreadable_attributes_to_get_answers_before_conditional_operator() {
     let ctx = context(None).await;
     for operation in ["Query", "Scan"] {
         let mut body = request(operation, "XOR", condition("EQ", &["x"]));
-        // A build with serde_json's preserve_order reads members in the order
-        // written; bson turns it on, so the MongoDB build and a `--workspace`
-        // build have it, and the SQLite build does not. ConditionalOperator
-        // goes last, so both builds read AttributesToGet first. Written first,
-        // the preserve_order build answers the ConditionalOperator refusal
-        // where DynamoDB answers SerializationException (#723).
+        // Every build that includes the server reads members in the order
+        // written (#781), and so do the engine's tests. ConditionalOperator
+        // goes last, so the read meets AttributesToGet first. Written first,
+        // ConditionalOperator gets its refusal, where DynamoDB answers
+        // SerializationException (measured 2026-11-24 and 2026-11-25).
         body.as_object_mut().unwrap().remove("ConditionalOperator");
         body["AttributesToGet"] = json!("x");
         body["ConditionalOperator"] = json!("XOR");
