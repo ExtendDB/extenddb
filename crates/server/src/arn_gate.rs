@@ -355,12 +355,12 @@ pub(crate) fn check_stream_arn(arn: &str) -> Result<(), DynamoDbError> {
 
 /// A backup ARN whose table segment fails the pattern, or that starts with
 /// whitespace: `Invalid Backup ARN` (measured for `DescribeBackup`,
-/// `DeleteBackup` and `RestoreTableFromBackup`). The service answers the
-/// leading whitespace before a bad `TargetTableName` or
-/// `BillingModeOverride`, in the caller's account and in another (measured
-/// on 2026-11-30 and 2026-12-08), so the gate refuses it before the member
-/// checks. U+0000 in the backup id keeps the engine's
-/// `Invalid Request: BackupArn is not valid`, as measured.
+/// `DeleteBackup` and `RestoreTableFromBackup`, and on 21 Nov 2026 with
+/// U+0001 and a space). The service answers the leading whitespace before a
+/// bad `TargetTableName` or `BillingModeOverride`, in the caller's account
+/// and in another (measured on 2026-11-30 and 2026-12-08), so the gate
+/// refuses it before the member checks. U+0000 in the backup id keeps the
+/// engine's `Invalid Request: BackupArn is not valid`, as measured.
 pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
     let bad_table = matches!(parse(arn),
         Some(res) if matches!(res.sub, Some(SubResource::Backup(_))) && !in_pattern(&res.table));
@@ -1101,11 +1101,16 @@ mod tests {
             "Invalid StreamArn"
         );
         assert!(check_stream_arn(&format!("{}/stream/2026", table("ok"))).is_ok());
+        // U+0001 and a space measured on 21 Nov 2026.
+        for segment in ["t367\u{0}name", "t367\u{1}name", "t367 name"] {
+            let backup = format!("{}/backup/01700000000000-abcdef12", table(segment));
+            assert_eq!(
+                message(check_backup_arn(&backup)).as_deref(),
+                Some("Invalid Backup ARN"),
+                "{segment:?}"
+            );
+        }
         let backup = format!("{bad}/backup/01700000000000-abcdef12");
-        assert_eq!(
-            message(check_backup_arn(&backup)).unwrap(),
-            "Invalid Backup ARN"
-        );
         let backup_id = format!("{}/backup/0170\u{0}", table("ok"));
         assert!(check_backup_arn(&backup_id).is_ok(), "left to the engine");
         // The gate parses the ARN as sent: a trailing line terminator stays

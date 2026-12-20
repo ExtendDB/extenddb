@@ -192,22 +192,46 @@ fn refused_call(name: &str, args: &[&Operand], params: &[AttributeValue], orderi
         }
         _ => false,
     };
-    let known_type = |arg: &&Operand| match arg {
-        Operand::Function(..) => Some("N"),
-        arg => arg.value_in(params).map(attribute_type_code),
-    };
     (ordering && name != "size")
         || args.iter().any(refused_operand)
-        || check_call_operands(
-            name,
-            args,
-            ExpressionKind::Condition,
-            |arg| matches!(arg, Operand::Path(_)),
-            |arg| arg.value_in(params),
-            Some(&known_type),
-            None,
-        )
-        .is_err()
+        || statement_call_fault(name, args, params, true).is_some()
+}
+
+/// The fault [`check_call_operands`] finds in the call `name(args)` of a
+/// statement, without the prefix that names a condition expression. With
+/// `typed`, the type of each literal, parameter and `size` call is known
+/// (see [`operand_code`]).
+pub(super) fn statement_call_fault(
+    name: &str,
+    args: &[&Operand],
+    params: &[AttributeValue],
+    typed: bool,
+) -> Option<String> {
+    let known_type: &dyn Fn(&&Operand) -> Option<&'static str> = &|arg| operand_code(arg, params);
+    let fault = check_call_operands(
+        name,
+        args,
+        ExpressionKind::Condition,
+        |arg| matches!(arg, Operand::Path(_)),
+        |arg| arg.value_in(params),
+        typed.then_some(known_type),
+        None,
+    )
+    .err()?;
+    let prefix = format!("Invalid {}: ", ExpressionKind::Condition);
+    let message = fault.message();
+    Some(message.strip_prefix(&prefix).unwrap_or(message).to_owned())
+}
+
+/// The type code of an operand whose type is known before the item is read,
+/// for [`check_call_operands`]: the type of a literal or of the parameter
+/// `params` binds a `?` to, and N for a `size` call. A path may hold any
+/// type.
+pub(super) fn operand_code(arg: &Operand, params: &[AttributeValue]) -> Option<&'static str> {
+    match arg {
+        Operand::Function(name, _) => (name == "size").then_some("N"),
+        arg => arg.value_in(params).map(attribute_type_code),
+    }
 }
 
 /// The operator as the message names it, or `None` for `=` and `<>`, which
@@ -389,6 +413,16 @@ mod tests {
             ),
             (
                 "SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(1) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(size(z)) = 1 AND y BETWEEN 9 AND 1",
                 &[][..],
                 Ok(()),
             ),
