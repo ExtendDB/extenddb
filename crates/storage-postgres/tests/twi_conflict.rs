@@ -286,12 +286,14 @@ async fn a_deadlock_cancels_with_transaction_conflict_on_the_waiting_item() {
         .expect("the outside transaction gets a once the write transaction aborts");
     };
     // Bounded, so a transaction that never closes the cycle fails the test
-    // instead of hanging it.
+    // instead of hanging it. The bound is reached when the outside transaction
+    // asks for `a` more than 1 s after the write transaction starts to wait:
+    // the write transaction's only check has then run and found no cycle.
     let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(twi, close_cycle)
     })
     .await
-    .expect("the write transaction finished");
+    .expect("the write transaction's deadlock check found the cycle within 30 s");
     holder.rollback().await.expect("release the outside locks");
 
     match result {
