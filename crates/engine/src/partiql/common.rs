@@ -538,7 +538,7 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
-            DynamoDbError::ConditionalCheckFailedException(m, item) => Self {
+            DynamoDbError::ConditionalCheckFailedException(m, item, _) => Self {
                 code: "ConditionalCheckFailed",
                 message: m.clone(),
                 include_table_name: true,

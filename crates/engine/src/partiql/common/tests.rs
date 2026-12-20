@@ -12,7 +12,8 @@ fn a_conditional_failure_carries_its_item_on_the_error() {
     item.insert("pk".to_owned(), AttributeValue::S("k".to_owned()));
     let err = DynamoDbError::ConditionalCheckFailedException(
         "The conditional request failed".to_owned(),
-        Some(item),
+        Some(Box::new(item)),
+        1.0,
     );
     assert_eq!(
         StatementError::from_error(&err).into_entry(Some("t")),
@@ -264,6 +265,7 @@ fn a_conditional_failure_without_an_item_has_none() {
     let err = DynamoDbError::ConditionalCheckFailedException(
         "The conditional request failed".to_owned(),
         None,
+        1.0,
     );
     assert_eq!(
         StatementError::from_error(&err).into_entry(Some("t")),

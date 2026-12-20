@@ -68,12 +68,14 @@ pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// The `axum` this server is built with, for a thin binary's extension routers.
 pub use axum;
+pub use console::ConsoleIdentity;
 pub use dev_host_guard::{
     dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
     rule_line as dev_host_rule_line,
 };
 pub use extensions::{
-    ExtensionMountError, Extensions, RequestObserver, RequestRecord, validate_extension_prefixes,
+    ConsoleTab, ExtensionMountError, Extensions, RequestObserver, RequestRecord,
+    validate_console_slugs, validate_extension_prefixes,
 };
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
 pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
@@ -217,6 +219,11 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// headers too. A prefix that is not absolute, is `/`, has a segment that
 /// [`Extensions::http`] refuses, or collides with a built-in route or an
 /// earlier extension is an error and the server does not start.
+/// `console_tabs` are the thin binary's console pages (see
+/// [`extensions::ConsoleTab`]); each is nested at `/console/<slug>` behind the
+/// console's session check and listed in the navigation bar. A malformed,
+/// reserved or repeated slug is an error whether or not the console is
+/// mounted.
 ///
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener
@@ -237,6 +244,7 @@ pub async fn start_server(
     pid_file: Option<PathBuf>,
     tls: Option<ServerTlsConfig>,
     extension_routers: Vec<(String, Router)>,
+    console_tabs: Vec<extensions::ConsoleTab>,
 ) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -279,6 +287,10 @@ pub async fn start_server(
         .layer(DefaultBodyLimit::max(1024))
         .with_state(shared);
 
+    // Tab slugs are checked in every deployment, as extension prefixes are,
+    // so a bad slug is a startup error whether or not the console is mounted.
+    extensions::validate_console_slugs(&console_tabs).map_err(|e| anyhow::anyhow!("{e}"))?;
+
     // Mount management API and web console if catalog store is available.
     if let Some(catalog_store) = catalog_store {
         let mgmt_state = Arc::new(management::ManagementState {
@@ -293,8 +305,15 @@ pub async fn start_server(
         let mgmt_router = management::router().with_state(mgmt_state);
         app = app.nest("/management", mgmt_router);
 
+        // Each tab is nested at /console/<slug> behind the console's session
+        // check and listed in the navigation bar.
+        let tab_links: Arc<[(String, String)]> = console_tabs
+            .iter()
+            .map(|t| (t.label.clone(), format!("/console/{}", t.slug)))
+            .collect();
         let console_state = Arc::new(console::ConsoleState {
             sessions: console::session::SessionStore::new(),
+            tabs: tab_links,
             version_info,
             listen_url,
             config_entries,
@@ -305,7 +324,41 @@ pub async fn start_server(
             max_policy_document_bytes,
             secure_cookies: tls_enabled,
         });
-        let console_router = console::router().with_state(console_state);
+        // With a tab mounted, the console's own fallback is explicit so that
+        // the fallbacks nested below it (each tab's, inside its session layer)
+        // are kept when the console is nested into the app; axum drops a
+        // child's fallback when its parent still has the default one. With no
+        // tab the console keeps the default, so an unmatched console path gets
+        // the app's 404, headers included.
+        let mut console_router = console::router();
+        if !console_tabs.is_empty() {
+            console_router = console_router.fallback(|| async { StatusCode::NOT_FOUND });
+        }
+        let mut console_router = console_router.with_state(console_state.clone());
+        for tab in console_tabs {
+            let gate = axum::middleware::from_fn_with_state(
+                console_state.clone(),
+                console::require_console_session,
+            );
+            // The fallback sits inside the layer, so every path under the tab
+            // (its routes and its non-routes alike) meets the session check.
+            let gated = tab
+                .router
+                .fallback(|| async { StatusCode::NOT_FOUND })
+                .layer(gate.clone());
+            // The trailing-slash form redirects to the page, as /console/ does
+            // below, behind the same check. Without a session every path under
+            // the slug answers 303 to the login page, as a GET of a built-in
+            // page does, and an unmounted slug answers 404, as an unknown
+            // console path does.
+            let page = format!("/console/{}", tab.slug);
+            let slash = Router::new()
+                .route("/", get(move || async move { Redirect::permanent(&page) }))
+                .layer(gate);
+            console_router = console_router
+                .nest(&format!("/{}", tab.slug), gated)
+                .nest(&format!("/{}/", tab.slug), slash);
+        }
         app = app
             // The Content-Security-Policy layer goes on at the nest, so it
             // covers every route the console router holds by then.

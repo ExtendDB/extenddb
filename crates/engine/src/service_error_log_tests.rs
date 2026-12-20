@@ -81,7 +81,11 @@ pub(crate) fn rows() -> Vec<(DynamoDbError, String)> {
         // The stored item stays out of the body: only a request that set
         // ReturnValuesOnConditionCheckFailure to ALL_OLD gets it.
         (
-            DynamoDbError::ConditionalCheckFailedException(condition.to_owned(), Some(stored)),
+            DynamoDbError::ConditionalCheckFailedException(
+                condition.to_owned(),
+                Some(Box::new(stored)),
+                0.0,
+            ),
             body("ConditionalCheckFailedException", condition),
         ),
     ]
@@ -92,9 +96,9 @@ type Site = (&'static str, fn(StorageError) -> DynamoDbError);
 /// The engine functions that map a `StorageError` to a client error and are
 /// reachable from here: the six that log a storage fault (five end in a
 /// catch-all; the data path mapping names every variant) and the conditional
-/// check mapping, which maps the engine's own `ConditionFailed` and, under
-/// `ALL_OLD`, a backend's conditional check error itself, and delegates the
-/// rest to the data path mapping.
+/// check mapping, which maps the engine's own `ConditionFailed` and a
+/// backend's conditional check error itself, and delegates the rest to the
+/// data path mapping.
 fn sites() -> Vec<Site> {
     vec![
         (

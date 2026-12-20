@@ -168,7 +168,8 @@ pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
 pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 
 /// The constraint a value of 1 to `max` code points fails, if any. The
-/// `TransactWriteItems` token check and the PartiQL request checks share it.
+/// `TransactWriteItems` token check, the PartiQL request checks and the
+/// `KMSMasterKeyId` check of `CreateTable` share it.
 pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
     let length = value.chars().count();
     if length == 0 {

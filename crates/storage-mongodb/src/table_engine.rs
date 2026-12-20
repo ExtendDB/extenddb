@@ -1547,11 +1547,10 @@ impl MongoEngine {
     }
 
     /// The table's catalog document. `TableNotFound` when no catalog document
-    /// matches `filter`, `TableBeingDeleted` when one does and its
-    /// `table_status` is `DELETING`, `TableNotActive` when it is any other
-    /// status but `ACTIVE`. UpdateTable's guard; also used after a
-    /// conditional write matched nothing to report which of the three
-    /// happened.
+    /// matches `filter`, and `refuse_unless_active`'s refusal of its
+    /// `table_status` when that is not `ACTIVE`. UpdateTable's guard; also
+    /// used after a conditional write matched nothing to report which of
+    /// these happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
@@ -1563,11 +1562,12 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
-        match table_doc.get_str("table_status").unwrap_or("ACTIVE") {
-            "ACTIVE" => Ok(table_doc),
-            "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
-            _ => Err(StorageError::TableNotActive(table_name.to_owned())),
-        }
+        extenddb_storage::util::refuse_unless_active(
+            table_doc.get_str("table_status").unwrap_or("ACTIVE"),
+            table_doc.get_str("restore_source_backup_arn").is_ok(),
+            table_name,
+        )?;
+        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
