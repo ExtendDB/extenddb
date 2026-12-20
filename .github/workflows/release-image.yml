@@ -387,6 +387,37 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
 
+      - name: Pull the base images
+        # ECR Public allows 1 unauthenticated pull per second, and BuildKit
+        # fails the build at the first "toomanyrequests: Rate exceeded" from
+        # a base image pull (#2610). This step pulls each digest-pinned FROM
+        # image into the builder, with retries. The tar output makes BuildKit
+        # fetch the layers, and /dev/null discards the files. The build step
+        # then reads the base images from the builder's cache and sends no
+        # registry request for them. The image is still the output of the
+        # one build below, and no cache comes from outside the job.
+        env:
+          DOCKERFILE: ${{ needs.gate.outputs.dockerfile }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          pull() {
+            printf 'FROM %s\n' "$1" \
+              | docker buildx build --platform "$PLATFORM" --output type=tar,dest=/dev/null -
+          }
+          # The digest-pinned image of each FROM line.
+          BASES=$(awk 'toupper($1) == "FROM" {
+                         for (i = 2; i <= NF; i++) if ($i ~ /@sha256:/) print $i
+                       }' "$DOCKERFILE" | sort -u)
+          for base in $BASES; do
+            for delay in 15 30 60 120; do
+              pull "$base" && continue 2
+              echo "Pulling ${base} failed; retrying in ${delay} seconds"
+              sleep "$delay"
+            done
+            pull "$base"
+          done
+
       - name: Build the candidate image for ${{ matrix.platform }}, not pushed
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
