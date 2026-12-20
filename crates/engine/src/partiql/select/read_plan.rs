@@ -387,8 +387,10 @@ pub(super) fn check_reads<'a, 'b>(
 /// the key may be (see [`check_key_sizes`]). Measured 2026-12-20: `pk =
 /// '<2049 bytes>' AND sk = samesk`, `pk = 'p' AND sk = '<1025 bytes>' AND
 /// samesk = sk` and the same with `(NOT sk = 'r1' OR a = 'x')` in place of
-/// the comparison get the filter refusal, alone, when every disjunct fails,
-/// and on the page that visits the disjunct.
+/// the comparison get the filter refusal. `pk = '<2049 bytes>' AND sk =
+/// samesk` also gets the refusal when every disjunct fails. It and `pk =
+/// '<2049 bytes>' AND (NOT sk = 'r1' OR a = 'x')` get the refusal on the page
+/// that visits the disjunct.
 fn read_refusal(
     read: &KeyRead<'_>,
     keys: KeyNames<'_>,
