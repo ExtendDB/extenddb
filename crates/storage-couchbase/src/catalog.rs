@@ -1017,6 +1017,37 @@ impl CouchbaseCatalogStore {
         serde_json::json!({ "documents": documents, "policies": policies })
     }
 
+    /// Forget the failed logins of one sign-in name (`account_id/user_name`), or of every
+    /// name of an account (`prefix`): a principal created under a name a deleted one
+    /// held must start with none. A missing collection holds none.
+    async fn clear_login_failures(&self, principal: &str, prefix: bool) -> Result<(), OpError> {
+        local_login_failures().forget(principal, prefix);
+        self.exec_or_absent(&login_failures_delete(
+            &self.conn.catalog("login_attempts"),
+            principal,
+            prefix,
+        ))
+        .await
+    }
+
+    /// The policy every new IAM user is seeded with, named `SelfServicePolicy`: the
+    /// user may manage its own access keys and password, and nothing else.
+    fn self_service_policy(user_arn: &str) -> Value {
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": [
+                    "iam:CreateAccessKey",
+                    "iam:DeleteAccessKey",
+                    "iam:ListAccessKeys",
+                    "iam:ChangePassword"
+                ],
+                "Resource": user_arn,
+            }]
+        })
+    }
+
     /// put_policy's CAS step: the stored doc with `name` added, or replaced
     /// in place (keeping its `created_at`).
     fn with_policy(doc: Option<Value>, name: &str, document: &Value, now: f64) -> CasStep {
@@ -1296,6 +1327,9 @@ impl ManagementStore for CouchbaseCatalogStore {
             for statement in account_cascade(|c| this.conn.catalog(c), &id) {
                 this.exec_or_absent(&statement).await?;
             }
+            // The failed logins of every user of the account (names `<id>/...`), and of
+            // no other account.
+            this.clear_login_failures(&id, true).await?;
             Ok(())
         })
     }
@@ -1501,6 +1535,27 @@ impl ManagementStore for CouchbaseCatalogStore {
                     "IAM user already exists".to_string(),
                 ));
             }
+            // A name an earlier user held may have left failed logins behind.
+            this.clear_login_failures(&format!("{account_id}/{user_name}"), false)
+                .await?;
+            // Every new user starts with the self-service policy and nothing else. A
+            // user deleted earlier left no policy document under this name (the delete
+            // removes it), so this adds the one entry.
+            let policy =
+                Self::self_service_policy(&format!("arn:aws:iam::{account_id}:user/{user_name}"));
+            this.cas_update(
+                "policies",
+                &Self::policy_key(&account_id, "user", &user_name),
+                |doc| {
+                    Ok(Self::with_policy(
+                        doc,
+                        "SelfServicePolicy",
+                        &policy,
+                        Self::now(),
+                    ))
+                },
+            )
+            .await?;
             Ok(())
         })
     }
@@ -1574,6 +1629,15 @@ impl ManagementStore for CouchbaseCatalogStore {
                 Err(_) => Err(OpError::Internal(format!(
                     "DeleteUser {user_key} did not finish within {DELETE_RUN_LIMIT:?}; abandoned"
                 ))),
+            };
+            // The failed logins of the deleted name go with it, so a user created under it
+            // later starts with none.
+            let deleted = match deleted {
+                Ok(()) => {
+                    this.clear_login_failures(&format!("{account_id}/{user_name}"), false)
+                        .await
+                }
+                failed => failed,
             };
             if deleted.is_err() {
                 // The user stays: let adds through again, unless the mark is no
@@ -3290,6 +3354,20 @@ impl LocalLoginFailures {
         rows.push((principal.to_string(), ip.map(str::to_string), at));
     }
 
+    /// Drop the in-memory rows of one sign-in name, or (`prefix`) of every name of an
+    /// account: those that start with `<account_id>/`.
+    fn forget(&self, principal: &str, prefix: bool) {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let account_prefix = format!("{principal}/");
+        rows.retain(|r| {
+            if prefix {
+                !r.0.starts_with(&account_prefix)
+            } else {
+                r.0 != principal
+            }
+        });
+    }
+
     /// Attempts after `cutoff` for the `principal` or `source_ip` field; with
     /// `from_ip`, only those from that address.
     fn count(&self, field: &str, value: &str, from_ip: Option<&str>, cutoff: f64) -> i64 {
@@ -3330,6 +3408,19 @@ impl EnsuredOnce {
 fn ensured_collections() -> &'static EnsuredOnce {
     static E: std::sync::OnceLock<EnsuredOnce> = std::sync::OnceLock::new();
     E.get_or_init(EnsuredOnce::default)
+}
+
+/// The statement that deletes the stored failed-login rows of one sign-in name
+/// (`account_id/user_name`), or (`prefix`) of every name of the account `principal`
+/// (`account_id/` followed by anything: another account whose id starts with the same
+/// digits is not touched).
+fn login_failures_delete(keyspace: &str, principal: &str, prefix: bool) -> String {
+    let p = crate::conn::escape(principal);
+    if prefix {
+        format!("DELETE FROM {keyspace} WHERE `principal` LIKE '{p}/%'")
+    } else {
+        format!("DELETE FROM {keyspace} WHERE `principal` = '{p}'")
+    }
 }
 
 fn local_login_failures() -> &'static LocalLoginFailures {
@@ -6959,5 +7050,89 @@ mod review_v3_authz_pins {
             assert!(b.contains("get_doc_auth_or_none"), "{sig}: {b}");
             assert!(!b.contains("get_doc_or_none"), "{sig}: {b}");
         }
+    }
+}
+
+#[cfg(test)]
+mod self_service_policy_tests {
+    use super::CouchbaseCatalogStore;
+
+    /// Every new IAM user gets a policy named SelfServicePolicy that lets it manage its
+    /// own access keys and password, and nothing else (as on the other backends).
+    #[test]
+    fn the_seeded_policy_lets_a_user_manage_only_its_own_keys_and_password() {
+        let arn = "arn:aws:iam::123456789012:user/u1";
+        let p = CouchbaseCatalogStore::self_service_policy(arn);
+        let stmt = &p["Statement"][0];
+        assert_eq!(stmt["Effect"], "Allow");
+        assert_eq!(stmt["Resource"], arn);
+        let actions: Vec<&str> = stmt["Action"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "iam:CreateAccessKey",
+                "iam:DeleteAccessKey",
+                "iam:ListAccessKeys",
+                "iam:ChangePassword"
+            ]
+        );
+    }
+
+    #[test]
+    fn create_user_seeds_the_policy_under_the_users_policy_key() {
+        let src = include_str!("catalog.rs");
+        let prod = &src[..src
+            .find("#[cfg(test)]\nmod self_service_policy_tests")
+            .unwrap()];
+        let at = prod.find("    fn create_user(").expect("create_user");
+        let body = &prod[at..at + prod[at..].find("    fn delete_user(").unwrap()];
+        assert!(body.contains("self_service_policy("), "{body}");
+        assert!(body.contains("\"SelfServicePolicy\""), "{body}");
+        assert!(body.contains("with_policy("), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod login_failure_clearing_tests {
+    use super::{LocalLoginFailures, login_failures_delete};
+
+    /// A user deleted, created again, or whose account is deleted starts with no failed
+    /// logins (the shared IAM leftovers check): the stored attempts and the in-memory
+    /// ones both go, for that sign-in name only, and an account clears only its own.
+    #[test]
+    fn the_delete_names_one_signin_or_one_accounts_prefix_exactly() {
+        let one = login_failures_delete("`b`.`catalog`.`login_attempts`", "1234/u'1", false);
+        assert_eq!(
+            one,
+            "DELETE FROM `b`.`catalog`.`login_attempts` WHERE `principal` = '1234/u''1'"
+        );
+        let acct = login_failures_delete("`b`.`catalog`.`login_attempts`", "1234", true);
+        assert_eq!(
+            acct,
+            "DELETE FROM `b`.`catalog`.`login_attempts` WHERE `principal` LIKE '1234/%'"
+        );
+    }
+
+    #[test]
+    fn forgetting_clears_the_in_memory_rows_of_a_name_or_an_accounts_prefix_only() {
+        let l = LocalLoginFailures::default();
+        l.record("1234/u1", None, 100.0);
+        l.record("1234/u2", None, 100.0);
+        l.record("12345/u1", None, 100.0);
+        l.forget("1234/u1", false);
+        assert_eq!(l.count("principal", "1234/u1", None, 0.0), 0);
+        assert_eq!(l.count("principal", "1234/u2", None, 0.0), 1);
+        l.forget("1234", true);
+        assert_eq!(l.count("principal", "1234/u2", None, 0.0), 0);
+        assert_eq!(
+            l.count("principal", "12345/u1", None, 0.0),
+            1,
+            "an account whose id starts with the same digits keeps its failures"
+        );
     }
 }

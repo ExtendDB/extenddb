@@ -6111,6 +6111,20 @@ fn reject_empty_key_operand(name: &str, v: &AttributeValue) -> Result<(), Storag
     )))
 }
 
+/// A partition key value (an `N`) written with non-ASCII decimal digits. The engine binds a
+/// Query's LeadingKeys fence to the key value's text, so a value in other digits is not
+/// bound and the fence lets it through; read as the number it would reach a partition the
+/// fence keeps the principal from. It is refused here, as the older engine refused every
+/// such number. Sort key and filter values are read as the digits they stand for.
+fn reject_non_ascii_digit_partition_value(v: &AttributeValue) -> Result<(), StorageError> {
+    match v {
+        AttributeValue::N(n) if !n.is_ascii() => Err(StorageError::Validation(format!(
+            "The parameter cannot be converted to a numeric value: {n}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The smallest string greater than every string that starts with `prefix`, in
 /// code-point order (which is the UTF-8 byte order both DynamoDB and N1QL compare
 /// strings in): drop trailing U+10FFFF characters, which cannot be incremented,
@@ -18266,6 +18280,13 @@ impl CouchbaseEngine {
         let (fpk, _) = Self::gsi_field_names(index_id);
         let enc_part = |name: &str| -> Option<String> {
             let v = item.get(name)?;
+            // An empty string or binary cannot be an index key: the item is left out
+            // of the index, as DynamoDB's backfill leaves it out.
+            if matches!(v, AttributeValue::S(s) if s.is_empty())
+                || matches!(v, AttributeValue::B(b) if b.is_empty())
+            {
+                return None;
+            }
             let (_, t) = attr_types.iter().find(|(n, _)| n == name)?;
             cbitem::encode_key(name, *t, v).ok()
         };
@@ -23962,6 +23983,7 @@ impl DataEngine for CouchbaseEngine {
                 // sort-key operands already reject it).
                 let lv = literal(&kc.pk_value)?;
                 reject_empty_key_operand(pk_name, &lv)?;
+                reject_non_ascii_digit_partition_value(&lv)?;
                 enc(pk_name, &lv)?
             } else {
                 let attr_of = |path: &[PathElement]| -> Option<String> {
@@ -23992,6 +24014,7 @@ impl DataEngine for CouchbaseEngine {
                     };
                     let lv = literal(v)?;
                     reject_empty_key_operand(&e.attribute_name, &lv)?;
+                    reject_non_ascii_digit_partition_value(&lv)?;
                     parts.push(enc(&e.attribute_name, &lv)?);
                 }
                 Self::compose_key_parts(&parts)
@@ -30606,5 +30629,103 @@ mod table_class_limit_tests {
         )
         .unwrap();
         assert_eq!(v, None);
+    }
+}
+
+#[cfg(test)]
+mod index_key_shape_tests {
+    use super::*;
+
+    fn el(n: &str, k: KeyType) -> KeySchemaElement {
+        KeySchemaElement {
+            attribute_name: n.into(),
+            key_type: k,
+        }
+    }
+
+    /// An item whose index key attribute is empty, or a value of another type than the
+    /// index declares, is left out of the index, as DynamoDB's backfill does (an empty
+    /// string or binary cannot be an index key).
+    #[test]
+    fn an_empty_or_wrong_typed_key_attribute_leaves_the_item_out_of_the_index() {
+        let types = vec![
+            ("g".to_string(), ScalarAttributeType::S),
+            ("b".to_string(), ScalarAttributeType::B),
+        ];
+        let schema = vec![el("g", KeyType::Hash)];
+        let item = |v: AttributeValue| Item::from([("g".to_string(), v)]);
+        let derived = |it: &Item| CouchbaseEngine::index_derived_fields("ix1", &schema, &types, it);
+        assert!(!derived(&item(AttributeValue::S("x".into()))).is_empty());
+        assert!(
+            derived(&item(AttributeValue::S(String::new()))).is_empty(),
+            "empty string"
+        );
+        assert!(
+            derived(&item(AttributeValue::N("5".into()))).is_empty(),
+            "number for a string key"
+        );
+        assert!(
+            derived(&item(AttributeValue::Bool(true))).is_empty(),
+            "boolean for a string key"
+        );
+        let bschema = vec![el("b", KeyType::Hash)];
+        let bitem = |v: AttributeValue| Item::from([("b".to_string(), v)]);
+        assert!(
+            !CouchbaseEngine::index_derived_fields(
+                "ix2",
+                &bschema,
+                &types,
+                &bitem(AttributeValue::B(vec![1]))
+            )
+            .is_empty()
+        );
+        assert!(
+            CouchbaseEngine::index_derived_fields(
+                "ix2",
+                &bschema,
+                &types,
+                &bitem(AttributeValue::B(Vec::new()))
+            )
+            .is_empty(),
+            "empty binary"
+        );
+        // A range part that is empty drops the item too.
+        let both = vec![el("g", KeyType::Hash), el("b", KeyType::Range)];
+        let it = Item::from([
+            ("g".to_string(), AttributeValue::S("x".into())),
+            ("b".to_string(), AttributeValue::B(Vec::new())),
+        ]);
+        assert!(CouchbaseEngine::index_derived_fields("ix3", &both, &types, &it).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod partition_key_digit_tests {
+    use super::{AttributeValue, reject_non_ascii_digit_partition_value};
+
+    /// A partition key value written in non-ASCII decimal digits is refused: the engine
+    /// cannot bind it to a LeadingKeys value (it is not the text the policy names), so a
+    /// principal fenced to partition "10" would otherwise read partition 20 with
+    /// "\u{ff12}\u{ff10}". Sort key and filter values are still read as the digits.
+    #[test]
+    fn a_non_ascii_digit_partition_key_value_is_refused() {
+        for v in [
+            "\u{ff12}\u{ff10}",
+            "\u{662}\u{660}",
+            "\u{968}\u{966}",
+            "2\u{ff10}",
+        ] {
+            let r = reject_non_ascii_digit_partition_value(&AttributeValue::N(v.into()));
+            assert!(r.is_err(), "{v}");
+            assert!(
+                r.unwrap_err()
+                    .to_string()
+                    .contains("cannot be converted to a numeric value")
+            );
+        }
+        assert!(reject_non_ascii_digit_partition_value(&AttributeValue::N("20".into())).is_ok());
+        assert!(
+            reject_non_ascii_digit_partition_value(&AttributeValue::S("\u{ff12}".into())).is_ok()
+        );
     }
 }
