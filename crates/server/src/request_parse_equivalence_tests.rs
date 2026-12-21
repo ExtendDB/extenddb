@@ -327,6 +327,21 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
         assert_eq!(error, "SerializationException", "{body:?}");
         assert_eq!(message, None, "{body:?}");
     }
+    // Deep cut bodies past the old 16000 cap reach the handler as EOF text too.
+    for levels in [6_000, 16_001, 20_000] {
+        let body = format!("{{\"x\":{}", "[".repeat(levels));
+        let expected = format!("EOF while parsing a list at line 1 column {}", body.len());
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(error, "ValidationException", "{levels}");
+        assert_eq!(message.as_deref(), Some(expected.as_str()), "{levels}");
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.PutItem", body.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(error, "SerializationException", "{levels}");
+        assert_eq!(message, None, "{levels}");
+    }
 }
 
 #[tokio::test]

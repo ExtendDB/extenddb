@@ -180,28 +180,26 @@ pub(crate) fn parse_request_value_for_operation(
 ) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         // SearchVectors still owes the parser text of an EOF fault past the
-        // ceiling. Classify a truncated body on a worker-sized stack, and
-        // only within a bounded depth so a hostile body cannot overflow it.
+        // ceiling. Classify a cut body with a linear scan: no recursion, no
+        // parse cost and no depth cap.
         if operation == "SearchVectors"
-            && let Some(deep) = truncated_max_depth(body)
-            && deep <= DEEP_EOF_PARSE_LIMIT
+            && let Some(message) = eof_message(body)
         {
-            let body = body.to_vec();
-            let classified = std::thread::Builder::new()
-                .stack_size(REQUEST_WORKER_STACK_SIZE)
-                .spawn(move || read_json(&body, true, parse_json_value))
-                .ok()
-                .and_then(|handle| handle.join().ok());
-            if let Some(Err(error @ DynamoDbError::ValidationException(_))) = classified {
-                return Err(error);
-            }
+            return Err(DynamoDbError::ValidationException(message));
         }
         return Err(serialization_refusal());
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    read_json(body, operation == "SearchVectors", parse_json_value)
+    let parsed = read_json(body, operation == "SearchVectors", parse_json_value);
+    if operation == "SearchVectors"
+        && matches!(&parsed, Err(DynamoDbError::SerializationException(message)) if message.is_empty())
+        && let Some(message) = eof_message(body)
+    {
+        return Err(DynamoDbError::ValidationException(message));
+    }
+    parsed
 }
 
 fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
@@ -212,49 +210,298 @@ fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
     Ok(value)
 }
 
-/// Deepest nesting a truncated SearchVectors body past [`MAX_REQUEST_JSON_DEPTH`]
-/// may have before it is classified as a plain serialization refusal.
-const DEEP_EOF_PARSE_LIMIT: usize = 16_000;
-
-/// The deepest structural nesting of `body` when it ends before its JSON text
-/// is complete (inside a string or with an opener still unclosed), or `None`
-/// when the text ends complete or nests past [`DEEP_EOF_PARSE_LIMIT`]. Never
-/// recurses.
-fn truncated_max_depth(body: &[u8]) -> Option<usize> {
-    let mut depth: usize = 0;
-    let mut deepest: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in body {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > DEEP_EOF_PARSE_LIMIT {
-                    return None;
-                }
-                deepest = deepest.max(depth);
-            }
-            b'}' | b']' => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-            }
-            _ => {}
+/// The `EOF while parsing ...` text for a body cut short before its JSON value
+/// is complete, or `None` when the body is complete, has trailing bytes or has
+/// a syntax fault. The scan is linear and never recurses; its kinds and
+/// positions match `serde_json`'s EOF faults. Bytes in a string are not
+/// validated as UTF-8: the service answers a cut body with an invalid UTF-8
+/// byte in a string by its EOF text.
+fn eof_message(body: &[u8]) -> Option<String> {
+    let kind = eof_kind(body)?;
+    let mut line = 1_usize;
+    let mut line_start = 0_usize;
+    for (i, &b) in body.iter().enumerate() {
+        if b == b'\n' {
+            line += 1;
+            line_start = i + 1;
         }
     }
-    (in_string || depth > 0).then_some(deepest)
+    Some(format!(
+        "EOF while parsing {kind} at line {line} column {}",
+        body.len() - line_start
+    ))
+}
+
+/// The next byte at or after `at` that is not JSON whitespace; `at` moves past
+/// the whitespace. The byte itself is not consumed.
+fn token(body: &[u8], at: &mut usize) -> Option<u8> {
+    while let Some(&b) = body.get(*at) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            *at += 1;
+        } else {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// What a token scan found.
+enum Step {
+    /// The token is complete.
+    Done,
+    /// The body ends inside the token, which is this EOF kind.
+    Eof(&'static str),
+    /// The token has a syntax fault.
+    Bad,
+}
+
+/// The kind in `serde_json`'s EOF text for a body cut short, or `None` when
+/// the body is complete, has trailing bytes or a syntax fault.
+fn eof_kind(body: &[u8]) -> Option<&'static str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Value,
+        ListFirst,
+        ListComma,
+        ListValue,
+        ObjFirst,
+        ObjKey,
+        ObjColon,
+        ObjValue,
+        ObjComma,
+        AfterValue,
+    }
+
+    let mut stack: Vec<u8> = Vec::new();
+    let mut state = State::Value;
+    let mut at = 0_usize;
+    loop {
+        match state {
+            State::Value | State::ListValue | State::ObjValue => {
+                let Some(b) = token(body, &mut at) else {
+                    return Some("a value");
+                };
+                match b {
+                    b'{' => {
+                        at += 1;
+                        stack.push(b'{');
+                        state = State::ObjFirst;
+                    }
+                    b'[' => {
+                        at += 1;
+                        stack.push(b'[');
+                        state = State::ListFirst;
+                    }
+                    b'"' => {
+                        at += 1;
+                        match scan_string(body, &mut at) {
+                            Step::Done => state = State::AfterValue,
+                            Step::Eof(kind) => return Some(kind),
+                            Step::Bad => return None,
+                        }
+                    }
+                    b'-' | b'0'..=b'9' => match scan_number(body, &mut at) {
+                        Step::Done => state = State::AfterValue,
+                        Step::Eof(kind) => return Some(kind),
+                        Step::Bad => return None,
+                    },
+                    b't' | b'f' | b'n' => {
+                        let word = match b {
+                            b't' => b"true".as_slice(),
+                            b'f' => b"false".as_slice(),
+                            _ => b"null".as_slice(),
+                        };
+                        match scan_literal(body, &mut at, word) {
+                            Step::Done => state = State::AfterValue,
+                            Step::Eof(kind) => return Some(kind),
+                            Step::Bad => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            State::ListFirst => match token(body, &mut at) {
+                None => return Some("a list"),
+                Some(b']') => {
+                    at += 1;
+                    stack.pop();
+                    state = State::AfterValue;
+                }
+                Some(_) => state = State::Value,
+            },
+            State::ListComma => match token(body, &mut at) {
+                None => return Some("a list"),
+                Some(b',') => {
+                    at += 1;
+                    state = State::ListValue;
+                }
+                Some(b']') => {
+                    at += 1;
+                    stack.pop();
+                    state = State::AfterValue;
+                }
+                Some(_) => return None,
+            },
+            State::ObjFirst => match token(body, &mut at) {
+                None => return Some("an object"),
+                Some(b'}') => {
+                    at += 1;
+                    stack.pop();
+                    state = State::AfterValue;
+                }
+                Some(b'"') => {
+                    at += 1;
+                    match scan_string(body, &mut at) {
+                        Step::Done => state = State::ObjColon,
+                        Step::Eof(kind) => return Some(kind),
+                        Step::Bad => return None,
+                    }
+                }
+                Some(_) => return None,
+            },
+            State::ObjKey => match token(body, &mut at) {
+                None => return Some("a value"),
+                Some(b'"') => {
+                    at += 1;
+                    match scan_string(body, &mut at) {
+                        Step::Done => state = State::ObjColon,
+                        Step::Eof(kind) => return Some(kind),
+                        Step::Bad => return None,
+                    }
+                }
+                Some(_) => return None,
+            },
+            State::ObjColon => match token(body, &mut at) {
+                None => return Some("an object"),
+                Some(b':') => {
+                    at += 1;
+                    state = State::ObjValue;
+                }
+                Some(_) => return None,
+            },
+            State::ObjComma => match token(body, &mut at) {
+                None => return Some("an object"),
+                Some(b',') => {
+                    at += 1;
+                    state = State::ObjKey;
+                }
+                Some(b'}') => {
+                    at += 1;
+                    stack.pop();
+                    state = State::AfterValue;
+                }
+                Some(_) => return None,
+            },
+            State::AfterValue => {
+                let &open = stack.last()?;
+                state = if open == b'[' {
+                    State::ListComma
+                } else {
+                    State::ObjComma
+                };
+            }
+        }
+    }
+}
+
+/// Scan a string from after its opening quote to after its closing quote.
+fn scan_string(body: &[u8], at: &mut usize) -> Step {
+    loop {
+        match body.get(*at) {
+            None => return Step::Eof("a string"),
+            Some(b'"') => {
+                *at += 1;
+                return Step::Done;
+            }
+            Some(b'\\') => {
+                *at += 1;
+                match body.get(*at) {
+                    None => return Step::Eof("a string"),
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *at += 1,
+                    Some(b'u') => {
+                        *at += 1;
+                        for _ in 0..4 {
+                            match body.get(*at) {
+                                None => return Step::Eof("a string"),
+                                Some(b) if b.is_ascii_hexdigit() => *at += 1,
+                                Some(_) => return Step::Bad,
+                            }
+                        }
+                    }
+                    Some(_) => return Step::Bad,
+                }
+            }
+            Some(0x00..=0x1f) => return Step::Bad,
+            Some(_) => *at += 1,
+        }
+    }
+}
+
+/// Scan a literal (`true`, `false` or `null`) at the cursor.
+fn scan_literal(body: &[u8], at: &mut usize, word: &[u8]) -> Step {
+    for &wanted in word {
+        match body.get(*at) {
+            None => return Step::Eof("a value"),
+            Some(&b) if b == wanted => *at += 1,
+            Some(_) => return Step::Bad,
+        }
+    }
+    Step::Done
+}
+
+/// Scan a number at the cursor with `serde_json`'s grammar.
+fn scan_number(body: &[u8], at: &mut usize) -> Step {
+    if body.get(*at) == Some(&b'-') {
+        *at += 1;
+        if *at == body.len() {
+            return Step::Eof("a value");
+        }
+    }
+    match body.get(*at) {
+        Some(b'0') => {
+            *at += 1;
+            if body.get(*at).is_some_and(u8::is_ascii_digit) {
+                return Step::Bad;
+            }
+        }
+        Some(b'1'..=b'9') => {
+            *at += 1;
+            while body.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+        }
+        _ => return Step::Bad,
+    }
+    if body.get(*at) == Some(&b'.') {
+        *at += 1;
+        match body.get(*at) {
+            None => return Step::Eof("a value"),
+            Some(b) if b.is_ascii_digit() => {
+                *at += 1;
+                while body.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            }
+            Some(_) => return Step::Bad,
+        }
+    }
+    if matches!(body.get(*at), Some(b'e' | b'E')) {
+        *at += 1;
+        if matches!(body.get(*at), Some(b'+' | b'-')) {
+            *at += 1;
+        }
+        match body.get(*at) {
+            None => return Step::Eof("a value"),
+            Some(b) if b.is_ascii_digit() => {
+                *at += 1;
+                while body.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            }
+            Some(_) => return Step::Bad,
+        }
+    }
+    Step::Done
 }
 
 /// The check the handler makes of a request body before it authenticates the
@@ -1029,5 +1276,146 @@ mod tests {
                 check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
             );
         }
+    }
+
+    #[test]
+    fn eof_messages_match_serde_for_cut_bodies() {
+        // Every prefix of these documents, cut anywhere: the linear scan gives
+        // the parser's EOF text when the parser fails at EOF, and none when
+        // the prefix parses or fails with a different fault.
+        let documents: [&[u8]; 4] = [
+            br#"{"a":[1,{"b":"x\ny"},true,null,false,1.5e2,-3,{"c":[]}]}"#,
+            b"  [ \"a\\\"b\\\\c\\u00e9\", -0.5e+10 , {} ]\n",
+            b"{\n  \"k\" : [\n    true,\n    false\n  ]\n}",
+            b"\"x\" ",
+        ];
+        for document in documents {
+            for cut in 0..=document.len() {
+                let body = &document[..cut];
+                let expected = match serde_json::from_slice::<Value>(body) {
+                    Ok(_) => None,
+                    Err(error) if error.classify() == serde_json::error::Category::Eof => {
+                        Some(error.to_string())
+                    }
+                    Err(_) => None,
+                };
+                assert_eq!(
+                    eof_message(body),
+                    expected,
+                    "cut {cut}: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_search_vectors_eof_messages_are_linear_and_uncapped() {
+        // Deep cut bodies of every shape, past MAX_REQUEST_JSON_DEPTH and past
+        // the old 16000 cap, on the default test-thread stack: the scan never
+        // recurses, so a debug build does not overflow and 16 MiB is not
+        // parsed.
+        for wrappers in [
+            MAX_REQUEST_JSON_DEPTH + 1,
+            6_000,
+            16_000,
+            16_001,
+            20_000,
+            100_000,
+            1_000_000,
+        ] {
+            let rows = [
+                (
+                    format!("{{\"x\":{}", "[".repeat(wrappers)).into_bytes(),
+                    "a list",
+                ),
+                (
+                    format!("{{\"x\":{}{{", "{\"a\":".repeat(wrappers)).into_bytes(),
+                    "an object",
+                ),
+                (
+                    format!("{{\"x\":{}{{\"a\":", "[".repeat(wrappers)).into_bytes(),
+                    "a value",
+                ),
+                (
+                    format!("{{\"x\":{}1", "[".repeat(wrappers)).into_bytes(),
+                    "a list",
+                ),
+                (
+                    format!("{{\"x\":{}[\"abc", "[".repeat(wrappers)).into_bytes(),
+                    "a string",
+                ),
+            ];
+            for (body, kind) in rows {
+                let depth = nesting_depth(&body);
+                assert!(depth > MAX_REQUEST_JSON_DEPTH, "depth {depth}");
+                let answer =
+                    parse_request_value_for_operation(&body, depth, "SearchVectors").unwrap_err();
+                assert!(
+                    matches!(answer, DynamoDbError::ValidationException(_)),
+                    "{answer:?}"
+                );
+                assert_eq!(
+                    answer.message(),
+                    format!("EOF while parsing {kind} at line 1 column {}", body.len())
+                );
+                let put = parse_request_value(&body, depth).unwrap_err();
+                assert!(matches!(put, DynamoDbError::SerializationException(_)));
+                assert!(put.message().is_empty());
+            }
+        }
+        // A cut body with newlines reports its line and column.
+        let multiline = format!("{{\"x\":{}[\n  \"abc\"\n", "[".repeat(6_000));
+        let depth = nesting_depth(multiline.as_bytes());
+        let answer =
+            parse_request_value_for_operation(multiline.as_bytes(), depth, "SearchVectors")
+                .unwrap_err();
+        assert_eq!(
+            answer.message(),
+            "EOF while parsing a list at line 3 column 0"
+        );
+        // A string with invalid UTF-8 before EOF gets the EOF text too, shallow
+        // and deep.
+        for body in [
+            b"{\"x\":[[\"\xff\"".to_vec(),
+            format!("{{\"x\":{}", "[".repeat(6_000))
+                .bytes()
+                .chain([b'"', 0xff, b'"'])
+                .collect(),
+        ] {
+            let depth = nesting_depth(&body);
+            let answer =
+                parse_request_value_for_operation(&body, depth, "SearchVectors").unwrap_err();
+            assert!(matches!(answer, DynamoDbError::ValidationException(_)));
+            assert_eq!(
+                answer.message(),
+                format!("EOF while parsing a list at line 1 column {}", body.len())
+            );
+        }
+        // A complete deep body, a wrong closer, and a cut body with a rewritten
+        // number are not EOF faults.
+        let complete = format!("{{\"x\":{}{}}}", "[".repeat(6_000), "]".repeat(6_000));
+        let wrong_closer = format!("{{\"x\":{}}}", "[".repeat(6_000));
+        let leading_zero = format!("{{\"TopK\":{}01,", "[".repeat(6_000));
+        for body in [complete, wrong_closer, leading_zero] {
+            let depth = nesting_depth(body.as_bytes());
+            assert!(depth > MAX_REQUEST_JSON_DEPTH);
+            let answer = parse_request_value_for_operation(body.as_bytes(), depth, "SearchVectors")
+                .unwrap_err();
+            assert!(
+                matches!(answer, DynamoDbError::SerializationException(_)),
+                "{answer:?}"
+            );
+            assert!(answer.message().is_empty());
+        }
+        // 16 MiB body cut at 16,000,000 levels: linear scan, no parse.
+        let big = format!("{{\"x\":{}", "[".repeat(16_777_211));
+        let depth = nesting_depth(big.as_bytes());
+        let answer =
+            parse_request_value_for_operation(big.as_bytes(), depth, "SearchVectors").unwrap_err();
+        assert_eq!(
+            answer.message(),
+            format!("EOF while parsing a list at line 1 column {}", big.len())
+        );
     }
 }
