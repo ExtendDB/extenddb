@@ -164,6 +164,7 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
 /// ceiling except a number [`rewrite_numbers`] rewrites (leading zeros, a lone
 /// `-`, digits that end in a `.`), and refusing a body nested past the
 /// ceiling.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, DynamoDbError> {
     parse_request_value_for_operation(body, depth, "PutItem")
 }
@@ -178,18 +179,82 @@ pub(crate) fn parse_request_value_for_operation(
     operation: &str,
 ) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
+        // SearchVectors still owes the parser text of an EOF fault past the
+        // ceiling. Classify a truncated body on a worker-sized stack, and
+        // only within a bounded depth so a hostile body cannot overflow it.
+        if operation == "SearchVectors"
+            && let Some(deep) = truncated_max_depth(body)
+            && deep <= DEEP_EOF_PARSE_LIMIT
+        {
+            let body = body.to_vec();
+            let classified = std::thread::Builder::new()
+                .stack_size(REQUEST_WORKER_STACK_SIZE)
+                .spawn(move || read_json(&body, true, parse_json_value))
+                .ok()
+                .and_then(|handle| handle.join().ok());
+            if let Some(Err(error @ DynamoDbError::ValidationException(_))) = classified {
+                return Err(error);
+            }
+        }
         return Err(serialization_refusal());
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    read_json(body, operation == "SearchVectors", |body| {
-        let mut de = serde_json::Deserializer::from_slice(body);
-        de.disable_recursion_limit();
-        let value = Value::deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
-    })
+    read_json(body, operation == "SearchVectors", parse_json_value)
+}
+
+fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// Deepest nesting a truncated SearchVectors body past [`MAX_REQUEST_JSON_DEPTH`]
+/// may have before it is classified as a plain serialization refusal.
+const DEEP_EOF_PARSE_LIMIT: usize = 16_000;
+
+/// The deepest structural nesting of `body` when it ends before its JSON text
+/// is complete (inside a string or with an opener still unclosed), or `None`
+/// when the text ends complete or nests past [`DEEP_EOF_PARSE_LIMIT`]. Never
+/// recurses.
+fn truncated_max_depth(body: &[u8]) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut deepest: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in body {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > DEEP_EOF_PARSE_LIMIT {
+                    return None;
+                }
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    (in_string || depth > 0).then_some(deepest)
 }
 
 /// The check the handler makes of a request body before it authenticates the
@@ -197,6 +262,7 @@ pub(crate) fn parse_request_value_for_operation(
 /// (the service checks it after authentication). A body within
 /// [`UNAUTHENTICATED_PARSE_DEPTH`] is read by [`check_request_value`], a deeper
 /// one by [`check_request_syntax`]. Neither builds a tree.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
     check_before_authentication_for_operation(body, depth, "PutItem")
 }
@@ -929,12 +995,29 @@ mod tests {
                 check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
             );
             if !body.is_empty() {
-                let pre = check_before_authentication_for_operation(body, depth, "PutItem")
-                    .unwrap_err();
+                let pre =
+                    check_before_authentication_for_operation(body, depth, "PutItem").unwrap_err();
                 assert!(matches!(pre, DynamoDbError::SerializationException(_)));
                 assert!(pre.message().is_empty());
             }
         }
+        let deep_body = format!("{{\"x\":{}", "[".repeat(MAX_REQUEST_JSON_DEPTH));
+        let deep_depth = nesting_depth(deep_body.as_bytes());
+        assert!(deep_depth > MAX_REQUEST_JSON_DEPTH);
+        let deep =
+            parse_request_value_for_operation(deep_body.as_bytes(), deep_depth, "SearchVectors")
+                .unwrap_err();
+        assert!(matches!(deep, DynamoDbError::ValidationException(_)));
+        assert_eq!(
+            deep.message(),
+            format!(
+                "EOF while parsing a list at line 1 column {}",
+                deep_body.len()
+            )
+        );
+        let deep_put = parse_request_value(deep_body.as_bytes(), deep_depth).unwrap_err();
+        assert!(matches!(deep_put, DynamoDbError::SerializationException(_)));
+        assert!(deep_put.message().is_empty());
         let other_faults: [&[u8]; 2] = [b"}".as_slice(), br#"{"TopK":01,"#.as_slice()];
         for body in other_faults {
             let depth = nesting_depth(body);

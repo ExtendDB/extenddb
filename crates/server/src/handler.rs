@@ -508,15 +508,15 @@ async fn serve_request(
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
     let input: Value =
         match crate::request_parse::parse_request_value_for_operation(body, depth, operation) {
-        Ok(input) => input,
-        Err(error) => {
-            return Err(Refused {
-                error,
-                account_id: Some(account_id.to_string()),
-                table_name: None,
-            });
-        }
-    };
+            Ok(input) => input,
+            Err(error) => {
+                return Err(Refused {
+                    error,
+                    account_id: Some(account_id.to_string()),
+                    table_name: None,
+                });
+            }
+        };
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
