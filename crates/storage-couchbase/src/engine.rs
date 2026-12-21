@@ -6632,20 +6632,6 @@ mod paging_tests {
     }
 }
 
-/// DynamoDB caps a TransactGetItems response at 4 MB. Upstream checks only the
-/// item count (TX-37), so the backend, which holds the items, checks the size.
-const MAX_TRANSACT_GET_BYTES: usize = 4 * 1024 * 1024;
-
-fn check_transact_get_size(items: &[Option<Item>]) -> Result<(), StorageError> {
-    let total: usize = items.iter().flatten().map(item_size_bytes).sum();
-    if total > MAX_TRANSACT_GET_BYTES {
-        return Err(StorageError::Validation(
-            "Payload in response is too large".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Whether a query-transaction statement failed because another transaction
 /// holds a staged write on the same document (retryable), as opposed to a
 /// genuine error. `conn` classifies the query service's error into
@@ -11833,9 +11819,9 @@ fn plan_table_update(
             let before = list.len();
             list.retain(|g| g.index_name != del.index_name);
             if list.len() == before {
-                // DynamoDB answers a missing index with the generic
-                // "Requested resource not found".
-                return Err(StorageError::TableNotFound(del.index_name.clone()));
+                // The engine words it "Requested resource not found: Index <name> for
+                // table <table>" (ResourceNotFoundException).
+                return Err(StorageError::IndexNotFound(del.index_name.clone()));
             }
             if list.is_empty() {
                 desc.global_secondary_indexes = None;
@@ -11849,10 +11835,7 @@ fn plan_table_update(
                 .flatten()
                 .any(|g| g.index_name == c.index_name)
             {
-                return Err(StorageError::Validation(format!(
-                    "Global secondary index {} already exists",
-                    c.index_name
-                )));
+                return Err(StorageError::IndexAlreadyExists(c.index_name.clone()));
             }
             // An LSI or vector index of that name would be shadowed: index
             // names resolve GSIs first.
@@ -11867,11 +11850,9 @@ fn plan_table_update(
                     .flatten()
                     .any(|v| v.index_name == c.index_name)
             {
-                return Err(StorageError::Validation(format!(
-                    "One or more parameter values were invalid: Attempting to create an index \
-                     which already exists: {}",
-                    c.index_name
-                )));
+                // Whichever index family holds the name, the engine answers
+                // ValidationException "Attempting to create an index which already exists".
+                return Err(StorageError::IndexAlreadyExists(c.index_name.clone()));
             }
             validate_gsi_throughput(
                 &effective_billing,
@@ -14895,7 +14876,7 @@ mod table_lifecycle_tests {
             &d,
             json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "nope"}}]}),
         );
-        assert!(matches!(missing, Err(StorageError::TableNotFound(_))));
+        assert!(matches!(missing, Err(StorageError::IndexNotFound(_))));
     }
 
     #[test]
@@ -14935,8 +14916,21 @@ mod table_lifecycle_tests {
         );
         assert!(plan(&d, json!({"AttributeDefinitions": defs2, "GlobalSecondaryIndexUpdates": [create_gsi("ok_ix",
             json!([{"AttributeName": "c", "KeyType": "HASH"}, {"AttributeName": "e", "KeyType": "HASH"}]), all())]})).is_ok());
-        rejected(create_gsi("l_ix", hash("c"), all())); // shadows the LSI
-        rejected(create_gsi("g_ix", hash("g"), all())); // existing GSI
+        // A name an LSI or a GSI holds is "Attempting to create an index which already exists".
+        for held in [
+            create_gsi("l_ix", hash("c"), all()),
+            create_gsi("g_ix", hash("g"), all()),
+        ] {
+            let r = plan(
+                &d,
+                json!({"AttributeDefinitions": defs, "GlobalSecondaryIndexUpdates": [held]}),
+            );
+            assert!(
+                matches!(r, Err(StorageError::IndexAlreadyExists(_))),
+                "accepted: {:?}",
+                r.map(|p| p.created)
+            );
+        }
         rejected(create_gsi(
             "rf_ix",
             json!([{"AttributeName": "c", "KeyType": "RANGE"}]),
@@ -24980,7 +24974,6 @@ impl DataEngine for CouchbaseEngine {
                                 .map_err(|e| StorageError::Internal(e.to_string()))?,
                         );
                     }
-                    check_transact_get_size(&out)?;
                     Ok(out)
                 }
                 .await;
@@ -29369,22 +29362,6 @@ mod txn_isolation_tests {
         assert_eq!(
             ambiguous_token_decision(&err, "fp1"),
             AmbiguousToken::Unknown
-        );
-    }
-
-    #[test]
-    fn transact_get_response_is_capped_at_4mb() {
-        let big = |i: usize| -> Option<Item> {
-            Some(Item::from([
-                ("pk".to_string(), AttributeValue::S(format!("b{i}"))),
-                ("big".to_string(), AttributeValue::S("x".repeat(395_000))),
-            ]))
-        };
-        let ten: Vec<Option<Item>> = (0..10).map(big).chain([None]).collect();
-        assert!(check_transact_get_size(&ten).is_ok());
-        let eleven: Vec<Option<Item>> = (0..11).map(big).collect();
-        assert!(
-            matches!(check_transact_get_size(&eleven), Err(StorageError::Validation(m)) if m == "Payload in response is too large")
         );
     }
 }

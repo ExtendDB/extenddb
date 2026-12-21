@@ -2717,7 +2717,7 @@ impl ManagementStore for CouchbaseCatalogStore {
                 .map_err(|e| OpError::Internal(crate::conn::untagged(&e)))?;
             if !created {
                 return Err(OpError::AlreadyExists(
-                    "access key already exists".to_string(),
+                    "Access key ID already exists".to_string(),
                 ));
             }
             Ok(())
