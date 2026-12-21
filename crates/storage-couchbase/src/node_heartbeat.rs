@@ -9,8 +9,8 @@
 //! generation-1 shard and a reader of the new stream would replay the old one.
 //! So a node creates a new generation only when:
 //!
-//! 1. this node has opted in: `EXTENDDB_STREAM_GENERATIONS=on`. The default is
-//!    off, which keeps the behaviour from before generations (a re-enable
+//! 1. this node has not turned them off: `EXTENDDB_STREAM_GENERATIONS` is on by
+//!    default. `off` keeps the behaviour from before generations (a re-enable
 //!    resumes the old stream) and is unsafe for KCL and Lambda consumers, which
 //!    checkpoint a closed shard and then miss every record written after the
 //!    re-enable;
@@ -19,10 +19,10 @@
 //!    this node's own heartbeat is among them.
 //!
 //! A node built before generations writes no heartbeat, so condition 2 cannot see
-//! it. That is why the default is off: a rolling upgrade from such a build
-//! leaves the variable unset (every node's heartbeat then closes the gate
-//! everywhere) until the last old node is gone; only then set it to `on` on every
-//! node and restart. The switch is an environment variable, not a
+//! it. No build of this backend in the ExtendDB tree predates the heartbeat, so the
+//! default is on. A deployment that moves here from the earlier out-of-tree
+//! build, which defaulted to off, sets `off` until its last old node is gone and
+//! then removes it. The switch is an environment variable, not a
 //! `migrate` step or flag, because `migrate` and its command line belong to the
 //! shared ExtendDB runner (a closed set of migration ids and a fixed clap
 //! interface) that this backend cannot extend.
@@ -69,17 +69,16 @@ pub(crate) fn finalized() -> bool {
 }
 
 /// The switch's value and whether the text was recognised. Unset or empty is the
-/// default (off). Off: `off`, `0`, `false`, `no`. On: `on`, `1`, `true`, `yes`.
-/// Anything else is a typo, not an opt-in: it keeps the safe default (off) and
-/// the caller logs it.
+/// default (on). Off: `off`, `0`, `false`, `no`. On: `on`, `1`, `true`, `yes`.
+/// Anything else is a typo: it keeps the default (on) and the caller logs it.
 fn switch_state(v: Option<&str>) -> (bool, bool) {
     let Some(v) = v.map(|v| v.trim().to_ascii_lowercase()) else {
-        return (false, true);
+        return (true, true);
     };
     match v.as_str() {
-        "on" | "1" | "true" | "yes" => (true, true),
-        "" | "off" | "0" | "false" | "no" => (false, true),
-        _ => (false, false),
+        "" | "on" | "1" | "true" | "yes" => (true, true),
+        "off" | "0" | "false" | "no" => (false, true),
+        _ => (true, false),
     }
 }
 
@@ -149,7 +148,7 @@ pub(crate) fn generations_gate(
 ) -> GenerationGate {
     if !flag {
         return GenerationGate::Closed(format!(
-            "{FINALIZE_ENV} is not on on this node: stream generations are not opted in"
+            "{FINALIZE_ENV} is off on this node: stream generations are turned off"
         ));
     }
     let live: Vec<&Heartbeat> = beats.iter().filter(|b| now - b.at < LIVE_SECS).collect();
@@ -218,14 +217,14 @@ pub(crate) async fn heartbeat_worker(conn: CouchbaseConn, shutdown: Cancellation
     let raw = std::env::var(FINALIZE_ENV).ok();
     if !switch_state(raw.as_deref()).1 {
         tracing::warn!(
-            "{FINALIZE_ENV}={:?} is not recognised: treated as the default (off); \
-             use `on` to opt in",
+            "{FINALIZE_ENV}={:?} is not recognised: treated as the default (on); \
+             use `off` to turn stream generations off",
             raw.unwrap_or_default()
         );
     }
     if !finalized() {
         tracing::warn!(
-            "{FINALIZE_ENV} is not on: a stream turned off and on again resumes its old stream \
+            "{FINALIZE_ENV} is off: a stream turned off and on again resumes its old stream \
              (same ARN and shard) on this node, and no node creates a new stream while \
              this one runs. A consumer that saw the shard closed (KCL, Lambda) misses \
              everything written after the re-enable"
@@ -457,11 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_defaults_off_and_only_an_explicit_on_opts_in() {
-        // N3: unset (or empty) is off, so a rolling upgrade from a build that
-        // writes no heartbeat cannot create a generation by default.
-        assert_eq!(switch_state(None), (false, true));
-        assert_eq!(switch_state(Some("")), (false, true));
+    fn the_switch_defaults_on_and_an_explicit_off_turns_it_off() {
+        // ExtendDB's behaviour: a stream turned off and on again is a new stream. This
+        // backend supports one server for each catalog, and no build of it predates the
+        // heartbeat, so the default is on.
+        assert_eq!(switch_state(None), (true, true));
+        assert_eq!(switch_state(Some("")), (true, true));
         for v in ["on", "ON", " 1 ", "true", "yes"] {
             assert_eq!(switch_state(Some(v)), (true, true), "{v}");
         }
@@ -469,9 +469,9 @@ mod tests {
         for v in ["off", "OFF", " 0 ", "false", "no"] {
             assert_eq!(switch_state(Some(v)), (false, true), "{v}");
         }
-        // A typo does not opt in: it keeps the default (off), reported as unrecognised.
-        assert_eq!(switch_state(Some("of")), (false, false));
-        assert_eq!(switch_state(Some("disabled")), (false, false));
+        // A typo keeps the default (on), reported as unrecognised.
+        assert_eq!(switch_state(Some("of")), (true, false));
+        assert_eq!(switch_state(Some("disabled")), (true, false));
     }
 
     #[test]

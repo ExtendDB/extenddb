@@ -132,7 +132,7 @@ Enterprise cluster with replicas.
 | `EXTENDDB_GSI_ADD_WAIT_SECONDS` | `0` | How long an `UpdateTable` that adds an index waits for it to become active before it answers. |
 | `EXTENDDB_KV_DEADLINE` | `12s` | The longest a key-value call may take. |
 | `EXTENDDB_AUTH_REPLICA_READ` | off | When on, an authentication or authorization read whose active node does not answer is retried from the first replica. A revoked key or a new Deny statement can stay in force for a short time. |
-| `EXTENDDB_STREAM_GENERATIONS` | off | When on, turning a stream off and on creates a new stream; see [Upgrades](#upgrades). |
+| `EXTENDDB_STREAM_GENERATIONS` | on | Turning a stream off and on creates a new stream, as DynamoDB does. `off` makes a re-enable resume the old stream; see [Upgrades](#upgrades). |
 | `EXTENDDB_PROVISION_ACCOUNT_RBAC` | off | Creates a Couchbase user with scope-level roles for each account. Needs `EXTENDDB_RBAC_ADMIN` (`user:password`) and an https `EXTENDDB_RBAC_MGMT_URL`. Not available on Community Edition. |
 
 The server also watches its connection to Couchbase: it probes every few seconds,
@@ -167,9 +167,12 @@ on it fail after the key-value deadline, and the rest are served.
 refuses to start on a catalog that a newer build migrated. No rollback procedure
 is tested.
 
-A stream that is turned off and on again resumes its old stream unless
-`EXTENDDB_STREAM_GENERATIONS` is on, in which case it gets a new one. Turn it on
-only when every server of the catalog runs a build that knows it.
+A stream that is turned off and on again gets a new stream (a new ARN and shards).
+`EXTENDDB_STREAM_GENERATIONS=off` keeps the earlier behaviour, where the old stream
+resumes, which is unsafe for consumers that checkpoint a closed shard (KCL, Lambda).
+A server creates a new stream only while every live server of the catalog has
+written a heartbeat that knows it; a server of the earlier out-of-tree build writes
+none, so a deployment that moves from it sets `off` until that server is gone.
 
 ## Known Limitations
 

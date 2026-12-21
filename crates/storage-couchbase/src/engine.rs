@@ -8928,6 +8928,51 @@ impl TableEngine for CouchbaseEngine {
                         opened = true;
                     }
                 }
+                // DynamoDB refuses a third change of the table class in 30 days. Counted
+                // on the row `raw` this replace is guarded by, so of class changes sent
+                // at the same moment no more than the limit apply.
+                if input.table_class.is_some() {
+                    let now = now_epoch_secs();
+                    // From `raw`, which every retry re-reads; `before` is the first read
+                    // and would name a class a competing change has since replaced.
+                    let stored_class = raw
+                        .get("TableClassSummary")
+                        .and_then(|v| v.get("TableClass"))
+                        .and_then(Value::as_str);
+                    let updating = if crate::update_window::window_open(&raw, now)? {
+                        Some(match delay {
+                            Some(d) => d,
+                            None => this.control_plane_delay().await,
+                        })
+                    } else {
+                        None
+                    };
+                    match class_update_value(&raw, stored_class, &input, now, updating) {
+                        Ok(Some(updates)) => {
+                            doc[TABLE_CLASS_UPDATES_KEY] = serde_json::json!(updates);
+                        }
+                        Ok(None) => {}
+                        Err((refusal, store)) => {
+                            if let Some(updates) = store {
+                                // A change dated ahead of now is stored as of now before the
+                                // refusal; one attempt, the refusal answers either way.
+                                let mut kept = raw.clone();
+                                kept[TABLE_CLASS_UPDATES_KEY] = serde_json::json!(updates);
+                                let _ = this
+                                    .conn
+                                    .kv_replace_cas(
+                                        crate::conn::CATALOG_SCOPE,
+                                        "tables",
+                                        &key,
+                                        &kept,
+                                        cas,
+                                    )
+                                    .await;
+                            }
+                            return Err(refusal);
+                        }
+                    }
+                }
                 let replaced = match this
                     .conn
                     .kv_replace_cas(crate::conn::CATALOG_SCOPE, "tables", &key, &doc, cas)
@@ -11424,6 +11469,33 @@ fn stream_key_expiry(before: &Value, written: &[StreamHistoryEntry]) -> Vec<u64>
     expire.dedup();
     expire
 }
+
+/// The `table_class_updates` value an UpdateTable `input` stores on the catalog row
+/// `raw`: a JSON array of the epoch seconds of the class changes of the last 30 days.
+/// `Ok(None)` stores nothing; the refusal carries the value to store before it is
+/// answered, as ExtendDB's shared helper defines it. `stored_class` is the class in
+/// force (`None` is STANDARD); `updating` is the control-plane delay while the row is
+/// inside an UPDATING window.
+fn class_update_value(
+    raw: &Value,
+    stored_class: Option<&str>,
+    input: &UpdateTableInput,
+    now: f64,
+    updating: Option<f64>,
+) -> Result<Option<String>, (StorageError, Option<String>)> {
+    let stored_updates = raw.get(TABLE_CLASS_UPDATES_KEY).and_then(Value::as_str);
+    #[allow(clippy::cast_possible_truncation)]
+    extenddb_storage::util::table_class_updates(
+        input,
+        stored_class,
+        stored_updates,
+        now as i64,
+        updating,
+    )
+}
+
+/// The catalog row member that holds the times of a table's `TableClass` changes.
+const TABLE_CLASS_UPDATES_KEY: &str = "table_class_updates";
 
 /// Everything an UpdateTable changes beyond what [`plan_table_update`] plans.
 #[derive(Debug, Default)]
@@ -30492,5 +30564,70 @@ mod placement_error_tests {
             !body.contains("load_placement(") && !body.contains(".ok()"),
             "{body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_class_limit_tests {
+    use super::class_update_value;
+    use extenddb_core::types::UpdateTableInput;
+    use extenddb_storage::error::StorageError;
+
+    fn input(class: &str) -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({"TableName": "t", "TableClass": class})).unwrap()
+    }
+
+    /// DynamoDB allows two changes of a table's class in 30 days and refuses the third;
+    /// the changes are kept on the catalog row as a JSON array of epoch seconds.
+    #[test]
+    fn a_third_class_change_in_thirty_days_is_refused() {
+        let mut raw = serde_json::json!({"TableName": "t"});
+        let now = 1_800_000_000.0;
+        let a = class_update_value(
+            &raw,
+            Some("STANDARD"),
+            &input("STANDARD_INFREQUENT_ACCESS"),
+            now,
+            None,
+        )
+        .unwrap()
+        .expect("the first change is recorded");
+        raw["table_class_updates"] = serde_json::json!(a);
+        let b = class_update_value(
+            &raw,
+            Some("STANDARD_INFREQUENT_ACCESS"),
+            &input("STANDARD"),
+            now + 10.0,
+            None,
+        )
+        .unwrap()
+        .expect("the second change is recorded");
+        assert_eq!(serde_json::from_str::<Vec<i64>>(&b).unwrap().len(), 2);
+        raw["table_class_updates"] = serde_json::json!(b);
+        let refused = class_update_value(
+            &raw,
+            Some("STANDARD"),
+            &input("STANDARD_INFREQUENT_ACCESS"),
+            now + 20.0,
+            None,
+        );
+        assert!(
+            matches!(refused, Err((StorageError::LimitExceeded(_), _))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_naming_the_class_in_force_records_nothing() {
+        let raw = serde_json::json!({"TableName": "t"});
+        let v = class_update_value(
+            &raw,
+            Some("STANDARD"),
+            &input("STANDARD"),
+            1_800_000_000.0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v, None);
     }
 }
