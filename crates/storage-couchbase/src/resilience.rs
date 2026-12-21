@@ -61,6 +61,61 @@ pub(crate) fn deadline_error(kind: CallKind, what: &str, limit: Duration) -> Sto
     }
 }
 
+/// How many real KV calls in a row must have hit their deadline, with none answered
+/// in between, before the connection counts as wedged (see [`KvLiveness`]).
+pub(crate) const WEDGE_MIN_MISSES: u32 = 5;
+/// How long that run of misses must have lasted. Longer than a KV deadline (12 s by
+/// default) so one burst against a slow moment never qualifies.
+pub(crate) const WEDGE_MIN_SILENCE: Duration = Duration::from_secs(30);
+
+/// What the real KV traffic says about the connection, apart from the watchdog's
+/// probes. A connection the SDK keeps for a data node that came back can stay stuck
+/// while the probe keys (which may use other connections or vBuckets) all answer, so
+/// the probes call it healthy and nothing rebuilds it; every real request fails until
+/// the process is restarted. A run of deadline misses with no call answered in
+/// between, over a stretch of time, is that state. One answered call (even "not found")
+/// ends the run, so a hung node that leaves other nodes serving never counts.
+#[derive(Debug, Default)]
+pub(crate) struct KvLiveness {
+    misses: u32,
+    first_miss: Option<std::time::Instant>,
+}
+
+impl KvLiveness {
+    /// An empty record, usable in a `static`.
+    pub(crate) const fn new_const() -> Self {
+        Self {
+            misses: 0,
+            first_miss: None,
+        }
+    }
+
+    /// A KV call got an answer of any kind within its deadline.
+    pub(crate) fn answered(&mut self, _now: std::time::Instant) {
+        self.reset();
+    }
+
+    /// A KV call hit its deadline.
+    pub(crate) fn missed(&mut self, now: std::time::Instant) {
+        self.misses = self.misses.saturating_add(1);
+        self.first_miss.get_or_insert(now);
+    }
+
+    /// Whether the run of misses is long and many enough to be a wedge at `now`.
+    pub(crate) fn wedged(&self, now: std::time::Instant) -> bool {
+        self.misses >= WEDGE_MIN_MISSES
+            && self
+                .first_miss
+                .is_some_and(|f| now.saturating_duration_since(f) >= WEDGE_MIN_SILENCE)
+    }
+
+    /// Forget the run (a rebuilt connection starts clean).
+    pub(crate) fn reset(&mut self) {
+        self.misses = 0;
+        self.first_miss = None;
+    }
+}
+
 /// What a KV mutation's error says about whether the write may still apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteOutcome {
@@ -818,5 +873,89 @@ mod tests {
         w.rebuilt(secs(56), false);
         assert_ne!(w.probe(secs(70), false), Decision::Exit);
         assert_eq!(w.probe(secs(115), false), Decision::Exit);
+    }
+}
+
+#[cfg(test)]
+mod kv_liveness_tests {
+    use super::{KvLiveness, WEDGE_MIN_MISSES, WEDGE_MIN_SILENCE};
+    use std::time::{Duration, Instant};
+
+    fn misses(l: &mut KvLiveness, start: Instant, n: u32, every: Duration) {
+        for i in 0..n {
+            l.missed(start + every * i);
+        }
+    }
+
+    /// A gateway whose real KV calls all hit their deadline for a while, with no call
+    /// answered in between, is wedged even when the watchdog's own probe keys answer
+    /// (a connection the SDK keeps for a node that came back stuck; the probes use other
+    /// connections or keys). Independent review v3: down 16 minutes, health reported fine.
+    #[test]
+    fn many_deadline_misses_with_no_answer_for_a_while_is_a_wedge() {
+        let t0 = Instant::now();
+        let mut l = KvLiveness::default();
+        misses(
+            &mut l,
+            t0,
+            WEDGE_MIN_MISSES,
+            WEDGE_MIN_SILENCE / WEDGE_MIN_MISSES,
+        );
+        let end = t0 + WEDGE_MIN_SILENCE;
+        assert!(l.wedged(end), "{l:?}");
+    }
+
+    #[test]
+    fn one_answered_call_ends_the_run() {
+        let t0 = Instant::now();
+        let mut l = KvLiveness::default();
+        misses(&mut l, t0, WEDGE_MIN_MISSES * 2, Duration::from_secs(10));
+        assert!(l.wedged(t0 + Duration::from_secs(100)));
+        l.answered(t0 + Duration::from_secs(101));
+        assert!(!l.wedged(t0 + Duration::from_secs(500)));
+    }
+
+    /// One hung node: the other nodes' keys keep answering, so the run never builds up.
+    #[test]
+    fn a_partly_working_cluster_is_never_a_wedge() {
+        let t0 = Instant::now();
+        let mut l = KvLiveness::default();
+        for i in 0..100u32 {
+            let at = t0 + Duration::from_secs(u64::from(i));
+            if i % 3 == 0 {
+                l.answered(at);
+            } else {
+                l.missed(at);
+            }
+        }
+        assert!(!l.wedged(t0 + Duration::from_secs(200)));
+    }
+
+    #[test]
+    fn a_short_burst_or_a_few_misses_are_not_a_wedge() {
+        let t0 = Instant::now();
+        let mut burst = KvLiveness::default();
+        misses(
+            &mut burst,
+            t0,
+            WEDGE_MIN_MISSES * 3,
+            Duration::from_millis(100),
+        );
+        assert!(
+            !burst.wedged(t0 + Duration::from_secs(3)),
+            "a burst, not a silence"
+        );
+        let mut few = KvLiveness::default();
+        misses(&mut few, t0, WEDGE_MIN_MISSES - 1, Duration::from_secs(60));
+        assert!(!few.wedged(t0 + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_reset_forgets_the_run() {
+        let t0 = Instant::now();
+        let mut l = KvLiveness::default();
+        misses(&mut l, t0, WEDGE_MIN_MISSES * 2, Duration::from_secs(10));
+        l.reset();
+        assert!(!l.wedged(t0 + Duration::from_secs(1000)));
     }
 }

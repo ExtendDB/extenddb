@@ -7678,7 +7678,7 @@ impl CouchbaseEngine {
         if expect_table_id.is_some_and(|tid| tid != d.table_id) {
             return Ok(Vec::new());
         }
-        let placement = self.placement_for(&d.table_id).await;
+        let placement = self.placement_for(&d.table_id).await?;
         let keys: Vec<&str> = d
             .key_schema
             .iter()
@@ -17217,13 +17217,20 @@ impl CouchbaseEngine {
     /// `tid -> Placement` cache first; on a miss, looks the placement up from
     /// the catalog and caches it. A table with no recorded placement (created
     /// before the isolation ladder, or left shared by policy) resolves to the
-    /// shared `data.items` collection — so this is always safe to call.
-    pub(crate) async fn placement_for(&self, tid: &str) -> Placement {
+    /// shared `data.items` collection. A failed catalog query is an error, not that default.
+    pub(crate) async fn placement_for(&self, tid: &str) -> Result<Placement, StorageError> {
         if let Some(p) = self.placements.read().unwrap().get(tid).cloned() {
-            return p;
+            return Ok(p);
         }
-        let loaded = self.load_placement(tid).await;
-        Self::cache_resolved(&self.placements, tid, loaded)
+        // Test hook (`placement.fail`): a cache miss fails as a stalled catalog query would.
+        #[cfg(feature = "fault-hooks")]
+        if crate::fault::placement_lookup_failing() {
+            return Err(strict_placement_fault());
+        }
+        // A query error is an error (retryable), not "shared": the lookup is a query,
+        // and a collection-per-table table read or written under the shared default is
+        // misplaced. Only "no catalog row" resolves to shared.
+        Self::resolve_strict(&self.placements, tid, self.load_placement_strict(tid)).await
     }
 
     /// Like [`Self::placement_for`], but a failed catalog read is an error, not a
@@ -17311,17 +17318,7 @@ impl CouchbaseEngine {
         }
     }
 
-    /// Read a table's placement from its catalog document's `XScope`/`XCollection`
-    /// extra keys. Keyed by table id, so this must query (the catalog doc is keyed
-    /// by account+name); the data write path instead seeds the cache from its own
-    /// strong by-key read in `table_key_info`, so this is only reached by tid-only
-    /// callers (DescribeTable, transact-by-tid, backup, copy). Missing keys ⇒ the
-    /// shared default.
-    async fn load_placement(&self, tid: &str) -> Option<Placement> {
-        self.load_placement_strict(tid).await.ok().flatten()
-    }
-
-    /// [`Self::load_placement`] that keeps a query error distinct from "no row".
+    /// The placement catalog row of `tid`: a query error stays distinct from "no row".
     async fn load_placement_strict(&self, tid: &str) -> Result<Option<Placement>, StorageError> {
         if tid.is_empty() {
             return Ok(None);
@@ -18448,7 +18445,7 @@ impl CouchbaseEngine {
             .iter()
             .map(|d| (d.attribute_name.clone(), d.attribute_type))
             .collect();
-        let placement = self.placement_for(table_id).await;
+        let placement = self.placement_for(table_id).await?;
         let rows = self
             .conn
             .rows_consistent(&format!(
@@ -18528,7 +18525,7 @@ impl CouchbaseEngine {
             .iter()
             .map(|d| (d.attribute_name.clone(), d.attribute_type))
             .collect();
-        let placement = self.placement_for(table_id).await;
+        let placement = self.placement_for(table_id).await?;
         let slot = slot_fields(index_id);
         let results: Vec<(String, Result<bool, StorageError>)> = futures::stream::iter(ids)
             .map(|id| async {
@@ -18852,7 +18849,7 @@ impl CouchbaseEngine {
         // The index is built here, not on UpdateTable's request path (CB-12),
         // so a pass of the worker after a crash builds it too. Idempotent: an
         // index already online is just waited for.
-        let placement = self.placement_for(tid).await;
+        let placement = self.placement_for(tid).await?;
         let idx = format!("idx_{tid}_{index_id}");
         if !self
             .build_indexes_and_wait_until(&placement, &[idx.clone(), desc_twin(&idx)], Some(&guard))
@@ -19265,7 +19262,7 @@ impl CouchbaseEngine {
         key: &Item,
     ) -> Result<Option<Item>, StorageError> {
         let dk = Self::doc_key(key_info, key)?;
-        let placement = self.placement_for(&key_info.table_id).await;
+        let placement = self.placement_for(&key_info.table_id).await?;
         // GetItem is a point read: fetch by key over the KV binary protocol
         // (Collection::get), not a N1QL `USE KEYS` query — no query-service hop.
         let Some(doc) = self
@@ -21794,7 +21791,7 @@ impl CouchbaseEngine {
                     | TxPlan::Update { dk, key_info, .. } => (key_info.table_id.as_str(), dk),
                     TxPlan::Check { dk, .. } => (dk.split('#').next().unwrap_or_default(), dk),
                 };
-                targets.push((this.placement_for(tid).await, dk.clone()));
+                targets.push((this.placement_for(tid).await?, dk.clone()));
             }
             let lease_id = new_lease_id()?;
             // A live foreign lease cancels this transaction with
@@ -21959,7 +21956,7 @@ impl CouchbaseEngine {
                                 bridge_ops.push(Value::Null);
                                 continue;
                             }
-                            let placement = this.placement_for(&key_info.table_id).await;
+                            let placement = this.placement_for(&key_info.table_id).await?;
                             if let Some(cap) = stream {
                                 // Stream-enabled: always pre-read the old image,
                                 // pin it with expect, and emit the INSERT/MODIFY
@@ -22032,7 +22029,7 @@ impl CouchbaseEngine {
                             }
                         }
                         TxPlan::Delete { dk, key_info, cond, maps, ccf, stream } => {
-                            let placement = this.placement_for(&key_info.table_id).await;
+                            let placement = this.placement_for(&key_info.table_id).await?;
                             if let Some(cap) = stream {
                                 let (raw, cas) = this.pin_read(&placement, dk).await?;
                                 let old: Option<Item> = match &raw {
@@ -22109,7 +22106,7 @@ impl CouchbaseEngine {
                             }
                         }
                         TxPlan::Update { dk, key, key_info, actions, cond, maps, ccf, stream } => {
-                            let placement = this.placement_for(&key_info.table_id).await;
+                            let placement = this.placement_for(&key_info.table_id).await?;
                             let (raw, cas) = this.pin_read(&placement, dk).await?;
                             let subject = match &raw {
                                 Some(d) => crate::item::document_to_item_lenient(d)
@@ -22235,7 +22232,7 @@ impl CouchbaseEngine {
                             // is the doc-key prefix (`<tid>#…`), which is all the
                             // placement lookup needs.
                             let tid = dk.split('#').next().unwrap_or_default();
-                            let placement = this.placement_for(tid).await;
+                            let placement = this.placement_for(tid).await?;
                             let (raw, cas) = this.pin_read(&placement, dk).await?;
                             let subject = match &raw {
                                 Some(d) => crate::item::document_to_item_lenient(d)
@@ -22287,7 +22284,7 @@ impl CouchbaseEngine {
                             dk.split('#').next().unwrap_or_default().to_string()
                         }
                     };
-                    let p = this.placement_for(&tid).await;
+                    let p = this.placement_for(&tid).await?;
                     if let Some(obj) = op.as_object_mut() {
                         obj.insert("scope".into(), serde_json::json!(p.scope));
                         obj.insert("collection".into(), serde_json::json!(p.collection));
@@ -22449,7 +22446,7 @@ impl CouchbaseEngine {
                                 dk, key_info, ccf, attr_not_exists: true, cond: Some(_), stream: None, ..
                             } = plan
                             {
-                                let p = this.placement_for(&key_info.table_id).await;
+                                let p = this.placement_for(&key_info.table_id).await?;
                                 if let Ok(Some(doc)) = this.conn.kv_get(&p.scope, &p.collection, dk).await {
                                     let old = crate::item::document_to_item_lenient(&doc).ok();
                                     rs[i] = ccf_reason(*ccf, old.as_ref());
@@ -22751,7 +22748,7 @@ impl CouchbaseEngine {
         condition: Option<&Expr>,
         maps: &ExpressionMaps,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
-        let placement = self.placement_for(&key_info.table_id).await;
+        let placement = self.placement_for(&key_info.table_id).await?;
         let dk = Self::doc_key(key_info, key)?;
         let lease = self
             .take_single_txn_lease(&placement, &dk, "stream write")
@@ -22795,7 +22792,7 @@ impl CouchbaseEngine {
         maps: &ExpressionMaps,
         lease: &PlainLease,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
-        let placement = self.placement_for(&key_info.table_id).await;
+        let placement = self.placement_for(&key_info.table_id).await?;
         let started = std::time::Instant::now();
         for attempt in 0.. {
             if !stream_retry_allowed(attempt, started, std::time::Instant::now()) {
@@ -23300,7 +23297,7 @@ impl DataEngine for CouchbaseEngine {
                 return Ok(if return_old { old } else { None });
             }
 
-            let placement = self.placement_for(&key_info.table_id).await;
+            let placement = self.placement_for(&key_info.table_id).await?;
             let dk = Self::doc_key(&key_info, &item)?;
             // Every plain write (on any table, touched by a transaction or not)
             // holds the item's lease across the write; a `committed` (or lapsed `committing`) lease sends the write through a
@@ -23496,7 +23493,7 @@ impl DataEngine for CouchbaseEngine {
             // read; a CAS miss re-reads, re-checks the condition, and returns the new
             // image. A bare unconditional delete with no returned image needs none of
             // this and takes the plain-remove fast path below.
-            let placement = self.placement_for(&key_info.table_id).await;
+            let placement = self.placement_for(&key_info.table_id).await?;
             let dk = Self::doc_key(&key_info, &key)?;
             let lease = self
                 .take_plain_lease(&placement, &dk, "delete_item")
@@ -23641,7 +23638,7 @@ impl DataEngine for CouchbaseEngine {
                 ));
             }
 
-            let placement = self.placement_for(&key_info.table_id).await;
+            let placement = self.placement_for(&key_info.table_id).await?;
             let dk = Self::doc_key(&key_info, &key)?;
             let lease = self
                 .take_plain_lease(&placement, &dk, "update_item")
@@ -24303,7 +24300,7 @@ impl DataEngine for CouchbaseEngine {
                 return Ok((Vec::new(), None));
             }
 
-            let placement = self.placement_for(&key_info.table_id).await;
+            let placement = self.placement_for(&key_info.table_id).await?;
             let batch = batch_size_for(limit, 1);
             // Rows are shaped as returned (index projection applied) as they are
             // decoded, so the page budget counts the returned item and the full
@@ -24608,7 +24605,7 @@ impl DataEngine for CouchbaseEngine {
                 .collect::<Vec<_>>()
                 .join(", ");
 
-            let placement = self.placement_for(&key_info.table_id).await;
+            let placement = self.placement_for(&key_info.table_id).await?;
             // Fill a page up to the caller's Limit or 1 MiB of items (DynamoDB's
             // per-page cap), whichever comes first, over as many fetches as needed.
             let batch = batch_size_for(limit, seg.map_or(1, |(_, t)| t as i64));
@@ -24777,7 +24774,7 @@ impl DataEngine for CouchbaseEngine {
             // left for the committed write's cleanup.
             let mut targets: Vec<(Placement, String)> = Vec::with_capacity(keys.len());
             for (k, tid) in keys.iter().zip(tids.iter()) {
-                targets.push((this.placement_for(tid).await, k.clone()));
+                targets.push((this.placement_for(tid).await?, k.clone()));
             }
             // ONE deadline for the acquisition and every pass, taken before the
             // first lease. The leases are held in a detached task, so a client
@@ -26763,7 +26760,16 @@ impl CouchbaseEngine {
         // CreateBackup pinned the snapshot's (shared) placement in the cache.
         self.forget_placement(snapshot_tid);
         if !snapshot_tid.is_empty() {
-            let placement = self.placement_for(snapshot_tid).await;
+            let placement = match self.placement_for(snapshot_tid).await {
+                Ok(p) => p,
+                Err(e) => {
+                    // The janitor retries; deleting under a guessed placement would miss.
+                    tracing::warn!(
+                        "backup {backup_id}: snapshot not reaped, placement lookup failed: {e}"
+                    );
+                    return;
+                }
+            };
             if let Err(e) = self
                 .conn
                 .exec_consistent(&format!(
@@ -27015,7 +27021,13 @@ impl CouchbaseEngine {
             if tid.is_empty() {
                 continue;
             }
-            let placement = self.placement_for(tid).await;
+            let placement = match self.placement_for(tid).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("backup janitor: {id} skipped, placement lookup failed: {e}");
+                    continue;
+                }
+            };
             match self
                 .conn
                 .exec_consistent(&format!(
@@ -28008,7 +28020,7 @@ impl BackupEngine for CouchbaseEngine {
                 ))
                 .await?;
             fault_point!("backup_delete_after_deleted");
-            let placement = this.placement_for(&snapshot_tid).await;
+            let placement = this.placement_for(&snapshot_tid).await?;
             this.forget_placement(&snapshot_tid);
             if let Err(e) = this
                 .conn
@@ -30453,5 +30465,32 @@ mod resume_after_single_item_tests {
         assert!(!resume_leaves_nothing(false, 0));
         assert!(!resume_leaves_nothing(true, 1));
         assert!(!resume_leaves_nothing(true, 2));
+    }
+}
+
+#[cfg(test)]
+mod placement_error_tests {
+    /// A failed placement lookup must be an error, never "shared": for a table in its
+    /// own collection the shared `data.items` is the wrong place, so a read would find
+    /// nothing (a 200 with no Item) and a write would land in the wrong collection. The
+    /// lookup is a query, which is exactly what fails while an index node is down
+    /// (independent review v3).
+    #[test]
+    fn the_data_path_placement_lookup_fails_instead_of_falling_back_to_shared() {
+        let src = include_str!("engine.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod placement_error_tests").unwrap()];
+        let i = prod
+            .find("pub(crate) async fn placement_for(")
+            .expect("placement_for");
+        let end = prod[i..].find("\n    }\n").unwrap();
+        let body = &prod[i..i + end];
+        assert!(
+            body.contains("-> Result<Placement, StorageError>"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("load_placement(") && !body.contains(".ok()"),
+            "{body}"
+        );
     }
 }

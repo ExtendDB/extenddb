@@ -5005,7 +5005,7 @@ impl AuthorizationStore for CouchbaseCatalogStore {
         let (this, a, u) = (self.clone(), account_id.to_string(), user_name.to_string());
         Box::pin(async move {
             Ok(this
-                .get_doc_or_none("users", &format!("{a}#{u}"))
+                .get_doc_auth_or_none("users", &format!("{a}#{u}"))
                 .await?
                 .and_then(|d| {
                     d.get("boundary")
@@ -5041,7 +5041,7 @@ impl AuthorizationStore for CouchbaseCatalogStore {
         let (this, a, r) = (self.clone(), account_id.to_string(), role_name.to_string());
         Box::pin(async move {
             Ok(this
-                .get_doc_or_none("roles", &format!("{a}#{r}"))
+                .get_doc_auth_or_none("roles", &format!("{a}#{r}"))
                 .await?
                 .and_then(|d| {
                     d.get("boundary")
@@ -5060,7 +5060,7 @@ impl AuthorizationStore for CouchbaseCatalogStore {
         let (this, a, u) = (self.clone(), account_id.to_string(), user_name.to_string());
         Box::pin(async move {
             Ok(this
-                .get_doc_or_none("users", &format!("{a}#{u}"))
+                .get_doc_auth_or_none("users", &format!("{a}#{u}"))
                 .await?
                 .and_then(|d| Self::created_at_rfc3339(&d)))
         })
@@ -5074,7 +5074,7 @@ impl AuthorizationStore for CouchbaseCatalogStore {
         let (this, a, r) = (self.clone(), account_id.to_string(), role_name.to_string());
         Box::pin(async move {
             Ok(this
-                .get_doc_or_none("roles", &format!("{a}#{r}"))
+                .get_doc_auth_or_none("roles", &format!("{a}#{r}"))
                 .await?
                 .and_then(|d| Self::created_at_rfc3339(&d)))
         })
@@ -5133,7 +5133,7 @@ impl AuthorizationStore for CouchbaseCatalogStore {
             // back correctly instead of overflowing the KV key limit (which the
             // query service surfaces as a retryable error → a hang).
             let doc = this
-                .get_doc_or_none(
+                .get_doc_auth_or_none(
                     "tables",
                     &crate::engine::table_key(&account_id, &table_name),
                 )
@@ -6928,5 +6928,36 @@ mod kv_fallback_class_tests {
         assert!(kv_error_falls_back_to_query(&StorageError::Internal(
             "x".into()
         )));
+    }
+}
+
+#[cfg(test)]
+mod review_v3_authz_pins {
+    fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let i = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+        let rest = &src[i + sig.len()..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        &src[i..i + sig.len() + end]
+    }
+
+    /// H2 (review v3): the authorization reads that were still active-node only (a
+    /// user's or role's boundary and creation time, a table's resource tags) use the
+    /// replica-capable read, so one hung node does not fail every request of the users
+    /// whose documents live on it. They feed no write.
+    #[test]
+    fn every_authorization_read_uses_the_replica_capable_get() {
+        let src = include_str!("catalog.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod review_v3_authz_pins").unwrap()];
+        for sig in [
+            "fn fetch_user_boundary(",
+            "fn fetch_role_boundary(",
+            "fn fetch_user_created_at(",
+            "fn fetch_role_created_at(",
+            "fn fetch_resource_tags(",
+        ] {
+            let b = body(prod, sig);
+            assert!(b.contains("get_doc_auth_or_none"), "{sig}: {b}");
+            assert!(!b.contains("get_doc_or_none"), "{sig}: {b}");
+        }
     }
 }

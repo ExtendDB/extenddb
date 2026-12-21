@@ -131,6 +131,34 @@ pub fn storage_kv_probe_failed_keys() -> (usize, usize) {
 /// [`Resilience::effective_kv_deadline`].
 static STORAGE_SUSPECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the real KV traffic says about the connection (see
+/// [`crate::resilience::KvLiveness`]): fed by every KV call, read by the watchdog.
+static KV_LIVENESS: std::sync::Mutex<crate::resilience::KvLiveness> =
+    std::sync::Mutex::new(crate::resilience::KvLiveness::new_const());
+
+fn kv_liveness_note(answered: bool) {
+    if let Ok(mut l) = KV_LIVENESS.lock() {
+        let now = std::time::Instant::now();
+        if answered {
+            l.answered(now);
+        } else {
+            l.missed(now);
+        }
+    }
+}
+
+fn kv_liveness_wedged() -> bool {
+    KV_LIVENESS
+        .lock()
+        .is_ok_and(|l| l.wedged(std::time::Instant::now()))
+}
+
+fn kv_liveness_reset() {
+    if let Ok(mut l) = KV_LIVENESS.lock() {
+        l.reset();
+    }
+}
+
 /// What a rebuild of the SDK connection needs; never logged or printed.
 struct ConnectParams {
     endpoint: String,
@@ -2446,7 +2474,19 @@ impl CouchbaseConn {
             let kv_failed = kv_probe_failed(&probe);
             STORAGE_SUSPECT.store(kv_failed, Ordering::Relaxed);
             let verdict = verdict_of(&probe);
-            let (round_ok, round_kv_ok) = round_inputs(&probe);
+            let (mut round_ok, round_kv_ok) = round_inputs(&probe);
+            // Probes answer but every real KV call has been missing its deadline for a
+            // while: the connection is wedged. Count the round as failed so it is rebuilt
+            // (a rebuild that probes fully up replaces it), and never start the exit clock
+            // for it: the probes say KV is reachable.
+            if verdict_of(&probe) == KvVerdict::Up && kv_liveness_wedged() {
+                tracing::warn!(
+                    "storage probes answer, but every real KV call has missed its deadline for \
+                     {}s or more: treating the connection as wedged and rebuilding it",
+                    crate::resilience::WEDGE_MIN_SILENCE.as_secs()
+                );
+                round_ok = false;
+            }
             let failed_keys = match verdict {
                 KvVerdict::Up => 0,
                 KvVerdict::Degraded { failed, .. } => failed,
@@ -2547,6 +2587,7 @@ impl CouchbaseConn {
                             );
                             down_log_at = None;
                             STORAGE_SUSPECT.store(false, Ordering::Relaxed);
+                            kv_liveness_reset();
                         }
                         Err(e) => tracing::warn!(
                             "Couchbase connection rebuild failed: {e}; retrying in {}s",
@@ -2618,6 +2659,9 @@ impl CouchbaseConn {
         };
         let out = self.within(kind, what, limit, fut).await;
         record_kv_outcome(kind, &out);
+        // `within` answers `Err` only for a deadline miss; any answer, even an error
+        // one such as "not found", shows the connection carries traffic.
+        kv_liveness_note(out.is_ok());
         out
     }
 
@@ -2684,7 +2728,7 @@ impl CouchbaseConn {
                 self.kv(scope, collection).binary().increment(key, opts),
             )
             .await?
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| kv_failure(&e))?;
         Ok(res.content())
     }
 
@@ -2927,7 +2971,7 @@ impl CouchbaseConn {
         .map(|_| ())
         .map_err(|e| match e.kind() {
             ErrorKind::ValueTooLarge => value_too_large(&e),
-            _ => StorageError::Internal(e.to_string()),
+            _ => kv_failure(&e),
         })
     }
 
@@ -3640,7 +3684,7 @@ impl CouchbaseConn {
 
     pub async fn delete(&self, keyspace: &str, key: &str) -> Result<(), StorageError> {
         guard_key(key)?;
-        self.exec(&format!(
+        self.exec_durable(&format!(
             "DELETE FROM {keyspace} USE KEYS '{}'",
             escape(key)
         ))
@@ -6579,5 +6623,78 @@ mod kv_failure_class_tests {
         ] {
             assert!(!kv_kind_is_retryable(&k), "{k:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod review_v3_conn_pins {
+    /// The body of the first `fn` whose signature contains `sig`, up to the next `\n    pub async fn `.
+    fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let i = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+        let rest = &src[i + sig.len()..];
+        let end = rest
+            .find("\n    pub async fn ")
+            .or_else(|| rest.find("\n    async fn "))
+            .unwrap_or(rest.len());
+        &src[i..i + sig.len() + end]
+    }
+
+    /// E5 (independent review v3): every KV write that can answer "try again" maps it
+    /// to a retryable error, including the plain upsert and the counter.
+    #[test]
+    fn kv_upsert_and_kv_increment_map_failures_with_kv_failure() {
+        let src = include_str!("conn.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod review_v3_conn_pins").unwrap()];
+        let up = body(prod, "pub async fn kv_upsert(");
+        assert!(up.contains("_ => kv_failure(&e)"), "{up}");
+        let inc = body(prod, "pub async fn kv_increment(");
+        assert!(inc.contains("kv_failure(&e)"), "{inc}");
+        assert!(
+            !inc.contains("StorageError::Internal(e.to_string())"),
+            "{inc}"
+        );
+    }
+
+    /// D-SQL (review v3): a single-key catalog delete (access keys, groups, roles,
+    /// settings, tombstones) carries the configured durability.
+    #[test]
+    fn a_single_key_delete_is_durable() {
+        let src = include_str!("conn.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod review_v3_conn_pins").unwrap()];
+        let d = body(prod, "pub async fn delete(&self");
+        assert!(d.contains("self.exec_durable("), "{d}");
+        assert!(!d.contains("self.exec("), "{d}");
+    }
+}
+
+#[cfg(test)]
+mod wedge_wiring_tests {
+    /// The pieces of the wedge detection are connected: every KV call feeds the
+    /// liveness record, the watchdog treats a wedge as a failed round only when the
+    /// probes say Up, and a successful rebuild clears the record.
+    #[test]
+    fn the_wedge_detection_is_wired_into_kv_calls_and_the_watchdog() {
+        let src = include_str!("conn.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod wedge_wiring_tests").unwrap()];
+        let squeeze = |from: &str, to: &str| -> String {
+            let a = prod.find(from).unwrap_or_else(|| panic!("{from}"));
+            let b = prod[a..].find(to).unwrap_or_else(|| panic!("{to}")) + a;
+            prod[a..b].split_whitespace().collect()
+        };
+        let kv = squeeze(
+            "    async fn kv_within<",
+            "\n    /// The configured KV deadline",
+        );
+        assert!(kv.contains("kv_liveness_note(out.is_ok())"), "{kv}");
+        let wd = squeeze(
+            "    pub async fn run_watchdog(",
+            "    /// `bucket`.`catalog`.`collection`",
+        );
+        assert!(
+            wd.contains("verdict_of(&probe)==KvVerdict::Up&&kv_liveness_wedged()"),
+            "{wd}"
+        );
+        assert!(wd.contains("round_ok=false"), "{wd}");
+        assert!(wd.contains("kv_liveness_reset()"), "{wd}");
     }
 }
