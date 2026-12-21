@@ -734,7 +734,7 @@ def test_batch_write_item_refuses_a_number_set_of_two_zeros(
 
 
 class TestLegacyAndExpressionFilters:
-    """`ScanFilter` and `QueryFilter` check numbers; a `FilterExpression` value does not."""
+    """`ScanFilter`, `QueryFilter` and a Scan `FilterExpression` value check numbers."""
 
     @pytest.fixture()
     def rows(self, dynamodb_client, number_table):
@@ -760,19 +760,16 @@ class TestLegacyAndExpressionFilters:
                 "AttributeValueList": [{"S": "a"}], "ComparisonOperator": "EQ"}},
             QueryFilter={"n": condition}), text)
 
-    @pytest.mark.parametrize("value", ["0E126", "0E-131"])
-    def test_a_filter_expression_value_is_not_checked(
-        self, dynamodb_client, rows, value
+    @pytest.mark.parametrize("value,text", [("0E126", OVERFLOW), ("0E-131", UNDERFLOW)])
+    def test_a_scan_filter_expression_value_is_refused(
+        self, dynamodb_client, rows, value, text
     ):
-        def count(expression: str) -> int:
-            return dynamodb_client.scan(
+        for expression in ("n = :v", "n <> :v"):
+            _refused(lambda: dynamodb_client.scan(
                 TableName=rows,
                 FilterExpression=expression,
                 ExpressionAttributeValues={":v": {"N": value}},
-            )["Count"]
-
-        assert count("n = :v") == 0
-        assert count("n <> :v") == 3
+            ), text)
 
 
 LONG_ZERO = "00000000000000E-131"
