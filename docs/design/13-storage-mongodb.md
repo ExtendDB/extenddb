@@ -18,9 +18,12 @@ transactions on replica sets).
 **Minimum MongoDB version:** 7.0 (multi-document transactions, snapshot reads).
 
 **Transaction read concern:** `storage.mongodb.transaction_read_concern`
-(default `"snapshot"`) controls the read concern applied to every
-multi-document transaction this backend opens (conditional writes,
-`TransactWriteItems`, `TransactGetItems`, idempotency-token checks). The only
+(default `"snapshot"`) controls the read concern of the multi-document
+transactions behind conditional writes, `TransactWriteItems`,
+`TransactGetItems` and idempotency-token checks. A restore's registration
+and the decision of `DeleteBackup` read the catalog at `"majority"`, which
+in a transaction reads the newest committed data, as `DescribeBackup` and
+`DescribeTable` do at `"local"`. The setting's only
 accepted values are `"snapshot"`, `"majority"`, and `"local"`. Snapshot is
 the default and fidelity-preserving mode. Some MongoDB-wire-compatible
 servers (e.g. DocumentDB) reject `readConcern: snapshot` transactions with
@@ -550,7 +553,12 @@ provably in agreement with `evaluate_condition`:
 Not pushable: any operand of type `N` (numbers stored as strings; `"10"
 > "9"` is false lex-wise), `size` (MongoDB has no UTF-16 code-unit
 count), `BETWEEN` / `IN` (pending proptest coverage; the compiler emits
-them, the analyzer refuses them), and `NOT` around anything else.
+them, the analyzer refuses them), `NOT` around anything else, and a
+condition whose `AND`, `OR` and `NOT` nest more than 64 levels deep. The
+compiler emits one `$and`, `$or` or `$nor` level per operator, and MongoDB
+refuses a filter nested past its BSON depth limit: measured on mongo:7, the
+merged filter runs with 98 nested levels and fails with 99 (97 and 98 with
+`contains` leaves).
 
 Property tests (`tests/pushdown_parity.rs`) generate random items, whose
 attributes can hold maps and lists nested two deep with members named
@@ -1102,7 +1110,8 @@ The backend implements every trait in `extenddb-storage`:
   applies index schema.
 - `WorkerStore`: `process_control_plane_transitions` flips tables
   from `CREATING` to `ACTIVE` once their `status_transition_at`
-  passes. `create_table_impl` (and restore) write `CREATING` with a
+  passes. The table's `CREATING` GSIs flip with it, in one
+  transaction. `create_table_impl` (and restore) write `CREATING` with a
   scheduled transition when `control_plane_delay_seconds` > 0, or
   `ACTIVE` directly when it is 0. `delete_table_impl` marks the
   document `DELETING` and finishes the delete in the request, in a task
@@ -1124,9 +1133,13 @@ The backend implements every trait in `extenddb-storage`:
   24 h retention TTL index.
 - `gsi_backfill_worker`: drain `indexes` rows in `CREATING` state,
   scan the base collection with a persistent cursor, flip to ACTIVE.
-- `control_plane_worker`: flip `tables` rows from `CREATING` to
-  `ACTIVE` once their scheduled `status_transition_at` passes, and
-  finish the deletes left `DELETING` once theirs passes.
+  It skips a GSI that CreateTable wrote with its table while the
+  table is `CREATING`. The control-plane pass activates that GSI
+  with the table.
+- `control_plane_worker`: flip `tables` rows, with the GSIs created
+  with them, from `CREATING` to `ACTIVE` once their scheduled
+  `status_transition_at` passes. Finish the deletes left `DELETING`
+  once theirs passes.
 
 ## 13. Testing Strategy
 

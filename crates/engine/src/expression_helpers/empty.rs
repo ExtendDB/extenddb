@@ -85,7 +85,8 @@ pub fn filter_ahead_of(
     checked
 }
 
-fn select_waits_for_empty_filter(body: &Value) -> bool {
+/// Whether [`defer_select_to_empty_filter`] leaves the `Select` of `body` out.
+pub(crate) fn select_waits_for_empty_filter(body: &Value) -> bool {
     body.get("FilterExpression").and_then(Value::as_str) == Some("")
         && body.get("Select").is_some_and(Value::is_string)
         && !body

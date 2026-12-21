@@ -2,17 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """CreateTable refusals for an empty ``VectorIndexes`` list, an unused
-attribute definition and the budget of 100 projected attributes, and their
-order beside the other CreateTable checks. UpdateTable refusals of an index
-Create over the budget, on a table whose vector index counts, and the
-refusals of a vector index Create that come ahead of the budget.
+attribute definition, the budget of 100 projected attributes and the limit of
+20 GSIs, in which the vector indexes count, and their order beside the other
+CreateTable checks. UpdateTable refusals of an index Create over the budget,
+on a table whose vector index counts, the refusals of a vector index Create
+that come ahead of the budget, and a GSI Create past the limit of 20 GSIs.
 
 Each row is a CreateTable or UpdateTable request that Amazon DynamoDB refused
 in us-east-1 on 17 Dec 2026 (the rows unused-keys-in-a-tree and
-unused-keys-in-a-kept-tree on 18 Dec 2026), twice, with the same answer both
-times. No CreateTable row creates a table, and the UpdateTable rows go to
-three tables at the budget, which keep their indexes. The budget counts the
-``NonKeyAttributes`` of each global and local
+unused-keys-in-a-kept-tree on 18 Dec 2026, the rows of the limit of 20 GSIs
+on 19 Dec 2026, the rows of an index Update with only OnDemandThroughput on
+20 Dec 2026), twice, with the same answer both times, except the four rows
+of an index Update that carries nothing beside a Create, which got either
+of two texts. No CreateTable row creates a table. One test creates a table of 15 GSIs and 5 vector indexes,
+which DynamoDB accepted. The UpdateTable rows go to three tables at the
+budget and three tables of 20 indexes, which keep their indexes. The budget
+counts the ``NonKeyAttributes`` of each global and local
 secondary index, and for each vector index that projects ``INCLUDE`` or
 ``KEYS_ONLY`` the names of its ``NonKeyAttributes``, its vector attribute
 and its ``INLINE_FILTER`` elements, each name once. A vector index that
@@ -24,7 +29,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import _is_real_dynamodb, configured_backend
+from conftest import _is_real_dynamodb, configured_backend, scoped_table
 from search_vectors_wire import message, post_vector_table, signed_post, table_name, wait_active
 
 PREFIX = "One or more parameter values were invalid: "
@@ -156,6 +161,19 @@ DIFFERENT_DIMENSIONS = [vi("vix0", "emb"), vi("vix1", "emb", dims=8)]
 GSIS_96 = [gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", n))) for i, n in enumerate([20, 20, 20, 20, 16])]
 ALL = {"ProjectionType": "ALL"}
 SIX_VECTORS = [vi(f"vix{i}", f"e{i}") for i in range(6)]
+GSI_COUNT = PREFIX + "GlobalSecondaryIndex count exceeds the per-table limit of 20"
+VECTOR_COUNT = PREFIX + "VectorIndex count exceeds the per-table limit of 5"
+
+
+def gsis_and_vectors(gsis: int, vectors: int) -> dict:
+    """``gsis`` GSIs on ``g`` and ``vectors`` vector indexes, each on its own attribute."""
+    return body(
+        [PK, ad("g")],
+        GlobalSecondaryIndexes=[gsi(f"gix{i:02d}", "g") for i in range(gsis)],
+        VectorIndexes=[vi(f"vix{i}", f"e{i}") for i in range(vectors)],
+    )
+
+
 TWELVE = [f"g{i:02d}" for i in range(1, 13)]
 # Nine names in one bucket of 16, which split in 32; nine names in one bucket
 # of 32, which split in 64.
@@ -508,6 +526,14 @@ ROWS = [
         body([PK], VectorIndexes=SIX_VECTORS, BillingMode="PROVISIONED", ProvisionedThroughput=ONE),
         BILLING,
     ),
+    # The vector indexes count in the limit of 20 GSIs, which answers before
+    # the limit of 5 vector indexes.
+    ("gsi-count", body([PK, ad("g")], GlobalSecondaryIndexes=GSIS_21), GSI_COUNT),
+    ("gsi-count-16-and-5-vector-indexes", gsis_and_vectors(16, 5), GSI_COUNT),
+    ("gsi-count-20-and-5-vector-indexes", gsis_and_vectors(20, 5), GSI_COUNT),
+    ("gsi-count-20-and-1-vector-index", gsis_and_vectors(20, 1), GSI_COUNT),
+    ("gsi-count-before-six-vector-indexes", gsis_and_vectors(15, 6), GSI_COUNT),
+    ("six-vector-indexes-beside-one-gsi", gsis_and_vectors(1, 6), VECTOR_COUNT),
     # The lists of the unused definition text: the keys used grow past 12 of
     # 16 buckets, a ninth name in one bucket of a table under 64 buckets
     # doubles it, the doubled table counts the names it holds before it takes
@@ -612,6 +638,38 @@ THROUGHPUT_ON_DEMAND = (
     PREFIX + "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
 )
 IOPS = PREFIX + "You cannot create or delete index while updating table IOPS"
+TWENTY_GSIS = [gsi(f"gix{i}", "gsi", inc(names(f"a{i}-", 5))) for i in range(20)]
+# Tables of 20 indexes with vector indexes: 19 GSIs and a vector index that
+# projects ALL, and 15 GSIs and 5 vector indexes.
+NINETEEN_AND_ONE = body(
+    [PK, ad("g")],
+    GlobalSecondaryIndexes=[gsi(f"gix{i:02d}", "g") for i in range(19)],
+    VectorIndexes=[vi("vix0", "e0", proj=ALL)],
+)
+FIFTEEN_AND_FIVE = gsis_and_vectors(15, 5)
+NEW_GSI = {"AttributeDefinitions": [ad("u")], "GlobalSecondaryIndexUpdates": [{"Create": gsi("gixnew", "u")}]}
+GSI_LIMIT = "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table limit of 20"
+BARE = {"Update": {"IndexName": "gix0"}}
+BARE_TEXT = (
+    PREFIX + "The only Updates for index: gix0 when TableThroughputMode is PAY_PER_REQUEST can be to "
+    "OnDemandThroughput, WarmThroughput"
+)
+ON_DEMAND_UPDATE = {
+    "Update": {"IndexName": "gix0", "OnDemandThroughput": {"MaxReadRequestUnits": 1000, "MaxWriteRequestUnits": 1000}}
+}
+NEW_GSI_OVER_THE_BUDGET = {"Create": gsi("gixnew", "u", inc(["n0"]))}
+EITHER_ON_DYNAMODB = pytest.mark.skipif(
+    not ON_EXTENDDB,
+    reason="DynamoDB answered the four requests of an Update that carries nothing beside a GSI Create past the "
+    "limit with the text of that Update in 23 of 28 sends and with the GSI limit text in 5 (19 and 20 Dec 2026)",
+)
+LOW_WARM = {"ReadUnitsPerSecond": 1, "WriteUnitsPerSecond": 1}
+LOW_WARM_GSI = {"Create": {**gsi("gixnew", "u"), "WarmThroughput": LOW_WARM}}
+LOW_WARM_TEXT = (
+    PREFIX + "Requested ReadUnitsPerSecond for WarmThroughput for index gixnew is lower than initial throughput "
+    "for OnDemand. See: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/"
+    "on-demand-capacity-mode.html#on-demand-capacity-mode-initial"
+)
 NO_DIMENSIONS_CHECK = pytest.mark.xfail(
     configured_backend() == "postgres",
     strict=True,
@@ -680,6 +738,93 @@ UPDATE_ROWS = [
         VALIDATION,
         THROUGHPUT_ON_DEMAND if ON_EXTENDDB else IOPS,
     ),
+    # A table with 20 GSIs, which project 100 names: a GSI Create past the
+    # limit of 20 GSIs, ahead of the budget, and the refusals that come before
+    # the limit.
+    ("gsi-create-past-the-gsi-limit", "twenty_gsis", NEW_GSI, "LimitExceededException", GSI_LIMIT),
+    ("gsi-create-past-19-gsis-and-a-vector-index", "nineteen_and_one", NEW_GSI, "LimitExceededException", GSI_LIMIT),
+    ("gsi-create-past-15-gsis-and-5-vector-indexes", "fifteen_and_five", NEW_GSI, "LimitExceededException",
+     GSI_LIMIT),
+    (
+        "gsi-limit-before-the-budget",
+        "twenty_gsis",
+        {"AttributeDefinitions": [ad("u")], "GlobalSecondaryIndexUpdates": [{"Create": gsi("gixnew", "u", inc(["n0"]))}]},
+        "LimitExceededException",
+        GSI_LIMIT,
+    ),
+    (
+        "taken-name-before-the-gsi-limit",
+        "twenty_gsis",
+        {"AttributeDefinitions": [ad("gsi")], "GlobalSecondaryIndexUpdates": [{"Create": gsi("gix0", "gsi")}]},
+        VALIDATION,
+        "Attempting to create an index which already exists",
+    ),
+    (
+        "definitions-before-the-gsi-limit",
+        "twenty_gsis",
+        {"GlobalSecondaryIndexUpdates": NEW_GSI["GlobalSecondaryIndexUpdates"]},
+        VALIDATION,
+        PREFIX + "AttributeDefinitions is not specified for index: gixnew",
+    ),
+    # The WarmThroughput rules come before the limit, the budget and an index
+    # Update that carries nothing.
+    ("warm-throughput-before-the-gsi-limit", "twenty_gsis", {**NEW_GSI, "GlobalSecondaryIndexUpdates": [LOW_WARM_GSI]},
+     VALIDATION, LOW_WARM_TEXT),
+    (
+        "warm-throughput-before-the-budget",
+        "twenty_gsis",
+        {**NEW_GSI, "GlobalSecondaryIndexUpdates": [{"Create": {**gsi("gixnew", "u", inc(["n0"])), "WarmThroughput": LOW_WARM}}]},
+        VALIDATION,
+        LOW_WARM_TEXT,
+    ),
+    (
+        "warm-throughput-before-a-bare-update",
+        "twenty_gsis",
+        {**NEW_GSI, "GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "gix0"}}, LOW_WARM_GSI]},
+        VALIDATION,
+        LOW_WARM_TEXT,
+    ),
+    (
+        "table-warm-throughput-before-a-bare-update",
+        "twenty_gsis",
+        {"WarmThroughput": LOW_WARM, "GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "gix0"}}]},
+        VALIDATION,
+        PREFIX + "Requested ReadUnitsPerSecond for WarmThroughput for table is lower than current WarmThroughput, "
+        "decreasing WarmThroughput is not supported",
+    ),
+    (
+        "index-warm-throughput-before-a-bare-update",
+        "twenty_gsis",
+        {"GlobalSecondaryIndexUpdates": [
+            {"Update": {"IndexName": "gix0"}}, {"Update": {"IndexName": "gix1", "WarmThroughput": LOW_WARM}}]},
+        VALIDATION,
+        PREFIX + "Requested ReadUnitsPerSecond for WarmThroughput for index gix1 is lower than current WarmThroughput, "
+        "decreasing WarmThroughput is not supported",
+    ),
+    # An index Update that carries nothing beside a GSI Create past the limit,
+    # in either order: ExtendDB answers the Update's text. Main does so beside
+    # the KEYS_ONLY Create and answers the budget text beside the Create over
+    # the budget.
+    ("bare-update-after-a-create-past-the-gsi-limit", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [{"Create": gsi("gixnew", "u")}, BARE]}, VALIDATION, BARE_TEXT,
+     EITHER_ON_DYNAMODB),
+    ("bare-update-before-a-create-past-the-gsi-limit", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [BARE, {"Create": gsi("gixnew", "u")}]}, VALIDATION, BARE_TEXT,
+     EITHER_ON_DYNAMODB),
+    ("bare-update-after-a-create-past-the-gsi-limit-and-the-budget", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [NEW_GSI_OVER_THE_BUDGET, BARE]}, VALIDATION, BARE_TEXT,
+     EITHER_ON_DYNAMODB),
+    ("bare-update-before-a-create-past-the-gsi-limit-and-the-budget", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [BARE, NEW_GSI_OVER_THE_BUDGET]}, VALIDATION, BARE_TEXT,
+     EITHER_ON_DYNAMODB),
+    # An index Update with only OnDemandThroughput beside a GSI Create past the
+    # limit and the budget, in either order: the limit.
+    ("on-demand-update-after-a-create-past-the-gsi-limit-and-the-budget", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [NEW_GSI_OVER_THE_BUDGET, ON_DEMAND_UPDATE]},
+     "LimitExceededException", GSI_LIMIT),
+    ("on-demand-update-before-a-create-past-the-gsi-limit-and-the-budget", "twenty_gsis",
+     {**NEW_GSI, "GlobalSecondaryIndexUpdates": [ON_DEMAND_UPDATE, NEW_GSI_OVER_THE_BUDGET]},
+     "LimitExceededException", GSI_LIMIT),
 ]
 
 
@@ -714,6 +859,30 @@ def provisioned_at_the_budget(table_at_the_budget, dynamodb_client):
     """Skipped where ``table_at_the_budget`` is, since the row creates a
     vector index."""
     yield from _table_at(PROVISIONED_AT_THE_BUDGET, dynamodb_client)
+
+
+@pytest.fixture(scope="module")
+def twenty_gsis(dynamodb_client):
+    with scoped_table(dynamodb_client, [PK, ad("gsi")], GlobalSecondaryIndexes=TWENTY_GSIS) as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def nineteen_and_one(dynamodb_client):
+    yield from _table_at(NINETEEN_AND_ONE, dynamodb_client)
+
+
+@pytest.fixture(scope="module")
+def fifteen_and_five(dynamodb_client):
+    yield from _table_at(FIFTEEN_AND_FIVE, dynamodb_client)
+
+
+def test_create_table_accepts_twenty_indexes_with_vector_indexes(dynamodb_client):
+    """CreateTable with 15 GSIs and 5 vector indexes, 20 indexes in all, is
+    accepted (measured in us-east-1 on 19 Dec 2026)."""
+    for name in _table_at(FIFTEEN_AND_FIVE, dynamodb_client):
+        table = signed_post("DescribeTable", {"TableName": name}).json()["Table"]
+        assert (len(table["GlobalSecondaryIndexes"]), len(table["VectorIndexes"])) == (15, 5)
 
 
 @pytest.mark.parametrize(
