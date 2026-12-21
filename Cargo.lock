@@ -1787,6 +1787,7 @@ dependencies = [
  "extenddb-core",
  "extenddb-storage",
  "extenddb-storage-cassandra",
+ "extenddb-storage-couchbase",
  "extenddb-storage-mongodb",
  "extenddb-storage-postgres",
  "extenddb-storage-sqlite",
@@ -2099,6 +2100,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

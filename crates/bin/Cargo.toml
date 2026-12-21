@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "A DynamoDB-compatible API server that stores data in PostgreSQL, MongoDB, Cassandra or SQLite."
+description = "A DynamoDB-compatible API server that stores data in PostgreSQL, MongoDB, Cassandra, Couchbase or SQLite."
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
@@ -21,6 +21,7 @@ path = "src/main.rs"
 default = ["postgres"]
 postgres = ["extenddb-storage-postgres"]
 cassandra = ["extenddb-storage-cassandra"]
+couchbase = ["extenddb-storage-couchbase"]
 sqlite = ["extenddb-storage-sqlite"]
 # Build the SQLite backend in its zero-config, ephemeral in-memory mode.
 sqlite-memory = ["sqlite", "extenddb-storage-sqlite/memory"]
@@ -43,6 +44,7 @@ dev-mode = ["extenddb-app/dev-mode"]
 extenddb-app = { workspace = true }
 extenddb-storage = { workspace = true }
 extenddb-storage-cassandra = { workspace = true, optional = true }
+extenddb-storage-couchbase = { workspace = true, optional = true }
 extenddb-storage-mongodb = { workspace = true, optional = true }
 extenddb-storage-postgres = { workspace = true, optional = true }
 extenddb-storage-sqlite = { workspace = true, optional = true }
