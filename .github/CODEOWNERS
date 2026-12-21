@@ -30,3 +30,8 @@ docs/adr/                      @amrith @c33howard @jcshepherd @pdf-amzn @LeeroyH
 docs/rfcs/                     @amrith @c33howard @jcshepherd @pdf-amzn @LeeroyHannigan @robinnsc @eliseong @hitesh96db @Navareamol @demohan
 CONTRIBUTING.md                @amrith @c33howard @jcshepherd @pdf-amzn @LeeroyHannigan @robinnsc @eliseong @hitesh96db @Navareamol @demohan
 .github/                       @amrith @c33howard @jcshepherd @pdf-amzn @LeeroyHannigan @robinnsc @eliseong @hitesh96db @Navareamol @demohan
+
+# Couchbase storage backend (experimental). Its CI workflow, devtools and licence
+# notices stay with the default owners above.
+crates/storage-couchbase/      @suravarjjala @ashwin2002
+docs/couchbase-setup.md        @suravarjjala @ashwin2002

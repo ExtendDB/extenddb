@@ -71,6 +71,7 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'manuals/backup-and-restore', label: 'Backup and restore'},
         {type: 'doc', id: 'storage-backends', label: 'Storage backends'},
         {type: 'doc', id: 'cassandra-setup', label: 'Cassandra setup'},
+        {type: 'doc', id: 'couchbase-setup', label: 'Couchbase setup'},
         {type: 'doc', id: 'manuals/event-ticketing-demo', label: 'Event ticketing demo'},
       ],
     },
