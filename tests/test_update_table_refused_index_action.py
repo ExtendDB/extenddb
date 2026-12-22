@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import pytest
 from botocore.exceptions import ClientError
-from conftest import _is_real_dynamodb, scoped_table, wait_for_active
+from conftest import _is_real_dynamodb, configured_backend, scoped_table, wait_for_active
 
 GSI_KEYS = [
     {"AttributeName": "gsiPk", "KeyType": "HASH"},
@@ -205,6 +205,16 @@ REFUSED_INDEX_ACTIONS = {
     ),
 }
 ON_EXTENDDB = not _is_real_dynamodb()
+# The Couchbase backend enforces the service's one-index-action limit itself, so these rows,
+# expected failures for ExtendDB's own gap (#1742), pass there.
+COUCHBASE_ANSWERS_THE_LIMIT = {
+    "create-then-delete",
+    "delete-then-create",
+    "create-then-create-of-an-existing-index",
+    "deletes-of-an-existing-and-a-missing-index",
+    "two-deletes-beside-on-demand-throughput",
+}
+ON_COUCHBASE = configured_backend() == "couchbase"
 # The rows sent to the PROVISIONED table. The other rows go to the
 # PAY_PER_REQUEST table.
 ON_THE_PROVISIONED_TABLE = {
@@ -236,7 +246,13 @@ def _marks(row: str, otherwise: str | None = None) -> list:
     xfail on ExtendDB when ExtendDB answers `otherwise`."""
     marks = [EXTENDDB_ONLY] if row in DELETES_AN_EXISTING_INDEX else []
     if otherwise:
-        marks.append(pytest.mark.xfail(ON_EXTENDDB, strict=True, reason=otherwise))
+        marks.append(
+            pytest.mark.xfail(
+                ON_EXTENDDB and not (ON_COUCHBASE and row in COUCHBASE_ANSWERS_THE_LIMIT),
+                strict=True,
+                reason=otherwise,
+            )
+        )
     return marks
 
 

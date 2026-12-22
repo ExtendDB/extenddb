@@ -188,10 +188,23 @@ none, so a deployment that moves from it sets `off` until that server is gone.
 - **Backups stay in the catalog.** CreateBackup keeps each backup in the catalog, with or
   without a backup store configured, and RestoreTableFromBackup restores the backups
   this backend made; restoring from a filesystem or S3 backup store is not supported.
-- **`UpdateTable` of `TableClass` is not limited.** DynamoDB refuses a third change
-  in 30 days; this backend does not record the changes yet.
 - **`UpdateTable` that changes a stream waits one catalog window** before it answers.
-- **Streams** follow the other backends' single-shard model.
+- **A stream has one shard.** The other backends give each stream four, assigned by a
+  hash of the partition key. Here the records of a table are in one shard, in the order
+  they commit, so a consumer sees the same records and a table's write rate is not split
+  across shards. The test that lists every shard of a stream expects four and is marked
+  as an expected failure for this backend.
+- **TransactWriteItems reports index write units** (`ReturnConsumedCapacity=INDEXES`) for
+  the members that read their item anyway: an Update, and a Put or Delete that has a
+  condition or a stream. A Put or Delete with no condition is written without a read, so
+  its index units are not reported; the table's own units are.
+- **A new table reads CREATING for `control_plane_delay_seconds`** (0.25 s unless the
+  setting says otherwise), with its secondary indexes, as on the other backends and the
+  service. The data plane answers "not found" and `UpdateTable`, `DeleteTable` and
+  `CreateBackup` refuse until it is ACTIVE; a client that waits for ACTIVE is unaffected.
+- **A restored table reports `ItemCount` 0 for a minute** after its copy finishes, as the
+  service's approximate count does, then counts exactly. Other tables always count
+  exactly (within a short budget for a large table).
 - **`DeleteAccount` needs the RBAC settings** while the account has a provisioned
   Couchbase user (`EXTENDDB_PROVISION_ACCOUNT_RBAC`); nothing is deleted without
   them, and a retry completes.

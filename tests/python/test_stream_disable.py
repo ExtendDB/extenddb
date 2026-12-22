@@ -25,6 +25,14 @@ from botocore.exceptions import ClientError
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
 
+# The module fixture pages DescribeStream two shards at a time, so it needs a stream of at
+# least three shards; the Couchbase backend gives a stream one shard per generation.
+pytestmark = pytest.mark.xfail(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() == "couchbase",
+    strict=True,
+    reason="the Couchbase backend gives a stream one shard; the fixture needs three or more",
+)
+
 NEW_AND_OLD = {"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"}
 ITEMS = ["k0", "k1", "k2"]
 

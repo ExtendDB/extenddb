@@ -11,6 +11,8 @@ Measured on the service in us-east-1 on 2026-10-23, the number rows on
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from query_key_size_support import (  # noqa: F401  (fixtures are used by name)
@@ -26,6 +28,16 @@ from query_key_size_support import (  # noqa: F401  (fixtures are used by name)
 )
 
 EURO = "\u20ac"  # three bytes in UTF-8
+
+# The Couchbase backend refuses a partition key number written in non-ASCII digits: the
+# engine binds a LeadingKeys fence to the value's text, so such a value would pass a
+# fence that names another partition. The service serves it, so these rows are expected
+# failures there until the engine binds the fence to the number.
+NON_ASCII_DIGIT_KEY = pytest.mark.xfail(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() == "couchbase",
+    strict=True,
+    reason="the Couchbase backend refuses a partition key in non-ASCII digits (fence bypass)",
+)
 
 
 class TestMultiByteKeySize:
@@ -242,8 +254,8 @@ class TestNumberKeyValues:
             pytest.param("1" * 39, DIGITS_MESSAGE, id="39-digits"),
             pytest.param("1" + "0" * 2100, OVERFLOW_MESSAGE, id="1-then-2100-zeros"),
             pytest.param("0" * 2100 + "1", None, id="2100-zeros-then-1"),
-            pytest.param("\uff11", None, id="fullwidth-1"),
-            pytest.param("\u0967\u0968", None, id="devanagari-12"),
+            pytest.param("\uff11", None, id="fullwidth-1", marks=NON_ASCII_DIGIT_KEY),
+            pytest.param("\u0967\u0968", None, id="devanagari-12", marks=NON_ASCII_DIGIT_KEY),
         ],
     )
     def test_a_number_is_checked_before_it_is_sized(
