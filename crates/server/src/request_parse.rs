@@ -41,12 +41,14 @@
 //! once. None recurses past `serde_json`'s default depth.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::AttributeValue;
 
 use crate::request_syntax::number_byte;
 
@@ -192,14 +194,47 @@ pub(crate) fn parse_request_value_for_operation(
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    let parsed = read_json(body, operation == "SearchVectors", parse_json_value);
-    if operation == "SearchVectors"
-        && matches!(&parsed, Err(DynamoDbError::SerializationException(message)) if message.is_empty())
-        && let Some(message) = eof_message(body)
-    {
-        return Err(DynamoDbError::ValidationException(message));
+    read_json(body, operation == "SearchVectors", parse_json_value)
+}
+
+/// The typed `SearchVectors` request shape, used only to classify a parse
+/// failure the same way the service's typed deserializer does. Required
+/// members stay required so a wrong-typed member fails before a later EOF.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SearchVectorsPayload {
+    #[serde(rename = "IndexName")]
+    index_name: String,
+    #[serde(rename = "SearchVector")]
+    search_vector: Vec<AttributeValue>,
+    #[serde(rename = "TableName")]
+    table_name: String,
+    #[serde(rename = "TopK")]
+    top_k: i64,
+    #[serde(rename = "SearchConditionExpression")]
+    search_condition_expression: Option<String>,
+    #[serde(rename = "ProjectionExpression")]
+    projection_expression: Option<String>,
+    #[serde(rename = "ExpressionAttributeNames")]
+    expression_attribute_names: Option<HashMap<String, String>>,
+    #[serde(rename = "ExpressionAttributeValues")]
+    expression_attribute_values: Option<HashMap<String, AttributeValue>>,
+    #[serde(rename = "ReturnConsumedCapacity")]
+    return_consumed_capacity: Option<String>,
+}
+
+/// The EOF text of the typed `SearchVectors` parse, or `None` when that parse
+/// reaches a type fault (or any other fault) before EOF. Unknown members are
+/// skipped as `IgnoredAny`.
+fn search_vectors_typed_eof_message(body: &[u8]) -> Option<String> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    match SearchVectorsPayload::deserialize(&mut de) {
+        Err(error) if error.classify() == serde_json::error::Category::Eof => {
+            Some(error.to_string())
+        }
+        _ => None,
     }
-    parsed
 }
 
 fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
@@ -738,12 +773,14 @@ fn read_json<T>(
     search_vectors: bool,
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
-    let first_error = match read(body) {
-        Ok(value) => return Ok(value),
-        Err(error) => error,
+    if let Ok(value) = read(body) {
+        return Ok(value);
+    }
+    let first_message = if search_vectors {
+        search_vectors_typed_eof_message(body)
+    } else {
+        None
     };
-    let is_eof = matches!(first_error.classify(), serde_json::error::Category::Eof);
-    let first_message = (search_vectors && is_eof).then(|| first_error.to_string());
     if let Some(rewritten) = rewrite_numbers(body)
         && let Ok(value) = read(&rewritten)
     {
@@ -1265,7 +1302,13 @@ mod tests {
         let deep_put = parse_request_value(deep_body.as_bytes(), deep_depth).unwrap_err();
         assert!(matches!(deep_put, DynamoDbError::SerializationException(_)));
         assert!(deep_put.message().is_empty());
-        let other_faults: [&[u8]; 2] = [b"}".as_slice(), br#"{"TopK":01,"#.as_slice()];
+        let other_faults: [&[u8]; 5] = [
+            b"}".as_slice(),
+            br#"{"TopK":01,"#.as_slice(),
+            br#"{"TableName":123,"IndexName":"i","#.as_slice(),
+            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":1}],"#.as_slice(),
+            br#"{"Unknown":1."#.as_slice(),
+        ];
         for body in other_faults {
             let depth = nesting_depth(body);
             let parsed =

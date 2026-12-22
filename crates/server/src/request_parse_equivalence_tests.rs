@@ -320,7 +320,13 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
         assert_eq!(error, "SerializationException", "{body:?}");
         assert_eq!(message, None, "{body:?}");
     }
-    for body in [b"}".as_slice(), br#"{"TopK":01,"#.as_slice()] {
+    for body in [
+        b"}".as_slice(),
+        br#"{"TopK":01,"#.as_slice(),
+        br#"{"TableName":123,"IndexName":"i","#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":1}],"#.as_slice(),
+        br#"{"Unknown":1."#.as_slice(),
+    ] {
         let (status, error, message) =
             target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
