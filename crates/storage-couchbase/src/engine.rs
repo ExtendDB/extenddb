@@ -7079,15 +7079,16 @@ impl CouchbaseEngine {
     }
 
     /// CreateTable's body. `restore` (internal: RestoreTableFromBackup, as the
-    /// owner node id and the source backup ARN) makes the row CREATING with a
-    /// restore stamp instead of ACTIVE.
+    /// owner node id, the source backup ARN and the `RestoreSummary` the target
+    /// reports while it copies) makes the row CREATING with a restore stamp
+    /// instead of ACTIVE.
     async fn create_table_inner(
         &self,
         account_id: &str,
         input: CreateTableInput,
-        restore: Option<(&str, &str)>,
+        restore: Option<(&str, &str, &RestoreSummary)>,
     ) -> Result<TableDescription, StorageError> {
-        let restore_owner = restore.map(|(owner, _)| owner);
+        let restore_owner = restore.map(|(owner, _, _)| owner);
         // Streams require the record to commit atomically with the data
         // write. That is exactly what the native query-service transaction
         // provides, so streams are allowed whenever transactions are
@@ -7299,7 +7300,12 @@ impl CouchbaseEngine {
         // A restore target is born CREATING and carries its restore stamp from
         // the very first write, so no reader ever sees it ACTIVE before the copy
         // finishes and the janitor can reap it if the worker dies (R1C-01).
-        if let (Some((owner, source)), Some(obj)) = (restore, doc.as_object_mut()) {
+        if let (Some((owner, source, summary)), Some(obj)) = (restore, doc.as_object_mut()) {
+            // DescribeTable reports the summary while the table is CREATING; the
+            // engine reads it to tell a restore target from any other table.
+            if let Ok(v) = serde_json::to_value(summary) {
+                obj.insert("RestoreSummary".into(), v);
+            }
             obj.insert(
                 RESTORE_STARTED_KEY.into(),
                 serde_json::json!(now_epoch_secs()),
@@ -7542,7 +7548,7 @@ impl CouchbaseEngine {
         &self,
         account_id: &str,
         table_name: &str,
-    ) -> Result<(TableDescription, Option<f64>, Option<f64>, bool), StorageError> {
+    ) -> Result<(TableDescription, Option<f64>, Option<f64>, Value), StorageError> {
         let doc = self
             .conn
             .kv_get(
@@ -7554,8 +7560,7 @@ impl CouchbaseEngine {
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
         let at = crate::update_window::transition_at(&doc)?;
         let switched = crate::update_window::switched_at(&doc);
-        let creating = crate::update_window::creating_open(&doc, now_epoch_secs());
-        Ok((table_desc_from_doc(&doc)?, at, switched, creating))
+        Ok((table_desc_from_doc(&doc)?, at, switched, doc))
     }
 
     /// The UPDATING window's length: the `control_plane_delay_seconds` setting
@@ -8751,13 +8756,13 @@ impl TableEngine for CouchbaseEngine {
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_string();
         Box::pin(async move {
-            let (mut desc, transition_at, switched, creating) = self
+            let (mut desc, transition_at, switched, row) = self
                 .load_table_window(&account_id, &input.table_name)
                 .await?;
             let now = now_epoch_secs();
             desc.table_status =
                 crate::update_window::reported_status(desc.table_status, transition_at, now);
-            if creating {
+            if crate::update_window::creating_open(&row, now) {
                 crate::update_window::report_creating(&mut desc);
             }
             desc.provisioned_throughput.last_increase_date_time =
@@ -8785,7 +8790,10 @@ impl TableEngine for CouchbaseEngine {
                     None
                 }
             };
-            if let Some(placement) = placement {
+            // Right after a restore the stored count (0) stands for a moment: the
+            // service's count is approximate and reads 0 there.
+            let settling = restore_count_settling(&row, now);
+            if let Some(placement) = placement.filter(|_| !settling) {
                 let stmt = format!(
                     "SELECT RAW COUNT(*) FROM {} t WHERE t.`_xdb`.`tid` = '{}'",
                     self.items_ks(&placement),
@@ -8847,6 +8855,13 @@ impl TableEngine for CouchbaseEngine {
                         );
                     }
                 }
+            }
+            // ItemCount and TableSizeBytes read 0 while the table is CREATING (a
+            // restore target mid-copy), as they do at ACTIVE on the service
+            // (measured, also from a source that reported items).
+            if desc.table_status == TableStatus::Creating {
+                desc.item_count = 0;
+                desc.table_size_bytes = 0;
             }
             Ok(shape_billing_for_response(desc))
         })
@@ -26435,6 +26450,16 @@ impl CouchbaseEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default(),
             )?;
+            // A backup a CREATING restore target still reads is in use (the service
+            // answers BackupInUseException). Two restores sent at the same instant
+            // can both pass this read; each copies from the same snapshot, so
+            // neither is wrong, only the refusal is not exact.
+            if let Some(holder) = this.restore_in_progress_from(&backup_arn).await? {
+                return Err(extenddb_storage::backup_catalog::backup_in_use(
+                    &holder,
+                    &backup_arn,
+                ));
+            }
             let key_schema: Vec<KeySchemaElement> =
                 serde_json::from_value(doc.get("key_schema").cloned().unwrap_or(Value::Null))
                     .map_err(|e| StorageError::Internal(format!("corrupt backup entry: {e}")))?;
@@ -26487,11 +26512,22 @@ impl CouchbaseEngine {
             // Create, copy and record as one detached task, as CreateBackup does
             // (BR-02): a client that times out on a large restore must not leave a
             // half-copied table behind.
+            // The summary the target reports while it copies: the source table's ARN
+            // and the BACKUP's creation time as `RestoreDateTime` (measured on
+            // DynamoDB), in progress. The final one, stored at ACTIVE, is the same
+            // with the flag down.
             let summary = RestoreSummary {
                 source_backup_arn: Some(backup_arn.clone()),
-                source_table_arn: None,
-                restore_date_time: now_epoch_secs(),
+                source_table_arn: doc
+                    .get("table_arn")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                restore_date_time: doc.get("created_at").and_then(Value::as_f64).unwrap_or(0.0),
+                restore_in_progress: true,
+            };
+            let done_summary = RestoreSummary {
                 restore_in_progress: false,
+                ..summary.clone()
             };
             let (created_tx, created_rx) =
                 tokio::sync::oneshot::channel::<Result<TableDescription, StorageError>>();
@@ -26500,7 +26536,7 @@ impl CouchbaseEngine {
                 // not clean up, the existing table is not ours to delete.
                 let owner = crate::leader::node_id();
                 let mut desc = match this
-                    .create_table_inner(&account_id, input, Some((&owner, &backup_arn)))
+                    .create_table_inner(&account_id, input, Some((&owner, &backup_arn, &summary)))
                     .await
                 {
                     Ok(d) => d,
@@ -26549,7 +26585,7 @@ impl CouchbaseEngine {
                 // (a bare `?` used to leave it ACTIVE and partial). The internal
                 // copy writes by table id, so it does not depend on the status.
                 let outcome: Result<(), StorageError> = async {
-                    let summary_json = serde_json::to_value(&summary)
+                    let summary_json = serde_json::to_value(&done_summary)
                         .map_err(|e| StorageError::Internal(e.to_string()))?;
                     // Heartbeat while copying, so the janitor can tell this live
                     // copy from an orphan left by a dead worker (R1C-06).
@@ -26604,7 +26640,7 @@ impl CouchbaseEngine {
                     return Err(e);
                 }
                 desc.table_status = TableStatus::Active;
-                desc.restore_summary = Some(summary);
+                desc.restore_summary = Some(done_summary);
                 // Preserve the Provisioned billing-shaping applied on all other
                 // describe/restore return sites (kept across #171's detached-copy rewrite).
                 Ok::<_, StorageError>(shape_billing_for_response(desc))
@@ -27127,17 +27163,22 @@ impl CouchbaseEngine {
     /// Whether a restore target is still being copied from `backup_arn`: a
     /// CREATING table whose restore stamp names it (the stamp is removed when the
     /// copy finishes, in [`mark_restore_done`]).
-    async fn restore_in_progress_from(&self, backup_arn: &str) -> Result<bool, StorageError> {
+    async fn restore_in_progress_from(
+        &self,
+        backup_arn: &str,
+    ) -> Result<Option<String>, StorageError> {
         let rows = self
             .conn
             .rows_consistent(&format!(
-                "SELECT RAW 1 FROM {} t WHERE t.`TableStatus` = 'CREATING' \
+                "SELECT RAW t.`TableName` FROM {} t WHERE t.`TableStatus` = 'CREATING' \
                  AND t.`{RESTORE_SOURCE_KEY}` = '{}' LIMIT 1",
                 self.tables(),
                 crate::conn::escape(backup_arn)
             ))
             .await?;
-        Ok(!rows.is_empty())
+        Ok(rows
+            .first()
+            .map(|v| v.as_str().unwrap_or_default().to_string()))
     }
 
     /// Janitor pass: delete restore targets orphaned in CREATING by a dead
@@ -27456,19 +27497,6 @@ fn backup_usable(status: &str) -> Result<(), StorageError> {
             "Backup is not available (status {other})"
         ))),
     }
-}
-
-/// DeleteBackup refused while a restore is still copying from the backup.
-/// DynamoDB answers `BackupInUseException`; the pinned upstream has no such
-/// error. The backup handlers' `storage_err_to_dynamo` maps only a few variants
-/// (`IndexesInUse` is not among them and became a 500 `InternalServerError`, seen
-/// live); `TableAlreadyExists` is the one that reaches the client as
-/// `ResourceInUseException` with this message.
-fn backup_in_use_error() -> StorageError {
-    StorageError::TableAlreadyExists(
-        "Backup is in use by a restore that is still copying; it cannot be deleted until the restore finishes"
-            .into(),
-    )
 }
 
 /// DeleteBackup of a backup whose copy is still running is refused (R1B-04).
@@ -27896,9 +27924,9 @@ impl BackupEngine for CouchbaseEngine {
         );
         let this = self.clone();
         Box::pin(async move {
-            let (desc, _, _, creating) = this.load_table_window(&account_id, &table_name).await?;
+            let (desc, _, _, row) = this.load_table_window(&account_id, &table_name).await?;
             refuse_backup_while_creating(&desc)?;
-            if creating {
+            if crate::update_window::creating_open(&row, now_epoch_secs()) {
                 return Err(StorageError::TableNotFound(desc.table_name.clone()));
             }
             // The vector indexes a restore recreates, with the slot each one keeps its
@@ -27921,10 +27949,10 @@ impl BackupEngine for CouchbaseEngine {
             let ttl_state = this.load_ttl_state(&account_id, &table_name).await?;
             this.ensure_backups_collection().await?;
 
-            // Millisecond timestamp plus a random suffix, like the reference
-            // backends: non-guessable, and no same-millisecond collisions.
-            let millis = (now_epoch_secs() * 1000.0) as i64;
-            let id = format!("{millis}-{}", crate::bootstrap::random_hex(4));
+            // The shared id: 14-digit zero-padded epoch milliseconds, `-`, eight hex
+            // digits. Every backend issues the same shape so the ListBackups cursor
+            // can place an ARN whose backup was deleted from the time in its id.
+            let id = extenddb_storage::util::new_backup_id();
             let backup_arn = format!(
                 "{}/backup/{id}",
                 table_arn(&this.region, &account_id, &table_name)
@@ -27933,7 +27961,9 @@ impl BackupEngine for CouchbaseEngine {
             // A snapshot never has a catalog row: it is always the shared collection.
             this.cache_placement(&snapshot_tid, Placement::shared());
 
-            let created_at = now_epoch_secs();
+            // The time the id carries, so the ARN and BackupCreationDateTime agree.
+            let created_at = extenddb_storage::util::backup_creation_date_time(&backup_arn)
+                .unwrap_or_else(now_epoch_secs);
             // Write the catalog doc FIRST, as CREATING, BEFORE copying any items. A
             // client timeout or crash mid-copy then leaves a marker the backup janitor
             // can reap (snapshot items + this doc) instead of orphan `bk-` documents
@@ -28223,10 +28253,13 @@ impl BackupEngine for CouchbaseEngine {
             this.set_backup_delete_requested(&id, &token, true).await?;
             fault_point!("backup_delete_after_mark");
             match this.restore_in_progress_from(&backup_arn).await {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(None) => {}
+                Ok(Some(target)) => {
                     let _ = this.set_backup_delete_requested(&id, &token, false).await;
-                    return Err(backup_in_use_error());
+                    return Err(extenddb_storage::backup_catalog::backup_in_use(
+                        &target,
+                        &backup_arn,
+                    ));
                 }
                 Err(e) => {
                     let _ = this.set_backup_delete_requested(&id, &token, false).await;
@@ -28332,6 +28365,22 @@ fn delete_flag_after(flag: Option<&Value>, token: &str, on: bool) -> Option<Valu
     (!tokens.is_empty()).then_some(Value::Array(tokens))
 }
 const RESTORE_HEARTBEAT_KEY: &str = "XRestoreHeartbeat";
+/// When a restore target became ACTIVE.
+const RESTORE_DONE_KEY: &str = "XRestoreDoneAt";
+/// How long after a restore finishes DescribeTable keeps the stored ItemCount (0)
+/// instead of counting. The service's count is approximate and refreshed about
+/// every six hours, so a restored table reads 0 for a while (measured, also from
+/// a source that reported items); this backend counts exactly, so it holds the
+/// service's answer only for this short settling period.
+const RESTORE_COUNT_SETTLE_SECS: f64 = 60.0;
+
+/// Whether the row is a restore target that finished less than
+/// [`RESTORE_COUNT_SETTLE_SECS`] ago.
+fn restore_count_settling(row: &Value, now: f64) -> bool {
+    row.get(RESTORE_DONE_KEY)
+        .and_then(Value::as_f64)
+        .is_some_and(|done| now - done < RESTORE_COUNT_SETTLE_SECS)
+}
 /// The restoring instance refreshes the heartbeat this often...
 const RESTORE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// ...and a CREATING restore target silent for longer than this is an orphan
@@ -28395,6 +28444,10 @@ fn delete_allowed(
 
 /// Catalog patch: the copy is verified; ACTIVE and the summary in one write.
 fn mark_restore_done(obj: &mut serde_json::Map<String, Value>, summary: &Value) {
+    obj.insert(
+        RESTORE_DONE_KEY.to_string(),
+        serde_json::json!(now_epoch_secs()),
+    );
     obj.insert(
         "TableStatus".to_string(),
         Value::String("ACTIVE".to_string()),
@@ -28462,15 +28515,25 @@ mod restore_tests {
     }
 
     #[test]
-    fn a_backup_in_use_by_a_restore_is_refused_as_resource_in_use() {
-        // The restore stamp names the source backup, and the janitor's scan and
-        // the DeleteBackup guard look for exactly that key.
+    fn a_restored_table_settles_before_it_counts() {
+        let done = json!({ RESTORE_DONE_KEY: 1000.0 });
+        assert!(restore_count_settling(&done, 1059.9));
+        assert!(!restore_count_settling(&done, 1060.0));
+        assert!(!restore_count_settling(&json!({}), 1000.0));
+    }
+
+    #[test]
+    fn a_backup_in_use_by_a_restore_is_the_backup_in_use_error() {
+        // The restore stamp names the source backup, and the janitor's scan, the
+        // DeleteBackup guard and a second restore look for exactly that key.
         assert_eq!(RESTORE_SOURCE_KEY, "XRestoreSource");
-        // The variant the backup handlers answer as ResourceInUseException (not
-        // `IndexesInUse`, which they answer as a 500).
-        match backup_in_use_error() {
-            StorageError::TableAlreadyExists(m) => assert!(m.contains("restore"), "{m}"),
-            other => panic!("expected the ResourceInUse variant, got {other:?}"),
+        // The shared variant the engine answers as BackupInUseException, with
+        // the service's text (naming the backup, not the target).
+        match extenddb_storage::backup_catalog::backup_in_use("t", "arn:b") {
+            StorageError::BackupInUse(m) => {
+                assert_eq!(m, "Backup is being used to restore another table: arn:b")
+            }
+            other => panic!("expected BackupInUse, got {other:?}"),
         }
     }
 
