@@ -33,6 +33,16 @@ pub(crate) const TRANSITION_KEY: &str = "XStatusTransitionAt";
 /// reports it (see [`reported_increase`]).
 pub(crate) const SWITCH_KEY: &str = "XSwitchIncreaseAt";
 
+/// The catalog row key that holds the end of a CREATING window, in epoch
+/// seconds. CreateTable writes it with the row, which is stored ACTIVE: the
+/// table is REPORTED CREATING (DescribeTable, the data plane, UpdateTable,
+/// DeleteTable, CreateBackup) until the instant passes, as the reference
+/// backends hold a new table CREATING for `control_plane_delay_seconds`. Nothing
+/// has to flip the row afterwards, so no worker or janitor is involved and a
+/// crash cannot strand a table in CREATING. A restore target does not carry it:
+/// its CREATING is stored and ends with the copy.
+pub(crate) const CREATING_KEY: &str = "XCreatingUntil";
+
 /// The settings key of the window's length.
 pub(crate) const DELAY_SETTING: &str = "control_plane_delay_seconds";
 
@@ -112,6 +122,25 @@ pub(crate) fn switches_to_provisioned(input: &UpdateTableInput, stored: &TableDe
     stored_pay_per_request(stored)
         && input.provisioned_throughput.is_some()
         && input.billing_mode != Some(BillingMode::PayPerRequest)
+}
+
+/// Whether the row is inside its CREATING window at `now`. An unreadable value
+/// is no window: the row is served as ACTIVE, as it is stored.
+pub(crate) fn creating_open(raw: &Value, now: f64) -> bool {
+    raw.get(CREATING_KEY)
+        .and_then(Value::as_f64)
+        .is_some_and(|until| until > now)
+}
+
+/// The description of a table inside its CREATING window as DescribeTable and
+/// CreateTable answer it: the table and every GSI created with it CREATING (a
+/// GSI created with its table has the status of the table, measured in
+/// us-east-1, 2026-12-18).
+pub(crate) fn report_creating(desc: &mut TableDescription) {
+    desc.table_status = TableStatus::Creating;
+    for g in desc.global_secondary_indexes.iter_mut().flatten() {
+        g.index_status = "CREATING".to_string();
+    }
 }
 
 /// Whether the row is inside a window at `now`.
@@ -348,6 +377,39 @@ mod tests {
         assert_eq!(
             transition_at(&json!({ TRANSITION_KEY: null })).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_creating_window_is_open_until_its_end() {
+        let row = json!({ CREATING_KEY: 100.0 });
+        assert!(creating_open(&row, 99.9));
+        assert!(!creating_open(&row, 100.0));
+        assert!(!creating_open(&json!({}), 0.0));
+        assert!(!creating_open(&json!({ CREATING_KEY: "soon" }), 0.0));
+        assert!(!creating_open(&json!({ CREATING_KEY: null }), 0.0));
+    }
+
+    #[test]
+    fn a_creating_table_reports_itself_and_its_gsis_creating() {
+        let key = json!([{"AttributeName": "pk", "KeyType": "HASH"}]);
+        let mut d: TableDescription = serde_json::from_value(json!({
+            "TableName": "t", "TableStatus": "ACTIVE", "KeySchema": key,
+            "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn", "TableId": "id",
+            "AttributeDefinitions": [], "CreationDateTime": 0.0, "DeletionProtectionEnabled": false,
+            "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0},
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "g", "IndexStatus": "ACTIVE", "KeySchema": key,
+                "Projection": {"ProjectionType": "ALL"},
+                "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"
+            }]
+        }))
+        .unwrap();
+        report_creating(&mut d);
+        assert_eq!(d.table_status, TableStatus::Creating);
+        assert_eq!(
+            d.global_secondary_indexes.unwrap()[0].index_status,
+            "CREATING"
         );
     }
 

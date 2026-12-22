@@ -470,6 +470,13 @@ impl CouchbaseEngine {
     }
 }
 
+/// `LastUpdateToPayPerRequestDateTime` of a table created on demand: its
+/// creation time, as the service and the reference backends report it. A
+/// provisioned table has none.
+fn on_demand_since(mode: BillingMode, created_at: f64) -> Option<f64> {
+    matches!(mode, BillingMode::PayPerRequest).then_some(created_at)
+}
+
 /// `TableDescription::creation_date_time`: optional on ExtendDB main, where a
 /// `DELETING` table's description omits it.
 fn creation_stamp(t: f64) -> Option<f64> {
@@ -1808,6 +1815,12 @@ mod write_guard_tests {
         )?;
         validate_index_key_types(&table(), &touched)?;
         Ok(img)
+    }
+
+    #[test]
+    fn an_on_demand_table_reports_its_creation_as_the_last_switch() {
+        assert_eq!(on_demand_since(BillingMode::PayPerRequest, 5.5), Some(5.5));
+        assert_eq!(on_demand_since(BillingMode::Provisioned, 5.5), None);
     }
 
     /// An update the stored item cannot take cancels a TransactWriteItems action
@@ -7175,12 +7188,13 @@ impl CouchbaseEngine {
         let billing_mode = create_billing_mode(&input);
         // The window a requested WarmThroughput reports UPDATING for (CB-79).
         let warm_delay = self.control_plane_delay().await;
+        let created_at = now_epoch_secs();
         let desc = TableDescription {
             table_name: input.table_name.clone(),
             key_schema: input.key_schema.clone(),
             attribute_definitions: input.attribute_definitions.clone(),
             table_status: initial_table_status(restore_owner),
-            creation_date_time: creation_stamp(now_epoch_secs()),
+            creation_date_time: creation_stamp(created_at),
             latest_stream_arn: stream_label
                 .as_ref()
                 .map(|l| format!("{table_arn}/stream/{l}")),
@@ -7203,7 +7217,7 @@ impl CouchbaseEngine {
             },
             billing_mode_summary: Some(BillingModeSummary {
                 billing_mode,
-                last_update_to_pay_per_request_date_time: None,
+                last_update_to_pay_per_request_date_time: on_demand_since(billing_mode, created_at),
             }),
             deletion_protection_enabled: input.deletion_protection_enabled.unwrap_or(false),
             table_class_summary: input
@@ -7327,9 +7341,20 @@ impl CouchbaseEngine {
                 obj.insert(ITEM_LAYOUT_KEY.into(), serde_json::json!(1));
             }
         }
+        let creating_window = restore.is_none() && warm_delay > 0.0;
 
         if let Err(e) = self.create_table_indexes(&placement, &desc).await {
             return Err(rollback.undo(index_ddl_failure(e)).await);
+        }
+
+        // A new table is reported CREATING for the control-plane delay, then ACTIVE
+        // with nothing to flip (see `update_window::CREATING_KEY`). The window
+        // starts now, after the index DDL, which can take longer than the delay.
+        if creating_window && let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                crate::update_window::CREATING_KEY.into(),
+                serde_json::json!(now_epoch_secs() + warm_delay),
+            );
         }
 
         // DynamoDB requires ResourceInUseException on a duplicate name, so
@@ -7379,6 +7404,10 @@ impl CouchbaseEngine {
             );
         }
 
+        let mut desc = desc;
+        if creating_window {
+            crate::update_window::report_creating(&mut desc);
+        }
         Ok(shape_billing_for_response(desc))
     }
 
@@ -7411,8 +7440,13 @@ impl CouchbaseEngine {
         // target mid-copy); an internal delete (the restore's own cleanup, the
         // reaper) is aimed at ONE incarnation and never removes a different table
         // that reuses the name.
+        let reported_status = if crate::update_window::creating_open(&raw, now_epoch_secs()) {
+            TableStatus::Creating
+        } else {
+            desc.table_status
+        };
         delete_allowed(
-            &desc.table_status,
+            &reported_status,
             &desc.table_id,
             expected_tid,
             allow_creating,
@@ -7508,7 +7542,7 @@ impl CouchbaseEngine {
         &self,
         account_id: &str,
         table_name: &str,
-    ) -> Result<(TableDescription, Option<f64>, Option<f64>), StorageError> {
+    ) -> Result<(TableDescription, Option<f64>, Option<f64>, bool), StorageError> {
         let doc = self
             .conn
             .kv_get(
@@ -7520,7 +7554,8 @@ impl CouchbaseEngine {
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
         let at = crate::update_window::transition_at(&doc)?;
         let switched = crate::update_window::switched_at(&doc);
-        Ok((table_desc_from_doc(&doc)?, at, switched))
+        let creating = crate::update_window::creating_open(&doc, now_epoch_secs());
+        Ok((table_desc_from_doc(&doc)?, at, switched, creating))
     }
 
     /// The UPDATING window's length: the `control_plane_delay_seconds` setting
@@ -8716,12 +8751,15 @@ impl TableEngine for CouchbaseEngine {
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_string();
         Box::pin(async move {
-            let (mut desc, transition_at, switched) = self
+            let (mut desc, transition_at, switched, creating) = self
                 .load_table_window(&account_id, &input.table_name)
                 .await?;
             let now = now_epoch_secs();
             desc.table_status =
                 crate::update_window::reported_status(desc.table_status, transition_at, now);
+            if creating {
+                crate::update_window::report_creating(&mut desc);
+            }
             desc.provisioned_throughput.last_increase_date_time =
                 crate::update_window::reported_increase(
                     desc.provisioned_throughput.last_increase_date_time,
@@ -9218,7 +9256,7 @@ impl TableEngine for CouchbaseEngine {
                     d.get("TableStatus")
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
-                )
+                ) || crate::update_window::creating_open(d, now_epoch_secs())
             }) {
                 return Err(StorageError::TableNotFound(table_name));
             }
@@ -11645,6 +11683,9 @@ fn plan_update_gated(
     // After request validation, as DynamoDB orders it: a malformed request on a
     // CREATING table is a ValidationException, a valid one is refused.
     refuse_while_creating(current)?;
+    if crate::update_window::creating_open(raw, now) {
+        return Err(StorageError::TableNotActive(current.table_name.clone()));
+    }
     // Decided on `raw`, the row the catalog write replaces with its CAS, so of
     // capacity changes sent together one applies (CB-33).
     crate::update_window::check_capacity_change(raw, current, input, now)?;
@@ -21630,7 +21671,8 @@ impl CouchbaseEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), StorageError>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<TransactWriteImages, StorageError>> + Send>> {
+        let nkeys_members = ops.len();
         // Owned copy: the key borrows from the caller's frame.
         let idem: Option<(String, String, String)> = idempotency.map(|k| {
             (
@@ -22060,6 +22102,10 @@ impl CouchbaseEngine {
             let mut absence_only: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
+            // The `(old, new)` images of the attempt that commits, from the reads it
+            // already made (see `TransactWriteImages`).
+            let images_slot: std::sync::Mutex<TransactWriteImages> =
+                std::sync::Mutex::new(Vec::new());
             let outcome: Result<(), StorageError> = async {
             // The attempts below run inside this block (left at their original
             // indentation) so every exit — commit, cancel, error — releases the leases.
@@ -22095,8 +22141,11 @@ impl CouchbaseEngine {
                 // sequence numbers are taken only once every condition has
                 // passed, right before the transaction (DC-07).
                 let mut pending_records = Vec::new();
+                // One `(old, new)` pair per member; `(None, None)` where the member
+                // read nothing (a blind Put or Delete) or wrote nothing.
+                let mut images: TransactWriteImages = vec![(None, None); plans.len()];
 
-                for plan in &plans {
+                for (plan_ix, plan) in plans.iter().enumerate() {
                     match plan {
                         TxPlan::Put { dk, doc, item, key_info, cond, maps, ccf, attr_not_exists, stream } => {
                             // A wrong-typed index key cancels this action (XT-12);
@@ -22135,6 +22184,7 @@ impl CouchbaseEngine {
                                 }
                                 // An identical re-put is still written (the op
                                 // stays aligned with `plans`) but emits no record.
+                                images[plan_ix] = (old.clone(), Some(item.clone()));
                                 if let Some(event) = stream_event(old.as_ref(), Some(item)) {
                                     let keys = Self::key_attrs(key_info, item);
                                     pending_records.push((key_info, cap, event, keys, old, Some(item.clone())));
@@ -22171,6 +22221,10 @@ impl CouchbaseEngine {
                                             reasons.push(ccf_reason(*ccf, raw.as_ref().map(|_| &subject)));
                                             bridge_ops.push(Value::Null);
                                         } else {
+                                            images[plan_ix] = (
+                                                raw.as_ref().map(|_| subject.clone()),
+                                                Some(item.clone()),
+                                            );
                                             reasons.push(none_reason());
                                             bridge_ops.push(serde_json::json!({
                                                 "action": "replace-expect", "key": dk, "doc": doc,
@@ -22211,6 +22265,7 @@ impl CouchbaseEngine {
                                         }));
                                     }
                                     Some(o) => {
+                                        images[plan_ix] = (Some(o.clone()), None);
                                         let keys = Self::key_attrs(key_info, o);
                                         pending_records.push((
                                             key_info, cap, StreamEventName::Remove, keys, old.clone(), None));
@@ -22243,6 +22298,9 @@ impl CouchbaseEngine {
                                             bridge_ops.push(Value::Null);
                                         } else {
                                             reasons.push(none_reason());
+                                            if raw.is_some() {
+                                                images[plan_ix] = (Some(subject.clone()), None);
+                                            }
                                             bridge_ops.push(match &raw {
                                                 Some(_) => serde_json::json!({
                                                     "action": "delete-expect", "key": dk, "expect_cas": cas,
@@ -22340,6 +22398,7 @@ impl CouchbaseEngine {
                                 continue;
                             }
                             let item = staged_update.image.clone();
+                            images[plan_ix] = (raw.as_ref().map(|_| subject.clone()), Some(item.clone()));
                             // REMOVE/DELETE only, on an absent item: DynamoDB writes
                             // nothing (no item, no index entry, no stream record),
                             // but the condition ran and the transaction still
@@ -22349,6 +22408,7 @@ impl CouchbaseEngine {
                             // passed on a missing item, so a concurrent create
                             // cannot slip in before this transaction commits.
                             if raw.is_none() && removes_only(actions) {
+                                images[plan_ix] = (None, None);
                                 reasons.push(none_reason());
                                 bridge_ops.push(serde_json::json!({
                                     "action": "check", "key": dk, "expect_cas": Value::Null,
@@ -22419,6 +22479,9 @@ impl CouchbaseEngine {
                 if let Some(e) = empty_fault.or(apply_fault) {
                     return Err(e);
                 }
+                *images_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = images;
 
                 // Route each per-plan mutation op to its table's collection (the
                 // isolation ladder). bridge_ops is 1:1 with `plans` here, before
@@ -22719,7 +22782,19 @@ impl CouchbaseEngine {
                 }
                 this.release_txn_leases(&release, &lease_id).await;
             }
-            fit_cancel(plans.len(), outcome)
+            fit_cancel(plans.len(), outcome).map(|()| {
+                let images = std::mem::take(
+                    &mut *images_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                // One pair per member, whatever path committed.
+                if images.len() == nkeys_members {
+                    images
+                } else {
+                    vec![(None, None); nkeys_members]
+                }
+            })
         }))
     }
 
@@ -25075,19 +25150,18 @@ impl DataEngine for CouchbaseEngine {
         })
     }
 
-    /// One `(None, None)` image pair per member. ExtendDB rates a member's index
-    /// write units from its old and new image, so with no images the index
-    /// units of `ConsumedCapacity` for `TransactWriteItems` are approximate
-    /// (the table's own units are exact). Reading the images would add reads to
-    /// the commit path, which was ruled out.
+    /// The `(old, new)` image of each member, for the engine to rate its index
+    /// writes from. They come from the reads the transaction already makes: an
+    /// Update (it reads the item to apply its expression) and a Put or Delete that
+    /// has a condition or a stream. A blind Put or Delete reads nothing, so its
+    /// pair is `(None, None)` and its index units are not reported; reading the
+    /// item only to rate it would add a read to the commit path.
     fn transact_write_items(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
     ) -> Pin<Box<dyn Future<Output = Result<TransactWriteImages, StorageError>> + Send>> {
-        let members = ops.len();
-        let done = self.transact_write_items_unit(ops, idempotency);
-        Box::pin(async move { done.await.map(|()| vec![(None, None); members]) })
+        self.transact_write_items_unit(ops, idempotency)
     }
 
     fn cleanup_expired_idempotency_tokens(
@@ -27822,8 +27896,11 @@ impl BackupEngine for CouchbaseEngine {
         );
         let this = self.clone();
         Box::pin(async move {
-            let desc = this.load_table(&account_id, &table_name).await?;
+            let (desc, _, _, creating) = this.load_table_window(&account_id, &table_name).await?;
             refuse_backup_while_creating(&desc)?;
+            if creating {
+                return Err(StorageError::TableNotFound(desc.table_name.clone()));
+            }
             // The vector indexes a restore recreates, with the slot each one keeps its
             // vectors in (UpdateTable can leave the slots out of order, CB-28). An index
             // still being built is left out: its items do not all carry the field yet,
