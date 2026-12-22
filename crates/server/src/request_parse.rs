@@ -41,14 +41,14 @@
 //! once. None recurses past `serde_json`'s default depth.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 
 use serde::Deserialize;
-use serde::de::DeserializeSeed;
+use serde::de::{DeserializeSeed, IgnoredAny};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::AttributeValue;
 
 use crate::request_syntax::number_byte;
 
@@ -206,35 +206,153 @@ struct SearchVectorsPayload {
     #[serde(rename = "IndexName")]
     index_name: String,
     #[serde(rename = "SearchVector")]
-    search_vector: Vec<AttributeValue>,
+    search_vector: Vec<MirrorValue>,
     #[serde(rename = "TableName")]
     table_name: String,
     #[serde(rename = "TopK")]
-    top_k: i64,
+    top_k: i32,
     #[serde(rename = "SearchConditionExpression")]
     search_condition_expression: Option<String>,
     #[serde(rename = "ProjectionExpression")]
     projection_expression: Option<String>,
     #[serde(rename = "ExpressionAttributeNames")]
-    expression_attribute_names: Option<HashMap<String, String>>,
+    expression_attribute_names: Option<UniqueKeyMap<String>>,
     #[serde(rename = "ExpressionAttributeValues")]
-    expression_attribute_values: Option<HashMap<String, AttributeValue>>,
+    expression_attribute_values: Option<UniqueKeyMap<MirrorValue>>,
     #[serde(rename = "ReturnConsumedCapacity")]
     return_consumed_capacity: Option<String>,
 }
 
-/// The EOF text of the typed `SearchVectors` parse, or `None` when that parse
-/// reaches a type fault (or any other fault) before EOF. Unknown members are
-/// skipped as `IgnoredAny`.
-fn search_vectors_typed_eof_message(body: &[u8]) -> Option<String> {
-    let mut de = serde_json::Deserializer::from_slice(body);
-    de.disable_recursion_limit();
-    match SearchVectorsPayload::deserialize(&mut de) {
-        Err(error) if error.classify() == serde_json::error::Category::Eof => {
-            Some(error.to_string())
+/// The typed request read from a JSON object only: a top-level array is a type
+/// fault, where a derived struct would read it as a sequence.
+struct MirrorRequest;
+
+impl<'de> Deserialize<'de> for MirrorRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = MirrorRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<MirrorRequest, A::Error> {
+                SearchVectorsPayload::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|_| MirrorRequest)
+            }
         }
-        _ => None,
+        deserializer.deserialize_map(RequestVisitor)
     }
+}
+
+/// A map that refuses a repeated key at its own level, as the service does for
+/// `ExpressionAttributeNames` and `ExpressionAttributeValues`.
+struct UniqueKeyMap<V>(PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueKeyMap<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor<V>(PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueVisitor<V> {
+            type Value = UniqueKeyMap<V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UniqueKeyMap<V>, A::Error> {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("Duplicate key found in payload"));
+                    }
+                    map.next_value::<V>()?;
+                }
+                Ok(UniqueKeyMap(PhantomData))
+            }
+        }
+        deserializer.deserialize_map(UniqueVisitor(PhantomData))
+    }
+}
+
+/// An attribute value read by descriptor name and payload JSON type only. The
+/// service checks nothing more at this stage: `{"NULL":false}`, `{"SS":[]}`
+/// and `{"B":"Y"}` all read cleanly, and only an unknown descriptor is a
+/// fault of its own.
+struct MirrorValue;
+
+impl<'de> Deserialize<'de> for MirrorValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "NULL", "BOOL"];
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = MirrorValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<MirrorValue, A::Error> {
+                let Some(name) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::invalid_length(0, &"one descriptor"));
+                };
+                match name.as_str() {
+                    "S" | "N" | "B" => {
+                        map.next_value::<String>()?;
+                    }
+                    "SS" | "NS" | "BS" => {
+                        map.next_value::<Vec<String>>()?;
+                    }
+                    "M" => {
+                        map.next_value::<HashMap<String, MirrorValue>>()?;
+                    }
+                    "L" => {
+                        map.next_value::<Vec<MirrorValue>>()?;
+                    }
+                    "NULL" | "BOOL" => {
+                        map.next_value::<bool>()?;
+                    }
+                    _ => return Err(serde::de::Error::unknown_variant(&name, DESCRIPTORS)),
+                }
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(MirrorValue)
+            }
+        }
+        deserializer.deserialize_map(ValueVisitor)
+    }
+}
+
+/// The parser text the typed `SearchVectors` parse answers as a
+/// `ValidationException`, or `None` when that parse reaches a type fault (or
+/// any other fault) first. The text is an EOF fault or a `Data` fault that
+/// starts `invalid value`, `duplicate field` or `unknown variant`. The parse
+/// keeps `serde_json`'s default recursion limit, as the service does. Unknown
+/// members are skipped as `IgnoredAny`.
+fn search_vectors_typed_message(body: &[u8]) -> Option<String> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let error = MirrorRequest::deserialize(&mut de).err()?;
+    let text = error.to_string();
+    let validation = match error.classify() {
+        serde_json::error::Category::Eof => true,
+        serde_json::error::Category::Data => {
+            ["invalid value", "duplicate field", "unknown variant"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+        }
+        _ => false,
+    };
+    validation.then_some(text)
 }
 
 fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
@@ -777,7 +895,7 @@ fn read_json<T>(
         return Ok(value);
     }
     let first_message = if search_vectors {
-        search_vectors_typed_eof_message(body)
+        search_vectors_typed_message(body)
     } else {
         None
     };
