@@ -19586,8 +19586,11 @@ mod stream_event_tests {
 // client that goes away mid-write cannot leave a number unresolved (PR-27).
 // ---------------------------------------------------------------------------
 
-/// GetRecords returns at most 1 MB of records per call, as DynamoDB does.
-const GET_RECORDS_MAX_BYTES: u64 = 1024 * 1024;
+/// The byte budget of one storage read: none. The engine reads in batches and
+/// ends each GetRecords page itself, at the record that brings it to about
+/// 512 KiB, and it reads a batch shorter than it asked for as the end of the
+/// shard, so a batch this backend cut short for size would end a page early.
+const STREAM_READ_MAX_BYTES: u64 = u64::MAX;
 
 /// Rows GetRecords reads beyond its record limit, so that skip markers (which
 /// never count toward the limit) do not cut a page short.
@@ -19682,7 +19685,7 @@ fn page_len(rows: &[StreamRow], limit: usize, max_bytes: u64) -> usize {
         if r.skip {
             continue;
         }
-        if records == limit || (records > 0 && bytes + r.size > max_bytes) {
+        if records == limit || (records > 0 && bytes.saturating_add(r.size) > max_bytes) {
             return i;
         }
         records += 1;
@@ -19906,14 +19909,13 @@ async fn run_detached<T: Send + 'static>(
         .map_err(|e| StorageError::Internal(format!("detached task failed: {e}")))?
 }
 
-/// A shard's StartingSequenceNumber (ST-19): its oldest retained number, 21
-/// digits like every SequenceNumber (the AWS SDKs reject shorter ones), or the
-/// next number it will hand out when nothing is retained.
-fn starting_sequence_number(oldest: Option<&str>, counter: Option<u64>) -> String {
-    match oldest.and_then(|s| s.parse::<u64>().ok()) {
-        Some(n) => format!("{n:021}"),
-        None => format!("{:021}", counter.unwrap_or(0) + 1),
-    }
+/// A shard's StartingSequenceNumber: zero, 21 digits like every stored number, for
+/// the shard's whole life, as the reference backends store it. The engine reports
+/// it as the start of a new table's shard, in the 10^20 range and below every
+/// record, and reads any number from there up to the first record's as "before the
+/// first record" (a number the engine maps from the stored one is `10^21 + n`).
+fn starting_sequence_number() -> String {
+    format!("{:021}", 0)
 }
 
 /// A shard's EndingSequenceNumber: none while it is open; once closed, the last
@@ -20226,6 +20228,7 @@ mod streams_tests {
 
     #[test]
     fn pages_are_capped_by_count_and_by_bytes() {
+        const GET_RECORDS_MAX_BYTES: u64 = 1024 * 1024;
         let kb = 1024;
         let big = [
             row(1, None, false, 400 * kb),
@@ -20260,6 +20263,17 @@ mod streams_tests {
             1,
             "a page of markers moves the cursor"
         );
+    }
+
+    #[test]
+    fn a_storage_read_is_not_cut_short_for_size() {
+        let rows = [
+            row(1, None, false, 400 * 1024),
+            row(2, None, false, 400 * 1024),
+            row(3, None, false, 400 * 1024),
+        ];
+        assert_eq!(page_len(&rows, 1000, STREAM_READ_MAX_BYTES), 3);
+        assert_eq!(page_len(&rows, 2, STREAM_READ_MAX_BYTES), 2);
     }
 
     #[test]
@@ -20444,20 +20458,9 @@ mod streams_tests {
     }
 
     #[test]
-    fn starting_sequence_numbers_are_usable_sequence_numbers() {
-        assert_eq!(
-            starting_sequence_number(Some("000000000000000000007"), Some(9)),
-            "000000000000000000007"
-        );
-        assert_eq!(
-            starting_sequence_number(None, Some(9)),
-            "000000000000000000010"
-        );
-        assert_eq!(
-            starting_sequence_number(None, None),
-            "000000000000000000001"
-        );
-        assert_eq!(starting_sequence_number(None, None).len(), 21);
+    fn a_shard_starts_at_zero_whatever_it_holds() {
+        assert_eq!(starting_sequence_number(), "000000000000000000000");
+        assert_eq!(starting_sequence_number().len(), 21);
     }
 
     #[test]
@@ -21099,6 +21102,12 @@ impl CouchbaseEngine {
             old,
             new,
         } = rec;
+        // SizeBytes is the size of the item the write left (the old item for a
+        // REMOVE), whatever the view type: the engine ends a GetRecords page by it.
+        let size_bytes = new
+            .as_ref()
+            .or(old.as_ref())
+            .map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
         let (keep_new, keep_old) = match cap.view_type {
             StreamViewType::KeysOnly => (false, false),
             StreamViewType::NewImage => (true, false),
@@ -21117,23 +21126,13 @@ impl CouchbaseEngine {
                 new_image: if keep_new { new } else { None },
                 old_image: if keep_old { old } else { None },
                 sequence_number: seq.to_string(),
-                size_bytes: 0, // patched below from the serialized size
+                size_bytes,
                 stream_view_type: cap.view_type,
             },
             user_identity: cap.user_identity.clone(),
         };
-        let mut rec_json = serde_json::to_value(&record)
+        let rec_json = serde_json::to_value(&record)
             .map_err(|e| StorageError::Internal(format!("cannot serialise stream record: {e}")))?;
-        let size = rec_json
-            .get("dynamodb")
-            .map(|d| d.to_string().len())
-            .unwrap_or(0) as i64;
-        if let Some(d) = rec_json
-            .get_mut("dynamodb")
-            .and_then(|d| d.get_mut("SizeBytes"))
-        {
-            *d = serde_json::json!(size);
-        }
 
         let shard = Self::shard_for_generation(&table_id, generation);
         Ok(serde_json::json!({
@@ -21612,7 +21611,7 @@ impl CouchbaseEngine {
                     true,
                 )
                 .await?;
-            let page = &rows[..page_len(&rows[..ready], limit as usize, GET_RECORDS_MAX_BYTES)];
+            let page = &rows[..page_len(&rows[..ready], limit as usize, STREAM_READ_MAX_BYTES)];
             // The next iterator starts after the last row taken, markers included.
             // With nothing to take, it moves past the numbers the probes found
             // empty (a trimmed horizon: the retention janitor took the records,
@@ -22813,9 +22812,9 @@ impl CouchbaseEngine {
         }))
     }
 
-    /// A shard's SequenceNumberRange: from its oldest retained number (ST-19);
-    /// a closed shard (disabled stream, deleted table) ends at the last number
-    /// it handed out.
+    /// A shard's SequenceNumberRange: from the shard's fixed start; a closed
+    /// shard (disabled stream, deleted table) ends at the last number it handed
+    /// out.
     async fn shard_sequence_range(
         &self,
         table_id: &str,
@@ -22823,20 +22822,13 @@ impl CouchbaseEngine {
         closed: bool,
     ) -> Result<SequenceNumberRange, StorageError> {
         let shard = Self::shard_for_generation(table_id, generation);
-        let oldest_sql = format!(
-            "SELECT RAW MIN(t.`seq`) FROM {} t WHERE t.`_tid` = '{}' AND t.`shard_id` = '{}'",
-            self.conn.data("stream_records"),
-            crate::conn::escape(table_id),
-            crate::conn::escape(&shard)
-        );
         let (counter_ks, counter_key) = (self.conn.data("stream_seq"), format!("seq#{shard}"));
-        let (oldest, counter) = tokio::try_join!(
-            self.conn.rows_consistent(&oldest_sql),
-            self.conn.get(&counter_ks, &counter_key),
-        )?;
-        let oldest = oldest.into_iter().next();
-        let counter = counter.and_then(|v| v.as_u64());
-        let starting = starting_sequence_number(oldest.as_ref().and_then(Value::as_str), counter);
+        let counter = self
+            .conn
+            .get(&counter_ks, &counter_key)
+            .await?
+            .and_then(|v| v.as_u64());
+        let starting = starting_sequence_number();
         Ok(SequenceNumberRange {
             ending_sequence_number: ending_sequence_number(closed, counter, &starting),
             starting_sequence_number: starting,
