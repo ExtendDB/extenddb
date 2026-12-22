@@ -1415,6 +1415,16 @@ fn validate_transact_value_nesting(op: &TransactWriteOp<'_>) -> Result<(), Stora
     | TransactWriteOp::Update { maps, .. }
     | TransactWriteOp::Delete { maps, .. }
     | TransactWriteOp::ConditionCheck { maps, .. }) = op;
+    // A Put or Delete with no condition reads no value: nothing to check.
+    if let TransactWriteOp::Put {
+        condition: None, ..
+    }
+    | TransactWriteOp::Delete {
+        condition: None, ..
+    } = op
+    {
+        return Ok(());
+    }
     let mut written = std::collections::HashSet::new();
     if let TransactWriteOp::Update { actions, .. } = op {
         for action in actions.iter() {
@@ -1481,8 +1491,21 @@ fn is_per_action_update_error(m: &str) -> bool {
     if m == ITEM_SIZE_TO_UPDATE_EXCEEDED_MSG {
         return true;
     }
-    m == ITEM_SIZE_EXCEEDED_MSG || m.starts_with(NUMBER_OVERFLOW_PREFIX)
+    m == ITEM_SIZE_EXCEEDED_MSG
+        || m.starts_with(NUMBER_OVERFLOW_PREFIX)
+        || ITEM_DEPENDENT_UPDATE_REFUSALS.contains(&m)
 }
+
+/// The refusals of an update that the stored item cannot take: a wrong operand
+/// type, a path into an attribute that is not a map or list, a path the item
+/// does not have. In a TransactWriteItems Update each is the action's
+/// `ValidationError` cancellation reason, not a top-level error (the same
+/// three texts the engine's PartiQL batch path treats alike).
+const ITEM_DEPENDENT_UPDATE_REFUSALS: [&str; 3] = [
+    "An operand in the update expression has an incorrect data type",
+    "The document path provided in the update expression is invalid for update",
+    "The provided expression refers to an attribute that does not exist in the item",
+];
 
 /// The engine's key-schema validation for one TransactWriteItems action, run
 /// before the backend maps the item to a document (CB-20), so a malformed key
@@ -1785,6 +1808,25 @@ mod write_guard_tests {
         )?;
         validate_index_key_types(&table(), &touched)?;
         Ok(img)
+    }
+
+    /// An update the stored item cannot take cancels a TransactWriteItems action
+    /// with the `ValidationError` reason; the other validation errors stay
+    /// top-level.
+    #[test]
+    fn item_dependent_update_refusals_cancel_the_action() {
+        for m in ITEM_DEPENDENT_UPDATE_REFUSALS {
+            let r = update_cancellation(StorageError::Validation(m.to_string()))
+                .expect("cancels the action");
+            assert_eq!(r.code, "ValidationError");
+            assert_eq!(r.message.as_deref(), Some(m));
+        }
+        assert!(
+            update_cancellation(StorageError::Validation(
+                "Invalid UpdateExpression: Two document paths overlap".to_string()
+            ))
+            .is_err()
+        );
     }
 
     /// CB-73: an arithmetic result out of range, in a TransactWriteItems Update,
@@ -2562,6 +2604,30 @@ mod write_guard_tests {
                 refused(update_with("SET deep = if_not_exists(deep, :d)", &at_32)),
                 "list={list}"
             );
+        }
+        // A Put or Delete with no condition reads no value, so an unused value of
+        // any depth is not checked here (ExtendDB's measurement; the engine checks
+        // the values of an item that has a condition).
+        for list in [false, true] {
+            let deep = maps_with(wrapped(40, list));
+            let no_cond_put = validate_transact_request(&TransactWriteOp::Put {
+                key_info: &t,
+                item: &base,
+                condition: None,
+                maps: &deep,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            });
+            assert!(no_cond_put.is_ok(), "list={list}");
+            let no_cond_delete = validate_transact_request(&TransactWriteOp::Delete {
+                key_info: &t,
+                key: &key,
+                condition: None,
+                maps: &deep,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            });
+            assert!(no_cond_delete.is_ok(), "list={list}");
         }
         // A malformed number in the key of a Delete, Update or ConditionCheck is a
         // request-level error too, as it is for a TransactGetItems key.
