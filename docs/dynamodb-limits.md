@@ -85,7 +85,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Limit | DynamoDB Value | Status | Notes |
 |-------|---------------|--------|-------|
 | BatchGetItem: max keys | 100 | Enforced | `MAX_BATCH_GET_KEYS` in `batch_get_item.rs` |
-| BatchGetItem: response size | 16 MB | Enforced as measured | Keys over a per-table and a per-request byte budget go to `UnprocessedKeys` (`RESPONSE_BYTES_BUDGET`, `table_bytes_budget` in `batch_get_item.rs`); measured on 389 KB items only; the count returned for 7 to 20 keys varies with the key names (9 keys: 7, 8 or 9), so the table is its lower edge |
+| BatchGetItem: response size | 16 MB | Enforced as measured | Keys over a per-table and a per-request byte budget go to `UnprocessedKeys` (`RESPONSE_BYTES_BUDGET`, `table_bytes_budget` in `batch_get_item.rs`); fitted to 389 KB items under distinct partition keys: a table of 20 keys or fewer is read whole (the service cuts such a table by the key names, so 7 to 20 keys can return more here than there), and a table of 21 keys or more is cut as 40 keys are. Items of 200 KB, keys under one partition key and lists of 100 keys come back with more items than on the service |
 | BatchWriteItem: max operations | 25 | Enforced | `MAX_BATCH_WRITE_ITEMS` in `batch_write_item.rs` |
 | BatchWriteItem: max item size | 400 KB | Enforced | Item size validated per item |
 | BatchWriteItem: max request size | 16 MB | Not enforced | No aggregate request size limit |

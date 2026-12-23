@@ -42,28 +42,31 @@ use crate::{DispatchMetrics, DispatchResult};
 const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
 
 /// Item bytes one table of a `BatchGetItem` reads, before the projection,
-/// before its remaining keys go to `UnprocessedKeys`. The service cuts a
-/// table by how many keys the request names for it: 389 KB items, strongly or
-/// eventually consistent, came back 5 of 5, 6 of 6, 6 of 7, 7 of 8, 7 of 9,
-/// 8 of 10, 9 of 11, 10 of 12, 10 of 13, 10 of 14, 11 of 15, 11 of 16, 12 to
-/// 15 of 20 and 16 or 17 of 40 (2026-12-16, two to four sends each).
+/// before its remaining keys go to `UnprocessedKeys`. A table of 20 keys or
+/// fewer is read whole, as before this cut existed. For more keys, the count
+/// the service returns for 389 KB items is 17 of 40 (strong sends 16 or 17,
+/// at 1555.0 to 1655.0) and 12 to 15 of 20 (2026-12-16 and 2026-12-23, two to
+/// four sends each).
 ///
-/// shortcut: the count is not a function of the key count alone. Nine keys of
-/// 389 KB come back 7, 8 or 9 depending on the key names (b20..b28 7, y20..y28
-/// 8, a20..a28 9), and 20 keys came back 13 and 15 on two sends of one
-/// request. This table is the lower edge of what was measured, from the key
-/// names b0..bN. The row for 17 or more keys is a line through 12 to 15 of 20
-/// and 16 or 17 of 40 and was not measured between; the sizes are those of
-/// 389 KB items. Revisit if a measurement finds the rule.
+/// shortcut: below 21 keys the service cuts a table too, but the count is not
+/// a function of the key count. Nine keys of 389 KB come back 7, 8 or 9
+/// depending on the key names (b20..b28 7, y20..y28 8, y0..y8 9), 12 keys of
+/// the names y0.. come back 10 and 16 keys 12, and 20 keys came back 13 and
+/// 15 on two sends of one request. No single rule fits every key set, so
+/// these tables are read whole and the cut of the b0..bN names (7 of 8, 8 of
+/// 10, 10 of 12, 11 of 16) is a known difference. The row for 21 or more
+/// keys is a line through 12 to 15 of 20 and 16 or 17 of 40 and was not
+/// measured between. Items of 200 KB or 100 KB, keys under one partition key
+/// and lists of 100 keys are cut later here than on the service (for 100
+/// keys of 409,000 bytes the service returned 17, this budget allows 32).
+/// Revisit if a measurement finds the rule.
 fn table_bytes_budget(keys: usize) -> usize {
     const UNIT: usize = 389_000;
-    let items = match keys {
-        0..=6 => return usize::MAX,
-        7..=16 => [6, 7, 7, 8, 9, 10, 10, 10, 11, 11][keys - 7],
-        _ => 11 + (keys - 16) / 4,
-    };
+    if keys <= 20 {
+        return usize::MAX;
+    }
     // Between the item count read before the last one and the count read.
-    items * UNIT - UNIT / 2
+    (11 + (keys - 16) / 4) * UNIT - UNIT / 2
 }
 
 /// Each table's compiled projection, if any, and the roots of its paths.
