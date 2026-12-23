@@ -4,10 +4,15 @@
 //! The AccessDenied message of a refused user or role session request: the
 //! principal it names and the policy type that refused the request.
 //!
-//! Role session rows were measured against Amazon DynamoDB in us-east-1 on
-//! 18 December 2026 with `GetItem`, two samples each, in sessions of a role
-//! whose identity policy allows the action on one table only. The permissions
-//! boundary texts follow the IAM documentation.
+//! Measured against Amazon DynamoDB in us-east-1 on 18 December 2026 with
+//! `GetItem`, two samples each, in sessions of a role whose identity policy
+//! allows the action on one table only: the STS principal form, a session
+//! policy with no Allow (identity Allow present or absent) and a session
+//! policy Deny (identity Allow present or absent). Derived, not measured,
+//! because IAM writes are not available to the oracle: a permissions
+//! boundary (text and its order before the session policy), an identity Deny
+//! (alone or beside a session Deny) and the user boundary rows. The identity
+//! Deny text rests on one PartiQL row from 3 November 2026.
 
 use extenddb_auth::policy::context::RequestParams;
 use extenddb_core::error::DynamoDbError;

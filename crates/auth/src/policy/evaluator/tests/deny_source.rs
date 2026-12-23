@@ -92,3 +92,40 @@ fn the_session_policy_is_named_when_the_others_grant() {
         (Session, true)
     );
 }
+
+fn allow_all_if(condition: &str) -> PolicyDocument {
+    parse(&format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"dynamodb:*","Resource":"*","Condition":{condition}}}]}}"#
+    ))
+}
+
+#[test]
+fn an_identity_allow_grants_only_when_its_condition_holds() {
+    // The empty context has no aws:username: StringEquals fails, Null holds.
+    let fails = r#"{"StringEquals":{"aws:username":"u"}}"#;
+    let holds = r#"{"Null":{"aws:username":"true"}}"#;
+    assert_eq!(
+        source(vec![allow_all_if(fails)], None, Some(deny_get())),
+        (Identity, false)
+    );
+    assert_eq!(
+        source(vec![allow_all_if(holds)], None, Some(deny_get())),
+        (Session, true)
+    );
+}
+
+#[test]
+fn an_identity_allow_in_a_later_policy_or_statement_grants() {
+    // Allow in the second policy.
+    assert_eq!(
+        source(vec![allow_put(), allow_all()], None, Some(deny_get())),
+        (Session, true)
+    );
+    // Allow in the second statement of one policy.
+    let two = parse(
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"dynamodb:PutItem","Resource":"*"},
+            {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"*"}]}"#,
+    );
+    assert_eq!(source(vec![two], None, Some(deny_get())), (Session, true));
+}
