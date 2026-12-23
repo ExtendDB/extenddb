@@ -10,7 +10,8 @@ Limit of 0, an ExclusiveStartShardId or a ShardFilter with a bad Type. A
 GetRecords whose ShardIterator is absent or null answers 400
 ValidationException "Invalid ShardIterator: Missing ShardIterator", also
 beside a Limit of 0 or 5. An empty ShardIterator answers "Invalid
-ShardIterator". No stream is needed.
+ShardIterator". A Limit of the wrong JSON type answers
+SerializationException before either missing member. No stream is needed.
 """
 
 from __future__ import annotations
@@ -54,3 +55,22 @@ def test_get_records_without_a_shard_iterator(raw_streams_client, params, messag
     with pytest.raises(ClientError) as exc:
         raw_streams_client.get_records(**params)
     assert_validation(exc.value, message)
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("describe_stream", {"Limit": "x"}),
+        ("describe_stream", {"StreamArn": None, "Limit": "x"}),
+        ("get_records", {"Limit": "x"}),
+        ("get_records", {"ShardIterator": None, "Limit": "x"}),
+        ("get_records", {"ShardIterator": "", "Limit": "x"}),
+        ("get_records", {"Limit": True}),
+    ],
+)
+def test_wrong_type_limit_is_answered_before_the_missing_member(
+    raw_streams_client, method, params
+):
+    with pytest.raises(ClientError) as exc:
+        getattr(raw_streams_client, method)(**params)
+    assert exc.value.response["Error"]["Code"].endswith("SerializationException")

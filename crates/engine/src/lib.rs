@@ -72,7 +72,7 @@ mod index_name_length;
 pub use index_name_length::{check_index_name_length, check_read_index_name};
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
-mod int32_member;
+pub mod int32_member;
 mod item_authorizer;
 mod legacy_filter;
 mod list_tables;

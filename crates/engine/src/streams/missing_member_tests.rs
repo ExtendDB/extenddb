@@ -16,6 +16,9 @@
 //! 400 ValidationException "Invalid ShardIterator: Missing ShardIterator"
 //! GetRecords {"ShardIterator": ""}:
 //! 400 ValidationException "Invalid ShardIterator"
+//! DescribeStream {"Limit": "x"}, {"StreamArn": null, "Limit": "x"}, and
+//! GetRecords {"Limit": "x"}, {"ShardIterator": null, "Limit": "x"}:
+//! 400 SerializationException (a member of the wrong type comes first)
 //! ```
 
 use serde_json::{Value, json};
@@ -63,5 +66,30 @@ async fn get_records_without_a_shard_iterator_is_missing_shard_iterator() {
     ] {
         let got = validation(handle_get_records(body.clone(), &ctx).await);
         assert_eq!(got, want, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_type_member_is_answered_before_the_missing_one() {
+    let ctx = context(None).await;
+    for body in [
+        json!({ "Limit": "x" }),
+        json!({ "StreamArn": null, "Limit": "x" }),
+    ] {
+        let got = handle_describe_stream(body.clone(), &ctx).await;
+        assert!(
+            matches!(got, Err(DynamoDbError::SerializationException(_))),
+            "{body}: {got:?}"
+        );
+    }
+    for body in [
+        json!({ "Limit": "x" }),
+        json!({ "ShardIterator": null, "Limit": "x" }),
+    ] {
+        let got = handle_get_records(body.clone(), &ctx).await;
+        assert!(
+            matches!(got, Err(DynamoDbError::SerializationException(_))),
+            "{body}: {got:?}"
+        );
     }
 }

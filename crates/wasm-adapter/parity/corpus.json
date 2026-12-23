@@ -5505,6 +5505,62 @@
       ]
     },
     {
+      "name": "DescribeStream StreamArn: DescribeStream with no StreamArn answers Invalid StreamArn",
+      "op": "DescribeStream",
+      "body": {},
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a Limit of 0 answers Invalid StreamArn",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": 0
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a string Limit answers SerializationException",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": "x"
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "invalid type: string \"x\", expected i64"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a string Limit answers SerializationException",
+      "op": "GetRecords",
+      "body": {
+        "Limit": "x"
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "invalid type: string \"x\", expected i64"
+        }
+      ]
+    },
+    {
       "name": "GetRecords iterator: GetRecords with no ShardIterator answers Missing ShardIterator",
       "op": "GetRecords",
       "body": {},
