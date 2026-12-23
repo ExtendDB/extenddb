@@ -36,13 +36,13 @@
 //! such a fault past the limit in that order (#2406). Here a number and an
 //! empty set get their own text wherever they sit in that order. Two type
 //! descriptors in a `BatchWriteItem` get the count, as before this check
-//! moved. The deserializer stops at a `B` text that the service reads and the
-//! decoder refuses, such as `Y,Q=` (#1307, #2414). So in a body with such a
-//! text, a number anywhere and an empty set after the text get the count. The
-//! service answers either fault after the text (#2437).
+//! moved. The deserializer reads a `B` text that the service reads and the
+//! standard decoder refuses, such as `Y,Q=` (#1307), and goes on to the
+//! values after it.
 
 use std::borrow::Cow;
 
+use std::collections::HashMap;
 use std::fmt::Display;
 
 use extenddb_core::error::DynamoDbError;
@@ -50,10 +50,14 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
     EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
-    is_base64_refusal,
+    is_base64_refusal, read_request,
 };
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::de::IgnoredAny;
 use serde_json::Value;
+
+use crate::query_key_values::reads_as_boolean;
 
 /// Maximum number of keys across all tables in one `BatchGetItem` request,
 /// and the maximum number of tables in its `RequestItems`.
@@ -164,7 +168,8 @@ pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
 pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 
 /// The constraint a value of 1 to `max` code points fails, if any. The
-/// `TransactWriteItems` token check and the PartiQL request checks share it.
+/// `TransactWriteItems` token check, the PartiQL request checks and the
+/// `KMSMasterKeyId` check of `CreateTable` share it.
 pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
     let length = value.chars().count();
     if length == 0 {
@@ -348,16 +353,19 @@ pub(crate) fn check_batch_total(
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A batch over its total gets the
-/// handler's request checks, which end with [`check_batch_total`], so it is
-/// refused with the first fault the handler finds in the body. A body whose
-/// top-level container is missing or not the expected type is left to the
-/// handler, which rejects it when it parses the request. Any other operation
-/// passes.
+/// handlers run on the parsed request. A batch outside the counts of
+/// [`check_batch_counts`] that holds a value of another JSON type gets a
+/// `SerializationException` instead, as `type_fault` says. A batch within
+/// those counts and over its total gets the handler's request checks, which
+/// end with [`check_batch_total`], so it is refused with the first fault the
+/// handler finds in the body. A body whose top-level container is missing or
+/// not the expected type is left to the handler, which rejects it when it
+/// parses the request. Any other operation passes.
 ///
 /// # Errors
 ///
-/// Returns the error the operation's handler returns for the same request.
+/// Returns the error the operation's handler returns for the same request,
+/// or the `SerializationException` of `type_fault`.
 pub fn check_request_item_counts(
     operation: &str,
     body: &Value,
@@ -376,7 +384,7 @@ pub fn check_request_item_counts(
         }
         "BatchGetItem" | "BatchWriteItem" => {
             let (bounds, total) = raw_checks(operation, body);
-            bounds?;
+            bounds.map_err(|count| type_fault(operation, body).unwrap_or(count))?;
             if let Err(count) = total {
                 // The body is read in place, so no second copy of it is made
                 // before authorization.
@@ -422,13 +430,14 @@ pub(crate) fn raw_checks(
     (check_batch_counts(operation, &tables), total)
 }
 
-/// `body` read as `T`: an owned body is moved into it, and a borrowed one is
-/// read in place.
+/// `body` read as `T` in one [`read_request`], as `crate::read_body` reads
+/// the body of an item operation: an owned body is moved into it, and a
+/// borrowed one is read in place.
 pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, DynamoDbError> {
-    match body {
+    read_request(|| match body {
         Cow::Owned(body) => serde_json::from_value(body),
         Cow::Borrowed(body) => T::deserialize(body),
-    }
+    })
     .map_err(crate::deserialize_error)
 }
 
@@ -483,45 +492,16 @@ fn read_fault(fault: &DynamoDbError) -> bool {
 
 /// The first fault of the service's second read of `values`, the values of a
 /// batch body over its total count, in request order, or `None`. A `B` text
-/// or `BS` member that decodes with its padding, or that [`service_reads`],
-/// passes, and any other gets the refusal of [`decode_padded_base64`], such as
-/// the length text for `YQ`, `Buffer is too short for base64 encoding` for one
-/// byte and no message for `==`. A payload of the wrong JSON type gets its
-/// text, as [`check_types`] words it. Measured 2026-12-17, each body twice
-/// (the rows of `TestBatchTotalCountOrder`).
+/// or `BS` member that [`decode_padded_base64`] reads passes, the texts that
+/// only its second reading reads among them (#1307), and any other gets its
+/// refusal, such as the length text for `YQ`, `Buffer is too short for
+/// base64 encoding` for one byte and no message for `==`. A payload of the
+/// wrong JSON type gets its text, as [`check_types`] words it. Measured
+/// 2026-12-17, each body twice (the rows of `TestBatchTotalCountOrder`).
 pub(crate) fn reread_fault<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
-    values.into_iter().find_map(|value| {
-        check_types(value, |text| match decode_padded_base64(text) {
-            Err(_) if service_reads(text) => Ok(Vec::new()),
-            decoded => decoded,
-        })
-        .err()
-    })
-}
-
-/// Whether the service reads `text`, which the decoder refuses, in a batch
-/// over its total count (#1307, #2414). It reads a text that ends in `=` and
-/// whose length is a multiple of 4, when the text decodes once each character
-/// from `(` to DEL outside the base64 alphabet ahead of the padding of its
-/// last group of four reads as `/`. Measured 2026-12-17, each body twice, in
-/// an item, a `BS` member and a `BatchGetItem` key: the texts of the unit
-/// test `the_service_reads_these_refused_texts`.
-fn service_reads(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) || !text.ends_with('=') {
-        return false;
-    }
-    let data = bytes.len() - 4..bytes.len() - if text.ends_with("==") { 2 } else { 1 };
-    let read: String = bytes
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => char::from(b),
-            _ if data.contains(&i) && (b'('..=0x7f).contains(&b) => '/',
-            _ => char::from(b),
-        })
-        .collect();
-    decode_padded_base64(&read).is_ok()
+    values
+        .into_iter()
+        .find_map(|value| check_types(value, decode_padded_base64).err())
 }
 
 /// The refusal of the first `B` value or `BS` member of `values` that does
@@ -537,16 +517,192 @@ fn service_reads(text: &str) -> bool {
 /// payload and a null member of a `BS` or an `L` are not: the length text of
 /// `YQ` comes first.
 pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
-    values
-        .into_iter()
-        .find_map(|value| check_types(value, decode_padded_base64).err())
-        .filter(|text| is_base64_refusal(text))
+    reread_fault(values).filter(|text| is_base64_refusal(text))
+}
+
+/// The JSON a member of a batch request takes, for [`other_type`].
+enum Member {
+    /// A string.
+    Text,
+    /// A boolean.
+    Flag,
+    /// An array of the inner member.
+    List(&'static Member),
+    /// An object whose every value is the inner member.
+    Map(&'static Member),
+    /// An object with these members. Any other member is not read.
+    Struct(&'static [(&'static str, Member)]),
+    /// An attribute value: a `Struct` that holds one of these members.
+    Union(&'static [(&'static str, Member)]),
+    /// A write request: a `Struct`, or an empty array or an array of one or two
+    /// nulls, which the service reads as a request with no members. An array of
+    /// three nulls or more is a fault here, and `[]` or `[null]` is a fault at
+    /// each other place where an object goes (measured 2026-12-19).
+    Request(&'static [(&'static str, Member)]),
+    /// A member that its `Struct` holds: the `Item` of a `PutRequest` and the
+    /// `Key` of a `DeleteRequest`.
+    Required(&'static Member),
+}
+
+/// What [`other_type`] finds in a body besides a value of another JSON type.
+/// The service refuses a body that holds both (measured 2026-12-19 and
+/// 2026-12-20).
+#[derive(Default)]
+struct Seen {
+    /// A write request that the service reads as one with no members.
+    empty_request: bool,
+    /// A null element of a list or value of a map, a `Required` member that
+    /// is absent or null, a `Union` that does not hold exactly one of its
+    /// members with a value other than null, or a string where a boolean
+    /// goes.
+    refused: bool,
+}
+
+static ATTRIBUTE_VALUE: Member = Member::Union(&[
+    ("S", Member::Text),
+    ("N", Member::Text),
+    ("B", Member::Text),
+    ("SS", Member::List(&Member::Text)),
+    ("NS", Member::List(&Member::Text)),
+    ("BS", Member::List(&Member::Text)),
+    ("M", Member::Map(&ATTRIBUTE_VALUE)),
+    ("L", Member::List(&ATTRIBUTE_VALUE)),
+    ("NULL", Member::Flag),
+    ("BOOL", Member::Flag),
+]);
+
+static BATCH_GET: Member = Member::Struct(&[
+    (
+        "RequestItems",
+        Member::Map(&Member::Struct(&[
+            ("Keys", Member::List(&Member::Map(&ATTRIBUTE_VALUE))),
+            ("ConsistentRead", Member::Flag),
+            ("ProjectionExpression", Member::Text),
+            ("ExpressionAttributeNames", Member::Map(&Member::Text)),
+            ("AttributesToGet", Member::List(&Member::Text)),
+        ])),
+    ),
+    ("ReturnConsumedCapacity", Member::Text),
+]);
+
+static BATCH_WRITE: Member = Member::Struct(&[
+    (
+        "RequestItems",
+        Member::Map(&Member::List(&Member::Request(&[
+            (
+                "PutRequest",
+                Member::Struct(&[("Item", Member::Required(&Member::Map(&ATTRIBUTE_VALUE)))]),
+            ),
+            (
+                "DeleteRequest",
+                Member::Struct(&[("Key", Member::Required(&Member::Map(&ATTRIBUTE_VALUE)))]),
+            ),
+        ]))),
+    ),
+    ("ReturnConsumedCapacity", Member::Text),
+    ("ReturnItemCollectionMetrics", Member::Text),
+]);
+
+/// serde's error for the first value in `value` of another JSON type than
+/// `member`, in the order the body holds its members. A null is an absent
+/// member, and a string that [`reads_as_boolean`] is a boolean. With no such
+/// error, `seen` holds what the body holds of [`Seen`].
+fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_json::Error> {
+    match (member, value) {
+        (_, Value::Null) | (Member::Text, Value::String(_)) | (Member::Flag, Value::Bool(_)) => {
+            None
+        }
+        (Member::Flag, Value::String(text)) if reads_as_boolean(text) => {
+            seen.refused = true;
+            None
+        }
+        (Member::Request(_), Value::Array(values))
+            if values.len() <= 2 && values.iter().all(Value::is_null) =>
+        {
+            seen.empty_request = true;
+            None
+        }
+        (Member::Required(inner), _) => other_type(value, inner, seen),
+        (Member::List(inner), Value::Array(values)) => {
+            seen.refused |= values.iter().any(Value::is_null);
+            values.iter().find_map(|v| other_type(v, inner, seen))
+        }
+        (Member::Map(inner), Value::Object(entries)) => {
+            seen.refused |= entries.values().any(Value::is_null);
+            entries.values().find_map(|v| other_type(v, inner, seen))
+        }
+        (
+            Member::Struct(members) | Member::Union(members) | Member::Request(members),
+            Value::Object(entries),
+        ) => {
+            let named = |name: &str| members.iter().find(|(m, _)| *m == name).map(|(_, m)| m);
+            seen.refused |= if let Member::Union(_) = member {
+                entries.len() != 1
+                    || entries
+                        .iter()
+                        .any(|(name, v)| v.is_null() || named(name).is_none())
+            } else {
+                members.iter().any(|(name, m)| {
+                    matches!(m, Member::Required(_))
+                        && entries.get(*name).is_none_or(Value::is_null)
+                })
+            };
+            entries
+                .iter()
+                .find_map(|(name, v)| other_type(v, named(name)?, seen))
+        }
+        (Member::Text, _) => String::deserialize(value).err(),
+        (Member::Flag, _) => bool::deserialize(value).err(),
+        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
+        (Member::Map(_) | Member::Struct(_) | Member::Union(_) | Member::Request(_), _) => {
+            HashMap::<String, IgnoredAny>::deserialize(value).err()
+        }
+    }
+}
+
+/// The `SerializationException` for a batch body that holds a value of
+/// another JSON type than its member's, in any table. The service answers
+/// that ahead of the counts, whatever faults the other tables hold (measured
+/// 2026-11-20, 2026-11-21 and 2026-12-02). It reads a null as an absent
+/// member, a string where a boolean goes as a boolean when
+/// [`reads_as_boolean`] says so, an empty array or an array of one or two
+/// nulls in place of a write request as a request with no members, and no
+/// member that the request does not name. Each of these keeps the count
+/// clause: measured 2026-11-20, 2026-11-21 and 2026-12-02, 2026-11-25 for
+/// `"TRUE"`, `"True"`, `"1"`, `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19
+/// for the arrays. A body that holds such an array and a value of
+/// [`Seen::refused`] gets a `SerializationException` with no message, as on
+/// the service (measured 2026-12-19 and 2026-12-20). A null member of a
+/// `Struct` or a `Request` that is not `Required`, such as a null
+/// `PutRequest` or `ReturnConsumedCapacity`, is not such a value, and
+/// neither is a member that it does not name.
+///
+/// The text is serde's type error for the value of another type that the
+/// body holds first: the server parses a body with its members in the order
+/// the client wrote them. Of two such values, the service names the first
+/// too, such as a `ReturnConsumedCapacity` of `1` ahead of `RequestItems`
+/// (measured 2026-12-19). serde's text starts with `invalid type` and quotes
+/// a string value, after the prefix of [`crate::serialization_exception`].
+/// It is not read for the phrases of [`crate::deserialize_error`]: the
+/// service answers a `SerializationException` to a string such as
+/// `"may not be empty"` where a boolean goes (measured 2026-12-19).
+fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    let request = if operation == "BatchGetItem" {
+        &BATCH_GET
+    } else {
+        &BATCH_WRITE
+    };
+    let mut seen = Seen::default();
+    if let Some(fault) = other_type(body, request, &mut seen) {
+        return Some(crate::serialization_exception(fault.to_string()));
+    }
+    (seen.empty_request && seen.refused)
+        .then_some(DynamoDbError::SerializationException(String::new()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use extenddb_core::types::decode_base64;
     use serde_json::json;
 
     fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
@@ -714,7 +870,9 @@ mod tests {
 
     #[test]
     fn the_service_reads_these_refused_texts() {
-        // Measured 2026-12-17 in a batch over the total, each body twice.
+        // Measured 2026-12-17 in a batch over the total, each body twice. The
+        // standard decoder refuses each text, and the second reading of
+        // `decode_padded_base64` reads the first ones (#1307).
         for text in [
             "_w==",
             "-w==",
@@ -725,17 +883,15 @@ mod tests {
             "Y\u{7f}Q=",
             "YWJjY,Q=",
         ] {
-            assert!(
-                decode_base64(text).is_err() && service_reads(text),
-                "{text}"
-            );
+            assert_eq!(reread_fault([&json!({ "B": text })]), None, "{text}");
         }
         for text in [
             "==", "-_-_", "YQ=A", "YQ==YQ==", "Y,QjYQ==", "!!!!", "Y Q=", "Y'Q=", "YQ\u{e9}",
             "w_==", "YQ,=", ",,==",
         ] {
+            let fault = reread_fault([&json!({ "B": text })]);
             assert!(
-                decode_base64(text).is_err() && !service_reads(text),
+                fault.is_some_and(|refusal| is_base64_refusal(&refusal)),
                 "{text}"
             );
         }
@@ -831,11 +987,6 @@ mod tests {
             bw(&gap(26, 1..11), &both),
             bw(&mix(26, 5..6, Some((9, 26))), &both),
             (
-                "BatchWriteItem",
-                json!({"RequestItems": {"a": [], "b": {"x": 1}}}),
-                bw(&[("a", 0)], &[MAP_VALUE]).2,
-            ),
-            (
                 bg,
                 bgi(&[("a", 101), ("b", 101)]),
                 two(g("a", LE100), g("b", LE100)),
@@ -875,17 +1026,396 @@ mod tests {
     }
 
     #[test]
-    fn malformed_entries_count_as_tables_only() {
-        // A table entry of the wrong shape is left to the handler, but it still
-        // counts towards the number of tables.
-        assert!(check("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok());
-        assert!(check("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok());
-        let map: serde_json::Map<String, Value> =
-            names(101).into_iter().map(|t| (t, json!({}))).collect();
-        assert!(
-            message(check("BatchGetItem", &json!({ "RequestItems": map })))
-                .ends_with("Member must have length less than or equal to 100")
-        );
+    fn malformed_entries_in_order() {
+        // Measured 2026-11-20 and 2026-11-21, 2026-11-25 for rows 17 and 18,
+        // and 2026-12-02 for rows 4, 13, 15, 17 to 33 and 35 to 37. Rows 0 to 3,
+        // 6, 7, 20, 21 to 33, 35 and 36 have the service's error type. Rows 13
+        // to 15 and 37 have its text outside the quoted map. Rows 4 and 34 have
+        // its error type and constraint: since 2026-12-18 it sends that clause
+        // without the quoted map (#2535). Rows 8 to 10 and 16 to 19 pin this
+        // server's answer, which has the service's type only. Rows 5, 11 and
+        // 12 are within the counts, where the check passes. Rows 22 to 31 hold
+        // a fault that a typed parse stops at in an earlier table and a value
+        // of another type in a later one, then the two in the other order.
+        // Row 38, a table with no requests beside a map where a list goes,
+        // has the service's error type (measured 2026-12-18). So do rows 39
+        // to 47 (measured 2026-12-19). Rows 39 and 40 hold
+        // a string with a phrase of a `ValidationException` text where a
+        // boolean goes, and rows 41 and 42 a number at the second element of a
+        // list. The service reads an empty array in place of a write request as
+        // a request with no members, so rows 34 and 43 get the count clause, as
+        // row 4 does. It refuses an array that holds a value there (rows 44 and
+        // 45), and an empty array in place of a key or an attribute value (rows
+        // 46 and 47). Row 48 holds a `ReturnConsumedCapacity` of 1 ahead of
+        // `RequestItems` and a number as a later write request. The service
+        // names the member written first (measured 2026-12-19), so the row
+        // checks the text, which names the type `ReturnConsumedCapacity` takes.
+        // Rows 49 and 50 hold two values of another type in two tables and in
+        // one list. The service names the one written first there too
+        // (measured 2026-12-19).
+        // Row 51 holds a phrase of a `ValidationException` text as a table
+        // value. Rows 52 to 67 put a value of another type at
+        // each member the walk reads that no earlier row reaches: the
+        // `DeleteRequest` key, `N`, `B`, each set, `M`, `L`, `NULL`, the
+        // `Return` members, a key of a `BatchGetItem`, `ProjectionExpression`,
+        // `ExpressionAttributeNames` and `AttributesToGet`. Rows 49 to 67 have
+        // the service's error type (measured 2026-12-19).
+        // Rows 68 to 76 put an array with a null in it in place of a write
+        // request or a key (measured 2026-12-19), and rows 77 to 84 hold more
+        // forms of these. Rows 85 to 92 and 95 put `[null, null]` or `[null]`
+        // in place of a write request beside another value, and rows 93 and 94
+        // put `[null]` or `[]` there beside a null within the counts, where the
+        // check passes. Rows 96 to 128 and 129 to 161 are the rows of `beside`
+        // with `[]` and with `[null]` (measured 2026-12-19 and 2026-12-20).
+        let many = names(101);
+        const AHEAD: usize = usize::MAX;
+        // `n` tables of one item each, with the value of `odd` at its indexes.
+        // The members of a value at `AHEAD` go ahead of `RequestItems`.
+        let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
+            let tables: Vec<(&str, usize)> = many[..n].iter().map(|t| (t.as_str(), 1)).collect();
+            let mut body = if op == "BatchGetItem" {
+                bgi(&tables)
+            } else {
+                bwi(&tables)
+            };
+            for (i, value) in odd {
+                if *i == AHEAD {
+                    let mut ahead = value.as_object().unwrap().clone();
+                    ahead.extend(body.as_object().unwrap().clone());
+                    body = Value::Object(ahead);
+                } else {
+                    body["RequestItems"][many[*i].as_str()] = value.clone();
+                }
+            }
+            body
+        };
+        let count = |limit: usize| {
+            format!(
+                "Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to {limit}"
+            )
+        };
+        let one = |c: String| format!("1 validation error detected: {c}");
+        // The `BatchWriteItem` table count clause, which quotes the 26 tables.
+        let map: Vec<String> = many[..26]
+            .iter()
+            .map(|t| format!("{t}=[WriteRequest]"))
+            .collect();
+        let quoted = || {
+            one(format!(
+                "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25",
+                map.join(", ")
+            ))
+        };
+        // A write list of one put whose attribute `x` is `v`.
+        let put_x = |v: Value| json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": v}}}]);
+        // A write list of one put of the item `v`, and of one delete of the key `v`.
+        let item = |v: Value| json!([{"PutRequest": {"Item": v}}]);
+        let key = |v: Value| json!([{"DeleteRequest": {"Key": v}}]);
+        // A get of one key with its member `m` set to `v`.
+        let get = |m: &str, v: Value| {
+            let mut entry = json!({"Keys": [{"pk": {"S": "a"}}]});
+            entry[m] = v;
+            entry
+        };
+        // A get of one key with the `ConsistentRead` string `v`.
+        let read = |v: &str| get("ConsistentRead", json!(v));
+        // Faults that a typed parse stops at, and a value of another type.
+        let null_keys = || json!({"Keys": null});
+        let null_s = || put_x(json!({"S": null}));
+        let bool_text = || put_x(json!({"BOOL": "true"}));
+        let empty_value = || put_x(json!({}));
+        let num = || json!(1);
+        let ser = || "SerializationException".to_owned();
+        // A `SerializationException` with no message.
+        let bare = String::new;
+        let ok = || "Ok".to_owned();
+        let (bw, bg) = ("BatchWriteItem", "BatchGetItem");
+        let cases = [
+            (bw, 26, vec![(5, json!(1))], ser()),
+            (bw, 26, vec![(5, json!(1)), (9, json!([]))], ser()),
+            (bw, 26, vec![(5, json!({}))], ser()),
+            (bw, 26, vec![(5, json!([1]))], ser()),
+            (bw, 26, vec![(5, json!([{}]))], quoted()),
+            (bw, 2, vec![(1, json!(1))], ok()),
+            (bg, 101, vec![(5, json!(1))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": 1}))], ser()),
+            (bg, 101, vec![(5, json!({}))], one(count(100))),
+            (bg, 101, vec![(5, json!({"Keys": null}))], one(count(100))),
+            (
+                bg,
+                101,
+                vec![(5, json!({})), (9, json!({"Keys": []}))],
+                format!(
+                    "2 validation errors detected: {}; Value at 'RequestItems.t009.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1",
+                    count(100)
+                ),
+            ),
+            (bg, 2, vec![(1, json!({}))], ok()),
+            (bg, 2, vec![(1, json!(1))], ok()),
+            (bw, 26, vec![(5, put_x(json!({"S": null})))], quoted()),
+            (bw, 26, vec![(5, put_x(json!({"X": "a"})))], quoted()),
+            (bw, 26, vec![(5, put_x(json!({"BOOL": "true"})))], quoted()),
+            (bg, 101, vec![(5, read("true"))], one(count(100))),
+            (bg, 101, vec![(5, read("TRUE"))], one(count(100))),
+            (bg, 101, vec![(5, read("1"))], one(count(100))),
+            (bg, 101, vec![(5, read("false"))], one(count(100))),
+            (bg, 101, vec![(5, read("x"))], ser()),
+            (
+                bg,
+                101,
+                vec![(5, json!({"Keys": 1, "ConsistentRead": "true"}))],
+                ser(),
+            ),
+            (bg, 101, vec![(0, read("true")), (5, num())], ser()),
+            (bg, 101, vec![(0, num()), (5, read("true"))], ser()),
+            (bg, 101, vec![(0, null_keys()), (5, num())], ser()),
+            (bg, 101, vec![(0, num()), (5, null_keys())], ser()),
+            (bw, 26, vec![(0, null_s()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, null_s())], ser()),
+            (bw, 26, vec![(0, bool_text()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, bool_text())], ser()),
+            (bw, 26, vec![(0, empty_value()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, empty_value())], ser()),
+            (
+                bw,
+                26,
+                vec![(0, json!([{"PutRequest": {}}])), (5, num())],
+                ser(),
+            ),
+            (bg, 101, vec![(5, json!([]))], ser()),
+            (bw, 26, vec![(5, json!([[]]))], quoted()),
+            (bw, 26, vec![(5, json!([{"PutRequest": []}]))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"S": 1})))], ser()),
+            (bw, 26, vec![(5, empty_value())], quoted()),
+            (bw, 2, vec![(0, json!([])), (1, json!({"x": 1}))], ser()),
+            (bg, 101, vec![(5, read("may not be empty"))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, put_x(json!({"BOOL": "parameter values were invalid"})))],
+                ser(),
+            ),
+            (
+                bg,
+                101,
+                vec![(5, json!({"Keys": [{"pk": {"S": "a"}}, 1]}))],
+                ser(),
+            ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, 1]))],
+                ser(),
+            ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, []]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(5, json!([[1]]))], ser()),
+            (bw, 26, vec![(5, json!([[{}]]))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": [[]]}))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"L": [[]]})))], ser()),
+            (
+                bw,
+                26,
+                vec![
+                    (AHEAD, json!({"ReturnConsumedCapacity": 1})),
+                    (5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, 1])),
+                ],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a string".to_owned(),
+            ),
+            (
+                bw,
+                26,
+                vec![(3, json!(1)), (9, put_x(json!({"S": 1})))],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a sequence".to_owned(),
+            ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": {"S": 1}}}}, 1]))],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a string".to_owned(),
+            ),
+            (bw, 26, vec![(5, json!("may not be empty"))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"DeleteRequest": {"Key": {"pk": {"S": 1}}}}]))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, put_x(json!({"N": 1})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"B": 1})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"SS": ["a", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"NS": ["1", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"BS": ["YQ==", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"M": {"a": {"S": 1}}})))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, put_x(json!({"L": [{"S": "a"}, {"S": 1}]})))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, put_x(json!({"NULL": 1})))], ser()),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnConsumedCapacity": 1}))],
+                ser(),
+            ),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnItemCollectionMetrics": 1}))],
+                ser(),
+            ),
+            (bg, 101, vec![(5, json!({"Keys": [{"pk": {"S": 1}}]}))], ser()),
+            (bg, 101, vec![(5, get("ProjectionExpression", json!(1)))], ser()),
+            (
+                bg,
+                101,
+                vec![(5, get("ExpressionAttributeNames", json!({"#a": 1})))],
+                ser(),
+            ),
+            (bg, 101, vec![(5, get("AttributesToGet", json!(["a", 1])))], ser()),
+            (
+                bg,
+                101,
+                vec![(AHEAD, json!({"ReturnConsumedCapacity": 1}))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, json!([[null]]))], quoted()),
+            (bw, 26, vec![(5, json!([[null, null]]))], quoted()),
+            (
+                bw,
+                26,
+                vec![(5, json!([[null], {"PutRequest": {"Item": {"pk": {"S": "a"}}}}]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(5, json!([[null, null, null]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, {}]]))], ser()),
+            (bw, 26, vec![(5, json!([[{}, null]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, []]]))], ser()),
+            (bw, 26, vec![(5, json!([[[null]]]))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": [[null]]}))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, [null]]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(0, json!([[null]]))], quoted()),
+            (bw, 26, vec![(13, json!([[null]]))], quoted()),
+            (bw, 26, vec![(25, json!([[null]]))], quoted()),
+            (bw, 26, vec![(5, json!([[null, null, null, null]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, 1]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, "a"]]))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, json!([[null, {"PutRequest": {"Item": {"pk": {"S": "a"}}}}]]))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, json!([[null, null]])), (7, json!(null))], bare()),
+            (bw, 26, vec![(5, json!([[null, null]])), (7, json!([{"PutRequest": null}]))], quoted()),
+            (bw, 26, vec![(5, json!([[null, null]])), (7, json!([{"DeleteRequest": null}]))], quoted()),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnConsumedCapacity": null})), (5, json!([[null, null]]))],
+                quoted(),
+            ),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnItemCollectionMetrics": null})), (5, json!([[null, null]]))],
+                quoted(),
+            ),
+            (bw, 26, vec![(5, json!([[null, null]])), (7, json!([{"PutRequest": {}}]))], bare()),
+            (
+                bw,
+                26,
+                vec![(5, json!([[null], [null]]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(5, json!([[null]])), (7, json!([[null]]))], quoted()),
+            (bw, 2, vec![(0, json!([[null]])), (1, json!(null))], ok()),
+            (bw, 2, vec![(0, json!([[]])), (1, json!(null))], ok()),
+            (
+                bw,
+                26,
+                vec![(5, json!([[null]])), (7, put_x(json!({"M": {"a": {"S": "b", "X": null}}})))],
+                bare(),
+            ),
+        ];
+        // Each value beside the empty write request `e` at t005: the service
+        // answers the first 25 with a `SerializationException` with no message
+        // and the last 8 with the count clause (measured 2026-12-19 and
+        // 2026-12-20, for `[]` and `[null]`).
+        let beside = |e: Value| {
+            [
+                (vec![(5, json!([e, null]))], bare()),
+                (vec![(5, json!([null, e]))], bare()),
+                (vec![(5, json!([e, {"PutRequest": {"Item": {"pk": {"S": "a"}}}}, null]))], bare()),
+                (vec![(5, json!([e, {"PutRequest": {"Item": {"pk": null}}}]))], bare()),
+                (vec![(5, json!([e])), (7, json!(null))], bare()),
+                (vec![(3, json!(null)), (5, json!([e]))], bare()),
+                (vec![(5, json!([e])), (7, json!([null]))], bare()),
+                (vec![(5, json!([e])), (7, item(json!(null)))], bare()),
+                (vec![(5, json!([e])), (7, item(json!({"pk": null})))], bare()),
+                (vec![(5, json!([e])), (7, item(json!({"pk": {"S": null}})))], bare()),
+                (vec![(5, json!([e])), (7, item(json!({"pk": {"S": "a"}, "NULL": null})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"L": [null]})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"M": {"a": null}})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"SS": [null]})))], bare()),
+                (vec![(5, json!([e])), (7, key(json!(null)))], bare()),
+                (vec![(5, json!([e])), (7, key(json!({"pk": null})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"X": "a"})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"S": "a", "N": "1"})))], bare()),
+                (vec![(5, json!([e])), (7, empty_value())], bare()),
+                (vec![(5, json!([e])), (7, bool_text())], bare()),
+                (vec![(5, json!([e])), (7, json!([{"PutRequest": {}}]))], bare()),
+                (vec![(5, json!([e])), (7, json!([{"DeleteRequest": {}}]))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"M": null})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"S": "a", "X": null})))], bare()),
+                (vec![(5, json!([e])), (7, put_x(json!({"NULL": null})))], bare()),
+                (vec![(5, json!([e])), (7, json!([{"PutRequest": null}]))], quoted()),
+                (vec![(5, json!([e])), (7, json!([{"DeleteRequest": null}]))], quoted()),
+                (vec![(AHEAD, json!({"ReturnConsumedCapacity": null})), (5, json!([e]))], quoted()),
+                (vec![(AHEAD, json!({"ReturnItemCollectionMetrics": null})), (5, json!([e]))], quoted()),
+                (vec![(AHEAD, json!({"X": null})), (5, json!([e]))], quoted()),
+                (
+                    vec![(5, json!([e])), (7, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}, "X": null}}]))],
+                    quoted(),
+                ),
+                (
+                    vec![(5, json!([e])), (7, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}, "DeleteRequest": {"Key": {"pk": {"S": "a"}}}}]))],
+                    quoted(),
+                ),
+                (vec![(5, json!([e])), (7, put_x(json!({"NULL": false})))], quoted()),
+            ]
+            .map(|(odd, expected)| (bw, 26, odd, expected))
+        };
+        let failed: Vec<String> = cases
+            .into_iter()
+            .chain(beside(json!([])))
+            .chain(beside(json!([null])))
+            .enumerate()
+            .filter_map(|(row, (op, n, odd, expected))| {
+                let got = match check(op, &body(op, n, &odd)) {
+                    Ok(()) => ok(),
+                    // A row that gives the text of its SerializationException
+                    // checks the text.
+                    Err(DynamoDbError::SerializationException(m)) if expected != ser() => m,
+                    Err(DynamoDbError::SerializationException(_)) => ser(),
+                    Err(DynamoDbError::ValidationException(m)) => m,
+                    Err(other) => format!("{other:?}"),
+                };
+                (got != expected).then(|| format!("row {row}: {got}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
         assert!(check("TransactWriteItems", &json!({})).is_ok());
         assert!(check("Query", &transact("TransactGetItems", 101)).is_ok());
     }

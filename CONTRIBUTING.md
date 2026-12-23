@@ -662,7 +662,7 @@ Two scripts check SQLite end to end with a release binary, as CI's
 ```bash
 cargo build --release -p extenddb --no-default-features --features sqlite
 devtools/check-sqlite-catalog-lock ./target/release/extenddb 18450
-docker pull extenddb/extenddb-dev:0.1.14
+devtools/pull-image extenddb/extenddb-dev:0.1.14
 devtools/check-sqlite-older-binary ./target/release/extenddb \
     crates/storage-sqlite/tests/fixtures/released/dev-image-0.1.14.sql \
     extenddb/extenddb-dev:0.1.14 18451
@@ -686,7 +686,7 @@ given:
 cargo build --release -p extenddb
 devtools/check-postgres-catalog-lock ./target/release/extenddb \
     postgresql://postgres:devpass@127.0.0.1:5432 18452
-docker pull extenddb/extenddb-postgres:0.1.14
+devtools/pull-image extenddb/extenddb-postgres:0.1.14
 devtools/check-postgres-older-binary ./target/release/extenddb \
     postgresql://postgres:devpass@127.0.0.1:5432 \
     crates/storage-postgres/tests/fixtures/released/0.1.14 \

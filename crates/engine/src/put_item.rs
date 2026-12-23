@@ -88,7 +88,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_single_item_write(body)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -112,8 +112,12 @@ pub(crate) async fn handle_put_item_with(
     // Numbers come first, as before this check; the service's order follows
     // the request body, which `Item` does not keep. An attribute name over
     // the size limit comes before both: the service answered either fault for
-    // one item holding both (measured 2026-11-11).
-    // The later `validate_put_item` repeats both and cannot fail after this.
+    // one item holding both (measured 2026-11-11). Beside a condition fault
+    // the Item's error comes first, with or without ExpressionAttributeValues
+    // (measured 2026-11-12). The faults measured are a syntax error, an
+    // undefined name or value, an unused value and a reserved word. They also
+    // include a path of 33 elements and BETWEEN bounds out of order. This is
+    // the one run of the two checks: `validate_put_item` does not repeat them.
     extenddb_core::validation::number::operations::put_item_item(&input)?;
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
@@ -134,9 +138,6 @@ pub(crate) async fn handle_put_item_with(
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -156,13 +157,15 @@ pub(crate) async fn handle_put_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
 
