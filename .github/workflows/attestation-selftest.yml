@@ -54,8 +54,8 @@ jobs:
       - name: The scanner and actions/attest pins must match the release workflows
         run: |
           set -euo pipefail
-          # Every scanner pin in the three files (the release gates, the SBOM
-          # steps and this file) must be the one image this selftest runs.
+          # Every scanner pin in the three files (each release workflow's build
+          # job env and this file) must be the one image this selftest runs.
           TRIVY_PINS=$(grep -ho 'aquasecurity/trivy:[0-9.]*@sha256:[0-9a-f]\{64\}' \
                          .github/workflows/release-image.yml \
                          .github/workflows/release-dev-image.yml \
@@ -68,6 +68,17 @@ jobs:
                    .github/workflows/attestation-selftest.yml | sort -u)
           [[ $(wc -l <<< "$PINS") == 1 ]] \
             || { echo "::error::actions/attest pins differ between the release workflows and this selftest: ${PINS}"; exit 1; }
+
+      - name: Pull the scanner image
+        # Same pull and retries as release-image.yml (#2602).
+        run: |
+          set -euo pipefail
+          for delay in 15 30 60 120; do
+            docker pull -q "$TRIVY_IMAGE" && exit 0
+            echo "Pulling the scanner image failed; retrying in ${delay} seconds"
+            sleep "$delay"
+          done
+          docker pull -q "$TRIVY_IMAGE"
 
       - name: Save an image tarball and generate its SBOM, as the release build jobs do
         run: |
