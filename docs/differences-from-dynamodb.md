@@ -288,12 +288,13 @@ alone, with the same wording. For PartiQL this holds in `ExecuteStatement`,
 In TransactWriteItems, an `Update` whose finished item passes the limit gets a
 `ValidationError` cancellation reason with that wording (measured on
 2026-10-19). The service also refuses the `if_not_exists` example above there,
-with `ValidationException` before the transaction runs (measured on 2026-12-10
-and 2026-12-12). ExtendDB checks only the finished item there (#937).
+with `ValidationException` before the transaction runs (measured on 2026-12-10,
+2026-12-12 and 2026-12-23). ExtendDB sizes the statement the same way on every
+backend, in the request checks ahead of the key and duplicate checks.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
-| `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. A transacted `Update` whose statement passes the limit runs, where the service refuses it (#937). Cassandra sizes every update on the finished item against a fixed 409,600 bytes. MongoDB applies no item-size limit on updates. |
+| `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. Cassandra sizes every update on the finished item against a fixed 409,600 bytes. MongoDB applies no item-size limit on updates. |
 
 ## Capacity and Throttling
 

@@ -278,6 +278,21 @@ impl PreparedOp {
         }
     }
 
+    /// The top-level refusal of an `Update` whose statement alone exceeds the
+    /// item size limit; any other operation passes.
+    fn validate_update_statement_size(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        match self {
+            Self::Update { actions, maps, .. } => {
+                extenddb_core::validation::validate_update_statement_size(
+                    actions,
+                    maps,
+                    limits.max_item_size_bytes,
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The per-item cancellation reason for an `Update` that names a key
     /// attribute in one of its actions, or `None`. The service reports it as a
     /// `ValidationError` reason, not as a top-level exception (measured).
@@ -398,8 +413,15 @@ pub(crate) fn key_pass_failure(
                 .then(|| op.key_path_reason())
                 .flatten()
         };
-        if let Some(reason) = op
-            .key_schema_reason(limits)
+        let schema_reason = op.key_schema_reason(limits);
+        // An Update sized past the limit by its statement is a top-level
+        // refusal. It comes after the same item's key schema fault and ahead of
+        // that item's key attribute and path faults, and of every later item
+        // (measured 2026-12-23).
+        if schema_reason.is_none() {
+            op.validate_update_statement_size(limits)?;
+        }
+        if let Some(reason) = schema_reason
             .or_else(|| op.key_update_reason())
             .or_else(path_reason)
         {
