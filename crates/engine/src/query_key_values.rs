@@ -40,9 +40,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 mod condition_values;
+mod typed_read;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
+pub(crate) use typed_read::read_input;
 use unreadable::has_null_name;
 pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
 
@@ -249,6 +251,9 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
                 None
             }
             ("Limit" | "Segment" | "TotalSegments", Value::Number(_)) => None,
+            // A member `T` has gets the service's int32 text, not serde's.
+            ("Limit" | "Segment" | "TotalSegments", member) => read(name, member.clone())
+                .and_then(|_| crate::int32_member::read(Some(member)).err()),
             ("ExpressionAttributeNames", Value::Object(names)) => read(
                 name,
                 Value::Object(

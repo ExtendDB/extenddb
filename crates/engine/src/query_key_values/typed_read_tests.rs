@@ -1,0 +1,95 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests for [`super::read_input`]: a shape fault anywhere in a `Query` or
+//! `Scan` body ahead of a fault the deserializer raises in an AttributeValue.
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::{QueryInput, ScanInput};
+use serde_json::{Value, json};
+
+use super::read_input;
+
+const STRING_LIMIT: &str = "STRING_VALUE cannot be converted to Integer";
+const EMPTY_NS: &str = "One or more parameter values were invalid: An number set  may not be empty";
+
+fn query(body: &Value) -> DynamoDbError {
+    read_input::<QueryInput>(body).expect_err("refused")
+}
+
+fn scan(body: &Value) -> DynamoDbError {
+    read_input::<ScanInput>(body).expect_err("refused")
+}
+
+fn serialization(err: DynamoDbError) -> String {
+    match err {
+        DynamoDbError::SerializationException(msg) => msg,
+        other => panic!("expected SerializationException, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_limit_string_after_a_set_fault_answers_the_limit() {
+    let body = json!({
+        "TableName": "t",
+        "KeyConditionExpression": "pk = :p",
+        "ExpressionAttributeValues": {":p": {"S": "x"}, ":a": {"NS": []}},
+        "Limit": "0",
+    });
+    assert_eq!(serialization(query(&body)), STRING_LIMIT);
+    let body = json!({
+        "TableName": "t",
+        "ExpressionAttributeValues": {":a": {"SS": ["a", "a"]}},
+        "Limit": true,
+    });
+    assert_eq!(
+        serialization(scan(&body)),
+        "TRUE_VALUE cannot be converted to Integer"
+    );
+}
+
+#[test]
+fn every_attribute_value_member_yields_to_a_later_shape_fault() {
+    let empty_ns = json!([{"NS": []}]);
+    for body in [
+        json!({"TableName": "t", "ExclusiveStartKey": {"pk": {"NS": []}}, "Limit": "0"}),
+        json!({"TableName": "t",
+               "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": empty_ns}},
+               "Limit": "0"}),
+        json!({"TableName": "t",
+               "QueryFilter": {"x": {"ComparisonOperator": "EQ", "AttributeValueList": empty_ns}},
+               "Limit": "0"}),
+    ] {
+        assert_eq!(serialization(query(&body)), STRING_LIMIT, "{body}");
+    }
+    let body = json!({"TableName": "t",
+        "ScanFilter": {"x": {"ComparisonOperator": "EQ", "AttributeValueList": empty_ns}},
+        "Limit": "0"});
+    assert_eq!(serialization(scan(&body)), STRING_LIMIT);
+    // A member other than Limit keeps the deserializer's text (#1012).
+    let body = json!({"TableName": "t", "ExclusiveStartKey": {"pk": {"NS": []}}, "Select": 5});
+    serialization(query(&body));
+    serialization(scan(&body));
+}
+
+#[test]
+fn a_limit_string_alone_gets_the_service_text() {
+    let body = json!({"TableName": "t", "Limit": "5"});
+    assert_eq!(serialization(query(&body)), STRING_LIMIT);
+    assert_eq!(serialization(scan(&body)), STRING_LIMIT);
+}
+
+#[test]
+fn without_a_shape_fault_the_value_fault_stands() {
+    let alone = json!({"TableName": "t", "ExclusiveStartKey": {"pk": {"NS": []}}});
+    // Query has no Segment member, so a string there is no shape fault.
+    let segment = json!({"TableName": "t",
+        "ExpressionAttributeValues": {":a": {"NS": []}}, "Segment": "0"});
+    for err in [query(&alone), scan(&alone), query(&segment)] {
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
+            "{err:?}"
+        );
+    }
+    assert_eq!(serialization(scan(&segment)), STRING_LIMIT);
+}
