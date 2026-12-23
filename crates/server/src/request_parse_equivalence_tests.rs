@@ -326,6 +326,8 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
         br#"{"TableName":123,"IndexName":"i","#.as_slice(),
         br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":1}],"#.as_slice(),
         br#"{"Unknown":1."#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"X":"1"}],"#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"S":"a","N":"1"}],"#.as_slice(),
     ] {
         let (status, error, message) =
             target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
@@ -335,8 +337,6 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
     }
     // Values the service reads cleanly stay clean, and these faults are its
     // own validation answers. `None` is the EOF text at the end of the body.
-    let unknown_x = "unknown variant `X`, expected one of `S`, `N`, `B`, `SS`, `NS`, `BS`, \
-        `M`, `L`, `NULL`, `BOOL` at line 1 column 53";
     for (body, expected) in [
         (
             br#"{"TableName":"t","IndexName":"i","SearchVector":[{"NULL":false}],"#.as_slice(),
@@ -349,10 +349,6 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
         (
             br#"{"TableName":"t","IndexName":"i","SearchVector":[{"B":"Y"}],"#.as_slice(),
             None,
-        ),
-        (
-            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"X":"1"}],"#.as_slice(),
-            Some(unknown_x),
         ),
         (
             br#"{"TableName":"t","TableName":"u","#.as_slice(),
@@ -393,20 +389,19 @@ async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
     )
     .await;
     assert_eq!(error, "ValidationException");
-    // Deep cut bodies past the old 16000 cap reach the handler as EOF text too.
+    // Deep cut bodies past the ceiling get the message-less refusal for every
+    // operation, as main does.
     for levels in [6_000, 16_001, 20_000] {
         let body = format!("{{\"x\":{}", "[".repeat(levels));
-        let expected = format!("EOF while parsing a list at line 1 column {}", body.len());
-        let (status, error, message) =
-            target_answer(&state, "DynamoDB_20120810.SearchVectors", body.as_bytes()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
-        assert_eq!(error, "ValidationException", "{levels}");
-        assert_eq!(message.as_deref(), Some(expected.as_str()), "{levels}");
-        let (status, error, message) =
-            target_answer(&state, "DynamoDB_20120810.PutItem", body.as_bytes()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
-        assert_eq!(error, "SerializationException", "{levels}");
-        assert_eq!(message, None, "{levels}");
+        for target in [
+            "DynamoDB_20120810.SearchVectors",
+            "DynamoDB_20120810.PutItem",
+        ] {
+            let (status, error, message) = target_answer(&state, target, body.as_bytes()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+            assert_eq!(error, "SerializationException", "{levels}");
+            assert_eq!(message, None, "{levels}");
+        }
     }
 }
 

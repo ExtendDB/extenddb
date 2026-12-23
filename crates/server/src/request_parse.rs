@@ -174,21 +174,15 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
 /// Parse a request body for `operation`, as [`parse_request_value`] does. A
 /// body whose `X-Amz-Target` names `SearchVectors` answers an EOF fault with
 /// the parser's own text as a `ValidationException`; every other fault and
-/// every other operation keeps the message-less `SerializationException`.
+/// every other operation keeps the message-less `SerializationException`. A
+/// body nested past the ceiling gets the message-less refusal for every
+/// operation, as main does.
 pub(crate) fn parse_request_value_for_operation(
     body: &[u8],
     depth: usize,
     operation: &str,
 ) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
-        // SearchVectors still owes the parser text of an EOF fault past the
-        // ceiling. Classify a cut body with a linear scan: no recursion, no
-        // parse cost and no depth cap.
-        if operation == "SearchVectors"
-            && let Some(message) = eof_message(body)
-        {
-            return Err(DynamoDbError::ValidationException(message));
-        }
         return Err(serialization_refusal());
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
@@ -321,10 +315,17 @@ impl<'de> Deserialize<'de> for MirrorValue {
                     "NULL" | "BOOL" => {
                         map.next_value::<bool>()?;
                     }
-                    _ => return Err(serde::de::Error::unknown_variant(&name, DESCRIPTORS)),
+                    _ => {
+                        let _ = DESCRIPTORS;
+                        return Err(serde::de::Error::custom(format!(
+                            "unsupported attribute descriptor {name}"
+                        )));
+                    }
                 }
-                while map.next_key::<IgnoredAny>()?.is_some() {
-                    map.next_value::<IgnoredAny>()?;
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "attribute value has more than one descriptor",
+                    ));
                 }
                 Ok(MirrorValue)
             }
@@ -369,6 +370,7 @@ fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
 /// positions match `serde_json`'s EOF faults. Bytes in a string are not
 /// validated as UTF-8: the service answers a cut body with an invalid UTF-8
 /// byte in a string by its EOF text.
+#[cfg_attr(not(test), allow(dead_code))]
 fn eof_message(body: &[u8]) -> Option<String> {
     let kind = eof_kind(body)?;
     let mut line = 1_usize;
@@ -1409,14 +1411,8 @@ mod tests {
         let deep =
             parse_request_value_for_operation(deep_body.as_bytes(), deep_depth, "SearchVectors")
                 .unwrap_err();
-        assert!(matches!(deep, DynamoDbError::ValidationException(_)));
-        assert_eq!(
-            deep.message(),
-            format!(
-                "EOF while parsing a list at line 1 column {}",
-                deep_body.len()
-            )
-        );
+        assert!(matches!(deep, DynamoDbError::SerializationException(_)));
+        assert!(deep.message().is_empty());
         let deep_put = parse_request_value(deep_body.as_bytes(), deep_depth).unwrap_err();
         assert!(matches!(deep_put, DynamoDbError::SerializationException(_)));
         assert!(deep_put.message().is_empty());
@@ -1471,11 +1467,9 @@ mod tests {
     }
 
     #[test]
-    fn deep_search_vectors_eof_messages_are_linear_and_uncapped() {
-        // Deep cut bodies of every shape, past MAX_REQUEST_JSON_DEPTH and past
-        // the old 16000 cap, on the default test-thread stack: the scan never
-        // recurses, so a debug build does not overflow and 16 MiB is not
-        // parsed.
+    fn search_vectors_past_the_ceiling_gets_the_serialization_refusal() {
+        // Bodies past MAX_REQUEST_JSON_DEPTH get the message-less refusal for
+        // every operation, as main does, without recursing or parsing the tree.
         for wrappers in [
             MAX_REQUEST_JSON_DEPTH + 1,
             6_000,
@@ -1486,97 +1480,40 @@ mod tests {
             1_000_000,
         ] {
             let rows = [
-                (
-                    format!("{{\"x\":{}", "[".repeat(wrappers)).into_bytes(),
-                    "a list",
-                ),
-                (
-                    format!("{{\"x\":{}{{", "{\"a\":".repeat(wrappers)).into_bytes(),
-                    "an object",
-                ),
-                (
-                    format!("{{\"x\":{}{{\"a\":", "[".repeat(wrappers)).into_bytes(),
-                    "a value",
-                ),
-                (
-                    format!("{{\"x\":{}1", "[".repeat(wrappers)).into_bytes(),
-                    "a list",
-                ),
-                (
-                    format!("{{\"x\":{}[\"abc", "[".repeat(wrappers)).into_bytes(),
-                    "a string",
-                ),
+                format!("{{\"x\":{}", "[".repeat(wrappers)).into_bytes(),
+                format!("{{\"x\":{}{{", "{\"a\":".repeat(wrappers)).into_bytes(),
+                format!("{{\"x\":{}{{\"a\":", "[".repeat(wrappers)).into_bytes(),
             ];
-            for (body, kind) in rows {
+            for body in rows {
                 let depth = nesting_depth(&body);
                 assert!(depth > MAX_REQUEST_JSON_DEPTH, "depth {depth}");
                 let answer =
                     parse_request_value_for_operation(&body, depth, "SearchVectors").unwrap_err();
                 assert!(
-                    matches!(answer, DynamoDbError::ValidationException(_)),
+                    matches!(answer, DynamoDbError::SerializationException(_)),
                     "{answer:?}"
                 );
-                assert_eq!(
-                    answer.message(),
-                    format!("EOF while parsing {kind} at line 1 column {}", body.len())
-                );
+                assert!(answer.message().is_empty());
                 let put = parse_request_value(&body, depth).unwrap_err();
                 assert!(matches!(put, DynamoDbError::SerializationException(_)));
                 assert!(put.message().is_empty());
             }
         }
-        // A cut body with newlines reports its line and column.
-        let multiline = format!("{{\"x\":{}[\n  \"abc\"\n", "[".repeat(6_000));
-        let depth = nesting_depth(multiline.as_bytes());
-        let answer =
-            parse_request_value_for_operation(multiline.as_bytes(), depth, "SearchVectors")
-                .unwrap_err();
-        assert_eq!(
-            answer.message(),
-            "EOF while parsing a list at line 3 column 0"
-        );
-        // A string with invalid UTF-8 before EOF gets the EOF text too, shallow
-        // and deep.
-        for body in [
-            b"{\"x\":[[\"\xff\"".to_vec(),
-            format!("{{\"x\":{}", "[".repeat(6_000))
-                .bytes()
-                .chain([b'"', 0xff, b'"'])
-                .collect(),
-        ] {
-            let depth = nesting_depth(&body);
-            let answer =
-                parse_request_value_for_operation(&body, depth, "SearchVectors").unwrap_err();
-            assert!(matches!(answer, DynamoDbError::ValidationException(_)));
-            assert_eq!(
-                answer.message(),
-                format!("EOF while parsing a list at line 1 column {}", body.len())
-            );
-        }
-        // A complete deep body, a wrong closer, and a cut body with a rewritten
-        // number are not EOF faults.
         let complete = format!("{{\"x\":{}{}}}", "[".repeat(6_000), "]".repeat(6_000));
         let wrong_closer = format!("{{\"x\":{}}}", "[".repeat(6_000));
-        let leading_zero = format!("{{\"TopK\":{}01,", "[".repeat(6_000));
-        for body in [complete, wrong_closer, leading_zero] {
+        for body in [complete, wrong_closer] {
             let depth = nesting_depth(body.as_bytes());
             assert!(depth > MAX_REQUEST_JSON_DEPTH);
             let answer = parse_request_value_for_operation(body.as_bytes(), depth, "SearchVectors")
                 .unwrap_err();
-            assert!(
-                matches!(answer, DynamoDbError::SerializationException(_)),
-                "{answer:?}"
-            );
+            assert!(matches!(answer, DynamoDbError::SerializationException(_)));
             assert!(answer.message().is_empty());
         }
-        // 16 MiB body cut at 16,000,000 levels: linear scan, no parse.
         let big = format!("{{\"x\":{}", "[".repeat(16_777_211));
         let depth = nesting_depth(big.as_bytes());
         let answer =
             parse_request_value_for_operation(big.as_bytes(), depth, "SearchVectors").unwrap_err();
-        assert_eq!(
-            answer.message(),
-            format!("EOF while parsing a list at line 1 column {}", big.len())
-        );
+        assert!(matches!(answer, DynamoDbError::SerializationException(_)));
+        assert!(answer.message().is_empty());
     }
 }
