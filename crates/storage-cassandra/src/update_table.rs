@@ -15,7 +15,8 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
     changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -35,7 +36,8 @@ impl CassandraEngine {
             &format!(
                 "SELECT table_id, table_status, key_schema, attribute_definitions, \
                  billing_mode, provisioned_throughput, stream_specification, stream_label, \
-                 table_class, status_transition_at, table_class_updates \
+                 table_class, status_transition_at, table_class_updates, \
+                 restore_source_backup_arn \
                  FROM {catalog_ks}.tables WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
@@ -46,14 +48,9 @@ impl CassandraEngine {
 
         let status: String =
             crate::cassandra_util::get_column(&row, "table_status", "update_table")?;
-        // A DELETING table has its own sentence on the service (measured
-        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
-        if status == "DELETING" {
-            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
-        }
-        if status != "ACTIVE" {
-            return Err(StorageError::TableNotActive(input.table_name.clone()));
-        }
+        let restore_source: Option<String> =
+            row.get_by_name("restore_source_backup_arn").ok().flatten();
+        refuse_unless_active(&status, restore_source.is_some(), &input.table_name)?;
         let table_id: String = crate::cassandra_util::get_column(&row, "table_id", "update_table")?;
         let ks_json: String =
             crate::cassandra_util::get_column(&row, "key_schema", "update_table")?;
