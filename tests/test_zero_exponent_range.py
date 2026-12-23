@@ -6,10 +6,10 @@
 DynamoDB range checks a zero on its exponent less its fraction digits, as it
 does any other number: `0E126` is a `Number overflow` and `0E-131` a `Number
 underflow`. The Scan `FilterExpression` value (`ExpressionAttributeValues`)
-checks no number (#562, #618) and is covered only for the rows it returns. The
-legacy `ScanFilter` and `QueryFilter` already check numbers, and now refuse an
-out-of-range zero as they refuse `1E126`. The checks match the message by its first words, because the
-prefix each operation puts ahead of it is covered by
+checks its numbers since #562, so it refuses such a zero too. The legacy
+`ScanFilter` and `QueryFilter` already check numbers, and now refuse an
+out-of-range zero as they refuse `1E126`. The checks match the message by its
+first words, because the prefix each operation puts ahead of it is covered by
 test_number_validation_all_ops.py.
 
 A zero written with 19 or more characters is a different case. BatchWriteItem
