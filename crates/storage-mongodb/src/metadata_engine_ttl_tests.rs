@@ -402,6 +402,57 @@ fn pk_of(document: &Document) -> String {
         .to_owned()
 }
 
+/// A TTL worker sweeps when it starts. The server starts a new set of
+/// workers each time it registers again, and a worker that slept
+/// `SCAN_INTERVAL` (60 s) first left an expired item for that long (#2612).
+#[tokio::test]
+async fn a_new_ttl_worker_deletes_an_expired_item_at_once() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    let engine = std::sync::Arc::new(engine(&uri).await);
+    let key_info = create_table(&engine).await;
+    engine
+        .update_ttl(ACCOUNT, TABLE, "ttl", true)
+        .await
+        .expect("enable TTL");
+    engine
+        .create_ttl_index(ACCOUNT, TABLE, "ttl")
+        .await
+        .expect("TTL index");
+    store_raw(&engine, &key_info, "expired", "ttl", "1700000000").await;
+    assert_eq!(
+        expired(&engine, "ttl", 10).await.len(),
+        1,
+        "the item before the sweep"
+    );
+
+    let shutdown = extenddb_storage::CancellationToken::new();
+    let worker = tokio::spawn(crate::ttl_worker::ttl_cleanup_worker(
+        engine.clone(),
+        std::sync::Arc::new(extenddb_core::metrics::MetricsCollector::new()),
+        shutdown.clone(),
+    ));
+    // Well under the 60 s interval, so only a sweep at the start passes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !expired(&engine, "ttl", 10).await.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the expired item is still there 20 s after the worker started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    shutdown.cancel();
+    worker.await.expect("the worker ends at shutdown");
+
+    engine.catalog_db.drop().await.expect("drop catalog");
+    engine.data_db.drop().await.expect("drop data");
+}
+
 #[path = "metadata_engine_ttl_window_tests.rs"]
 mod window_tests;
 
