@@ -366,6 +366,7 @@ pub(crate) async fn server_with(auth: Arc<dyn extenddb_auth::AuthProvider>) -> A
         table_key_info_cache,
         config_entries: Vec::new(),
         docs_store: None,
+        request_observer: None,
         admission: crate::registration::Admission::default(),
     })
 }
@@ -401,27 +402,40 @@ async fn handler_peak(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String
 }
 
 /// An unauthenticated wide array that reaches the handler is refused at
-/// authentication without a tree. This test fails when `handle_request`
-/// parses the body before `authenticate` again.
+/// authentication without a tree, with and without a request observer. This
+/// test fails when `handle_request` parses the body before `authenticate`
+/// again on either path.
 #[tokio::test]
 async fn the_handler_builds_no_tree_before_authenticating() {
-    let state = refusing_server().await;
+    struct Nop;
+    impl crate::extensions::RequestObserver for Nop {
+        fn on_response(&self, _: crate::extensions::RequestRecord) {}
+    }
     let body = wide_array(4 * 1024 * 1024);
-    let (status, error, peak) = handler_peak(&state, &body).await;
-    println!(
-        "handler, wide array, {} bytes: {status} {error}, peak {peak} bytes",
-        body.len()
-    );
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        error.ends_with("MissingAuthenticationTokenException"),
-        "{error}"
-    );
-    // The body is copied into `Bytes` before the counter starts, so the
-    // handler holds almost nothing of its own. A tree of this body is 64 MiB.
-    assert!(
-        peak < body.len() / 4,
-        "the handler held {peak} bytes for a {} byte body before it refused the caller",
-        body.len()
-    );
+    for observed in [false, true] {
+        let mut state = refusing_server().await;
+        if observed {
+            Arc::get_mut(&mut state)
+                .expect("only reference")
+                .request_observer = Some(Arc::new(Nop));
+        }
+        let (status, error, peak) = handler_peak(&state, &body).await;
+        println!(
+            "handler, observer {observed}, wide array, {} bytes: {status} {error}, peak {peak} bytes",
+            body.len()
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "observer {observed}");
+        assert!(
+            error.ends_with("MissingAuthenticationTokenException"),
+            "observer {observed}: {error}"
+        );
+        // The body is copied into `Bytes` before the counter starts, so the
+        // handler holds almost nothing of its own. A tree of this body is
+        // 64 MiB.
+        assert!(
+            peak < body.len() / 4,
+            "observer {observed}: the handler held {peak} bytes for a {} byte body before it refused the caller",
+            body.len()
+        );
+    }
 }

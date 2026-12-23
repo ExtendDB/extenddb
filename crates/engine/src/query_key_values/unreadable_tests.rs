@@ -193,7 +193,10 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
     // Measured 2026-11-11: beside `:u = {"N": "bob"}`, the service names `:z`
     // or `:a` when it holds a value it cannot read as one type (28 of 28
     // requests for `:z = {"X": "1"}`), and names `:u` when the other value has
-    // no fault of its own.
+    // no fault of its own. Measured 2026-12-18, each body twice: of several
+    // values it cannot read, it names the first in the order of a Java
+    // `HashMap` of the values. In 4 buckets `:b` and `:z` are in bucket 0,
+    // `:p` in 2 and `:a` in 3. In 8, `:b` is in 0, `:c` in 1 and `:a` in 7.
     for (value, reason) in [
         (json!({"X": "1"}), EMPTY.to_owned()),
         (Value::Null, NULL.to_owned()),
@@ -239,14 +242,61 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
             "{value}"
         );
     }
-    for values in [
-        json!({":p": {"S": "x"}, ":u": {"N": "bob"}, ":z": {"S": "a", "X": "1"}}),
-        json!({":p": {"S": "x"}, ":a": {"S": "a", "X": "1"}, ":u": {"N": "bob"}}),
+    let filter = |list: &str| json!({"FilterExpression": format!("x IN ({list})")});
+    for (values, extra, reason, key) in [
+        (
+            json!({":p": {"S": "x"}, ":u": {"N": "bob"}, ":z": {"S": "a", "X": "1"}}),
+            json!({}),
+            NUMERIC_BOB,
+            ":u",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": {"S": "a", "X": "1"}, ":u": {"N": "bob"}}),
+            json!({}),
+            NUMERIC_BOB,
+            ":u",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": {"X": "1"}, ":b": null}),
+            json!({}),
+            NULL,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": null, ":b": {"X": "1"}}),
+            json!({}),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":b": {"X": "1"}}),
+            filter(":a, :b"),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":b": {}, ":a": {"X": "1"}}),
+            filter(":a, :b"),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":z": {"X": "1"}}),
+            filter(":a, :z"),
+            EMPTY,
+            ":z",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":b": {}, ":c": {}}),
+            filter(":a, :b, :c"),
+            EMPTY,
+            ":b",
+        ),
     ] {
-        let body = body_with(values.clone(), json!({}));
+        let body = body_with(values.clone(), extra);
         assert_eq!(
             message(validate_query_request_body(&body)),
-            Some(format!("{INVALID_VALUE}{NUMERIC_BOB} for key :u")),
+            Some(format!("{INVALID_VALUE}{reason} for key {key}")),
             "{values}"
         );
     }
