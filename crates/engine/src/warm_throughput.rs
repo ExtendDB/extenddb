@@ -12,8 +12,8 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    BillingMode, ON_DEMAND_WARM_READ_UNITS, ON_DEMAND_WARM_WRITE_UNITS, TableDescription,
-    UpdateTableInput, WarmThroughput, WarmThroughputDefaults, epoch_seconds_now,
+    BillingMode, GsiDescription, ON_DEMAND_WARM_READ_UNITS, ON_DEMAND_WARM_WRITE_UNITS,
+    TableDescription, UpdateTableInput, WarmThroughput, WarmThroughputDefaults, epoch_seconds_now,
 };
 use extenddb_core::validation::{
     WarmThroughputSubject, validate_created_gsi_warm_throughput, validate_warm_throughput_on_update,
@@ -184,16 +184,16 @@ pub(crate) fn provisioned_change_warm_throughput(
 /// - the table's `WarmThroughput` may not go below its current values
 ///   (the "for table" sentence);
 /// - an `Update` action's `WarmThroughput` may not go below the named
-///   index's current values (the "for index <name>" sentence), and the
-///   index must exist;
+///   index's current values (the "for index <name>" sentence);
 /// - a `Create` action's `WarmThroughput` follows the create rule under the
 ///   table's current billing mode.
 ///
+/// An `Update` that names an index the table does not have is refused later,
+/// by [`refuse_warm_updates_of_missing_indexes`].
+///
 /// # Errors
 ///
-/// `ValidationException` with the measured sentence;
-/// `ResourceNotFoundException` for an `Update` naming an index the table
-/// does not have.
+/// `ValidationException` with the measured sentence.
 pub(crate) fn validate_warm_throughput_updates(
     input: &UpdateTableInput,
     existing: &TableDescription,
@@ -210,18 +210,8 @@ pub(crate) fn validate_warm_throughput_updates(
         }
         if let Some(update) = &action.update
             && let Some(spec) = &update.warm_throughput
+            && let Some(gsi) = named_gsi(existing, &update.index_name)
         {
-            let gsi = existing
-                .global_secondary_indexes
-                .iter()
-                .flatten()
-                .find(|g| g.index_name == update.index_name)
-                .ok_or_else(|| {
-                    DynamoDbError::ResourceNotFoundException(format!(
-                        "Requested resource not found: Index {} for table {}",
-                        update.index_name, input.table_name
-                    ))
-                })?;
             let (rcu, wcu) = gsi.provisioned_throughput.as_ref().map_or((0, 0), |pt| {
                 (pt.read_capacity_units, pt.write_capacity_units)
             });
@@ -241,6 +231,42 @@ pub(crate) fn validate_warm_throughput_updates(
                 current,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// The GSI of `existing` named `name`.
+fn named_gsi<'a>(existing: &'a TableDescription, name: &str) -> Option<&'a GsiDescription> {
+    existing
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .find(|g| g.index_name == name)
+}
+
+/// Refuse an index `Update` with `WarmThroughput` that names an index the
+/// table does not have. `UpdateTable` checks it after an index `Update` that
+/// gets the PAY_PER_REQUEST sentence, as main did, and after the
+/// `WarmThroughput` value rules of every index action.
+///
+/// # Errors
+///
+/// `ResourceNotFoundException` for the first such `Update`.
+pub(crate) fn refuse_warm_updates_of_missing_indexes(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    if let Some(update) = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|a| a.update.as_ref())
+        .find(|u| u.warm_throughput.is_some() && named_gsi(existing, &u.index_name).is_none())
+    {
+        return Err(DynamoDbError::ResourceNotFoundException(format!(
+            "Requested resource not found: Index {} for table {}",
+            update.index_name, input.table_name
+        )));
     }
     Ok(())
 }
@@ -352,18 +378,20 @@ mod tests {
                 if m.contains("WriteUnitsPerSecond for WarmThroughput for index gsi is lower than current")),
             "{low:?}"
         );
-        let missing = validate_warm_throughput_updates(
-            &input(json!({"GlobalSecondaryIndexUpdates": [{"Update": {
-                "IndexName": "nope",
-                "WarmThroughput": {"ReadUnitsPerSecond": 12000}
-            }}]})),
-            &existing,
-        )
-        .expect_err("no such index");
-        assert!(matches!(
-            missing,
-            DynamoDbError::ResourceNotFoundException(_)
-        ));
+        // The value rules pass an index the table does not have, and the
+        // lookup refuses it.
+        let missing = input(json!({"GlobalSecondaryIndexUpdates": [{"Update": {
+            "IndexName": "nope",
+            "WarmThroughput": {"ReadUnitsPerSecond": 1}
+        }}]}));
+        validate_warm_throughput_updates(&missing, &existing).expect("left to the lookup");
+        let refused =
+            refuse_warm_updates_of_missing_indexes(&missing, &existing).expect_err("no such index");
+        assert!(
+            matches!(&refused, DynamoDbError::ResourceNotFoundException(m)
+                if m == "Requested resource not found: Index nope for table t"),
+            "{refused:?}"
+        );
     }
 
     /// A created index's WarmThroughput follows the create rule under the
