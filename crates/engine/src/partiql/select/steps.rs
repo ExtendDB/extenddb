@@ -23,6 +23,10 @@ use crate::{DispatchMetrics, DispatchResult, OperationContext};
 /// a Query's page.
 const PAGE_BYTES: u64 = crate::read_helpers::PAGE_BYTE_BUDGET as u64;
 
+/// The bytes at which a page of Queries ends, on the item that reaches them,
+/// as a Query's own page ends (see `read_helpers::PAGE_END_BYTES`).
+const PAGE_END: u64 = crate::read_helpers::PAGE_END_BYTES as u64;
+
 /// Read a page of the disjuncts `steps`, numbered in read order: all of them
 /// for the first page, else those a NextToken says the last page left, in
 /// the order the visit rules give (see the `visits` module). Measured
@@ -39,14 +43,11 @@ const PAGE_BYTES: u64 = crate::read_helpers::PAGE_BYTE_BUDGET as u64;
 /// * once the last disjunct is read there is no NextToken, so a read of one
 ///   item never has one;
 /// * a page of whole item reads by full key stops before an item that
-///   would take it past 1 MB, and the item is left for a later page (four
-///   items of about 380 KB on a table with a hash key only, `pk IN ['a',
-///   'b', 'c', 'd']` without `Limit`, give [a, b] with a NextToken, then
-///   [c, d]).
+///   would take it past 1 MB, and the item is left for a later page.
 ///
-/// The disjuncts of a page share one budget of [`PAGE_BYTES`], counted on
-/// the items read as a Query's page counts them, before the projection and
-/// the filter. A Query reads until the item that takes the page past it,
+/// The disjuncts of a page share one budget of [`PAGE_END`] bytes, counted
+/// on the items read as a Query's page counts them, before the projection
+/// and the filter. A Query reads until the item that brings the page to it,
 /// keeps that item, and ends the page there with that item's key as the
 /// LastEvaluatedKey; the next page goes on inside that Query (measured
 /// 2026-11-03: with partitions a and b of two items of about 380 KB, `pk IN
@@ -241,13 +242,13 @@ impl Reader<'_> {
             BudgetEnd::Within(result) => {
                 let limited = units.is_some_and(|u| evaluated >= u);
                 match page.add(result, read).0 {
-                    // The Query read to its end and its last item took the
-                    // page past 1 MB: the page ends there.
-                    None if page.bytes() > PAGE_BYTES => Ok(QueryEnd::RanPastBudget),
+                    // The Query read to its end and its last item brought
+                    // the page to its budget: the page ends there.
+                    None if page.bytes() >= PAGE_END => Ok(QueryEnd::RanPastBudget),
                     None => Ok(QueryEnd::Ran(evaluated)),
                     Some(key) if limited => Ok(QueryEnd::AtLimit(key)),
-                    // The Query ended its own page at 1 MB, on the item that
-                    // takes this page past it.
+                    // The Query ended its own page on the item that brings
+                    // this page to its budget.
                     Some(key) => Ok(QueryEnd::AtBudget(key)),
                 }
             }
@@ -291,7 +292,7 @@ impl Reader<'_> {
         start: Option<&Value>,
         spent: u64,
     ) -> Result<BudgetEnd, DynamoDbError> {
-        if spent == 0 || spent.saturating_add(result.metrics.returned_bytes) <= PAGE_BYTES {
+        if spent == 0 || spent.saturating_add(result.metrics.returned_bytes) < PAGE_END {
             return Ok(BudgetEnd::Within(result));
         }
         let evaluated = scanned_count(&result);
@@ -389,13 +390,13 @@ fn wire_item_size(item: &Value) -> u64 {
 }
 
 /// How many of the items of `sizes` a page that has read `spent` bytes
-/// takes: up to and including the one that takes it past [`PAGE_BYTES`],
+/// takes: up to and including the one that brings it to [`PAGE_END`],
 /// or all of them.
 fn items_to_budget(spent: u64, sizes: &[u64]) -> usize {
     let mut total = spent;
     for (index, size) in sizes.iter().enumerate() {
         total = total.saturating_add(*size);
-        if total > PAGE_BYTES {
+        if total >= PAGE_END {
             return index + 1;
         }
     }

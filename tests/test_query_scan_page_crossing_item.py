@@ -7,13 +7,17 @@
 A page evaluates items until the bytes it has evaluated pass 1,048,576. The
 item that takes it past is kept and the page ends on it. Four items of
 360,000 bytes therefore give a first page of three, and fourteen items of
-100,000 bytes give a first page of eleven.
+100,000 bytes give a first page of eleven. An item that brings the page to
+1,048,575 or 1,048,576 bytes ends it too. Between about 1,024 and 256 bytes
+below 1,048,576 the service ends the page on that item on some requests and
+on the next item on others, so these tests stay out of that range.
 
-The expected values were measured on the service (2026-12-18, two requests
-each, same answer). A Scan that ends on the crossing item always has a
-LastEvaluatedKey. A Query whose key condition ends the range on the crossing
-item has none. Whether a Query that crosses on the last item of an open range
-has one depends on the table's storage, so these tests do not assert it.
+The expected values were measured on the service (2026-12-18 and 2026-12-23,
+two requests each, same answer). A Scan that ends on the crossing item always
+has a LastEvaluatedKey. A Query whose key condition ends the range on the
+crossing item has none. Whether a Query that crosses on the last item of an
+open range has one depends on the table's storage, with or without a `Limit`
+met on that item, so these tests do not assert it.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain.
@@ -118,6 +122,33 @@ def test_a_query_keeps_the_item_that_passes_1_mb(dynamodb_client, four, consiste
         ConsistentRead=consistent,
     )
     assert pages == [THREE, LAST]
+    # The page is charged for the three items it evaluated.
+    response = dynamodb_client.query(
+        TableName=four,
+        KeyConditionExpression="pk = :p",
+        ExpressionAttributeValues=P,
+        ConsistentRead=consistent,
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert response["ConsumedCapacity"]["CapacityUnits"] == (264.0 if consistent else 132.0)
+
+
+@pytest.mark.parametrize("total", [1_048_576, 1_048_575])
+def test_a_page_ends_on_the_item_that_brings_it_to_1_mb(dynamodb_client, total):
+    # Measured 2026-12-23: three items of 349,525, 349,525 and the rest of
+    # `total` bytes, then two of 1,000 bytes.
+    with _fill(dynamodb_client) as name:
+        for i, size in enumerate((349_525, 349_525, total - 699_050)):
+            dynamodb_client.put_item(TableName=name, Item=_item(f"k{i + 1:02}", size))
+        for i in (4, 5):
+            dynamodb_client.put_item(TableName=name, Item=_item(f"k{i:02}", 1_000))
+        pages = _pages(
+            dynamodb_client.query,
+            TableName=name,
+            KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues=P,
+        )
+        assert pages == [THREE, (_ks("k04", "k05"), 2, 2, None)]
 
 
 def test_a_query_with_a_projection_counts_the_item_before_it(dynamodb_client, four):
@@ -231,15 +262,15 @@ def test_a_scan_with_a_filter_or_a_count_counts_the_item(dynamodb_client, four):
     assert [(p[1], p[2], p[3]) for p in counted] == [(3, 3, "k03"), (1, 1, None)]
 
 
-def test_a_limit_met_on_the_crossing_item_of_an_open_range_has_a_key(dynamodb_client, four):
-    pages = _pages(
-        dynamodb_client.query,
+def test_a_limit_met_on_the_crossing_item_of_an_open_range_keeps_the_item(dynamodb_client, four):
+    response = dynamodb_client.query(
         TableName=four,
         KeyConditionExpression="pk = :p AND sk >= :a",
         ExpressionAttributeValues={**P, ":a": {"S": "k02"}},
         Limit=3,
     )
-    assert pages[0] == (_ks("k02", "k03", "k04"), 3, 3, "k04")
+    assert [i["sk"]["S"] for i in response["Items"]] == ["k02", "k03", "k04"]
+    assert (response["Count"], response["ScannedCount"]) == (3, 3)
 
 
 def test_a_page_ending_on_the_last_row_of_a_chunk_leaves_no_item_behind(dynamodb_client):

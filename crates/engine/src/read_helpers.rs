@@ -71,9 +71,16 @@ pub struct PostReadResult {
     pub last_evaluated_key: Option<Item>,
 }
 
-/// The `DynamoDB` page budget: a Query or Scan evaluates at most this many bytes
-/// of items before it returns a page.
+/// The `DynamoDB` page budget of 1 MB. A Query or Scan page ends on the item
+/// that brings the bytes it has evaluated to [`PAGE_END_BYTES`].
 pub const PAGE_BYTE_BUDGET: usize = 1_048_576;
+
+/// The evaluated bytes at which a page ends, on the item that reaches them.
+/// The service ends the page on the item that reaches 1,048,575 or 1,048,576
+/// bytes. Between about 1,024 and 256 bytes below 1 MB it ends on that item
+/// on some requests and on the next item on others (measured 2026-12-23).
+/// shortcut: 512 bytes is the middle of that range; revisit when a stable rule is measured.
+pub const PAGE_END_BYTES: usize = PAGE_BYTE_BUDGET - 512;
 
 /// Items requested from storage on the first chunk of a page.
 const FIRST_CHUNK: i64 = 128;
@@ -136,9 +143,9 @@ impl<'a> PostReadAccumulator<'a> {
         }
     }
 
-    /// Evaluate `item`, including the item that takes the page past the
-    /// budget: the service keeps that item and ends the page on it (measured
-    /// 2026-12-18). The budget applies to evaluated bytes whether or not the
+    /// Evaluate `item`, including the item that brings the page to
+    /// [`PAGE_END_BYTES`]: the service keeps that item and ends the page on
+    /// it (measured 2026-12-18). The budget applies to evaluated bytes whether or not the
     /// item passes the filter: a page whose items all fail the filter still
     /// ends at the budget, with `Count` 0 and a `LastEvaluatedKey`, as the
     /// service does.
@@ -226,7 +233,7 @@ impl<'a> PostReadAccumulator<'a> {
 /// counts it in neither `Count` nor `ScannedCount` nor the `Limit`, and goes
 /// on from it (see [`extenddb_storage::read_rows`]).
 ///
-/// The page ends on the item that takes it past [`PAGE_BYTE_BUDGET`], when
+/// The page ends on the item that brings it to [`PAGE_END_BYTES`], when
 /// `limit` items have been evaluated (always with a `LastEvaluatedKey`, as the
 /// service does), or when storage is exhausted. Storage is
 /// asked for at most one chunk beyond what the page needs, so the memory and
@@ -277,7 +284,7 @@ where
             match row {
                 ReadRow::Item(item) => {
                     acc.push(item)?;
-                    if acc.evaluated_bytes > PAGE_BYTE_BUDGET {
+                    if acc.evaluated_bytes >= PAGE_END_BYTES {
                         // A Query returns a key only when data may follow the
                         // crossing item; a Scan always does (measured
                         // 2026-12-18).

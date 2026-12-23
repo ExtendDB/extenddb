@@ -125,9 +125,9 @@ fn unlimited_read_of_a_large_table_fetches_only_what_the_page_needs() {
     let s = store(100_000, 4_000);
     let page = run(&s, None, None, None);
     let items = page.post.items.unwrap();
-    // The last item evaluated is the one that takes the page past 1 MB.
-    assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
-    assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET + 4_100);
+    // The last item evaluated is the one that brings the page to its end.
+    assert!(page.evaluated_bytes >= PAGE_END_BYTES);
+    assert!(page.evaluated_bytes < PAGE_END_BYTES + 4_100);
     assert!(items.len() >= 250 && items.len() <= 265, "{}", items.len());
     assert_eq!(
         pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
@@ -214,23 +214,21 @@ fn a_limit_reached_on_the_crossing_item_returns_a_key() {
 }
 
 #[test]
-fn a_page_that_reaches_the_budget_to_the_byte_has_not_crossed_it() {
-    let two = items(2, 0);
-    let first = item_size_bytes(&two[0]);
-    let mut filler = items(1, PAGE_BYTE_BUDGET - first - item_size_bytes(&two[1]));
-    filler[0].insert("pk".to_owned(), AttributeValue::S("00000001".to_owned()));
-    let all = vec![two[0].clone(), filler.remove(0), items(3, 0)[2].clone()];
-    assert_eq!(
-        item_size_bytes(&all[0]) + item_size_bytes(&all[1]),
-        PAGE_BYTE_BUDGET
-    );
-    let s = Store {
-        items: all,
-        reads: Rc::default(),
-    };
-    // The third item is the one that crosses, so the page keeps it.
-    let page = run(&s, None, None, None);
-    assert_eq!(page.post.scanned_count, 3);
+fn a_page_ends_on_the_item_that_brings_it_to_its_end_bytes() {
+    for (total, scanned) in [(PAGE_END_BYTES, 2), (PAGE_END_BYTES - 1, 3)] {
+        let two = items(2, 0);
+        let first = item_size_bytes(&two[0]);
+        let mut filler = items(1, total - first - item_size_bytes(&two[1]));
+        filler[0].insert("pk".to_owned(), AttributeValue::S("00000001".to_owned()));
+        let all = vec![two[0].clone(), filler.remove(0), items(3, 0)[2].clone()];
+        assert_eq!(item_size_bytes(&all[0]) + item_size_bytes(&all[1]), total);
+        let s = Store {
+            items: all,
+            reads: Rc::default(),
+        };
+        let page = run(&s, None, None, None);
+        assert_eq!(page.post.scanned_count, scanned, "{total}");
+    }
 }
 
 #[test]
@@ -255,7 +253,7 @@ fn a_page_whose_items_all_fail_the_filter_ends_at_the_budget_with_a_key() {
     let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
     assert_eq!(page.post.count, 0);
     assert!(page.post.items.unwrap().is_empty());
-    assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
+    assert!(page.evaluated_bytes >= PAGE_END_BYTES);
     assert!(page.post.scanned_count < 1_000, "scanned the whole table");
     assert!(page.post.last_evaluated_key.is_some());
 }
@@ -297,8 +295,8 @@ fn small_items_are_read_in_growing_chunks_until_the_budget_fills() {
     // 100 byte items: about 9,000 fit in a page.
     let s = store(50_000, 80);
     let page = run(&s, None, None, None);
-    assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
-    assert!(page.evaluated_bytes < PAGE_BYTE_BUDGET + 200);
+    assert!(page.evaluated_bytes >= PAGE_END_BYTES);
+    assert!(page.evaluated_bytes < PAGE_END_BYTES + 200);
     let reads = s.reads.borrow();
     assert_eq!(reads[0].1, FIRST_CHUNK);
     assert!(
