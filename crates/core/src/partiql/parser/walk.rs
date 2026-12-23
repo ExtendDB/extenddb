@@ -208,6 +208,9 @@ pub(super) struct Findings {
     /// first call with a fault of its own found where a repeat could be (see
     /// `Parser::call_fault`). It is reported where a repeat is.
     pub(super) call_fault: Option<String>,
+    /// The refusal of a RETURNING clause that the engine reports after its
+    /// checks of the statement (see `UpdateStatement::returning_refusal`).
+    pub(super) returning: Option<String>,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
 }
@@ -569,6 +572,11 @@ impl Parser {
             update.operator_count_refused =
                 self.value_operators > MAX_OPERATORS && !found.arithmetic_type_first;
             update.set_call_refusal = set_call;
+        }
+        match &mut result {
+            Ok(Statement::Update(update)) => update.returning_refusal = found.returning,
+            Ok(Statement::Delete(delete)) => delete.returning_refusal = found.returning,
+            _ => {}
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {
