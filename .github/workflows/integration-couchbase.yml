@@ -1,0 +1,181 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+name: Couchbase Integration Tests
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main, feat/storage-couchbase-in-tree]
+
+permissions:
+  contents: read
+
+# Supersede an in-flight run of the SAME pull request when a new push arrives;
+# see integration-cassandra.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The Couchbase backend (crates/storage-couchbase) against a single-node
+# Couchbase Server 8.0 Enterprise container with the data, index and query
+# services. devtools/setup-couchbase initialises the cluster and the bucket;
+# devtools/run-couchbase-tests serves extenddb on it and runs devtools/run-tests.
+# Settings the run exports: EXTENDDB_DURABILITY=none (one node cannot satisfy
+# `majority`) and EXTENDDB_GSI_ADD_WAIT_SECONDS=12 (see run-couchbase-tests).
+#
+# The suites run unsharded for now, each on its own container.
+
+jobs:
+  couchbase-unit:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Unit tests
+        run: cargo test -p extenddb-storage-couchbase --lib
+        env:
+          RUST_MIN_STACK: "67108864"
+
+  # One release build shared by the jobs that test it; see integration.yml.
+  build-couchbase:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build release (couchbase backend)
+        run: cargo build --release --no-default-features --features couchbase
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: extenddb-couchbase
+          path: target/release/extenddb
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of a failed job uploads the same name again.
+          overwrite: true
+
+  couchbase-pytest:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 90
+    needs: build-couchbase
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
+    services:
+      couchbase:
+        image: couchbase/server:enterprise-8.0.0
+        ports:
+          - 127.0.0.1:8091-8097:8091-8097
+          - 127.0.0.1:11210:11210
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Prepare the Couchbase node
+        id: cb
+        run: |
+          devtools/setup-couchbase ${{ job.services.couchbase.id }}
+          # The cluster map advertises the container's own address, which the
+          # runner reaches over the Docker bridge.
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            ${{ job.services.couchbase.id }})
+          echo "host=$ip" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: extenddb-couchbase
+          path: target/release
+      # Artifacts do not keep file modes.
+      - run: chmod +x target/release/extenddb
+      - name: Run the Couchbase pytest suite
+        run: devtools/run-couchbase-tests --host ${{ steps.cb.outputs.host }}
+      - name: Upload the server log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: couchbase-pytest-server-log
+          path: /tmp/run-couchbase-tests-*/server.log
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+  couchbase-rust:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 60
+    needs: build-couchbase
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
+    services:
+      couchbase:
+        image: couchbase/server:enterprise-8.0.0
+        ports:
+          - 127.0.0.1:8091-8097:8091-8097
+          - 127.0.0.1:11210:11210
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare the Couchbase node
+        id: cb
+        run: |
+          devtools/setup-couchbase ${{ job.services.couchbase.id }}
+          # The cluster map advertises the container's own address, which the
+          # runner reaches over the Docker bridge.
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            ${{ job.services.couchbase.id }})
+          echo "host=$ip" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      # After the cache restore, so a cached target/ cannot replace it.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: extenddb-couchbase
+          path: target/release
+      # Artifacts do not keep file modes.
+      - run: chmod +x target/release/extenddb
+      - name: Run the Couchbase rust integration suite
+        env:
+          # run-couchbase-tests initializes the server without [backup.store]:
+          # the Rust backup tests restore the in-catalog create's backups.
+          EXTENDDB_TEST_BACKUP_STORE: none
+        run: devtools/run-couchbase-tests --host ${{ steps.cb.outputs.host }} -- --rust-integration
+
+  couchbase-production-build:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the production Couchbase feature graph
+        run: cargo check --release --no-default-features --features couchbase

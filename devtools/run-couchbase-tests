@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Orchestrated Couchbase integration-test runner.
+#
+# Initializes and serves extenddb against a running Couchbase Server node, then
+# delegates the test workload to `devtools/run-tests --backend couchbase`.
+# Tears everything down on exit.
+#
+# Usage:
+#   devtools/run-couchbase-tests [OPTIONS] [-- RUN_TESTS_ARGS ...]
+#
+# Options:
+#   --host HOST             Couchbase host (default: 127.0.0.1)
+#   --bucket NAME           bucket to use (default: extenddb)
+#   --port PORT             HTTPS port extenddb should bind (default: 18443)
+#   --output DIR            Directory for logs and generated config
+#                           (default: /tmp/run-couchbase-tests-<ts>)
+#   --keep                  Do not tear down the extenddb server on exit
+#   -h, --help              Show this help
+#
+# Arguments after `--` are passed to `devtools/run-tests` verbatim.
+# Default suite is `--pytest --comprehensive --parallel`.
+#
+# Examples:
+#   devtools/run-couchbase-tests
+#   devtools/run-couchbase-tests -- --pytest --filter test_put_item
+#   devtools/run-couchbase-tests --keep -- --rust --rust-integration
+#
+# Prerequisites:
+#   - A Couchbase Server 8.0 node with the data, index and query services,
+#     Administrator / password and an empty bucket (see
+#     devtools/setup-couchbase, which prepares a fresh container).
+#   - `cargo build --release --no-default-features --features couchbase` done
+#   - Python venv activated with pytest installed
+#   - `~/.extenddb/tls/` populated (from a prior `extenddb init`)
+#
+# Settings the run exports for the server (override them in the environment):
+#   EXTENDDB_DURABILITY=none   a single node cannot satisfy `majority`
+#   EXTENDDB_GSI_ADD_WAIT_SECONDS=12  UpdateTable that adds an index waits for it,
+#                              as the Rust integration tests expect
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$PROJECT_DIR"
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+CB_HOST="127.0.0.1"
+CB_BUCKET="extenddb"
+BIND_PORT=18443
+OUTPUT_DIR=""
+KEEP=false
+RUN_TESTS_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --host)    CB_HOST="$2"; shift 2 ;;
+        --bucket)  CB_BUCKET="$2"; shift 2 ;;
+        --port)    BIND_PORT="$2"; shift 2 ;;
+        --output)  OUTPUT_DIR="$2"; shift 2 ;;
+        --keep)    KEEP=true; shift ;;
+        --)        shift; RUN_TESTS_ARGS=("$@"); break ;;
+        -h|--help) sed -n '5,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)         echo "error: unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+if [[ ${#RUN_TESTS_ARGS[@]} -eq 0 ]]; then
+    RUN_TESTS_ARGS=(--pytest --comprehensive --parallel)
+fi
+if [[ -z "$OUTPUT_DIR" ]]; then
+    OUTPUT_DIR="/tmp/run-couchbase-tests-$(date +%Y%m%d-%H%M%S)-$$"
+fi
+mkdir -p "$OUTPUT_DIR"
+
+CONFIG="$OUTPUT_DIR/extenddb.toml"
+SERVER_LOG="$OUTPUT_DIR/server.log"
+BINARY="./target/release/extenddb"
+
+if [[ ! -x "$BINARY" ]]; then
+    echo "error: $BINARY not found. Build first:" >&2
+    echo "  cargo build --release --no-default-features --features couchbase" >&2
+    exit 1
+fi
+
+TMP_CANON=$(realpath /tmp)
+
+# The password stays out of the config file: the connection string comes from
+# the environment, like every secret of this backend.
+export EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING="couchbase://Administrator:password@${CB_HOST}/${CB_BUCKET}"
+export EXTENDDB_DURABILITY="${EXTENDDB_DURABILITY:-none}"
+export EXTENDDB_GSI_ADD_WAIT_SECONDS="${EXTENDDB_GSI_ADD_WAIT_SECONDS:-12}"
+export RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}"
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+
+cleanup() {
+    if $KEEP; then
+        echo ""
+        echo "=== --keep set; leaving extenddb running ==="
+        echo "  server log: $SERVER_LOG"
+        echo "  tear down:  $BINARY stop --config $CONFIG"
+        return
+    fi
+    echo ""
+    echo "=== Cleanup ==="
+    if [[ -f "$CONFIG" ]] && "$BINARY" stop --config "$CONFIG" >/dev/null 2>&1; then
+        echo "  stopped extenddb server"
+    fi
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Initialize extenddb
+# ---------------------------------------------------------------------------
+
+echo "=== Initializing extenddb (Couchbase backend) ==="
+
+ADMIN_PASSWORD=$(openssl rand -base64 16)
+# Under GitHub Actions, hide the password wherever it would appear in the
+# job log. The runner reads this line and does not print it.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "::add-mask::$ADMIN_PASSWORD"
+fi
+EXTENDDB_ADMIN_USER=admin EXTENDDB_ADMIN_PASSWORD="$ADMIN_PASSWORD" "$BINARY" init \
+    --config "$CONFIG" \
+    --overwrite 2>&1 | tail -3
+
+# Rewrite config with the port and paths the integration suite needs.
+cat > "$CONFIG" <<TOML
+[server]
+bind_addr = "127.0.0.1"
+port = $BIND_PORT
+region = "us-east-1"
+run_dir = "$OUTPUT_DIR"
+throttling_enabled = true
+
+[server.tls]
+cert_path = "$HOME/.extenddb/tls/cert.pem"
+key_path  = "$HOME/.extenddb/tls/key.pem"
+
+[storage]
+backend = "couchbase"
+
+[storage.couchbase]
+connection_string = "couchbase://Administrator@${CB_HOST}/${CB_BUCKET}"
+
+[auth]
+provider = "builtin"
+
+[import]
+paths = ["$TMP_CANON"]
+
+[export]
+paths = ["$TMP_CANON"]
+
+# The server log is uploaded as an artifact on failure. Keep the level at info.
+[logging]
+level  = "info"
+format = "pretty"
+TOML
+
+# ---------------------------------------------------------------------------
+# Stop any existing server on the target port
+# ---------------------------------------------------------------------------
+
+echo "=== Stopping any existing extenddb server on port $BIND_PORT ==="
+"$BINARY" stop >/dev/null 2>&1 || true
+for i in $(seq 1 10); do
+    if ! curl -sk "https://127.0.0.1:$BIND_PORT/health" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
+# ---------------------------------------------------------------------------
+# Start extenddb server
+# ---------------------------------------------------------------------------
+
+echo ""
+echo "=== Starting extenddb server on 127.0.0.1:$BIND_PORT ==="
+"$BINARY" serve --config "$CONFIG" >"$SERVER_LOG" 2>&1
+
+for i in $(seq 1 60); do
+    if curl -sk "https://127.0.0.1:$BIND_PORT/health" >/dev/null 2>&1; then
+        echo "  server healthy after ${i}s"
+        break
+    fi
+    sleep 1
+done
+
+if ! curl -sk "https://127.0.0.1:$BIND_PORT/health" >/dev/null 2>&1; then
+    echo "error: extenddb server did not become healthy" >&2
+    tail -30 "$SERVER_LOG" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Delegate to run-tests
+# ---------------------------------------------------------------------------
+
+echo ""
+echo "=== Running test suite via devtools/run-tests --backend couchbase ==="
+echo "  passthrough args: ${RUN_TESTS_ARGS[*]}"
+echo ""
+
+export EXTENDDB_TEST_ENDPOINT="https://127.0.0.1:$BIND_PORT"
+export EXTENDDB_ADMIN_USER=admin
+export EXTENDDB_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+export EXTENDDB_CONFIG="$CONFIG"
+export TMPDIR="$TMP_CANON"
+
+RC=0
+devtools/run-tests --extenddb --backend couchbase --config "$CONFIG" "${RUN_TESTS_ARGS[@]}" || RC=$?
+
+exit $RC

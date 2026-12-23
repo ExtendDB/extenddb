@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Prepares a fresh single-node Couchbase Server container for the Couchbase
+# backend's tests: initialises the cluster (data, index and query services),
+# creates the bucket, and waits until the query service answers.
+#
+# Usage:
+#   devtools/setup-couchbase CONTAINER [BUCKET]
+#
+#   CONTAINER  the running couchbase/server container (name or id)
+#   BUCKET     the bucket to create (default: extenddb)
+#
+# Credentials are Administrator / password, the fixed pair the integration
+# tests and devtools/run-couchbase-tests expect; they are for a throwaway CI
+# container, never for a real deployment.
+#
+# Example (Couchbase Server 8.0 Enterprise):
+#   docker run -d --name cb -p 127.0.0.1:8091-8097:8091-8097 \
+#       -p 127.0.0.1:11210:11210 couchbase/server:enterprise-8.0.0
+#   devtools/setup-couchbase cb
+
+set -euo pipefail
+
+CONTAINER="${1:?usage: devtools/setup-couchbase CONTAINER [BUCKET]}"
+BUCKET="${2:-extenddb}"
+USER_NAME=Administrator
+PASSWORD=password
+
+cb() { docker exec "$CONTAINER" couchbase-cli "$@"; }
+
+echo "=== Waiting for the Couchbase REST API ==="
+for i in $(seq 1 90); do
+    if docker exec "$CONTAINER" curl -sf http://127.0.0.1:8091/pools >/dev/null 2>&1; then
+        echo "  up after ${i}s"
+        break
+    fi
+    sleep 2
+done
+
+echo "=== Initialising the cluster ==="
+cb cluster-init -c 127.0.0.1 \
+    --cluster-username "$USER_NAME" --cluster-password "$PASSWORD" \
+    --services data,index,query \
+    --cluster-ramsize 1536 --cluster-index-ramsize 512 \
+    --index-storage-setting default
+
+echo "=== Creating bucket $BUCKET ==="
+# couchstore: magma (the 8.0 default) needs more memory than a CI container has.
+cb bucket-create -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
+    --bucket "$BUCKET" --bucket-type couchbase --bucket-ramsize 1024 \
+    --storage-backend couchstore --bucket-replica 0 --enable-flush 0
+
+echo "=== Waiting for the query service ==="
+for i in $(seq 1 90); do
+    if docker exec "$CONTAINER" curl -sf -u "$USER_NAME:$PASSWORD" \
+        http://127.0.0.1:8093/query/service \
+        --data-urlencode 'statement=SELECT 1' >/dev/null 2>&1; then
+        echo "  query service answering after ${i}s"
+        exit 0
+    fi
+    sleep 2
+done
+echo "error: the query service did not answer" >&2
+exit 1

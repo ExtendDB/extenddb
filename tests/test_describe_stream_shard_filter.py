@@ -36,7 +36,7 @@ import boto3
 import pytest
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
-from conftest import wait_for_active, wait_for_deleted
+from conftest import configured_backend, wait_for_active, wait_for_deleted
 
 REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 WITH_EXCLUSIVE_START = (
@@ -130,6 +130,11 @@ def test_child_shards_of_a_shard_without_children_lists_none(streams_client, str
             assert _shards(_describe(streams_client, body)) == ([], None), body
 
 
+@pytest.mark.xfail(
+    configured_backend() == "couchbase",
+    strict=True,
+    reason="the Couchbase backend gives a stream one shard, and this test needs more than one",
+)
 def test_no_filter_or_a_null_filter_lists_every_shard(streams_client, stream):
     arn, ids = stream
     assert _shards(_describe(streams_client, {"StreamArn": arn})) == (ids, None)

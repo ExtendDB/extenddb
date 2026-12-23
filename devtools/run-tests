@@ -180,9 +180,9 @@ done
 
 # --- Validate: backend name ---
 case "$BACKEND" in
-    postgres|sqlite|mongodb|cassandra) ;;
+    postgres|sqlite|mongodb|cassandra|couchbase) ;;
     *)
-        echo "error: --backend must be 'postgres', 'sqlite', 'mongodb' or 'cassandra' (got: $BACKEND)"
+        echo "error: --backend must be 'postgres', 'sqlite', 'mongodb', 'cassandra' or 'couchbase' (got: $BACKEND)"
         exit 1
         ;;
 esac

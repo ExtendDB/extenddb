@@ -111,6 +111,7 @@ extenddb-wasm-adapter (experimental WebAssembly build; publish = false)
   - SQLite (embedded; nothing to install)
   - MongoDB 7.0+ with replica set (see `docs/install-from-source.md`)
   - Cassandra 4.1+ (experimental; see `docs/cassandra-setup.md`)
+  - Couchbase Server 8.0 (experimental; see `docs/couchbase-setup.md`)
 - Python 3.10+ for tests (`python3 -m venv ~/venvs/extenddb-venv && source ~/venvs/extenddb-venv/bin/activate && pip install -r requirements.txt`)
 
 ### Build
@@ -428,6 +429,7 @@ Expression parsing lives in `crates/core/src/expression/`. This is pure sync Rus
 | MongoDB Design | `docs/design/13-storage-mongodb.md`               | MongoDB backend architecture           |
 | Cassandra Design (experimental) | `docs/adr/0010`–`0021`            | Cassandra backend design decisions (ADRs) |
 | Cassandra Setup | `docs/cassandra-setup.md`                         | Cassandra install, config, and deployment (experimental) |
+| Couchbase Setup | `docs/couchbase-setup.md`                         | Couchbase install, config, and deployment (experimental) |
 | Testing Design | `docs/design/09-testing.md`                       | Test strategy and infrastructure       |
 | Extending Storage | `docs/manuals/12-extending-extenddb-storage.md` | Guide to implementing storage backends |
 | Experimental: WebAssembly Build | `docs/webassembly.md` | What the browser build does, refuses and skips; how to build it |

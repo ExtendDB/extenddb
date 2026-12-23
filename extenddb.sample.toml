@@ -203,13 +203,13 @@
 [storage]
 # Each ExtendDB binary contains exactly one storage backend and reads the
 # [storage.<backend>] section with that backend's name. The other
-# [storage.*] sections are ignored, so one file can carry all four. ExtendDB
+# [storage.*] sections are ignored, so one file can carry all five. ExtendDB
 # owns the collections, tables and indexes of its catalog and data databases.
 # A change to them, such as an added index, is not supported and can make a
 # later migration fail.
 
 # Name of the storage backend this file is written for: "postgres",
-# "sqlite", "mongodb" or "cassandra". The key is optional; when present it
+# "sqlite", "mongodb", "cassandra" or "couchbase". The key is optional; when present it
 # is checked against the binary's compiled-in backend and the server refuses
 # to start on a mismatch. No default.
 # backend = "postgres"
@@ -431,6 +431,22 @@
 # PEM private key of client_cert_path. Root or the server's user owns it,
 # and other users have no access. No default.
 # client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+
+[storage.couchbase]
+# Couchbase backend. One bucket holds the catalog and the data. See
+# [Couchbase setup](./couchbase-setup.md).
+
+# The endpoint, the user, the password and the bucket, as
+# couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of
+# this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. No
+# default.
+# connection_string = "couchbase://Administrator@localhost/extenddb"
+
+# Maximum connections of the data traffic.
+# max_connections = 50
+
+# Maximum connections of the catalog traffic.
+# max_catalog_connections = 20
 
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption

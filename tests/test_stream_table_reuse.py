@@ -24,7 +24,7 @@ import boto3
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import configured_backend, wait_for_active, wait_for_deleted
 from test_idempotency_account_scope import two_account_clients  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.skipif(
@@ -91,6 +91,11 @@ def _stream_pks(streams, stream_arn: str) -> list[str]:
     return pks
 
 
+@pytest.mark.xfail(
+    configured_backend() == "couchbase",
+    strict=True,
+    reason="CB-54: the Couchbase backend resolves a dropped table's stream ARN to the new stream",
+)
 def test_recreate_stream_table_under_same_name(dynamodb_client):
     streams = _streams_client_for(dynamodb_client)
     name = f"stream-reuse-{uuid.uuid4().hex[:8]}"

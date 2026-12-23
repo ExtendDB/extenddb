@@ -50,11 +50,11 @@ Transport Layer Security (TLS) is mandatory. `extenddb init` generates a self-si
 
 ## `[storage]`
 
-Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
+Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all five. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `backend` | none | Name of the storage backend this file is written for: "postgres", "sqlite", "mongodb" or "cassandra". The key is optional; when present it is checked against the binary's compiled-in backend and the server refuses to start on a mismatch. Example: `backend = "postgres"` |
+| `backend` | none | Name of the storage backend this file is written for: "postgres", "sqlite", "mongodb", "cassandra" or "couchbase". The key is optional; when present it is checked against the binary's compiled-in backend and the server refuses to start on a mismatch. Example: `backend = "postgres"` |
 
 ## `[storage.postgres]`
 
@@ -113,6 +113,16 @@ TLS between the server and the Cassandra nodes. Without this section the server 
 | `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host name of a contact point given as one, for the nodes reached through it, and each other node's IP address, the address the server connects to it at. Example: `server_name = "cassandra.example.internal"` |
 | `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
 | `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
+
+## `[storage.couchbase]`
+
+Couchbase backend. One bucket holds the catalog and the data. See [Couchbase setup](./couchbase-setup.md).
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `connection_string` | none | The endpoint, the user, the password and the bucket, as couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. Example: `connection_string = "couchbase://Administrator@localhost/extenddb"` |
+| `max_connections` | `50` | Maximum connections of the data traffic. |
+| `max_catalog_connections` | `20` | Maximum connections of the catalog traffic. |
 
 ## `[auth]`
 

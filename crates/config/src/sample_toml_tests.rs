@@ -66,6 +66,7 @@ fn no_default_marker_matches_the_example_keys() {
         "max_import_bytes",
         "storage.mongodb.connection_string",
         "storage.cassandra.contact_points",
+        "storage.couchbase.connection_string",
         "backup.store.filesystem.path",
         "backup.store.s3.bucket",
     ];
@@ -80,7 +81,7 @@ fn storage_section_names_only_the_backend() {
     assert_eq!(support::scalar_keys(storage), ["backend"]);
     assert_eq!(
         support::table_keys(storage),
-        ["cassandra", "mongodb", "postgres", "sqlite"]
+        ["cassandra", "couchbase", "mongodb", "postgres", "sqlite"]
     );
 }
 
