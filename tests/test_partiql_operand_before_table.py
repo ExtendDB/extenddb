@@ -166,6 +166,11 @@ def test_parameter_count_comes_ahead_of_the_operand(dynamodb_client, table, miss
         ("('x' + a) - true", "+", "S"),
         ("'x' - (true + a)", "+", "BOOL"),
         ("if_not_exists(a, 'x' + 1) + true", "+", "S"),
+        # Two failing operands or subtrees: the left comes first.
+        ("'x' + true", "+", "S"),
+        ("true + 'x'", "+", "BOOL"),
+        ("('x' + a) - (true + a)", "+", "S"),
+        ("(true + a) - ('x' + a)", "+", "BOOL"),
     ],
 )
 def test_innermost_operator_is_reported_first(dynamodb_client, table, missing_table, value, symbol, code):
@@ -178,3 +183,75 @@ def test_innermost_operator_is_reported_first(dynamodb_client, table, missing_ta
             "ValidationException",
             f"Incorrect operand type for operator or function; operator or function: {symbol}, operand type: {code}",
         )
+
+
+@pytest.mark.parametrize("sets,code", [("y = 'x' + a, z = true + a", "S"), ("y = true + a, z = 'x' + a", "BOOL")])
+def test_first_set_clause_is_refused_first(dynamodb_client, table, missing_table, sets, code):
+    for name in (table, missing_table):
+        got = _refusal(
+            dynamodb_client.execute_statement,
+            Statement=f"UPDATE \"{name}\" SET {sets} WHERE pk = 'q'",
+        )
+        assert got == ("ValidationException", OPERAND + code)
+
+
+def test_bound_left_operand_is_refused_before_the_right_literal(dynamodb_client, table, missing_table):
+    for name in (table, missing_table):
+        got = _refusal(
+            dynamodb_client.execute_statement,
+            Statement=f"UPDATE \"{name}\" SET y = ? + 'x' WHERE pk = 'q'",
+            Parameters=[{"BOOL": True}],
+        )
+        assert got == ("ValidationException", OPERAND + "BOOL")
+
+
+def _transaction_refusal(client, *statements):
+    return _refusal(
+        client.execute_transaction, TransactStatements=[{"Statement": s} for s in statements]
+    )
+
+
+def _type(op, ty):
+    return f"Incorrect operand type for operator or function; operator or function: {op}, operand type: {ty}"
+
+
+def test_transaction_refuses_the_earlier_member_first(dynamodb_client, table, missing_table):
+    # Measured 2026-12-18 on the service: each member is checked in full, its
+    # condition and update expression included, before the next one.
+    arith = f"UPDATE \"{table}\" SET n = n + [1] WHERE pk = 'pq-arith'"
+    cases = [
+        # (members, index of the refused member, text)
+        (
+            [f"UPDATE \"{table}\" SET c = 1 WHERE pk = 'w1' AND b < attribute_exists(a)", arith],
+            0,
+            _type("<", "BOOL"),
+        ),
+        (
+            [f"UPDATE \"{table}\" SET l = list_append(l, 1) WHERE pk = 'w2'", arith],
+            0,
+            _type("list_append", "N"),
+        ),
+        (
+            [arith, f"UPDATE \"{table}\" SET s = 'beta' WHERE pk = 'k1' AND begins_with(s, 1)"],
+            0,
+            _type("+", "L"),
+        ),
+        (
+            [f"UPDATE \"{missing_table}\" SET n = n + [1] WHERE pk = 'x'"],
+            0,
+            _type("+", "L"),
+        ),
+        # The arithmetic of an earlier member still wins over a later member's
+        # arithmetic.
+        (
+            [f"UPDATE \"{table}\" SET y = 'x' + a WHERE pk = 'q'", f"UPDATE \"{table}\" SET y = true + a WHERE pk = 'q'"],
+            0,
+            _type("+", "S"),
+        ),
+    ]
+    for statements, index, text in cases:
+        got = _transaction_refusal(dynamodb_client, *statements)
+        assert got == (
+            "ValidationException",
+            f"Validation failed in TransactStatements[{index}]: {text}",
+        ), statements

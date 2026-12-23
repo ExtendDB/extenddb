@@ -430,6 +430,23 @@ pub(crate) fn check_statement(
     params: &[AttributeValue],
     source: &str,
 ) -> Result<(), String> {
+    check_statement_before_operands(stmt, params, source)?;
+    check_operand_types(stmt, params)
+}
+
+/// The checks of [`check_statement`] that come ahead of the operand types of
+/// an UPDATE's SET values. ExecuteTransaction runs these for every member
+/// when it parses them and the operand types of each member in member order
+/// afterwards (see `transaction::check_operands`).
+///
+/// # Errors
+///
+/// Returns the service's message for the first failure.
+pub(crate) fn check_statement_before_operands(
+    stmt: &Statement,
+    params: &[AttributeValue],
+    source: &str,
+) -> Result<(), String> {
     check_table_name(stmt)?;
     if let Statement::Select(select) = stmt
         && let Some(message) = &select.projection_error
@@ -452,10 +469,26 @@ pub(crate) fn check_statement(
         check_parameter_count(stmt, params.len())?;
         return Err(too_many_operators());
     }
-    // After the operator count, which the parser leaves unrefused when the
-    // operand that is not a number comes before the count passes 300. The
-    // parameter count comes ahead of the operand type, wherever the `?` sits
-    // (measured 2026-12-15).
+    Ok(())
+}
+
+/// The operand types of an UPDATE's SET values' `+` and `-`, the last check
+/// of [`check_statement`]. The first SET clause's refusal comes first, and
+/// the parameter count comes ahead of the operand type, wherever the `?`
+/// sits (measured 2026-12-15). It comes after the operator count, which the
+/// parser leaves unrefused when the operand that is not a number comes
+/// before the count passes 300.
+///
+/// # Errors
+///
+/// Returns the service's message for the first failure.
+pub(crate) fn check_operand_types(
+    stmt: &Statement,
+    params: &[AttributeValue],
+) -> Result<(), String> {
+    let Statement::Update(update) = stmt else {
+        return Ok(());
+    };
     if let Some(message) = update
         .sets
         .iter()
@@ -743,10 +776,38 @@ mod tests {
             ("('x' + a) - true", "+", "S"),
             ("'x' - (true + a)", "+", "BOOL"),
             ("if_not_exists(a, 'x' + 1) + true", "+", "S"),
+            // Two failing operands or subtrees: the left comes first.
+            ("'x' + true", "+", "S"),
+            ("true + 'x'", "+", "BOOL"),
+            ("('x' + a) - (true + a)", "+", "S"),
+            ("(true + a) - ('x' + a)", "+", "BOOL"),
         ] {
             let sql = format!("UPDATE \"tbl\" SET y = {value} WHERE pk = 'q'");
             assert_eq!(checked(&sql, &[]), operand(symbol, ty), "{value}");
         }
+        // A `?` bound to a BOOL on the left, a literal string on the right.
+        assert_eq!(
+            checked(
+                "UPDATE \"tbl\" SET y = ? + 'x' WHERE pk = 'q'",
+                &[AttributeValue::Bool(true)]
+            ),
+            operand("+", "BOOL")
+        );
+        // The first SET clause's refusal comes before a later clause's.
+        assert_eq!(
+            checked(
+                "UPDATE \"tbl\" SET y = 'x' + a, z = true + a WHERE pk = 'q'",
+                &[]
+            ),
+            operand("+", "S")
+        );
+        assert_eq!(
+            checked(
+                "UPDATE \"tbl\" SET y = true + a, z = 'x' + a WHERE pk = 'q'",
+                &[]
+            ),
+            operand("+", "BOOL")
+        );
         assert_eq!(
             checked("UPDATE \"tbl\" SET z = ?, y = 'x' + a WHERE pk = 'q'", &[]),
             Err(PARAMETER_COUNT_MISMATCH.to_owned())
