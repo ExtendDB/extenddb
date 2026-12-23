@@ -235,9 +235,18 @@ impl CassandraEngine {
             let proj = serde_json::from_str(&proj_str)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-            let index_status: String = row
+            let stored_status: String = row
                 .get_r_by_name("index_status")
                 .map_err(|e| StorageError::Internal(format!("Parse index_status: {e}")))?;
+            // A GSI of a CREATING table is CREATING (measured 2026-12-18). Its row
+            // stays ACTIVE: the activation is an LWT on the table's row alone. A
+            // restore target's GSIs keep their row's status (#1813).
+            let index_status = if table_status == TableStatus::Creating && restore_summary.is_none()
+            {
+                "CREATING".to_owned()
+            } else {
+                stored_status
+            };
 
             if index_type == "GSI" {
                 let pt_str: Option<String> = row.get_r_by_name("provisioned_throughput").ok();

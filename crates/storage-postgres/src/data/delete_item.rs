@@ -71,12 +71,18 @@ impl PostgresEngine {
         // A write that is already slow takes the transaction path even with no
         // index to maintain, so that a repair for a GSI created meanwhile commits
         // with the write (`gsi_build::fix_up_stale_write`) instead of after it.
+        // `return_old` alone needs no transaction: the autocommit `DELETE`
+        // returns the deleted item with `RETURNING`.
         let needs_tx = condition.is_some()
-            || return_old
             || !indexes.is_empty()
             || !vector_metas.is_empty()
             || stream.is_some()
             || stamp.elapsed() > super::gsi_build::GRACE_WRITE;
+        let returning = if return_old {
+            " RETURNING item_data"
+        } else {
+            ""
+        };
 
         if let Some((sk_name, sk_type)) =
             sk_info(&key_info.key_schema, &key_info.attribute_definitions)
@@ -242,34 +248,17 @@ impl PostgresEngine {
                     Ok(None)
                 }
             } else {
-                let delete_sql = format!("DELETE FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
+                let delete_sql =
+                    format!("DELETE FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2{returning}");
                 super::gsi_build::pause_before_autocommit_statement().await;
-                match &sk {
-                    SortKeyValue::S(s) => {
-                        sqlx::query(sqlx::AssertSqlSafe(delete_sql))
-                            .bind(pk_text.as_ref())
-                            .bind(s)
-                            .execute(&self.data_pool)
-                            .await
-                    }
-                    SortKeyValue::N(n) => {
-                        sqlx::query(sqlx::AssertSqlSafe(delete_sql))
-                            .bind(pk_text.as_ref())
-                            .bind(n)
-                            .execute(&self.data_pool)
-                            .await
-                    }
-                    SortKeyValue::B(b) => {
-                        sqlx::query(sqlx::AssertSqlSafe(delete_sql))
-                            .bind(pk_text.as_ref())
-                            .bind(b)
-                            .execute(&self.data_pool)
-                            .await
-                    }
-                }
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let old: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                    sqlx::AssertSqlSafe(delete_sql),
+                    pk_text.as_ref(),
+                    &sk,
+                    &self.data_pool
+                )?;
                 self.fix_up_autocommit(stamp, key_info, key).await;
-                Ok(None)
+                old.map(|(v,)| json_to_item(v)).transpose()
             }
         } else {
             // PK-only table
@@ -405,15 +394,16 @@ impl PostgresEngine {
                     Ok(None)
                 }
             } else {
-                let delete_sql = format!("DELETE FROM {ddb_table} WHERE pk = $1");
+                let delete_sql = format!("DELETE FROM {ddb_table} WHERE pk = $1{returning}");
                 super::gsi_build::pause_before_autocommit_statement().await;
-                sqlx::query(sqlx::AssertSqlSafe(delete_sql))
-                    .bind(pk_text.as_ref())
-                    .execute(&self.data_pool)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let old: Option<(serde_json::Value,)> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(delete_sql))
+                        .bind(pk_text.as_ref())
+                        .fetch_optional(&self.data_pool)
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?;
                 self.fix_up_autocommit(stamp, key_info, key).await;
-                Ok(None)
+                old.map(|(v,)| json_to_item(v)).transpose()
             }
         }
     }

@@ -472,8 +472,8 @@ impl SqliteEngine {
     /// The RestoreSummary of a table created by RestoreTableFromBackup, or
     /// `None` for any other table. In progress until the table is ACTIVE.
     /// Takes the connection so a snapshot reads it inside the transaction
-    /// that pinned its WAL snapshot.
-    async fn restore_summary_on(
+    /// that pinned its WAL snapshot, and `UpdateTable` inside its write.
+    pub(crate) async fn restore_summary_on(
         conn: &mut sqlx::SqliteConnection,
         table_id: &str,
         status: &extenddb_core::types::TableStatus,
