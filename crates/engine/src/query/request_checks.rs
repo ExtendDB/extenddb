@@ -58,7 +58,7 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
-    let input: QueryInput = match serde_json::from_value(body) {
+    let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;

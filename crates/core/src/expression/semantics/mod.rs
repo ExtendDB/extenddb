@@ -151,4 +151,5 @@ mod update_rules;
 pub(crate) use condition_rules::check_call_operands;
 pub use condition_rules::validate_condition_semantics;
 pub(crate) use refs::check_path_refs;
+pub(in crate::expression) use refs::check_value_defined;
 pub use update_rules::validate_update_semantics;

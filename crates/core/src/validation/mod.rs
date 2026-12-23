@@ -294,8 +294,9 @@ pub fn validate_create_table(
 /// repeated-name rule is skipped as well), a name defined twice in
 /// `AttributeDefinitions`, a key schema with more keys than there are
 /// definitions, and the count of its vector indexes in the budget of
-/// projected attributes, which 1.2.0 did not count them in. Every key of
-/// each key schema still needs a definition.
+/// projected attributes and in the count of global secondary indexes, which
+/// 1.2.0 did not count them in. Every key of each key schema still needs a
+/// definition.
 ///
 /// # Errors
 ///
@@ -470,7 +471,7 @@ fn validate_create_table_definition_with(
     // count and the vector index count (measured 2026-12-17).
     validate_stream_specification(input)?;
     validate_vector_index_billing(input)?;
-    validate_gsi_count(input, limits)?;
+    validate_gsi_count(input, limits, recorded)?;
     validate_vector_index_count(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
@@ -1674,15 +1675,26 @@ fn validate_gsi_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
     Ok(())
 }
 
+/// The count of a table's global secondary indexes, in which the service
+/// counts its vector indexes too (measured in us-east-1 on 2026-12-19). A
+/// recorded table (`validate_recorded_table`) keeps its vector indexes out of
+/// the count, as 1.2.0 counted.
 fn validate_gsi_count(
     input: &CreateTableInput,
     limits: &LimitsConfig,
+    recorded: bool,
 ) -> Result<(), DynamoDbError> {
-    if let Some(gsis) = &input.global_secondary_indexes
-        && gsis.len() > limits.max_gsis_per_table
+    let vector_indexes = input
+        .vector_indexes
+        .as_ref()
+        .filter(|_| !recorded)
+        .map_or(0, Vec::len);
+    if input.global_secondary_indexes.as_ref().map_or(0, Vec::len) + vector_indexes
+        > limits.max_gsis_per_table
     {
         return Err(DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: GlobalSecondaryIndexes count exceeds limit of {}",
+            "One or more parameter values were invalid: GlobalSecondaryIndex count exceeds the \
+             per-table limit of {}",
             limits.max_gsis_per_table
         )));
     }
@@ -1732,8 +1744,6 @@ pub fn validate_put_item(
     // The attribute-name size check is not here: the service reports it
     // ahead of the table lookup, so the handler runs it before this.
     validate_item_keys(&input.item, key_schema, attr_defs)?;
-    validate_item_numbers(&input.item)?;
-    validate_item_nesting_depth(&input.item)?;
 
     let size = item_size_bytes(&input.item);
     if size > limits.max_item_size_bytes {
