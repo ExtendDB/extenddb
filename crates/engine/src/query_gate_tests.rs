@@ -361,14 +361,20 @@ async fn a_select_fault_on_an_index_query_comes_before_a_key_condition_fault() {
     };
     // Wait until the indexes serve reads: the vector index answers its own
     // refusal, the GSI a key schema fault on `zz`.
-    for _ in 0..200 {
+    let ready = || async {
         let gsi = refusal(&ctx, query("gsi1", "zz = :x", false)).await;
         let vector = refusal(&ctx, query("vix", "h = :x", false)).await;
-        if gsi.starts_with("Query condition missed") && vector == VECTOR_INDEX_QUERY_NOT_SUPPORTED {
+        gsi.starts_with("Query condition missed") && vector == VECTOR_INDEX_QUERY_NOT_SUPPORTED
+    };
+    let mut served = false;
+    for _ in 0..200 {
+        if ready().await {
+            served = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    assert!(served, "the indexes never served reads");
     assert_eq!(
         refusal(&ctx, query("gsi1", "zz = :x", true)).await,
         SELECT_PROJECTION
@@ -377,9 +383,72 @@ async fn a_select_fault_on_an_index_query_comes_before_a_key_condition_fault() {
         refusal(&ctx, query("gsi1", "h = :x AND zz = :x", true)).await,
         SELECT_PROJECTION
     );
-    // A vector index is refused ahead of a Select fault.
+    // On a vector index the Select checks and an empty KeyConditions are
+    // refused ahead of the vector index refusal (measured 2026-12-23, two
+    // sends each).
+    for expr in ["pk = :x", "zz = :x"] {
+        assert_eq!(
+            refusal(&ctx, query("vix", expr, true)).await,
+            SELECT_PROJECTION,
+            "{expr}"
+        );
+    }
+    let mut specific = query("vix", "pk = :x", false);
+    specific["Select"] = json!("SPECIFIC_ATTRIBUTES");
     assert_eq!(
-        refusal(&ctx, query("vix", "h = :x", true)).await,
-        VECTOR_INDEX_QUERY_NOT_SUPPORTED
+        refusal(&ctx, specific).await,
+        "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES"
     );
+    let legacy = |conditions: Value, fault: bool| {
+        let mut body = json!({"TableName": "tbl", "IndexName": "vix", "KeyConditions": conditions});
+        if fault {
+            body["Select"] = json!("COUNT");
+            body["ProjectionExpression"] = json!("a");
+        }
+        body
+    };
+    let eq = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    assert_eq!(refusal(&ctx, legacy(eq, true)).await, SELECT_PROJECTION);
+    for fault in [false, true] {
+        assert_eq!(
+            refusal(&ctx, legacy(json!({}), fault)).await,
+            EMPTY_CONDITIONS,
+            "{fault}"
+        );
+    }
+    let mut all = query("vix", "pk = :x", false);
+    all["Select"] = json!("ALL_ATTRIBUTES");
+    assert_eq!(refusal(&ctx, all).await, VECTOR_INDEX_QUERY_NOT_SUPPORTED);
+}
+
+#[tokio::test]
+async fn a_select_fault_comes_before_a_range_shape_fault_on_a_multi_attribute_key_schema() {
+    // HASH `m1, m2` and RANGE `m3, m4` of a GSI: an inequality on both RANGE
+    // attributes is a shape fault, and the Select text is answered ahead of
+    // it (measured 2026-12-23, two sends each). The shape fault's own text
+    // is #2293.
+    let ctx = context(
+        &[
+            ("m1", KeyType::Hash),
+            ("m2", KeyType::Hash),
+            ("m3", KeyType::Range),
+            ("m4", KeyType::Range),
+        ],
+        &[
+            ("m1", ScalarAttributeType::S),
+            ("m2", ScalarAttributeType::S),
+            ("m3", ScalarAttributeType::S),
+            ("m4", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let mut body = json!({
+        "TableName": "kvt",
+        "KeyConditionExpression": "m1 = :x AND m2 = :x AND m3 > :x AND m4 > :x",
+        "ExpressionAttributeValues": {":x": {"S": "a"}},
+    });
+    assert_ne!(refusal(&ctx, body.clone()).await, SELECT_PROJECTION);
+    body["Select"] = json!("COUNT");
+    body["ProjectionExpression"] = json!("a");
+    assert_eq!(refusal(&ctx, body).await, SELECT_PROJECTION);
 }
