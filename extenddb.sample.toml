@@ -519,7 +519,10 @@
 # tables. RestoreTableFromBackup does not check it.
 # max_tables_per_account = 2500
 
-# Maximum number of global secondary indexes per table.
+# Maximum number of global secondary indexes per table. CreateTable and an
+# UpdateTable GSI Create count the table's vector indexes in it too. A restore
+# counts only the GSIs, and an UpdateTable vector index Create is not checked
+# against it.
 # max_gsis_per_table = 20
 
 # Maximum number of local secondary indexes per table.

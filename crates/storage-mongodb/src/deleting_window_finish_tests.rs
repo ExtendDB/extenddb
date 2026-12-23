@@ -23,19 +23,7 @@ async fn a_delete_table_whose_caller_gives_up_still_finishes() {
         return;
     };
     let (desc, index_ids) = f.create_full_table().await;
-
-    let mut session = f.engine.client.start_session().await.expect("session");
-    session
-        .start_transaction()
-        .await
-        .expect("start a transaction");
-    f.engine
-        .data_db
-        .collection::<Document>(&crate::data::data_collection_name(&desc.table_id))
-        .insert_one(doc! { "_id": "held", "pk": "held" })
-        .session(&mut session)
-        .await
-        .expect("write in the transaction");
+    let mut session = f.hold_data_collection(&desc.table_id).await;
 
     let gave_up = tokio::time::timeout(
         Duration::from_secs(2),
