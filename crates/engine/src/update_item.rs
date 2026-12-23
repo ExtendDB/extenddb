@@ -374,9 +374,18 @@ pub(crate) async fn handle_update_item_with(
 
     // Stream records are now captured atomically within the storage transaction.
 
-    // Capacity metering: WCU based on the larger of old/new item size.
-    let old_bytes = old_item.as_ref().map_or(0, item_size_bytes);
-    let new_bytes = new_item.as_ref().map_or(0, item_size_bytes);
+    // Capacity metering: WCU based on the larger of old/new billed item size.
+    let billed = |item: Option<&Item>| {
+        item.map_or(0, |item| {
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            )
+        })
+    };
+    let old_bytes = billed(old_item.as_ref());
+    let new_bytes = billed(new_item.as_ref());
     let wcu = capacity_helpers::write_capacity_units(old_bytes.max(new_bytes));
 
     // Index capacity follows the old-to-new transition, so removing a sparse

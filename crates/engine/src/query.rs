@@ -466,6 +466,11 @@ pub async fn handle_query(
         select: input.select.as_ref(),
         index_proj,
         base_key_schema: &key_info.key_schema,
+        vector_indexes: if index_info.is_some() {
+            &[]
+        } else {
+            &key_info.vector_indexes
+        },
     };
     let strongly_consistent = input.consistent_read == Some(true);
     let read_opts = ReadOptions::new(strongly_consistent);
@@ -507,9 +512,10 @@ pub async fn handle_query(
         result.last_evaluated_key = None;
     }
 
-    // Capacity metering: RCU based on the pre-projection size of the evaluated items.
+    // Capacity metering: RCU based on the billed size of the evaluated items
+    // before projection, which is their stored size on a secondary index.
     let pre_projection_bytes = page.evaluated_bytes;
-    let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
+    let rcu = capacity_helpers::read_capacity_units(page.billed_bytes, strongly_consistent);
 
     let output = QueryOutput {
         items: result.items,
