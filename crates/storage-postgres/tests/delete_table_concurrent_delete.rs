@@ -434,7 +434,14 @@ async fn deletes_of_other_tables_do_not_wait_for_a_held_delete() {
     });
     tokio::time::sleep(SECOND_AFTER).await;
     let mut failures = Vec::new();
-    for (account, name) in [(ACCOUNT, OTHER_TABLE), (OTHER_ACCOUNT, TABLE)] {
+    for (case, account, name) in [
+        ("another table in the same account", ACCOUNT, OTHER_TABLE),
+        (
+            "the same table name in another account",
+            OTHER_ACCOUNT,
+            TABLE,
+        ),
+    ] {
         let started = Instant::now();
         let answer = tokio::time::timeout(
             UNRELATED_LIMIT,
@@ -447,14 +454,14 @@ async fn deletes_of_other_tables_do_not_wait_for_a_held_delete() {
         )
         .await;
         eprintln!(
-            "{account}/{name}: {:?} after {:?}",
+            "{case}: {:?} after {:?}",
             answer.as_ref().map(|r| r.as_ref().map(|d| &d.table_status)),
             started.elapsed()
         );
         if !matches!(&answer, Ok(Ok(desc)) if desc.table_status == TableStatus::Deleting) {
             failures.push(format!(
-                "{account}/{name}: expected DELETING within {UNRELATED_LIMIT:?} while \
-                 {ACCOUNT}/{TABLE} was held, got {answer:?}"
+                "{case}: expected DELETING within {UNRELATED_LIMIT:?} while \
+                 the first table was held, got {answer:?}"
             ));
         }
     }
