@@ -97,7 +97,7 @@ const CONDITIONAL_OPERATORS: &[&str] = &["OR", "AND"];
 
 /// The values of an `Expected` entry's `ComparisonOperator`, in the order of
 /// this form.
-const COMPARISON_OPERATORS: &[&str] = &[
+pub(crate) const COMPARISON_OPERATORS: &[&str] = &[
     "IN",
     "NULL",
     "BETWEEN",
@@ -113,9 +113,9 @@ const COMPARISON_OPERATORS: &[&str] = &[
     "CONTAINS",
 ];
 
-/// The values of an `AttributeUpdates` entry's `Action`, in the order of
-/// this form.
-const UPDATE_ACTIONS: &[&str] = &["ADD", "DELETE", "PUT"];
+/// The values of an `AttributeUpdates` entry's `Action`, in the order that
+/// both forms list them.
+pub(crate) const UPDATE_ACTIONS: &[&str] = &["ADD", "DELETE", "PUT"];
 
 /// The members whose value the typed read refuses when it is outside the
 /// member's value set.

@@ -263,7 +263,8 @@ impl MongoEngine {
             "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
-            "status_transition_at": status_transition_at,
+            // Due once the indexes exist, below.
+            "status_transition_at": crate::worker_store::create_finish_due(&status_transition_at),
             "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
@@ -449,7 +450,13 @@ impl MongoEngine {
                     .transpose()
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let index_status = if defer_active { "CREATING" } else { "ACTIVE" };
+                // A GSI that CreateTable creates has the table's status, and
+                // becomes ACTIVE with the table in
+                // `process_control_plane_transitions`: the service reports it
+                // CREATING until the table is ACTIVE (measured in us-east-1 on
+                // 2026-12-18). A restore target's GSIs are CREATING until the
+                // restore's backfill fills them.
+                let index_status = table_status;
                 let backfill_mode = if defer_active { Some("restore") } else { None };
                 let (gsi_warm_record, gsi_warm_bson) =
                     crate::warm_throughput::warm_record_bson_for_create(
@@ -589,6 +596,25 @@ impl MongoEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
             }
+        }
+
+        // Every index document exists now, so the transition becomes due: a
+        // pass that activated the table before the last one was written
+        // would leave that GSI CREATING on an ACTIVE table
+        // (`worker_store::CREATE_FINISH_AFTER`). A table that a DeleteTable
+        // marked meanwhile keeps its mark.
+        if matches!(status_transition_at, bson::Bson::DateTime(_)) {
+            tables_coll
+                .update_one(
+                    doc! {
+                        "_id": { "account_id": account_id, "table_name": &input.table_name },
+                        "table_id": &table_id,
+                        "table_status": "CREATING",
+                    },
+                    doc! { "$set": { "status_transition_at": status_transition_at } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
         // A restore target's DDL is complete here: the data collection, its
@@ -1257,8 +1283,12 @@ impl MongoEngine {
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
         // nothing acts on it. Validated by the engine against the current values.
-        self.store_warm_throughput_updates(account_id, &input)
-            .await?;
+        self.store_warm_throughput_updates(
+            account_id,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        )
+        .await?;
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll
@@ -1521,11 +1551,10 @@ impl MongoEngine {
     }
 
     /// The table's catalog document. `TableNotFound` when no catalog document
-    /// matches `filter`, `TableBeingDeleted` when one does and its
-    /// `table_status` is `DELETING`, `TableNotActive` when it is any other
-    /// status but `ACTIVE`. UpdateTable's guard; also used after a
-    /// conditional write matched nothing to report which of the three
-    /// happened.
+    /// matches `filter`, and `refuse_unless_active`'s refusal of its
+    /// `table_status` when that is not `ACTIVE`. UpdateTable's guard; also
+    /// used after a conditional write matched nothing to report which of
+    /// these happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
@@ -1537,11 +1566,12 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
-        match table_doc.get_str("table_status").unwrap_or("ACTIVE") {
-            "ACTIVE" => Ok(table_doc),
-            "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
-            _ => Err(StorageError::TableNotActive(table_name.to_owned())),
-        }
+        extenddb_storage::util::refuse_unless_active(
+            table_doc.get_str("table_status").unwrap_or("ACTIVE"),
+            table_doc.get_str("restore_source_backup_arn").is_ok(),
+            table_name,
+        )?;
+        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
@@ -1925,14 +1955,25 @@ impl MongoEngine {
                         .get("provisioned_throughput")
                         .and_then(|b| bson::from_bson::<ProvisionedThroughput>(b.clone()).ok());
 
+                    // A GSI with no `backfill_mode` on a CREATING table was
+                    // created with it (UpdateTable adds an index only to an
+                    // ACTIVE table), and reports the table's status: a
+                    // description that read the table document before the
+                    // activation committed and reads this document after it
+                    // reports both CREATING, as the service does. A restore
+                    // target's GSI reports its own status.
+                    let index_status = if table_status == TableStatus::Creating
+                        && idx_doc.get_str("backfill_mode").is_err()
+                    {
+                        "CREATING"
+                    } else {
+                        idx_doc.get_str("index_status").unwrap_or("ACTIVE")
+                    };
                     gsis.push(GsiDescription {
                         index_name: idx_name,
                         key_schema: idx_key_schema,
                         projection: idx_projection,
-                        index_status: idx_doc
-                            .get_str("index_status")
-                            .unwrap_or("ACTIVE")
-                            .to_string(),
+                        index_status: index_status.to_string(),
                         provisioned_throughput: Some(throughput_description(idx_pt.as_ref())),
                         index_size_bytes: 0,
                         item_count: 0,

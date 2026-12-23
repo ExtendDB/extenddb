@@ -1,11 +1,16 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CreateTable and UpdateTable refuse a ProjectionType or StreamViewType outside its set.
+"""CreateTable and UpdateTable refuse members outside their sets.
 
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
 beside another such member or a member of the wrong JSON type on 17 and 18
-Nov and 2 Dec 2026. Each request went out twice with the same answer.
+Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
+13, 14 and 18 Nov 2026, on 14 Dec 2026 an empty KMSMasterKeyId and the rows
+beside the table name, tag, enum, stream and capacity checks, on 18 Dec 2026
+the rows after those, and on 19 Dec 2026 the TableClass rows beside a
+string, number or boolean member or a key schema element with no
+AttributeName. Each request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
   path and the set in its own order, at most ten faults.
@@ -13,7 +18,24 @@ Nov and 2 Dec 2026. Each request went out twice with the same answer.
   and so does a structure written as a JSON array or an enum written as an
   object.
   Its text there, such as "Unexpected field type", is not the text ExtendDB
-  sends, so these rows check the exception only.
+  sends, so these rows check the exception only. For a string that the
+  service does not read as a boolean, ExtendDB sends the service's text,
+  "Unexpected token received from parser", and those rows check it.
+- A TableClass outside its set, a lowercase one included, gets the
+  service's own sentence. A member of the wrong JSON type, wherever it sits
+  in the body, and a table name of a bad length or a bad character answer
+  ahead of it, on CreateTable and on UpdateTable, and a refused tag on
+  CreateTable.
+  It answers ahead of every member fault.
+- CreateTable refuses an SSEType outside its set and a KMSMasterKeyId that
+  is empty or of more than 2048 characters in one message with the
+  ProjectionType faults of the secondary indexes and the StreamViewType
+  fault.
+  After them and the throughput checks of the table, and ahead of the key
+  schema, attribute definition, index, GSI throughput and stream checks, it
+  refuses an SSESpecification whose members do not go together.
+  It reads an Enabled written as a string as the service reads one, and
+  records that boolean.
 - UpdateTable refuses before it looks up the table. After a refused
   CreateTable no table exists. After a refused UpdateTable the table has no
   stream, and the same UpdateTable with ``NEW_IMAGE`` enables one.
@@ -36,6 +58,10 @@ REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 SERIALIZATION = "SerializationException"
 PROJECTION_SET = "[ALL, INCLUDE, KEYS_ONLY]"
 VIEW_SET = "[OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES, NEW_IMAGE]"
+SSE_SET = "[AES256, KMS]"
+SSE_TYPE = "sSESpecification.sSEType"
+TABLE_CLASS = ("Invalid table-class parameter provided. Please try again with a valid "
+               "table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].")
 ONE = "1 validation error detected: "
 
 
@@ -47,9 +73,17 @@ def _refused(value: str, path: str, values: str) -> str:
     return ONE + _clause(value, path, f"Member must satisfy enum value set: {values}")
 
 
+def _too_long(value: str, path: str, most: int) -> str:
+    return ONE + _clause(value, path, f"Member must have length less than or equal to {most}")
+
+
 def _both(first: str, second: str) -> str:
     """The faults of two texts with one fault each, in that order."""
     return f"2 validation errors detected: {first.removeprefix(ONE)}; {second.removeprefix(ONE)}"
+
+
+def _invalid(reason: str) -> str:
+    return f"One or more parameter values were invalid: {reason}"
 
 
 def _projection(value: str, member: str) -> str:
@@ -92,7 +126,8 @@ GSI_FAULT = _projection("EVERY_ATTRIBUTE", "globalSecondaryIndexes.1.member")
 ALL_FAULT = _projection("all", "globalSecondaryIndexes.1.member")
 CREATE_FAULT = _projection("ALL_ATTRIBUTES", "globalSecondaryIndexUpdates.1.member.create")
 
-# (id, operation, body without TableName, the answer's message or SERIALIZATION).
+# (id, operation, body without TableName, the answer's message, SERIALIZATION,
+# or the pair of exception and message).
 # UpdateTable rows name a table that does not exist.
 ROWS = [
     ("ct-gsi", "CreateTable", {**TABLE, "GlobalSecondaryIndexes": BAD_GSI}, GSI_FAULT),
@@ -264,6 +299,368 @@ ROWS = [
     ]
 ]
 
+# A TableClass or an SSESpecification the service refuses. PLAIN is the
+# table keyed on pk alone. The rows with "name" in their id send their own
+# TableName.
+PLAIN = {**TABLE, "AttributeDefinitions": _defs("pk")}
+SSE_BOGUS = _refused("BOGUS", SSE_TYPE, SSE_SET)
+KEY_2049 = "k" * 2049
+KEY_FAULT = _too_long(KEY_2049, "sSESpecification.kMSMasterKeyId", 2048)
+KEY_EMPTY = ONE + _clause("", "sSESpecification.kMSMasterKeyId",
+                          "Member must have length greater than or equal to 1")
+NAME_256 = "t" * 256
+KMS_REQUIRED = _invalid("SSEType KMS is required if KMSMasterKeyId is specified")
+ALIAS = "alias/aws/dynamodb"
+KEY_AES256 = _invalid("KMSMasterKeyId is only supported for KMS encryption type")
+AES256 = _invalid("SSEType AES256 is not supported")
+BAD_TAG = [{"Key": "k!", "Value": "v"}]
+TAG_FAULT = "The Tag Key provided is invalid, Key: k!"
+# A GSI keyed on an element with no AttributeName.
+NO_NAME_GSI = {"IndexName": "ggg", "KeySchema": [{"KeyType": "HASH"}],
+               "Projection": {"ProjectionType": "ALL"}}
+READ_X = {"ReadCapacityUnits": "x", "WriteCapacityUnits": 1}
+# The answer to a string that the service does not read as a boolean, with
+# the service's text, which ExtendDB sends too.
+UNEXPECTED_TOKEN = (SERIALIZATION, "Unexpected token received from parser")
+
+
+def _sse(**spec) -> dict:
+    return {**PLAIN, "SSESpecification": spec}
+
+
+ROWS += [
+    ("ct-sse-aes256", "CreateTable", _sse(Enabled=True, SSEType="AES256"),
+     _invalid("SSEType AES256 is not supported")),
+    ("ct-sse-bogus", "CreateTable", _sse(Enabled=True, SSEType="BOGUS"), SSE_BOGUS),
+    ("ct-sse-aes", "CreateTable", _sse(Enabled=True, SSEType="AES"),
+     _refused("AES", SSE_TYPE, SSE_SET)),
+    ("ct-sse-type-disabled", "CreateTable", _sse(Enabled=False, SSEType="KMS"),
+     _invalid("SSEType can not be specified if Enabled is false")),
+    ("ct-sse-key-without-type", "CreateTable",
+     _sse(Enabled=True, KMSMasterKeyId="alias/no-such-key"), KMS_REQUIRED),
+    ("ct-sse-key-disabled", "CreateTable",
+     _sse(Enabled=False, KMSMasterKeyId="alias/no-such-key"),
+     _invalid("KMSMasterKeyId can not be specified if Enabled is false")),
+    ("ct-sse-key-2049", "CreateTable",
+     _sse(Enabled=True, SSEType="KMS", KMSMasterKeyId=KEY_2049), KEY_FAULT),
+    # The service lists the key's length ahead of the SSEType.
+    ("ct-sse-bogus-key-2049", "CreateTable",
+     _sse(Enabled=True, SSEType="BOGUS", KMSMasterKeyId=KEY_2049), _both(KEY_FAULT, SSE_BOGUS)),
+    # The service counts the key's length in characters.
+    ("ct-sse-key-2048", "CreateTable", _sse(Enabled=True, KMSMasterKeyId="k" * 2048),
+     KMS_REQUIRED),
+    ("ct-sse-key-1025-emoji", "CreateTable",
+     _sse(Enabled=True, KMSMasterKeyId="\U0001F600" * 1025), KMS_REQUIRED),
+    # An empty key fails the minimum length, which the service lists ahead of
+    # the SSEType (measured 14 Dec 2026).
+    ("ct-sse-key-empty", "CreateTable", _sse(Enabled=True, KMSMasterKeyId=""), KEY_EMPTY),
+    ("ct-sse-key-empty-disabled", "CreateTable", _sse(Enabled=False, KMSMasterKeyId=""),
+     KEY_EMPTY),
+    ("ct-sse-bogus-key-empty", "CreateTable",
+     _sse(Enabled=True, SSEType="BOGUS", KMSMasterKeyId=""), _both(KEY_EMPTY, SSE_BOGUS)),
+    ("ct-sse-kms-key-empty", "CreateTable",
+     _sse(Enabled=True, SSEType="KMS", KMSMasterKeyId=""), KEY_EMPTY),
+    ("ct-sse-bogus-gsi", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": BAD_GSI,
+      "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
+     _both(GSI_FAULT, SSE_BOGUS)),
+    ("ct-sse-bogus-stream", "CreateTable",
+     {**_sse(Enabled=True, SSEType="BOGUS"), "StreamSpecification": _stream(True, "NEW_IMAGES")},
+     _both(SSE_BOGUS, _view("NEW_IMAGES"))),
+    ("ct-sse-aes256-gsi", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": BAD_GSI,
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}},
+     GSI_FAULT),
+    ("ct-table-class", "CreateTable", {**PLAIN, "TableClass": "STANDARD_IA"}, TABLE_CLASS),
+    ("ct-table-class-billing", "CreateTable",
+     {**PLAIN, "BillingMode": "ON_DEMAND", "TableClass": "PAY_PER_REQUEST"}, TABLE_CLASS),
+    ("ct-table-class-gsi", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ct-table-class-name", "CreateTable",
+     {**PLAIN, "TableName": NAME_256, "TableClass": "BOGUS"},
+     _too_long(NAME_256, "tableName", 255)),
+    ("ct-table-class-tags", "CreateTable", {**PLAIN, "TableClass": "BOGUS", "Tags": "x"},
+     SERIALIZATION),
+    ("ut-table-class", "UpdateTable", {"TableClass": "STANDARD_IA"}, TABLE_CLASS),
+    ("ut-table-class-billing", "UpdateTable",
+     {"BillingMode": "ALSO_BOGUS", "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ut-table-class-defs", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": "x"}, SERIALIZATION),
+    # UpdateTable checks the table name first too (measured 2 Dec 2026).
+    ("ut-table-class-name", "UpdateTable", {"TableName": NAME_256, "TableClass": "BOGUS"},
+     _too_long(NAME_256, "tableName", 255)),
+    ("ut-table-class-short-name", "UpdateTable", {"TableName": "ab", "TableClass": "BOGUS"},
+     ONE + _clause("ab", "tableName", "Member must have length greater than or equal to 3")),
+    ("ut-table-class-name-chars", "UpdateTable",
+     {"TableName": "tr04 bad!", "TableClass": "BOGUS"},
+     ONE + _clause("tr04 bad!", "tableName",
+                   "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
+    # Where these checks meet the table name, tag, enum, stream and capacity
+    # checks of CreateTable (measured 14 Dec 2026). An Enabled string that the
+    # service does not read answers ahead of each, and a refused tag answers
+    # ahead of the table class and the member faults.
+    *[(f"ct-sse-on-{label}", "CreateTable", {**_sse(Enabled="on", SSEType="KMS"), **members},
+       SERIALIZATION)
+      for label, members in [
+          ("short-name", {"TableName": "ab"}),
+          ("tags", {"Tags": BAD_TAG}),
+          ("billing", {"BillingMode": "BOGUS"}),
+          ("stream", {"StreamSpecification": {}}),
+          ("table-class", {"TableClass": "BOGUS"}),
+      ]],
+    ("ct-table-class-bad-tag", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "Tags": BAD_TAG}, TAG_FAULT),
+    ("ct-sse-bogus-bad-tag", "CreateTable",
+     {**_sse(Enabled=True, SSEType="BOGUS"), "Tags": BAD_TAG}, TAG_FAULT),
+    # A tag key prefixed aws: answers first (measured 18 Dec 2026), and the
+    # provisioned-capacity maximum after.
+    ("ct-sse-aes256-aws-tag", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "Tags": [{"Key": "aws:foo", "Value": "v"}]},
+     "Tag Key cannot be prefixed with aws:, Key: aws:foo"),
+    ("ct-sse-aes256-capacity", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 40001, "WriteCapacityUnits": 1}},
+     _invalid("SSEType AES256 is not supported")),
+    # Measured 18 Dec 2026. AES256 with a KMSMasterKeyId gets its own
+    # sentence, also beside an Enabled string read as true, and a null key is
+    # absent.
+    ("ct-sse-aes256-key", "CreateTable",
+     _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
+    ("ct-sse-aes256-key-enabled-string", "CreateTable",
+     _sse(Enabled="true", SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
+    ("ct-sse-aes256-key-null", "CreateTable",
+     _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=None), AES256),
+    # The sentences come after the throughput checks of the table and ahead
+    # of the key schema, attribute definition and index checks.
+    ("ct-sse-aes256-unused-definition", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "AttributeDefinitions": _defs("pk", "g")},
+     AES256),
+    ("ct-sse-key-undefined-key", "CreateTable",
+     {**_sse(Enabled=True, KMSMasterKeyId=ALIAS),
+      "KeySchema": [{"AttributeName": "x", "KeyType": "HASH"}]},
+     KMS_REQUIRED),
+    ("ct-sse-type-disabled-two-hash-keys", "CreateTable",
+     {**_sse(Enabled=False, SSEType="KMS"), "AttributeDefinitions": _defs("pk", "sk"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "HASH"}]},
+     _invalid("SSEType can not be specified if Enabled is false")),
+    ("ct-sse-aes256-lsi-undefined-key", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "AttributeDefinitions": _defs("pk", "sk"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "ALL"}}]},
+     AES256),
+    ("ct-sse-key-disabled-gsi-undefined-key", "CreateTable",
+     {**_sse(Enabled=False, KMSMasterKeyId=ALIAS),
+      "GlobalSecondaryIndexes": [_index("gsi", "g", "ALL")]},
+     _invalid("KMSMasterKeyId can not be specified if Enabled is false")),
+    ("ct-sse-aes256-on-demand-throughput", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"),
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}},
+     _invalid("Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when "
+              "BillingMode is PAY_PER_REQUEST")),
+    ("ct-sse-aes256-gsi-no-throughput", "CreateTable",
+     {**PLAIN, "AttributeDefinitions": _defs("pk", "g"), "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+      "GlobalSecondaryIndexes": [_index("gsi", "g", "ALL")],
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}},
+     AES256),
+    ("ct-sse-aes256-on-demand-gsi-throughput", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": [
+         {**_index("gsi", "g", "ALL"),
+          "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}],
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}},
+     AES256),
+    ("ct-sse-aes256-stream-no-view-type", "CreateTable",
+     {**PLAIN, "StreamSpecification": {"StreamEnabled": True},
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}},
+     AES256),
+    # A TableClass outside its set, a lowercase one included, answers ahead of
+    # a KeyType or AttributeType outside its set and of a missing
+    # StreamEnabled or KeySchema.
+    ("ct-table-class-attribute-type", "CreateTable",
+     {**PLAIN, "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "X"}],
+      "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ut-table-class-attribute-type", "UpdateTable",
+     {"AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "X"}],
+      "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ct-table-class-key-type", "CreateTable",
+     {**PLAIN, "KeySchema": [{"AttributeName": "pk", "KeyType": "HASHY"}], "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ut-table-class-key-type", "UpdateTable",
+     {"AttributeDefinitions": _defs("g"), "TableClass": "BOGUS",
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("gsi", "g", "ALL"), "KeySchema": [{"AttributeName": "g", "KeyType": "HASHY"}]}}]},
+     TABLE_CLASS),
+    ("ct-table-class-stream", "CreateTable",
+     {**PLAIN, "StreamSpecification": {}, "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ut-table-class-stream", "UpdateTable",
+     {"StreamSpecification": {}, "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ct-table-class-no-key-schema", "CreateTable",
+     {**{k: v for k, v in PLAIN.items() if k != "KeySchema"}, "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ct-table-class-lowercase", "CreateTable", {**TABLE, "TableClass": "standard"}, TABLE_CLASS),
+    ("ut-table-class-lowercase", "UpdateTable", {"TableClass": "standard"}, TABLE_CLASS),
+    # Measured 19 Dec 2026: a key schema element with no AttributeName, a
+    # throughput over its bound, NonKeyAttributes, a string that the service
+    # reads as a boolean in Enabled, DeletionProtectionEnabled or
+    # StreamEnabled, and a number with a fraction in a throughput member.
+    ("ut-table-class-key-no-name", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Create": NO_NAME_GSI}]},
+     TABLE_CLASS),
+    ("ct-table-class-key-no-name", "CreateTable",
+     {**PLAIN, "KeySchema": [{"KeyType": "HASH"}], "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ut-table-class-throughput-bound", "UpdateTable",
+     {"BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 1000000000001},
+      "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ut-table-class-non-key-attributes", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": _defs("g"),
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("ggg", "g", "INCLUDE"),
+          "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a"]}}}]},
+     TABLE_CLASS),
+    ("ut-table-class-non-key-attributes-null", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": _defs("g"),
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("ggg", "g", "INCLUDE"),
+          "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", None]}}}]},
+     TABLE_CLASS),
+    ("ct-table-class-non-key-attributes-null", "CreateTable",
+     {**TABLE, "TableClass": "BOGUS", "GlobalSecondaryIndexes": [{
+         **_index("ggg", "g", "INCLUDE"),
+         "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", None]}}]},
+     TABLE_CLASS),
+    ("ut-table-class-sse-enabled-string", "UpdateTable",
+     {"TableClass": "BOGUS", "SSESpecification": {"Enabled": "true"}}, TABLE_CLASS),
+    ("ct-table-class-sse-enabled-string", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": {"Enabled": "true", "SSEType": "KMS"}},
+     TABLE_CLASS),
+    ("ut-table-class-protection-string", "UpdateTable",
+     {"TableClass": "BOGUS", "DeletionProtectionEnabled": "true"}, TABLE_CLASS),
+    ("ut-table-class-stream-enabled-string", "UpdateTable",
+     {"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "true"}}, TABLE_CLASS),
+    ("ut-table-class-read-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}},
+     TABLE_CLASS),
+    ("ut-table-class-read-write-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 2.5}},
+     TABLE_CLASS),
+    ("ut-table-class-on-demand-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "OnDemandThroughput": {"MaxReadRequestUnits": 1.5}}, TABLE_CLASS),
+    ("ut-table-class-gsi-update-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Update": {
+         "IndexName": "ggg",
+         "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}}}]},
+     TABLE_CLASS),
+    # Nor does it hide an SSESpecification of the wrong JSON type, in either
+    # member order.
+    *[(f"ct-sse-{label}-table-class", "CreateTable",
+       {**PLAIN, "SSESpecification": spec, "TableClass": "BOGUS"}, SERIALIZATION)
+      for label, spec in [("string", "x"), ("array", [True]),
+                          ("type-object", {"Enabled": True, "SSEType": {}})]],
+    ("ct-table-class-sse-string", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": "x"}, SERIALIZATION),
+    ("ut-sse-string-table-class", "UpdateTable",
+     {"SSESpecification": "x", "TableClass": "BOGUS"}, SERIALIZATION),
+    # A member of the wrong JSON type answers first in either member order,
+    # also after a missing member or a KeyType outside its set, which stop the
+    # typed read. So does one in a member that the typed read takes as any
+    # JSON value or does not read (measured 19 Dec 2026).
+    ("ut-table-class-key-no-name-protection-object", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Create": NO_NAME_GSI}],
+      "DeletionProtectionEnabled": {}},
+     SERIALIZATION),
+    ("ut-protection-object-table-class-key-no-name", "UpdateTable",
+     {"DeletionProtectionEnabled": {}, "TableClass": "BOGUS",
+      "GlobalSecondaryIndexUpdates": [{"Create": NO_NAME_GSI}]},
+     SERIALIZATION),
+    ("ut-protection-array-table-class", "UpdateTable",
+     {"DeletionProtectionEnabled": [1], "TableClass": "BOGUS"}, SERIALIZATION),
+    ("ut-table-class-protection-array", "UpdateTable",
+     {"TableClass": "BOGUS", "DeletionProtectionEnabled": [1]}, SERIALIZATION),
+    ("ut-table-class-throughput-string", "UpdateTable",
+     {"TableClass": "BOGUS", "ProvisionedThroughput": READ_X}, SERIALIZATION),
+    ("ut-table-class-stream-enabled-array", "UpdateTable",
+     {"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": [1]}}, SERIALIZATION),
+    ("ut-table-class-key-no-name-create-throughput-string", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [
+         {"Create": {**NO_NAME_GSI, "ProvisionedThroughput": READ_X}}]},
+     SERIALIZATION),
+    ("ut-table-class-key-no-name-update-throughput-string", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [
+         {"Create": NO_NAME_GSI},
+         {"Update": {"IndexName": "ggg", "ProvisionedThroughput": READ_X}}]},
+     SERIALIZATION),
+    ("ut-table-class-key-type-protection-array", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": _defs("g"),
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("ggg", "g", "ALL"), "KeySchema": [{"AttributeName": "g", "KeyType": "HASHY"}]}}],
+      "DeletionProtectionEnabled": [1]},
+     SERIALIZATION),
+    ("ut-table-class-definition-name-number", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": [
+         {"AttributeName": "g"}, {"AttributeName": 5, "AttributeType": "S"}]},
+     SERIALIZATION),
+    ("ct-table-class-key-no-name-protection-array", "CreateTable",
+     {**PLAIN, "KeySchema": [{"KeyType": "HASH"}], "TableClass": "BOGUS",
+      "DeletionProtectionEnabled": [1]},
+     SERIALIZATION),
+    ("ct-table-class-gsi-key-no-name-throughput-string", "CreateTable",
+     {**TABLE, "TableClass": "BOGUS",
+      "GlobalSecondaryIndexes": [{**NO_NAME_GSI, "ProvisionedThroughput": READ_X}]},
+     SERIALIZATION),
+    ("ut-table-class-sse-enabled-number", "UpdateTable",
+     {"TableClass": "BOGUS", "SSESpecification": {"Enabled": 1}}, SERIALIZATION),
+    ("ut-table-class-replica-region-number", "UpdateTable",
+     {"TableClass": "BOGUS", "ReplicaUpdates": [{"Create": {"RegionName": 5}}]}, SERIALIZATION),
+    ("ct-table-class-sse-key-number", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS",
+      "SSESpecification": {"Enabled": True, "SSEType": "KMS", "KMSMasterKeyId": 5}},
+     SERIALIZATION),
+    ("ct-table-class-resource-policy-number", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "ResourcePolicy": 5}, SERIALIZATION),
+    ("ut-table-class-key-no-name-non-key-number", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Create": {
+         **NO_NAME_GSI, "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": [5]}}}]},
+     SERIALIZATION),
+    ("ct-table-class-global-table-source-arn-number", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "GlobalTableSourceArn": 5}, SERIALIZATION),
+    ("ut-table-class-disassociation-protection-array", "UpdateTable",
+     {"TableClass": "BOGUS", "DisassociationProtectionEnabled": [1]}, SERIALIZATION),
+    ("ut-table-class-replica-disassociate-region-number", "UpdateTable",
+     {"TableClass": "BOGUS", "ReplicaUpdates": [{"Disassociate": {"RegionName": 5}}]},
+     SERIALIZATION),
+    # A TableName that is not a string answers ahead of a BillingMode fault.
+    ("ut-table-class-name-number", "UpdateTable",
+     {"TableName": 5, "TableClass": "BOGUS", "BillingMode": "BOGUS"}, SERIALIZATION),
+    # A string that the service does not read as a boolean gets its own text,
+    # also beside a TableClass outside its set (measured 14 and 19 Dec 2026).
+    ("ct-table-class-sse-enabled-on-kms", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": {"Enabled": "on", "SSEType": "KMS"}},
+     UNEXPECTED_TOKEN),
+    ("ct-table-class-sse-enabled-on", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": {"Enabled": "on"}}, UNEXPECTED_TOKEN),
+    ("ct-table-class-sse-enabled-empty", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": {"Enabled": ""}}, UNEXPECTED_TOKEN),
+    ("ut-table-class-sse-enabled-on", "UpdateTable",
+     {"TableClass": "BOGUS", "SSESpecification": {"Enabled": "on"}}, UNEXPECTED_TOKEN),
+    ("ut-table-class-stream-enabled-on", "UpdateTable",
+     {"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "on"}}, UNEXPECTED_TOKEN),
+    ("ut-table-class-protection-on", "UpdateTable",
+     {"TableClass": "BOGUS", "DeletionProtectionEnabled": "on"}, UNEXPECTED_TOKEN),
+    # Beside a BillingMode fault too (measured 18 Nov 2026, and on UpdateTable
+    # 2 Dec 2026).
+    ("ct-billing-table-class-tags", "CreateTable",
+     {**PLAIN, "BillingMode": "BOGUS", "TableClass": "BOGUS", "Tags": "x"}, SERIALIZATION),
+    ("ut-billing-table-class-defs", "UpdateTable",
+     {"BillingMode": "BOGUS", "TableClass": "BOGUS", "AttributeDefinitions": "x"},
+     SERIALIZATION),
+]
+
 
 @pytest.fixture(scope="module")
 def post(endpoint_url):
@@ -278,15 +675,19 @@ def post(endpoint_url):
     return _post
 
 
-def _assert_answer(resp, expected: str) -> None:
+def _assert_answer(resp, expected) -> None:
     assert resp.status_code == 400, resp.text
     payload = resp.json()
     kind = payload.get("__type", "").rsplit("#", 1)[-1]
+    message = payload.get("message", payload.get("Message"))
+    if isinstance(expected, tuple):
+        assert (kind, message) == expected, payload
+        return
     if expected == SERIALIZATION:
         assert kind == SERIALIZATION, payload
         return
     assert kind == "ValidationException", payload
-    assert payload.get("message", payload.get("Message")) == expected
+    assert message == expected
 
 
 def _streams(endpoint_url, name: str) -> list:
@@ -330,3 +731,25 @@ def test_refused_update_leaves_existing_table_without_stream(
     arn = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]["LatestStreamArn"]
     streams = _streams(endpoint_url, unique_table_name)
     assert [s["StreamArn"] for s in streams] == [arn], streams
+
+
+# DynamoDB's CreateTable reads "TRUE" as true and "no" as false (measured 18
+# Dec 2026).
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [pytest.param({"Enabled": "TRUE", "SSEType": "KMS"}, ("ENABLED", "KMS"), id="true-kms"),
+     pytest.param({"Enabled": "no"}, None, id="no")],
+)
+def test_sse_enabled_string_creates_the_table(dynamodb_client, unique_table_name, post, spec,
+                                              expected):
+    resp = post("CreateTable", {"TableName": unique_table_name, **PLAIN,
+                                "SSESpecification": spec})
+    assert resp.status_code == 200, resp.text
+    try:
+        wait_for_active(dynamodb_client, unique_table_name)
+        table = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    finally:
+        dynamodb_client.delete_table(TableName=unique_table_name)
+        wait_for_deleted(dynamodb_client, unique_table_name)
+    for sse in (resp.json()["TableDescription"].get("SSEDescription"), table.get("SSEDescription")):
+        assert (sse and (sse.get("Status"), sse.get("SSEType"))) == expected, sse

@@ -19,10 +19,11 @@ use crate::update_table::handle_update_table;
 const GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits and how \
                      to request higher limits.";
 
-/// A request to one of the two handlers.
+/// A request to one of the handlers.
 enum Op {
     Create(Value),
     Update(Value),
+    Import(Value),
 }
 
 fn throughput(read: i64, write: i64) -> Value {
@@ -65,13 +66,17 @@ fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
     Op::Create(request)
 }
 
-fn on_demand(name: &str) -> Op {
-    Op::Create(json!({
+fn on_demand_request(name: &str) -> Value {
+    json!({
         "TableName": name,
         "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
         "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
         "BillingMode": "PAY_PER_REQUEST",
-    }))
+    })
+}
+
+fn on_demand(name: &str) -> Op {
+    Op::Create(on_demand_request(name))
 }
 
 fn update(name: &str, read: i64, write: i64) -> Op {
@@ -353,6 +358,7 @@ async fn send(ctx: &OperationContext, op: Op) -> Option<(u16, String, String)> {
     let answer = match op {
         Op::Create(request) => handle_create_table(request, ctx).await,
         Op::Update(request) => handle_update_table(request, ctx).await,
+        Op::Import(request) => crate::import_export::handle_import_table(request, ctx).await,
     };
     answer.err().map(|e| {
         (
@@ -363,23 +369,40 @@ async fn send(ctx: &OperationContext, op: Op) -> Option<(u16, String, String)> {
     })
 }
 
+/// An import root holding the empty file `items.json` of `ctx`'s account, set
+/// as `ctx`'s one import path. The file lasts as long as the directory.
+fn import_root(ctx: &mut OperationContext) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().expect("a directory");
+    let root = dir.path().canonicalize().expect("a canonical path");
+    let account: &str = &ctx.account_id;
+    std::fs::create_dir_all(root.join(account)).expect("the account's directory");
+    let file = root.join(account).join("items.json");
+    std::fs::write(&file, "").expect("an empty file");
+    ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+    (dir, file)
+}
+
+/// An `ImportTable` of `file` into the table that `parameters` describe.
+fn import(file: &std::path::Path, parameters: Value) -> Value {
+    json!({
+        "FileSource": { "Path": file.display().to_string() },
+        "InputFormat": "DYNAMODB_JSON",
+        "TableCreationParameters": parameters,
+    })
+}
+
 /// `ImportTable` creates its table under the limits `CreateTable` applies,
 /// before it reads the file: a quota of 1 table and a per-table maximum of
 /// 100 read units. The rows run in order.
 #[tokio::test]
 async fn import_table_applies_the_account_limits() {
-    let dir = tempfile::TempDir::new().expect("a directory");
-    let root = dir.path().canonicalize().expect("a canonical path");
-    std::fs::create_dir_all(root.join("000000000000")).expect("the account's directory");
-    let file = root.join("000000000000").join("items.json");
-    std::fs::write(&file, "").expect("an empty file");
     let mut ctx = context(LimitsConfig {
         max_tables_per_account: 1,
         per_table_max_rcu: 100,
         ..LimitsConfig::default()
     })
     .await;
-    ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+    let (_dir, file) = import_root(&mut ctx);
     let rows = [
         (
             "imp-a",
@@ -410,12 +433,7 @@ async fn import_table_applies_the_account_limits() {
     for (name, read, want) in rows {
         let mut request = provisioned(name, read, 1);
         request["BillingMode"] = json!("PROVISIONED");
-        let body = json!({
-            "FileSource": { "Path": file.display().to_string() },
-            "InputFormat": "DYNAMODB_JSON",
-            "TableCreationParameters": request,
-        });
-        let answer = crate::import_export::handle_import_table(body, &ctx).await;
+        let answer = crate::import_export::handle_import_table(import(&file, request), &ctx).await;
         let got = answer
             .err()
             .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
@@ -444,9 +462,143 @@ async fn create_table_and_update_table_apply_the_account_limits() {
     // create through unchecked.
     let taken: extenddb_core::types::CreateTableInput =
         serde_json::from_value(provisioned("lim-a", 1_000, 1)).expect("a request");
-    let answer = super::enforce_create_table(&ctx, &taken).await.err();
+    let answer = super::enforce_create_table(&ctx, &taken, false).await.err();
     assert_eq!(
         answer.as_ref().map(|e| (e.error_type(), e.message())),
         Some(("ResourceInUseException", "Table already exists: lim-a"))
     );
+}
+
+/// An `UpdateTable` that the store refuses, and a `CreateTable` and an
+/// `ImportTable` of the name, sent to a `CREATING` table and to a `CREATING`
+/// restore target. A table that `CreateTable` is creating gets the `Table is
+/// being created` sentence from the first two (measured 2026-12-18) and
+/// `Table already exists` from the `ImportTable` (measured 2026-12-19), and a
+/// restore target keeps the answers it had (#2157).
+#[tokio::test]
+async fn a_creating_restore_target_keeps_its_refusals() {
+    use extenddb_storage::backup_catalog::{
+        BackupRow, BackupStatus, RestoreRegistrationRow, StoreIdentity, StoreKind,
+    };
+    let config = extenddb_storage_sqlite::SqliteConfig {
+        path: ":memory:".to_owned(),
+        pool_size: 1,
+    };
+    let components = (extenddb_storage_sqlite::backend().server_components)(
+        &config,
+        "us-east-1",
+        extenddb_storage::server_components::ServerComponentsOptions::default(),
+    )
+    .await
+    .expect("an in-memory catalog opens");
+    // No worker runs here, so both tables stay CREATING.
+    let catalog = components.catalog_store;
+    catalog
+        .set_setting("control_plane_delay_seconds", "600")
+        .await
+        .expect("the delay is set");
+    let account = catalog
+        .default_account_id()
+        .await
+        .expect("the account is read")
+        .expect("a default account");
+    let mut ctx = crate::test_context::context_on(components.engine, &account);
+    let (_dir, file) = import_root(&mut ctx);
+    assert_eq!(send(&ctx, on_demand("made")).await, None);
+
+    // The restore target, as RestoreTableFromBackup registers it.
+    let backup_id = extenddb_storage::util::new_backup_id();
+    let row = BackupRow {
+        backup_arn: extenddb_storage::util::backup_arn("us-east-1", &account, "src", &backup_id),
+        backup_id,
+        account_id: account.clone(),
+        table_name: "src".to_owned(),
+        backup_name: "b".to_owned(),
+        status: BackupStatus::Available,
+        store: StoreIdentity {
+            store_kind: StoreKind::Filesystem,
+            store_root: "/backups".to_owned(),
+            store_id: "store-1".to_owned(),
+        },
+        size_bytes: 0,
+        item_count: 0,
+        created_at: 1.0,
+        completed_at: None,
+        failure_reason: None,
+        source_table_details_json: json!({}),
+        owner_generation: 0,
+        heartbeat_at: 0.0,
+    };
+    assert!(ctx.storage.insert_backup_row(&row).await.expect("a backup"));
+    let registration = RestoreRegistrationRow {
+        backup: row.key(),
+        source_table_arn: format!("arn:aws:dynamodb:us-east-1:{account}:table/src"),
+        restore_date_time: row.created_at,
+        store: row.store.clone(),
+        spool_host: None,
+        owner_generation: 0,
+    };
+    let target = serde_json::from_value(on_demand_request("restored")).expect("a request");
+    let (_restored, _claim) = ctx
+        .storage
+        .claim_restore(&account, target, &registration)
+        .await
+        .expect("the restore target");
+
+    let in_use = |message: String| Some((400, "ResourceInUseException".to_owned(), message));
+    let being_created = in_use(
+        "Attempt to change a resource which is still in use: Table is being created: made"
+            .to_owned(),
+    );
+    let exists = |name: &str| in_use(format!("Table already exists: {name}"));
+    for (name, update, create) in [
+        ("made", being_created.clone(), being_created),
+        (
+            "restored",
+            in_use("Table restored is not in ACTIVE state".to_owned()),
+            exists("restored"),
+        ),
+    ] {
+        let protection = json!({ "TableName": name, "DeletionProtectionEnabled": false });
+        assert_eq!(send(&ctx, Op::Update(protection)).await, update, "{name}");
+        assert_eq!(send(&ctx, on_demand(name)).await, create, "{name}");
+        let imported = send(&ctx, Op::Import(import(&file, on_demand_request(name)))).await;
+        assert_eq!(imported, exists(name), "{name}");
+    }
+}
+
+/// A `CreateTable` of the name of a table that `CreateTable` is creating gets
+/// `Table is being created` for `BEING_CREATED_SECONDS` after the table's
+/// `CreationDateTime`, and `Table already exists` after that, or for a
+/// restore target or a table that is not `CREATING`.
+#[test]
+fn a_taken_name_is_being_created_for_two_seconds() {
+    use extenddb_core::types::{RestoreSummary, TableDescription, TableStatus};
+    let creating = TableDescription {
+        table_status: TableStatus::Creating,
+        creation_date_time: Some(100.0),
+        ..TableDescription::default()
+    };
+    let mut restoring = creating.clone();
+    restoring.restore_summary = Some(RestoreSummary {
+        source_backup_arn: None,
+        source_table_arn: None,
+        restore_date_time: 0.0,
+        restore_in_progress: true,
+    });
+    let mut active = creating.clone();
+    active.table_status = TableStatus::Active;
+    for (desc, now, want) in [
+        (&creating, 100.5, true),
+        (&creating, 101.9, true),
+        (&creating, 102.0, false),
+        (&creating, 103.5, false),
+        (&restoring, 100.5, false),
+        (&active, 100.5, false),
+    ] {
+        let status = &desc.table_status;
+        let summary = desc.restore_summary.is_some();
+        let got = super::being_created_at(desc, now);
+        assert_eq!(got, want, "{status:?}, restore summary {summary}, at {now}");
+    }
 }

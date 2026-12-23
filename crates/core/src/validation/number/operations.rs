@@ -48,8 +48,8 @@ use std::collections::HashMap;
 use super::{MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, normalize_number};
 use crate::error::DynamoDbError;
 use crate::types::{
-    AttributeValue, BatchWriteItemInput, DeleteItemInput, ExpectedAttributeValue, GetItemInput,
-    Item, PutItemInput, TransactGetItem, TransactWriteItem, UpdateItemInput,
+    AttributeValue, BatchWriteItemInput, DeleteItemInput, GetItemInput, Item, PutItemInput,
+    TransactGetItem, TransactWriteItem, UpdateItemInput,
 };
 
 /// The prefix `PutItem`, `UpdateItem` and `DeleteItem` put on the message.
@@ -152,9 +152,9 @@ pub fn single_write_values_nesting<'a>(
         .map_err(|err| single_write(message(err)))
 }
 
-/// Refuse a legacy `Expected` map of `PutItem`, `DeleteItem` or `UpdateItem`
-/// holding a number the service cannot read in a `Value` or an
-/// `AttributeValueList` member.
+/// Refuse a `Value` or an `AttributeValueList` member of a legacy `Expected`
+/// map of `PutItem`, `DeleteItem` or `UpdateItem` holding a number the
+/// service cannot read, nested ones included.
 ///
 /// Measured 2026-11-11 (us-east-1, each request twice) on items that do not
 /// exist: `abc` and `1E2147483648` in `Expected {a: {Value: N}}` answer a
@@ -164,30 +164,14 @@ pub fn single_write_values_nesting<'a>(
 /// same places answers the prefix and `The parameter cannot be converted to a
 /// numeric value: `, with nothing after the colon. `1E125` in the same
 /// `PutItem` request answers `ConditionalCheckFailedException`, so the number
-/// is read ahead of the condition. Attributes are visited in name order, and
-/// a `Value` ahead of the list.
+/// is read ahead of the condition. The engine checks the numbers of each value
+/// right before its nesting depth.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
-pub fn expected_values(
-    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
-) -> Result<(), DynamoDbError> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let mut names: Vec<&String> = expected.keys().collect();
-    names.sort();
-    for name in names {
-        let entry = &expected[name];
-        entry
-            .value
-            .iter()
-            .chain(entry.attribute_value_list.iter().flatten())
-            .try_for_each(|value| attribute_numbers(EmptyText::WithColon, value))
-            .map_err(single_write)?;
-    }
-    Ok(())
+pub fn expected_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
+    attribute_numbers(EmptyText::WithColon, value).map_err(single_write)
 }
 
 /// Refuse the `AttributeValueList` of a legacy `ScanFilter`, `QueryFilter` or
@@ -228,12 +212,11 @@ pub fn condition_values(
 /// value nested too deep, ahead of the mixed-parameter check, the table lookup
 /// and the key schema checks (measured 2026-10-27).
 ///
-/// Numbers come before nesting depth, the order `validate_put_item` checks
-/// them in and so the order `PutItem` answered before this early check. The
-/// service reports whichever of the two comes first in the request body,
-/// which `Item` does not keep, on the two rows measured that answered the
-/// same on both sends; two other rows answered nesting on one send and the
-/// number on the other.
+/// Numbers come before nesting depth, the order `PutItem` answered before
+/// this early check. The service reports whichever of the two comes first in
+/// the request body, which `Item` does not keep, on the two rows measured
+/// that answered the same on both sends; two other rows answered nesting on
+/// one send and the number on the other.
 ///
 /// The nesting message carries the prefix. The number message carries none
 /// here, though the service prefixes it (measured 2026-12-18); that is a
