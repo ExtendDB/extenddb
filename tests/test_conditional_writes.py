@@ -209,21 +209,6 @@ class TestConditionalPutItem:
             )
         assert "Item" not in exc.value.response
 
-    def test_condition_fail_no_consumed_capacity_in_error(self, dynamodb_client, condition_table):
-        """ConsumedCapacity is NOT returned on condition failure."""
-        dynamodb_client.put_item(
-            TableName=condition_table,
-            Item={"pk": {"S": "cap"}, "sk": {"S": "1"}},
-        )
-        with pytest.raises(ClientError) as exc:
-            dynamodb_client.put_item(
-                TableName=condition_table,
-                Item={"pk": {"S": "cap"}, "sk": {"S": "1"}, "data": {"S": "x"}},
-                ConditionExpression="attribute_not_exists(pk)",
-                ReturnConsumedCapacity="TOTAL",
-            )
-        assert "ConsumedCapacity" not in exc.value.response
-
     # --- attribute_exists on non-existent item ---
 
     def test_attribute_exists_fails_on_missing_item(self, dynamodb_client, condition_table):

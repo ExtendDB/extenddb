@@ -28,8 +28,9 @@ pub const CATALOG_MIGRATION_10: &str =
 /// The definitions a keyspace of `dir` (`catalog` or `account`) holds after
 /// every migration: migration 1's, without `continuous_backups`, which
 /// migration 5 drops, and in the catalog with what migration 6 adds, the
-/// `warm_throughput` column migration 9 adds to `tables` and `indexes`, and
-/// `account_metrics` in place of `metrics` (migration 10).
+/// `warm_throughput` column migration 9 adds to `tables` and `indexes`,
+/// `account_metrics` in place of `metrics` (migration 10), and the
+/// `table_class_updates` column migration 15 adds to `tables`.
 ///
 /// # Panics
 ///
@@ -57,9 +58,13 @@ pub fn expected_definitions(dir: &str) -> postcheck::Definitions {
             serde_json::from_str(CATALOG_MIGRATION_10).expect("migration 10");
         expected.columns.extend(added.columns);
         expected.indexes.extend(added.indexes);
-        for table in ["tables", "indexes"] {
+        for column in [
+            "tables.warm_throughput",
+            "indexes.warm_throughput",
+            "tables.table_class_updates",
+        ] {
             expected.columns.insert(
-                format!("{table}.warm_throughput"),
+                column.to_owned(),
                 postcheck::Column {
                     kind: "regular".to_owned(),
                     position: -1,
@@ -266,7 +271,7 @@ pub async fn pinned_session(contact_point: &str) -> Arc<CassandraSession> {
     .await
     .unwrap_or_else(|_| panic!("no session to {contact_point} within 10 s"))
     .unwrap_or_else(|e| panic!("connect to {contact_point}: {e}"));
-    Arc::new(session)
+    Arc::new(CassandraSession::Tcp(session))
 }
 
 impl Drop for SilencingProxy {

@@ -12,7 +12,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Projection, Token,
-    has_duplicate_key_condition, tokenize_for,
+    deep_path_roots, has_duplicate_key_condition, tokenize_for,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::QueryInput;
@@ -33,6 +33,9 @@ pub(super) struct CheckedRequest {
     /// The names of a desugared `AttributesToGet`.
     pub(super) extra_proj_names: HashMap<String, String>,
     pub(super) compiled_projection: Option<Projection>,
+    /// The attributes the projection's paths into a map member or a list
+    /// element start at (see `deep_path_roots`).
+    pub(super) projection_roots: Vec<String>,
 }
 
 /// Read a `Query` body and refuse its faults that come before the table is
@@ -55,7 +58,7 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
-    let input: QueryInput = match serde_json::from_value(body) {
+    let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;
@@ -65,8 +68,14 @@ pub(super) fn check_request(
 
     let has_cond_op = input.conditional_operator.is_some();
 
+    // Values over the size limit come first, ahead of an empty
+    // FilterExpression or KeyConditionExpression (measured 2026-12-15).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        limits,
+    )?;
     // An empty FilterExpression, then an empty KeyConditionExpression, is
-    // rejected up front, before the expression-parameter-usage checks and
+    // rejected next, before the expression-parameter-usage checks and
     // the Select check (matching real DynamoDB; see
     // `expression_helpers::empty`).
     crate::expression_helpers::empty::refuse_empty_expression(
@@ -127,16 +136,34 @@ pub(super) fn check_request(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) => (
-                    Some(crate::expression_helpers::parse_condition_checked(
+                Some(expr) => {
+                    let filter = crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
                         limits,
                         false,
                         ExpressionKind::Filter,
-                    )?),
-                    None,
-                ),
+                    )?;
+                    // The operator count of a FilterExpression comes after its
+                    // references and operand types, and before the unused
+                    // placeholder check (measured 2026-10-25 and 2026-11-19).
+                    // A legacy QueryFilter of 160 conditions is accepted
+                    // (measured 2026-10-25), so it is not counted.
+                    extenddb_core::expression::validate_operator_count(
+                        &filter,
+                        ExpressionKind::Filter,
+                        limits.max_expression_operators,
+                    )?;
+                    // The size of the filter with its names and values
+                    // follows the count (measured 2026-12-15).
+                    extenddb_core::expression::check_resolved_expression_size(
+                        expr,
+                        &maps,
+                        ExpressionKind::Filter,
+                        limits,
+                    )?;
+                    (Some(filter), None)
+                }
                 None => (None, None),
             }
         };
@@ -184,7 +211,7 @@ pub(super) fn check_request(
     // Compile once: resolves #names and rejects overlapping paths. Overlap
     // rejection is scoped to a user-supplied ProjectionExpression.
     let compiled_projection = match projection {
-        Some(ref paths) => {
+        Some((ref paths, ref list_index)) => {
             let mut names = maps.names.clone();
             for (k, v) in &extra_proj_names {
                 let stripped = k.strip_prefix('#').unwrap_or(k);
@@ -193,6 +220,7 @@ pub(super) fn check_request(
             let proj_maps = ExpressionMaps::new(names, HashMap::new());
             Some(Projection::compile(
                 paths,
+                list_index.as_deref(),
                 &proj_maps,
                 input.projection_expression.is_some(),
             )?)
@@ -209,7 +237,7 @@ pub(super) fn check_request(
         let (mut kc_names, kc_values) =
             key_condition_refs(input.key_condition_expression.as_deref(), limits);
         // Collect #name refs from projection paths
-        if let Some(ref proj) = projection {
+        if let Some((ref proj, _)) = projection {
             for path in proj {
                 for el in path {
                     if let PathElement::Attribute(name) = el
@@ -230,6 +258,10 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
+    let projection_roots = match projection {
+        Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+        None => Vec::new(),
+    };
     Ok(CheckedRequest {
         input,
         maps,
@@ -238,6 +270,7 @@ pub(super) fn check_request(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
+        projection_roots,
     })
 }
 

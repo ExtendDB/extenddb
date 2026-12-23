@@ -27,7 +27,7 @@ use extenddb_storage::backup_catalog::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::migrations::{CatalogStatus, MigrationError, MigrationId};
 use extenddb_storage::{
-    BackupCatalog, BulkLoadFile, DataEngine, Finished, JobPermit, LegacyBackupReader,
+    BackupCatalog, BulkLoadFile, DataEngine, Finished, JobPermit, LegacyBackupReader, ReadOptions,
     RestoreEngine, RestoreRequest, RestoreTableOverrides, TableEngine,
 };
 use extenddb_storage_cassandra::CassandraEngine;
@@ -200,7 +200,15 @@ pub(crate) async fn scan_count(engine: &CassandraEngine, key_info: &TableKeyInfo
     let mut start: Option<Item> = None;
     loop {
         let (items, next) = engine
-            .scan(key_info, None, start.as_ref(), None, None, None)
+            .scan(
+                key_info,
+                None,
+                start.as_ref(),
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .expect("scan");
         count += items.len();
@@ -240,6 +248,7 @@ pub(crate) async fn query_index(
                 None,
                 start.as_ref(),
                 Some(index),
+                ReadOptions::default(),
             )
             .await
             .expect("query index");
@@ -482,20 +491,32 @@ async fn test_restore_uses_immutable_snapshot_with_sort_key() {
         .expect("restored table key info");
     assert_eq!(scan_count(&engine, &restored_key_info).await, 2);
     let restored_one = engine
-        .get_item(&restored_key_info, &key("partition", Some("one")))
+        .get_item(
+            &restored_key_info,
+            &key("partition", Some("one")),
+            ReadOptions::default(),
+        )
         .await
         .expect("get first restored item")
         .expect("first restored item exists");
     assert_eq!(restored_one.get("value"), original_one.get("value"));
     let restored_two = engine
-        .get_item(&restored_key_info, &key("partition", Some("two")))
+        .get_item(
+            &restored_key_info,
+            &key("partition", Some("two")),
+            ReadOptions::default(),
+        )
         .await
         .expect("get second restored item")
         .expect("second restored item exists");
     assert_eq!(restored_two.get("value"), original_two.get("value"));
     assert!(
         engine
-            .get_item(&restored_key_info, &key("partition", Some("three")))
+            .get_item(
+                &restored_key_info,
+                &key("partition", Some("three")),
+                ReadOptions::default()
+            )
             .await
             .expect("get post-backup item")
             .is_none()
@@ -612,7 +633,11 @@ async fn test_table_name_filter_spans_table_recreation() {
         .expect("restored table key info");
     assert_eq!(restored_key_info.key_schema.len(), 1);
     let restored = engine
-        .get_item(&restored_key_info, &key("original", None))
+        .get_item(
+            &restored_key_info,
+            &key("original", None),
+            ReadOptions::default(),
+        )
         .await
         .expect("read restored item")
         .expect("restored item exists");
@@ -2128,7 +2153,7 @@ async fn test_restore_heartbeat_runs_during_target_ddl() {
 
 /// A store identity no other test's rows carry, so a store-scoped listing
 /// in the shared catalog keyspace sees only this test's rows.
-fn unique_store() -> StoreIdentity {
+pub(crate) fn unique_store() -> StoreIdentity {
     StoreIdentity {
         store_kind: StoreKind::Filesystem,
         store_root: format!(
@@ -2242,14 +2267,18 @@ async fn remove_index_rows(engine: &CassandraEngine, rows: &[&BackupRow]) {
 }
 
 /// Run `cql` with `values` as a lightweight transaction and assert it applied.
-async fn apply(engine: &CassandraEngine, cql: &str, values: cdrs_tokio::query::QueryValues) {
+pub(crate) async fn apply(
+    engine: &CassandraEngine,
+    cql: &str,
+    values: cdrs_tokio::query::QueryValues,
+) {
     let result =
         extenddb_storage_cassandra::cassandra_util::query_lwt(engine.session(), cql, values)
             .await
             .expect("lwt");
     assert!(
         extenddb_storage_cassandra::cassandra_util::lwt_applied(&result).unwrap(),
-        "{cql}"
+        "the lightweight transaction did not apply"
     );
 }
 
@@ -8353,7 +8382,7 @@ async fn test_the_registrations_sweep_removes_stale_entries_and_keeps_a_live_one
 
 /// An AVAILABLE catalog-index backup row (`store_kind` set) for `table`, the
 /// row a store-backed restore registers against.
-async fn available_index_backup(
+pub(crate) async fn available_index_backup(
     engine: &CassandraEngine,
     account_id: &str,
     table: &str,
@@ -8483,6 +8512,69 @@ async fn test_claim_restore_registers_a_manifest_target_with_its_record() {
         Heartbeat::Confirmed
     );
     assert_eq!(claim.read().await.expect("read").status, JobStatus::Running);
+}
+
+/// A `CREATING` restore target describes each GSI with the status of its
+/// catalog row, as it did before a table that `CreateTable` is creating began
+/// to describe its GSIs `CREATING` (#1687). The service's answer here is not
+/// measured (it needs a backup, #1813), so this keeps the earlier answer. An
+/// `UpdateTable` of the target keeps `TableNotActive` (#2157).
+#[tokio::test]
+async fn test_a_creating_restore_target_describes_its_gsi_rows() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    let account_id = account.account_id.clone();
+    let row =
+        available_index_backup(&engine, &account_id, "Music", "indexed", &unique_store()).await;
+    let mut input = manifest_target_input("RIndexed");
+    input
+        .attribute_definitions
+        .push(attr("gpk", ScalarAttributeType::S));
+    input.global_secondary_indexes = Some(vec![GsiInput {
+        index_name: "ByGroup".to_owned(),
+        key_schema: vec![ks("gpk", KeyType::Hash)],
+        projection: Projection {
+            projection_type: ProjectionType::KeysOnly,
+            non_key_attributes: None,
+        },
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }]);
+    engine
+        .claim_restore(&account_id, input, &manifest_registration(&row, None))
+        .await
+        .expect("the registration creates the target");
+
+    let desc = engine
+        .describe_table(
+            &account_id,
+            DescribeTableInput {
+                table_name: "RIndexed".to_owned(),
+            },
+        )
+        .await
+        .expect("the target is described");
+    let gsis = desc.global_secondary_indexes.iter().flatten();
+    let gsis: Vec<&str> = gsis.map(|g| g.index_status.as_str()).collect();
+    assert!(desc.restore_summary.is_some(), "{desc:?}");
+    assert_eq!(
+        (desc.table_status, gsis),
+        (TableStatus::Creating, vec!["ACTIVE"])
+    );
+
+    let update = serde_json::from_value(serde_json::json!({
+        "TableName": "RIndexed",
+        "DeletionProtectionEnabled": false,
+    }))
+    .expect("an UpdateTable request");
+    let refused = engine.update_table(&account_id, update).await;
+    assert!(
+        matches!(&refused, Err(StorageError::TableNotActive(name)) if name == "RIndexed"),
+        "{refused:?}"
+    );
 }
 
 /// The two orderings against `start_backup_delete` on the backup's
@@ -10574,7 +10666,11 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
         k.insert("id".to_owned(), AttributeValue::S(format!("p{}", i % 5)));
         k.insert("sk".to_owned(), AttributeValue::N(i.to_string()));
         assert!(
-            engine.get_item(&key_info, &k).await.expect("get").is_none(),
+            engine
+                .get_item(&key_info, &k, ReadOptions::default())
+                .await
+                .expect("get")
+                .is_none(),
             "item {i} was not resurrected"
         );
     }
@@ -10771,7 +10867,10 @@ async fn restore_then_write(
             image
         });
         assert_eq!(
-            engine.get_item(&key_info, &key_of(i)).await.expect("get"),
+            engine
+                .get_item(&key_info, &key_of(i), ReadOptions::default())
+                .await
+                .expect("get"),
             expected,
             "{target}: item {i} carries the write made after the restore"
         );

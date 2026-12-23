@@ -227,7 +227,7 @@ where
                 if let Some(metrics) = runtime.metrics() {
                     metrics.record_backup_store_error("get");
                 }
-                tracing::error!("backup {arn_text}: reading {name} from the store failed: {e}");
+                log_storage_fault!(e, "backup {arn_text}: reading {name} from the store failed");
                 Err(DynamoDbError::InternalServerError(
                     "Internal server error".to_owned(),
                 ))
@@ -281,10 +281,9 @@ where
     }
 
     // The target's input, with the overrides, validated as CreateTable does,
-    // except for the rule that refuses a key schema naming an attribute twice
-    // (`validate_recorded_table` skips it for the table and for a GSI):
-    // 1.0.0's CreateTable accepted three such GSI rows and an UpdateTable
-    // index `Create` accepted them, and the backup must restore.
+    // less the rules `validate_recorded_table` names, which earlier releases
+    // did not apply at CreateTable, so a backup of a table an earlier release
+    // created restores.
     let mut input = restore_input_from_manifest(source_table, target_table_name, overrides);
     index_overrides.apply(&mut input, overrides)?;
     extenddb_core::validation::validate_recorded_table(&input, limits)?;

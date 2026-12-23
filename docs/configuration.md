@@ -102,6 +102,18 @@ Cassandra backend. Keyspaces are created with NetworkTopologyStrategy in the con
 | `datacenter` | `"datacenter1"` | Datacenter name used in NetworkTopologyStrategy. |
 | `max_connections` | `10` | Maximum connections per host. |
 
+## `[storage.cassandra.tls]`
+
+TLS between the server and the Cassandra nodes. Without this section the server connects in plaintext, and the role's password and item data cross the network in clear text. The section turns TLS on, so its header stays commented here. The node certificate is always checked, against `ca_path` or the platform's root certificates. The setup guide's [Connection encryption](./cassandra-setup.md#connection-encryption) section gives the node configuration. `extenddb init` and `extenddb destroy` read the section from the file only, and refuse to start while an `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable is set.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Connect over TLS. false keeps the section and connects in plaintext. |
+| `ca_path` | none | PEM bundle of the certificate authorities that signed the node certificates. Unset: the platform's root certificates. A relative path, here and in the two client keys below, is made absolute against the working directory when the file is read, after a leading `~` expands. Example: `ca_path = "/etc/extenddb/cassandra-ca.pem"` |
+| `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host name of a contact point given as one, for the nodes reached through it, and each other node's IP address, the address the server connects to it at. Example: `server_name = "cassandra.example.internal"` |
+| `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
+| `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
+
 ## `[auth]`
 
 Authentication is mandatory. Run `extenddb init` to create the encryption key and the admin user before the first start.
@@ -141,7 +153,7 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_partition_key_size_bytes` | `2048` | Maximum size of a partition key value in bytes. |
 | `max_sort_key_size_bytes` | `1024` | Maximum size of a sort key value in bytes. |
 | `max_tables_per_account` | `2500` | Shown on the console settings page. CreateTable and ImportTable refuse a new table with LimitExceededException when the account already holds this many tables. RestoreTableFromBackup does not check it. |
-| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. |
+| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. CreateTable and an UpdateTable GSI Create count the table's vector indexes in it too. A restore counts only the GSIs, and an UpdateTable vector index Create is not checked against it. |
 | `max_lsis_per_table` | `5` | Maximum number of local secondary indexes per table. |
 | `list_tables_max_per_page` | `100` | Largest Limit value ListTables accepts, and its page size when Limit is absent. |
 | `max_table_name_length` | `255` | Maximum length of a table name in characters. |
@@ -154,7 +166,10 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_attribute_name_bytes` | `65535` | Maximum attribute name size in bytes. |
 | `max_expression_tokens` | `4096` | Maximum number of tokens in one expression (condition, update, projection or key condition). |
 | `max_expression_length_bytes` | `4096` | Maximum size of one expression string in bytes, measured on the text before #name and :value substitution. |
+| `max_expression_values_bytes` | `2097152` | Maximum size of a request's ExpressionAttributeValues in bytes: each placeholder's bytes plus its value's size as an item counts it. |
+| `max_resolved_expression_bytes` | `1048576` | Maximum size of one ConditionExpression or FilterExpression in bytes: its text plus, for each use of a #name or :value, the bytes of the name or the size of the value. |
 | `max_expression_depth` | `150` | Maximum nesting depth of one expression. In a ConditionExpression or FilterExpression a parenthesized group, a NOT and a `size` operand each nest one level. AND and OR do not. In an UpdateExpression a parenthesized value and a function call each nest one level. |
+| `max_expression_operators` | `300` | Maximum operators in one ConditionExpression, FilterExpression or KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and function call counts one. |
 | `max_policy_document_bytes` | `6144` | Maximum size of a policy document in bytes, measured before JSON parsing. The management API, the console and AssumeRole refuse a new policy above it. The server loads a stored policy with the same limit. A stored policy above it does not load, and requests of its principal get AccessDeniedException. |
 | `max_import_file_bytes` | `10737418240` | Maximum import file size in bytes (10 GB). The top-level `max_import_bytes` key replaces this value when set. |
 | `max_import_item_count` | `10000000` | Maximum number of items in one import. |

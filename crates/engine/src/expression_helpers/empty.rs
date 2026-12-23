@@ -21,7 +21,6 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionKind;
-use extenddb_core::types::UpdateItemInput;
 
 /// Refuse `expr` when it is the empty string, with the service's text for
 /// `kind`. An absent member and any other text pass.
@@ -39,28 +38,6 @@ pub fn refuse_empty_expression(
         )));
     }
     Ok(())
-}
-
-/// Refuse the empty `ConditionExpression` of an `UpdateItem`, with the
-/// `1 validation error detected: ` prefix of its expression errors, ahead of
-/// the usage check and the `UpdateExpression`. The values' numbers come
-/// first: an empty condition beside `{"N": "abc"}` answers the number
-/// (measured 2026-12-09); the handler reads them later otherwise. `PutItem`
-/// and `DeleteItem` read their numbers first and leave the refusal to
-/// `resolve_condition`.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` with the service's text.
-pub fn refuse_empty_update_condition(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    if input.condition_expression.as_deref() == Some("") {
-        extenddb_core::validation::number::operations::update_item_values(input)?;
-    }
-    refuse_empty_expression(
-        input.condition_expression.as_deref(),
-        ExpressionKind::Condition,
-    )
-    .map_err(super::single_item_write_prefix)
 }
 
 /// Leave the `Select` of a `Scan` body out when its `FilterExpression` is
@@ -108,7 +85,8 @@ pub fn filter_ahead_of(
     checked
 }
 
-fn select_waits_for_empty_filter(body: &Value) -> bool {
+/// Whether [`defer_select_to_empty_filter`] leaves the `Select` of `body` out.
+pub(crate) fn select_waits_for_empty_filter(body: &Value) -> bool {
     body.get("FilterExpression").and_then(Value::as_str) == Some("")
         && body.get("Select").is_some_and(Value::is_string)
         && !body

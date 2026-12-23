@@ -6,6 +6,7 @@
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, KeyCondition};
 use extenddb_core::types::AttributeValue;
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use std::collections::BTreeMap;
 
 use crate::helpers::{TestTable, setup_engine};
@@ -57,6 +58,7 @@ async fn test_query_pk_only() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -145,6 +147,7 @@ async fn test_query_with_sk_equals() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -226,6 +229,7 @@ async fn test_query_with_sk_comparison() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -328,6 +332,7 @@ async fn test_query_with_numeric_sk() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -379,8 +384,11 @@ async fn test_query_with_decimal_sk_range_and_order() {
     let pk_value = AttributeValue::S("sensor-d".to_string());
 
     // Insert out of order to prove ordering comes from the decimal column, not
-    // insertion order. Mix of fractions and integers.
-    let sort_values = ["10.5", "0.25", "2.5", "2.05", "100", "2.500001"];
+    // insertion order. Mix of fractions and integers. The two negative values
+    // sort above 2.5 when the conversion loses the sign of the unscaled value.
+    let sort_values = [
+        "10.5", "0.25", "2.5", "2.05", "100", "2.500001", "-0.5", "-100",
+    ];
     for sk in sort_values {
         let mut item = BTreeMap::new();
         item.insert("id".to_string(), pk_value.clone());
@@ -398,7 +406,8 @@ async fn test_query_with_decimal_sk_range_and_order() {
             .expect("put_item should succeed");
     }
 
-    // Query: sort > 2.5  → expect 2.500001, 10.5, 100 (NOT 2.5, 2.05, 0.25).
+    // Query: sort > 2.5  → expect 2.500001, 10.5, 100 (NOT 2.5, 2.05, 0.25,
+    // -0.5, -100).
     let key_condition = KeyCondition {
         pk_path: vec![extenddb_core::expression::PathElement::Attribute(
             "id".to_string(),
@@ -429,6 +438,7 @@ async fn test_query_with_decimal_sk_range_and_order() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("decimal range query should succeed");
@@ -512,6 +522,7 @@ async fn test_query_ordering() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("forward query should succeed");
@@ -544,6 +555,7 @@ async fn test_query_ordering() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("reverse query should succeed");
@@ -625,6 +637,7 @@ async fn test_query_limit() {
             Some(3),
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -708,6 +721,7 @@ async fn test_query_pagination() {
             Some(3),
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("first query should succeed");
@@ -729,6 +743,7 @@ async fn test_query_pagination() {
             Some(3),
             last_key1.as_ref(),
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("second query should succeed");
@@ -750,6 +765,7 @@ async fn test_query_pagination() {
             Some(3),
             last_key2.as_ref(),
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("third query should succeed");
@@ -771,6 +787,7 @@ async fn test_query_pagination() {
             Some(3),
             last_key3.as_ref(),
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("fourth query should succeed");
@@ -875,6 +892,7 @@ async fn test_query_between() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -970,6 +988,7 @@ async fn test_query_begins_with() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query should succeed");
@@ -1077,6 +1096,7 @@ async fn test_query_gsi() {
             None,
             None,
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("query GSI should succeed");
@@ -1173,6 +1193,7 @@ async fn test_query_gsi_pagination() {
             Some(3),
             None,
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("first GSI query should succeed");
@@ -1191,6 +1212,7 @@ async fn test_query_gsi_pagination() {
             Some(3),
             last_key1.as_ref(),
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("second GSI query should succeed");
@@ -1209,6 +1231,7 @@ async fn test_query_gsi_pagination() {
             Some(3),
             last_key2.as_ref(),
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("third GSI query should succeed");
@@ -1227,6 +1250,7 @@ async fn test_query_gsi_pagination() {
             Some(3),
             last_key3.as_ref(),
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("fourth GSI query should succeed");
@@ -1319,6 +1343,7 @@ async fn test_query_lsi() {
             None,
             None,
             Some("LsiPriority"),
+            ReadOptions::default(),
         )
         .await
         .expect("query LSI should succeed");
@@ -1434,6 +1459,7 @@ async fn test_query_gsi_with_sort_key() {
             None,
             None,
             Some("CategoryTimeIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("simple GSI query should succeed");
@@ -1481,6 +1507,7 @@ async fn test_query_gsi_with_sort_key() {
             None,
             None,
             Some("CategoryTimeIndex"),
+            ReadOptions::default(),
         )
         .await
         .expect("query GSI with SK condition should succeed");

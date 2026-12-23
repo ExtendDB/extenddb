@@ -11,13 +11,11 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{AttributeValue, ReturnConsumedCapacity};
+use extenddb_core::types::{AttributeValue, ReturnConsumedCapacity, read_request};
 use extenddb_storage::StorageEngine;
 
 use super::condition;
 
-/// Minimum length of a vector index name.
-pub(super) const MIN_INDEX_NAME_LENGTH: usize = 3;
 /// Maximum number of nearest neighbors a single search may request.
 pub(super) const MAX_TOP_K: i64 = 100;
 /// Maximum number of elements in a search vector.
@@ -61,7 +59,7 @@ pub(super) struct SearchVectorsInput {
 /// elements and a `TopK` below 1, and before a `TopK` above 100, the
 /// `SearchVector` element types and the expression checks.
 fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
-    SearchVectorsInput::deserialize(body)
+    read_request(|| SearchVectorsInput::deserialize(body))
 }
 
 /// A `SearchVectors` request whose checks that need no table passed.
@@ -91,13 +89,7 @@ pub(super) async fn check(
     // request against a missing table reports the validation error rather than
     // ResourceNotFound.
 
-    // IndexName length.
-    if input.index_name.len() < MIN_INDEX_NAME_LENGTH {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'IndexName' failed to satisfy constraint: \
-             Member must have length greater than or equal to {MIN_INDEX_NAME_LENGTH}"
-        )));
-    }
+    crate::check_index_name_length(&input.index_name)?;
 
     // SearchVector length.
     check_search_vector_length(&input.search_vector)?;
