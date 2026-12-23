@@ -229,6 +229,15 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: false,
         rebless: None,
     },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "45dcae440fd22e30c52bb2c7e0bb68dd871bd78e2a0ee356d0465bb7ff528ccb",
+        fingerprint: None,
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print

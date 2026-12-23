@@ -44,14 +44,12 @@
 //! target), and a registration that wins makes the DeleteBackup `BackupInUse`.
 //! From then on the CREATING target is what keeps DeleteBackup and other
 //! restores of the backup out, until the target is ACTIVE, as the service
-//! answers. Both in-use checks read at the transaction read concern
-//! (`transaction_read_concern`, `snapshot` by default), which is
-//! majority-committed data, while `DescribeTable` reads the catalog at
-//! `local`: a client whose `DescribeTable` has just shown the target ACTIVE
-//! can be answered `BackupInUse` by a RestoreTableFromBackup or DeleteBackup
-//! issued within the majority-commit lag (the journal flush, and any
-//! concurrent batch write still holding an earlier oplog slot), and the
-//! retry succeeds. That lock replaces the claim markers earlier releases wrote on
+//! answers. Both transactions read at `majority`
+//! (`crate::data_engine::catalog_transaction_options`), which in a
+//! transaction reads the newest committed data, as `DescribeBackup` and
+//! `DescribeTable` do at `local`, so a restore or a `DeleteBackup` sent
+//! after they show the backup AVAILABLE and its last target ACTIVE finds
+//! that state. That lock replaces the claim markers earlier releases wrote on
 //! the `backups` document (`restore_in_progress`, `delete_in_progress` and
 //! their heartbeats): nothing writes or reads them now, and a marker a dead
 //! process left no longer blocks the backup until a sweep clears it. Once
@@ -126,7 +124,8 @@ use crate::backup_catalog::{
 };
 use crate::data::{data_collection_name, document_to_item};
 use crate::data_engine::{
-    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, is_duplicate_key,
+    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, catalog_transaction_options,
+    is_duplicate_key,
 };
 
 /// The definition version stored on a backup document written by this build.
@@ -610,7 +609,7 @@ impl MongoEngine {
         let target_table_name = input.table_name.as_str();
         let backups_coll = self.catalog_db.collection::<Document>("backups");
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
                 .start_transaction()
@@ -1126,7 +1125,7 @@ impl MongoEngine {
     ) -> Result<Option<Document>, StorageError> {
         let backups_coll = self.catalog_db.collection::<Document>("backups");
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
                 .start_transaction()
