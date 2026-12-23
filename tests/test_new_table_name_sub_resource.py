@@ -137,6 +137,22 @@ def test_restore_keeps_the_backup_denial_for_a_caller_without_the_action(callers
     )
 
 
+@pytest.mark.parametrize("backup", ["notarn", "table", None])
+def test_restore_answers_a_bad_backup_arn_before_the_denial(callers, backup):
+    # Live: "Invalid Backup ARN" for admin and ReadOnly, two samples each.
+    _, account, _ = callers
+    body = {"TargetTableName": "a/b"}
+    if backup == "table":
+        body["BackupArn"] = f"arn:aws:dynamodb:{REGION}:{account}:table/src"
+    elif backup:
+        body["BackupArn"] = backup
+    for kind in ("admin", "nopolicy"):
+        status, answer = send(callers, kind, "RestoreTableFromBackup", body)
+        assert status == 400, answer
+        assert answer["__type"].endswith("ValidationException"), answer
+        assert answer["message"] == "Invalid Backup ARN", answer
+
+
 @pytest.mark.parametrize("name", ORDINARY_NAMES)
 def test_an_admin_gets_the_pattern_error_for_the_other_slash_names(callers, name):
     for operation, body, member in (

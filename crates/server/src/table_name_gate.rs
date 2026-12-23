@@ -204,11 +204,6 @@ pub(crate) fn check_table_name_chars(
             // bounds (measured on DynamoDB on 20 Nov 2026).
             check_name_member(target, "targetTableName").or_else(|_| {
                 extenddb_engine::check_restore_override_kinds(input)?;
-                // The authorization layer denies this name after the backup (see
-                // the ImportTable arm below for the invariant this relies on).
-                if is_denied_name(operation, input) {
-                    return Ok(());
-                }
                 // The cross-account refusal answers it, and `authorize_request`
                 // looks no table up before that refusal.
                 if cross_account::find(operation, input, account_id).is_some() {
@@ -217,6 +212,11 @@ pub(crate) fn check_table_name_chars(
                 // The account and the shape of the `BackupArn` come before the
                 // name, an absent one included (measured on 21 Nov 2026).
                 extenddb_engine::check_restore_backup_arn(input, account_id)?;
+                // The authorization layer denies this name after the backup (see
+                // the ImportTable arm below for the invariant this relies on).
+                if is_denied_name(operation, input) {
+                    return Ok(());
+                }
                 let name = target.and_then(Value::as_str).unwrap_or_default();
                 extenddb_engine::check_restore_table_name(name, "targetTableName", (3, 255))
             })
@@ -835,13 +835,22 @@ mod tests {
     #[test]
     fn a_new_table_name_that_authorization_denies_passes_the_gate() {
         let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
-        let restore = |name: &str| json!({ "TargetTableName": name });
+        let restore = |name: &str| json!({ "TargetTableName": name, "BackupArn": BACKUP });
         for name in ["a/b", "abc/d/e/f", "abc/d/", "///"] {
             assert!(message("ImportTable", import(name)).is_none(), "{name}");
             assert!(
                 message("RestoreTableFromBackup", restore(name)).is_none(),
                 "{name}"
             );
+            // A bad or absent `BackupArn` is answered before the denial.
+            for backup in [json!("notarn"), Value::Null] {
+                let input = json!({ "TargetTableName": name, "BackupArn": backup });
+                assert_eq!(
+                    message("RestoreTableFromBackup", input).unwrap(),
+                    "Invalid Backup ARN",
+                    "{name}"
+                );
+            }
         }
         for name in ["a/b/c", "abc/", "a b"] {
             assert_eq!(
