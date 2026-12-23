@@ -55,11 +55,9 @@ async fn query_all_projected_attributes_without_index_rejected() {
         "{}",
         err_msg(&err)
     );
-    assert!(
-        err_msg(&err)
-            .contains("ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"),
-        "got: {}",
-        err_msg(&err)
+    assert_eq!(
+        err_msg(&err),
+        "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
     );
 }
 

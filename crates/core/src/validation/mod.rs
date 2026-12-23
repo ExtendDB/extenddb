@@ -5164,10 +5164,16 @@ mod tests {
     #[test]
     fn select_specific_attributes_requires_projection() {
         // No projection and no AttributesToGet -> rejected.
-        assert!(
-            validate_select_projection(Some(Select::SpecificAttributes), false, false, false)
-                .is_err()
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
         );
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, true)
+            .unwrap_err();
+        assert!(err.to_string().starts_with("1 validation error detected: "));
         // A projection satisfies it.
         assert!(
             validate_select_projection(Some(Select::SpecificAttributes), true, false, false)
