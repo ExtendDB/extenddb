@@ -157,6 +157,10 @@ pub struct UpdateStatement {
     /// Whether the statement is refused for the operator count of its SET
     /// values once the engine's checks of it pass (see the parser's `walk`).
     pub operator_count_refused: bool,
+    /// The refusal of a `set_add` or `set_delete` whose first argument is not
+    /// the assignment target, which the engine reports after the checks of
+    /// the WHERE condition (see the parser's `walk`).
+    pub set_call_refusal: Option<String>,
 }
 
 /// `DELETE FROM <table> WHERE <full key> [AND <condition>] [RETURNING ALL OLD *]`.
@@ -271,16 +275,22 @@ pub enum Operand {
 }
 
 impl Operand {
-    /// The value of a literal, or of the parameter `params` binds a `?` to,
-    /// that is not a number, which `+` and `-` refuse for its type.
+    /// The value of a literal, or of the parameter `params` binds a `?` to.
     #[must_use]
-    pub fn not_a_number<'a>(&'a self, params: &'a [AttributeValue]) -> Option<&'a AttributeValue> {
+    pub fn value_in<'a>(&'a self, params: &'a [AttributeValue]) -> Option<&'a AttributeValue> {
         match self {
             Operand::Literal(value) => Some(value),
             Operand::Parameter(index) => params.get(*index),
             _ => None,
         }
-        .filter(|value| !matches!(value, AttributeValue::N(_)))
+    }
+
+    /// The value of a literal, or of the parameter `params` binds a `?` to,
+    /// that is not a number, which `+` and `-` refuse for its type.
+    #[must_use]
+    pub fn not_a_number<'a>(&'a self, params: &'a [AttributeValue]) -> Option<&'a AttributeValue> {
+        self.value_in(params)
+            .filter(|value| !matches!(value, AttributeValue::N(_)))
     }
 }
 

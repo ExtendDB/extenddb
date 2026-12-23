@@ -224,15 +224,21 @@ jobs:
       # PgBouncer 1.26.1 in transaction mode in front of the job's server, for
       # the lock script's pass through a connection pooler. It logs every role
       # in through auth_query as the superuser, so the script's own role needs
-      # no entry of its own.
+      # no entry of its own. Docker Hub can answer an error for the image, and
+      # docker run then exits with 125 (#2620), so the step pulls it first
+      # with devtools/pull-image, which retries.
       - name: Start PgBouncer
-        run: >-
-          docker run -d --name pgbouncer --network host
-          -e DB_HOST=127.0.0.1 -e DB_PORT=5432
-          -e DB_USER=postgres -e DB_PASSWORD=devpass -e AUTH_USER=postgres
-          -e AUTH_TYPE=scram-sha-256 -e POOL_MODE=transaction
-          -e LISTEN_ADDR=127.0.0.1 -e LISTEN_PORT=6432
-          edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+        env:
+          IMAGE: edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+        run: |
+          set -euo pipefail
+          devtools/pull-image "$IMAGE"
+          docker run -d --name pgbouncer --network host \
+            -e DB_HOST=127.0.0.1 -e DB_PORT=5432 \
+            -e DB_USER=postgres -e DB_PASSWORD=devpass -e AUTH_USER=postgres \
+            -e AUTH_TYPE=scram-sha-256 -e POOL_MODE=transaction \
+            -e LISTEN_ADDR=127.0.0.1 -e LISTEN_PORT=6432 \
+            "$IMAGE"
 
       # The migration lock and the serving registration between serve and
       # migrate, on a deployment of its own (port 18452), then the commands
@@ -250,7 +256,7 @@ jobs:
       # restores Current.
       - name: Check the 0.1.14 release against migrated catalogs
         run: |
-          docker pull extenddb/extenddb-postgres:0.1.14
+          devtools/pull-image extenddb/extenddb-postgres:0.1.14
           devtools/check-postgres-older-binary ./target/release/extenddb \
             postgresql://postgres:devpass@127.0.0.1:5432 \
             crates/storage-postgres/tests/fixtures/released/0.1.14 \
@@ -409,7 +415,7 @@ jobs:
       # reports WrittenByOlderRelease and --reconverge restores Current.
       - name: Check the 0.1.14 release against migrated catalogs
         run: |
-          docker pull extenddb/extenddb-dev:0.1.14
+          devtools/pull-image extenddb/extenddb-dev:0.1.14
           devtools/check-sqlite-older-binary ./target/release/extenddb \
             crates/storage-sqlite/tests/fixtures/released/dev-image-0.1.14.sql \
             extenddb/extenddb-dev:0.1.14 18451
@@ -699,7 +705,7 @@ jobs:
           # which grants nothing anywhere; it exists so SigV4 has a key to verify.
           AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
           AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py -v
+        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py tests/test_dev_mode_admin_bootstrap.py -v
 
       - name: Run dev-mode clock skew tests with the check off
         env:
@@ -895,10 +901,12 @@ jobs:
       # `extenddb catalog-check` run as the binary on the deployment the
       # catalog_check tests above build: the lines it prints, its exit code,
       # and its refusal of a catalog without the data database setting.
+      # catalog_check_catalog_rows: the lines it prints for an index row
+      # without its table row and a table stuck in CREATING.
       # serve_banner_redaction: the lines `serve` prints only once the catalog
       # check passes, on a deployment it builds with `extenddb init`.
       - name: Run the catalog-check and connection string command tests
-        run: cargo test --release -p extenddb --test catalog_check --test serve_banner_redaction
+        run: cargo test --release -p extenddb --test catalog_check --test catalog_check_catalog_rows --test serve_banner_redaction
 
   # The runtime-detection proof: the same binary, against a PostgreSQL with no
   # pgvector, must refuse vector indexes over the wire. Today the job above runs

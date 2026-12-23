@@ -16,7 +16,7 @@ TableName, then the Tags, then the rest of the request. A key that reads
 the index names and the throughput checks, before the key schema, attribute
 definition and stream checks. Every expected response in this file was
 measured against DynamoDB in us-east-1 on 2026-10-24, 2026-11-20, 2026-11-23,
-2026-11-24 or 2026-12-08.
+2026-11-24, 2026-12-08 or 2026-12-13.
 
 REQ-TEST-001
 """
@@ -309,6 +309,12 @@ CREATE_TABLE_ORDER = [
     (
         "long-s-before-unused-attribute-definition",
         {"AttributeDefinitions": attributes("pk", "extra")},
+        K_LONG_S,
+        LONG_S_MESSAGE,
+    ),
+    (
+        "long-s-before-duplicated-attribute-definition",
+        {"AttributeDefinitions": attributes("pk", "pk")},
         K_LONG_S,
         LONG_S_MESSAGE,
     ),

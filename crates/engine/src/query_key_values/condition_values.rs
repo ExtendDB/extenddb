@@ -1,12 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The number check of the `QueryFilter` and `KeyConditions` values.
+//! The number and depth checks of the `QueryFilter` and `KeyConditions` values.
 
 use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{Condition, ConditionalOperator};
+use extenddb_core::types::{AttributeValue, Condition, ConditionalOperator};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -20,7 +20,9 @@ use crate::legacy_filter::desugar_filter;
 /// 2026-11-22). The conditions are visited in attribute name order and each
 /// list in the order of its values. With faults in two conditions of one
 /// field, the service does not always name the same one (rows P26 and P27,
-/// each sent four times).
+/// each sent four times). Each `QueryFilter` value is also refused when it is
+/// nested past the depth limit, after its own numbers and ahead of the next
+/// value.
 ///
 /// The service makes these checks ahead of the values (rows P1 to P25,
 /// measured 2026-12-03, and P28 to P30, measured 2026-12-07, each request
@@ -49,7 +51,16 @@ pub(super) fn validate_condition_value_numbers(body: &Value) -> Result<(), Dynam
     if fails_check_ahead_of_values(body) {
         return Ok(());
     }
-    refuse_first_fault(values(body, "QueryFilter").take_while(|value| !unreadable(value)))?;
+    for value in values(body, "QueryFilter").take_while(|value| !unreadable(value)) {
+        refuse_first_fault(std::iter::once(value))?;
+        // A value with a fault of its own (empty or duplicate set, `NULL`
+        // false) ends the check: the service reports it ahead of a later
+        // value's depth.
+        let Ok(parsed) = AttributeValue::deserialize(value) else {
+            break;
+        };
+        extenddb_core::validation::validate_expression_value_nesting_depth(&parsed)?;
+    }
     if values(body, "QueryFilter").any(unreadable) || refuses_a_filter_condition(body) {
         return Ok(());
     }
@@ -110,7 +121,7 @@ fn refuses_expression_values(values: &Map<String, Value>) -> bool {
 }
 
 /// Whether `desugar_filter` refuses a `QueryFilter` condition, for its
-/// operator or for its number of values.
+/// operator, its number of values or the depth of a value.
 fn refuses_a_filter_condition(body: &Value) -> bool {
     body.get("QueryFilter")
         .and_then(|filter| HashMap::<String, Condition>::deserialize(filter).ok())

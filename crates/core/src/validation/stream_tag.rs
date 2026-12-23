@@ -109,7 +109,11 @@ pub fn is_stream_tag_arn(arn: &str) -> bool {
 /// `DescribeStream`, `GetShardIterator`, the `ListStreams`
 /// `ExclusiveStartStreamArn` and the tag operations). Any other ARN passes.
 /// The server makes this check before it reads the catalog, and the tag
-/// handlers make it again, so such an ARN never reaches storage.
+/// handlers make it again, so such an ARN never reaches storage. For the
+/// `ListStreams` `ExclusiveStartStreamArn`, the server calls this for every
+/// non-empty value. Outside 37 to 1024 characters, a refusal from here
+/// becomes the length sentence, with the `limit` sentence first when `Limit`
+/// is below 1 (measured 2026-11-21 and 2026-12-12).
 ///
 /// # Errors
 ///

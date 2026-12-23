@@ -49,7 +49,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
-    let input: DeleteItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: DeleteItemInput = crate::read_single_item_write(body)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -86,9 +86,12 @@ pub async fn handle_delete_item(
     // value of 32 wrappers is checked after a condition path into a key
     // attribute.
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // Values over the size limit come next (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
@@ -101,13 +104,15 @@ pub async fn handle_delete_item(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),
@@ -151,6 +156,8 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
     // A condition path into a key attribute comes after the key checks
     // (measured 2026-12-12) and before a value of 32 wrappers (measured
     // 2026-12-14).
@@ -179,19 +186,16 @@ pub async fn handle_delete_item(
         user_identity: None,
         region: ctx.region.clone(),
     });
-    let need_old_for_stream = stream.is_some();
-    // Consumed capacity — when requested, the total includes base + affected
-    // GSIs; INDEXES additionally returns the per-index breakdown. The deleted
-    // (old) item is needed to determine which indexes the delete propagated to.
-    let need_old_for_capacity =
-        input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None;
-
+    // Storage returns the deleted item on every delete, whatever the request
+    // asks to have returned: the units of the delete come from its size, and
+    // INDEXES uses it to find the indexes the delete propagated to. The answer
+    // carries it only under `ALL_OLD`.
     let old_item = ctx
         .storage
         .delete_item(
             &key_info,
             &input.key,
-            return_old || need_old_for_stream || need_old_for_capacity,
+            true,
             condition.as_ref(),
             &maps,
             stream.as_ref(),
@@ -203,17 +207,22 @@ pub async fn handle_delete_item(
 
     // Stream records are now captured atomically within the storage transaction.
 
-    // Capacity metering: WCU based on deleted item size (or key size if item didn't exist).
-    let wcu = capacity_helpers::write_capacity_units(
-        old_item
-            .as_ref()
-            .map_or_else(|| item_size_bytes(&input.key), item_size_bytes),
-    );
+    // Capacity metering: WCU based on the deleted item's size, with or
+    // without `ReturnConsumedCapacity`. A delete of a key that holds no item
+    // costs 1 unit (measured 2026-12-18 with keys of 11 and 1,511 characters).
+    let wcu = capacity_helpers::write_capacity_units(old_item.as_ref().map_or(0, item_size_bytes));
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the
-    // (cached) `TableKeyInfo`, so no extra catalog round-trip is needed. If
-    // nothing was deleted, only base-table capacity is reported.
+    // (cached) `TableKeyInfo`; the catalog is read only for the phase of a
+    // vector index. If nothing was deleted, only base-table capacity is
+    // reported.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match old_item.as_ref() {
         Some(cc_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -223,6 +232,7 @@ pub async fn handle_delete_item(
             None,
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)
@@ -248,3 +258,7 @@ pub async fn handle_delete_item(
         },
     })
 }
+
+#[cfg(test)]
+#[path = "delete_item_units_tests.rs"]
+mod units_tests;

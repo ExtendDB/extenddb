@@ -29,25 +29,12 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import _is_real_dynamodb, configured_backend
+from conftest import _is_real_dynamodb
 from expression_fault_helpers import (
     NAMES, VALUES, _after_prefix, _error, _validation, chain, put, query, scan, syntax, table,
 )
 
 TOO_MANY = "The expression contains too many operators; operator count: "
-
-# On MongoDB an UpdateItem condition is compiled to a filter whose OR and AND
-# chains nest one level per operator, and a chain of 150 terms fails inside
-# MongoDB with InternalServerError. This change does not touch that compiler.
-# The backend is read as the other tests read it: EXTENDDB_TEST_BACKEND, else
-# the server's config file.
-# TODO: remove this marker once the MongoDB filter compiler flattens chains.
-XFAIL_ON_MONGODB_DEEP_OR = pytest.mark.xfail(
-    not _is_real_dynamodb() and configured_backend() == "mongodb",
-    reason="MongoDB answers InternalServerError for a condition chain of 150 terms",
-    raises=AssertionError,
-    strict=True,
-)
 
 
 class TestOperatorCount:
@@ -126,7 +113,6 @@ class TestOperatorCount:
         )
         assert _after_prefix(msg) == f"Invalid ConditionExpression: {TOO_MANY}599"
 
-    @XFAIL_ON_MONGODB_DEEP_OR
     def test_update_item_condition_at_the_cap_is_evaluated(self, dynamodb_client, table):
         # [u03] 300 accepted (condition evaluated).
         code, _ = _error(
@@ -321,6 +307,9 @@ N_PREFIX = (
     "Incorrect operand type for operator or function; operator or function: begins_with, "
     "operand type: N"
 )
+SIZE_BOOL = (
+    "Incorrect operand type for operator or function; operator or function: size, operand type: BOOL"
+)
 B = {":b": {"BOOL": True}}
 N = {":n": {"N": "1"}}
 U = {":u": {"S": "y"}}
@@ -334,6 +323,8 @@ AHEAD_OF_THE_COUNT = [
     ("s02", "q03", chain("#v = :v", 151) + " OR #v = :zz", {}, UNDEFINED_VALUE),
     ("s03", "q04", chain("#v = :v", 151) + " OR begins_with(#v, :n)", N, N_PREFIX),
     ("s04", "q02", chain("#v = :v", 151) + " OR #x = :v", {}, UNDEFINED_NAME),
+    # Measured 2026-12-18 (#1209).
+    ("D1", "D1", chain("#v = :v", 151) + " OR size(:b) = :v", B, SIZE_BOOL),
 ]
 
 
@@ -396,6 +387,13 @@ class TestChecksAheadOfTheCount:
                 {**P, **B},
                 BOOL_OPERAND,
             ),
+            # Measured 2026-12-18 (#1209), 302 operators.
+            (
+                "k28",
+                "pk = :p AND size(:b) = :v AND " + chain("#v = :v", 149, " AND "),
+                {**P, **B},
+                SIZE_BOOL,
+            ),
         ],
     )
     def test_key_condition(self, dynamodb_client, table, case, kce, values, want):
@@ -426,6 +424,17 @@ class TestChecksAheadOfTheCount:
                     ExpressionAttributeValues={**VALUES, **N},
                 ),
                 N_PREFIX,
+            ),
+            # Measured 2026-12-18 (#1209).
+            (
+                "D1",
+                put(
+                    dynamodb_client,
+                    table,
+                    chain("#v = :v", 151) + " OR size(:b) = :v",
+                    ExpressionAttributeValues={**VALUES, **B},
+                ),
+                SIZE_BOOL,
             ),
             (
                 "u01",
@@ -501,6 +510,11 @@ class TestChecksAheadOfTheCount:
                 "Filter",
                 BOOL_OPERAND,
             ),
+            # Measured 2026-12-18 (#1209): ahead of the unused #v.
+            ("D2", scan(dynamodb_client, table, "size(:b) = :v", ExpressionAttributeValues={**VALUES, **B}),
+             "Filter", SIZE_BOOL),
+            ("D2", put(dynamodb_client, table, "size(:b) = :v", ExpressionAttributeValues={**VALUES, **B}),
+             "Condition", SIZE_BOOL),
         ]
         for case, request, kind, want in rows:
             assert _after_prefix(_validation(request)) == f"Invalid {kind}Expression: {want}", case

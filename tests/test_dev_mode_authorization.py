@@ -37,7 +37,7 @@ import requests
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active
+from conftest import forge_shard_iterator, wait_for_active
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("EXTENDDB_TEST_DEV_MODE", "").strip() != "1",
@@ -294,10 +294,12 @@ class TestDevModeKeepsStreamArnScope:
             assert err == expected, (op, err)
 
     def test_getrecords_token_not_issued_here_is_refused(self, stream_table):
-        """A token is base64 of `shard|type|seq|ts|stream_arn`. One naming
-        another account is "Invalid ShardIterator"; GetShardIterator issues no
-        such token. A token in the pre-upgrade shape (four fields, no stream
-        ARN) is answered "Shard iterator has expired", as in every other build."""
+        """A token carries the stream ARN it reads (`forge_shard_iterator`).
+        One naming a stream of another account is "Access is denied", the
+        answer of GetShardIterator for that ARN; GetShardIterator issues no
+        such token. A token in the pre-upgrade shape (base64 of four
+        fields, no stream ARN) is answered "Shard iterator has expired", as in
+        every other build."""
         arn, shard_id, streams = stream_table
         account = arn.split(":")[4]
         now = int(time.time())
@@ -310,10 +312,10 @@ class TestDevModeKeepsStreamArnScope:
 
         # Control: the same hand-built shape with the issued ARN is served, so
         # the refusals below come from the ARN and the shape, not the encoding.
-        read(token(shard_id, "AFTER_SEQUENCE_NUMBER", "", str(now), arn))
+        read(forge_shard_iterator(shard_id, arn))
         foreign = arn.replace(f":{account}:", f":{OTHER_ACCOUNT}:", 1)
-        err = _error(read, token(shard_id, "AFTER_SEQUENCE_NUMBER", "", str(now), foreign))
-        assert err == {"Code": "ValidationException", "Message": "Invalid ShardIterator"}, err
+        err = _error(read, forge_shard_iterator(shard_id, foreign))
+        assert err == {"Code": "AccessDeniedException", "Message": "Access is denied"}, err
         err = _error(read, token(shard_id, "AFTER_SEQUENCE_NUMBER", "", str(now)))
         assert err == {
             "Code": "ExpiredIteratorException", "Message": "Shard iterator has expired"

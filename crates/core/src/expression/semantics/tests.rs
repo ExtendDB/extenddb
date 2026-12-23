@@ -45,7 +45,7 @@ fn update_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
     let parsed =
         parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
-    match validate_update_semantics(&parsed, list_index_out_of_range(&tokens), m) {
+    match validate_update_semantics(&parsed, list_index_out_of_range(&tokens), m, true) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -53,10 +53,22 @@ fn update_err(expr: &str, m: &ExpressionMaps) -> String {
 }
 
 fn condition_err(expr: &str, m: &ExpressionMaps) -> String {
+    statement_condition_err(expr, m, false)
+}
+
+/// [`condition_err`], with the condition functions taken as operands when
+/// `function_operands` is set, as for a `PartiQL` statement.
+fn statement_condition_err(expr: &str, m: &ExpressionMaps, function_operands: bool) -> String {
     let tokens = tokenize(expr).unwrap();
     let parsed = parse_condition(&tokens).unwrap();
     let list_index = list_index_out_of_range(&tokens);
-    match validate_condition_semantics(&parsed, list_index, m, ExpressionKind::Condition) {
+    match validate_condition_semantics(
+        &parsed,
+        list_index,
+        m,
+        ExpressionKind::Condition,
+        function_operands,
+    ) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -278,6 +290,13 @@ fn overlap_after_the_walk() {
             "{U}Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a, b]"
         )
     );
+    // The first path that overlaps an earlier one (measured 2026-11-12).
+    assert_eq!(
+        update_err("SET a = :v, b = :v, b.y = :v, a.x = :v", &m),
+        format!(
+            "{U}Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [b], path two: [b, y]"
+        )
+    );
 }
 
 /// A list index above 2147483647 is refused where the walk reads its path,
@@ -429,6 +448,13 @@ fn condition_function_names_and_positions() {
             "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
         )
     );
+    // Measured 2026-12-18 in an UpdateItem ConditionExpression.
+    assert_eq!(
+        condition_err("contains(attribute_exists(pk), :n)", &m),
+        format!(
+            "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
+        )
+    );
     assert_eq!(
         condition_err("attribute_exists(size(pk))", &m),
         format!(
@@ -467,6 +493,90 @@ fn condition_function_names_and_positions() {
     );
 }
 
+/// `ExecuteStatement` on 2026-12-12: a condition function other than `size` is
+/// a BOOL operand of a comparison, BETWEEN or IN, and its call gets the
+/// checks of a condition first.
+#[test]
+fn condition_functions_as_statement_operands() {
+    let m = maps(
+        &[],
+        &[
+            (":v", s()),
+            (":n", n()),
+            (":t", AttributeValue::S("BOOL".to_owned())),
+        ],
+    );
+    let bool_operand = |op: &str| {
+        format!(
+            "{C}Incorrect operand type for operator or function; operator or function: {op}, operand type: BOOL"
+        )
+    };
+    for (expr, expected) in [
+        // Measured 2026-12-18 (#2131): a call as an argument of `contains`,
+        // or as the first argument of `attribute_type`, is the BOOL its
+        // condition gives; `begins_with` and the second argument of
+        // `attribute_type` refuse it as a BOOL. The argument of `size` keeps
+        // the refusal of a call in operand position (#1434).
+        ("contains(attribute_exists(a), :n)", "OK".to_owned()),
+        ("contains(pk, attribute_not_exists(a))", "OK".to_owned()),
+        (
+            "contains(attribute_exists(a), attribute_exists(b))",
+            "OK".to_owned(),
+        ),
+        ("attribute_type(attribute_exists(a), :t)", "OK".to_owned()),
+        (
+            "begins_with(pk, attribute_exists(a))",
+            bool_operand("begins_with"),
+        ),
+        (
+            "begins_with(attribute_exists(a), :v)",
+            bool_operand("begins_with"),
+        ),
+        (
+            "attribute_type(pk, attribute_exists(a))",
+            bool_operand("attribute_type"),
+        ),
+        (
+            "size(attribute_exists(a)) = :n",
+            format!(
+                "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
+            ),
+        ),
+        ("pk = attribute_exists(a)", "OK".to_owned()),
+        (
+            "pk <> begins_with(a, :v) OR b IN (contains(a, :v), :v)",
+            "OK".to_owned(),
+        ),
+        ("pk = size(a)", "OK".to_owned()),
+        ("pk < attribute_exists(a)", bool_operand("<")),
+        ("pk >= begins_with(a, :v)", bool_operand(">=")),
+        (
+            "n BETWEEN attribute_not_exists(a) AND :n",
+            bool_operand("BETWEEN"),
+        ),
+        (
+            "pk < attribute_exists(a, b)",
+            format!(
+                "{C}Incorrect number of operands for operator or function; operator or function: attribute_exists, number of operands: 2"
+            ),
+        ),
+        (
+            "pk = attribute_exists(:v)",
+            format!(
+                "{C}Operator or function requires a document path; operator or function: attribute_exists"
+            ),
+        ),
+        (
+            "pk = begins_with(a, :n)",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
+            ),
+        ),
+    ] {
+        assert_eq!(statement_condition_err(expr, &m, true), expected, "{expr}");
+    }
+}
+
 #[test]
 fn condition_operand_counts_and_types() {
     let m = maps(
@@ -476,6 +586,9 @@ fn condition_operand_counts_and_types() {
             (":t", AttributeValue::S("S".to_owned())),
             (":xx", AttributeValue::S("XX".to_owned())),
             (":l", l()),
+            (":b", AttributeValue::B(vec![1])),
+            (":o", AttributeValue::Bool(true)),
+            (":z", AttributeValue::Null),
         ],
     );
     assert_eq!(
@@ -521,6 +634,177 @@ fn condition_operand_counts_and_types() {
         )
     );
     assert_eq!(condition_err("attribute_type(pk, :t)", &m), "OK");
+    // Measured on 2026-12-12 (#1861): a `:value` or a `size` call in either
+    // operand of begins_with, the first operand first, and a second operand of
+    // attribute_type that is not a `:value`.
+    for (expr, function, code) in [
+        ("begins_with(:n, pk)", "begins_with", "N"),
+        ("begins_with(size(pk), :t)", "begins_with", "N"),
+        ("begins_with(pk, size(pk))", "begins_with", "N"),
+        ("begins_with(:l, :n)", "begins_with", "L"),
+        ("attribute_type(pk, size(pk))", "attribute_type", "N"),
+        (
+            "attribute_type(:t, a.b)",
+            "attribute_type",
+            "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,DECIMAL,INT,\
+             DECIMALSET,INTSET}",
+        ),
+        // Measured on 2026-12-18 (#1209): an N, BOOL or NULL `:value` or a
+        // `size` call as the operand of size, ahead of the call around it.
+        ("size(:n) = :n", "size", "N"),
+        ("size(:o) = :n", "size", "BOOL"),
+        ("size(:z) = :n", "size", "NULL"),
+        ("size(size(pk)) = :n", "size", "N"),
+        ("attribute_type(size(size(pk)), :t)", "size", "N"),
+        ("begins_with(size(:n), :t)", "size", "N"),
+        ("size(:o) < :l", "size", "BOOL"),
+    ] {
+        assert_eq!(
+            condition_err(expr, &m),
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: {function}, operand type: {code}"
+            ),
+            "{expr}"
+        );
+    }
+    // Measured on 2026-12-12 (#1861): a B `:value` first operand is evaluated.
+    assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
+    // Measured on 2026-12-18 (#1209): size of an S, L or B `:value` is
+    // evaluated.
+    for expr in ["size(:t) = :n", "size(:l) = :n", "size(:b) = :n"] {
+        assert_eq!(condition_err(expr, &m), "OK", "{expr}");
+    }
+}
+
+// us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that
+// is a document path repeated among the other operands once each `#name` is
+// resolved, after the operands, their types, the operand count and the
+// position of a function, in written order with two BETWEEN value bounds of
+// two types or out of order. A value, a call, a prefix and a repeat among the
+// other operands are evaluated.
+#[test]
+fn repeated_first_operand() {
+    let m = maps(
+        &[("#one", "a"), ("#two", "a"), ("#l", "leaf"), ("#m", "m")],
+        &[
+            (":v", s()),
+            (":t", AttributeValue::Bool(true)),
+            (":hi", AttributeValue::N("9".to_owned())),
+            (":lo", n()),
+            (":s", AttributeValue::S("z".to_owned())),
+        ],
+    );
+    let repeat = |op: &str, path: &str| {
+        format!(
+            "{C}The first operand must be distinct from the remaining operands for this operator or function; operator: {op}, first operand: {path}"
+        )
+    };
+    let undefined = format!(
+        "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+    );
+    let count = |function: &str| {
+        format!(
+            "{C}Incorrect number of operands for operator or function; operator or function: {function}, number of operands: 3"
+        )
+    };
+    let order = format!(
+        "{C}The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {{N:9}}, upper bound operand: AttributeValue: {{N:1}}"
+    );
+    for (expr, want) in [
+        ("a = a", repeat("=", "[a]")),
+        ("a <> a", repeat("<>", "[a]")),
+        ("a < a", repeat("<", "[a]")),
+        ("a <= a", repeat("<=", "[a]")),
+        ("a > a", repeat(">", "[a]")),
+        ("a >= a", repeat(">=", "[a]")),
+        ("a BETWEEN a AND :v", repeat("BETWEEN", "[a]")),
+        ("a BETWEEN :v AND a", repeat("BETWEEN", "[a]")),
+        ("a IN (:v, a)", repeat("IN", "[a]")),
+        ("begins_with(a, a)", repeat("begins_with", "[a]")),
+        ("contains(a, #one)", repeat("contains", "[a]")),
+        ("attribute_type(a, a)", repeat("attribute_type", "[a]")),
+        ("m.child[1] = m.child[1]", repeat("=", "[m, child, [1]]")),
+        ("#one = #two", repeat("=", "[a]")),
+        ("m.#l = #m.leaf", repeat("=", "[m, leaf]")),
+        ("NOT a = a", repeat("=", "[a]")),
+        ("a = a AND b = :zz", repeat("=", "[a]")),
+        ("b = :zz AND a = a", undefined.clone()),
+        ("a IN (a, :zz)", undefined.clone()),
+        ("a BETWEEN a AND :zz", undefined.clone()),
+        (
+            "b = contains(a, a)",
+            format!(
+                "{C}The function is not allowed to be used this way in an expression; function: contains"
+            ),
+        ),
+        (
+            "a BETWEEN a AND :t",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: BETWEEN, operand type: BOOL"
+            ),
+        ),
+        ("contains(a, a, a)", count("contains")),
+        ("begins_with(a, a, a)", count("begins_with")),
+        ("attribute_type(a, a, a)", count("attribute_type")),
+        ("score BETWEEN :hi AND :lo AND a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo OR a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo AND b = :zz", order.clone()),
+        (
+            "score BETWEEN :s AND :lo AND a = a",
+            format!(
+                "{C}The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: AttributeValue: {{S:z}}, upper bound operand: AttributeValue: {{N:1}}"
+            ),
+        ),
+        ("a = a AND score BETWEEN :hi AND :lo", repeat("=", "[a]")),
+        ("size(a) = size(a)", "OK".to_owned()),
+        ("contains(:v, :v)", "OK".to_owned()),
+        ("b BETWEEN a AND a", "OK".to_owned()),
+        ("b IN (a, a)", "OK".to_owned()),
+        ("m = m.leaf", "OK".to_owned()),
+        ("m.child[0] = m.child[1]", "OK".to_owned()),
+    ] {
+        assert_eq!(condition_err(expr, &m), want, "{expr}");
+    }
+}
+
+// Measured on Amazon DynamoDB on 2026-12-15 with Scan filters (#1943): an IN
+// list holds at most 100 operands, counted as written, and the walk refuses a
+// longer one after its operands and the nodes before it.
+#[test]
+fn in_list_operand_count() {
+    let refs: Vec<String> = (0..150).map(|i| format!(":v{i}")).collect();
+    let values: Vec<(&str, AttributeValue)> = refs
+        .iter()
+        .map(|r| (r.as_str(), s()))
+        .chain([(":w", s())])
+        .collect();
+    let m = maps(&[("#s", "status")], &values);
+    let list = |n: usize| refs[..n].join(", ");
+    let count = |n: usize| {
+        format!("{C}The IN operator is provided with too many operands; number of operands: {n}")
+    };
+    for (expr, want) in [
+        (format!("#s IN ({})", list(100)), "OK".to_owned()),
+        (format!("#s IN ({})", list(101)), count(101)),
+        (format!("#s IN ({})", list(150)), count(150)),
+        (format!("#s IN ({})", [":v0"; 101].join(", ")), count(101)),
+        (format!("a IN (a, {})", list(100)), count(101)),
+        (format!("#s IN ({}) AND #q = :w", list(101)), count(101)),
+        (
+            format!("#q = :w AND #s IN ({})", list(101)),
+            format!(
+                "{C}An expression attribute name used in the document path is not defined; attribute name: #q"
+            ),
+        ),
+        (
+            format!("#s IN ({}, :zz)", list(100)),
+            format!(
+                "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+            ),
+        ),
+    ] {
+        assert_eq!(condition_err(&expr, &m), want, "{expr}");
+    }
 }
 
 fn key_condition_err(expr: &str) -> String {
