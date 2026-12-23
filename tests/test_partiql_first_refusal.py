@@ -164,6 +164,48 @@ def test_an_insert_value_call_is_refused_ahead_of_an_empty_bag_in_its_arguments(
     _refused(dynamodb_client, statement, None, expected)
 
 
+@pytest.mark.parametrize("second", ["<<'a','a'>>", "<<1,'a'>>"])
+def test_an_insert_call_is_refused_when_a_refusal_follows_an_empty_bag_in_its_arguments(
+    dynamodb_client, ctable, second
+):
+    statement = (
+        f"INSERT INTO \"{ctable}\" VALUE "
+        f"{{'pk': 'i', 'sk': 's', 'v': size(<<>>, {second})}}"
+    )
+    column = statement.index("size") + 1
+    _refused(
+        dynamodb_client,
+        statement,
+        None,
+        f"Unsupported data type: size under key root at 1:{column}:4",
+    )
+
+
+RETURNING_ELEMENT = (
+    "Statement wasn't well formed, can't be processed: Expected "
+    "( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."
+)
+RETURNING_CASES = [
+    ("UPDATE", "SET a = <<>> {k} RETURNING BOGUS"),
+    ("UPDATE", "SET a = <<>> {k} RETURNING ALL NEWX *"),
+    ("UPDATE", "SET a = size(m) {k} RETURNING BOGUS"),
+    ("UPDATE", "SET a = <<1, 1.0>> {k} RETURNING BOGUS"),
+    ("UPDATE", "SET a = -b {k} AND w = <<>> RETURNING BOGUS"),
+    ("DELETE FROM", "{k} AND w = <<>> RETURNING BOGUS"),
+]
+
+
+@pytest.mark.parametrize("verb, body", RETURNING_CASES)
+def test_a_bad_returning_clause_is_a_syntax_error_ahead_of_the_first_value_refusal(
+    dynamodb_client, ctable, verb, body
+):
+    statement = f'{verb} "{ctable}" ' + body.format(k=KEY)
+    _refused(dynamodb_client, statement, None, RETURNING_ELEMENT)
+    # A batch member reports the text in its own Error.
+    batch = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert batch["Responses"][0]["Error"]["Message"] == RETURNING_ELEMENT
+
+
 @pytest.mark.parametrize(
     "where, expected",
     [

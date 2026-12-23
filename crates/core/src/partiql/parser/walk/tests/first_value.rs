@@ -93,3 +93,33 @@ fn a_negative_zero_written_before_an_empty_bag_in_a_set_clause_comes_first() {
         "{message}"
     );
 }
+
+#[test]
+fn a_bad_returning_clause_is_a_syntax_error_ahead_of_an_empty_bag_a_call_or_a_repeated_set() {
+    let element = "Statement wasn't well formed, can't be processed: Expected ( MODIFIED | ALL ) \
+                   ( NEW | OLD ) in each returning element.";
+    let key = "WHERE pk = 'h' AND sk = 's'";
+    for sql in [
+        format!("UPDATE \"tbl\" SET a = <<>> {key} RETURNING BOGUS"),
+        format!("UPDATE \"tbl\" SET a = <<>> {key} RETURNING ALL NEWX *"),
+        format!("UPDATE \"tbl\" SET a = size(m) {key} RETURNING BOGUS"),
+        format!("UPDATE \"tbl\" SET a = <<1, 1.0>> {key} RETURNING BOGUS"),
+        format!("DELETE FROM \"tbl\" {key} AND w = <<>> RETURNING BOGUS"),
+        format!("UPDATE \"tbl\" SET a = -b {key} AND w = <<>> RETURNING BOGUS"),
+    ] {
+        assert_eq!(first_refusal(&sql), element, "{sql}");
+    }
+}
+
+#[test]
+fn an_insert_call_is_refused_when_a_refusal_follows_an_empty_bag_in_its_arguments() {
+    for args in ["<<>>, <<'a','a'>>", "<<>>, <<1,'a'>>"] {
+        let sql = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'i', 'v': size({args})}}");
+        let column = sql.find("size").unwrap() + 1;
+        assert_eq!(
+            first_refusal(&sql),
+            format!("Unsupported data type: size under key root at 1:{column}:4"),
+            "{sql}"
+        );
+    }
+}

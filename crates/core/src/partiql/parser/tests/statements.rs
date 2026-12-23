@@ -654,9 +654,13 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
     ] {
         assert_eq!(err(sql), element, "{sql}");
     }
-    // An UPDATE's is not measured.
-    assert_eq!(
-        err("UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING ALL"),
-        "Invalid returning clause"
-    );
+    // So is an UPDATE's, and a clause that does not start with a valid element.
+    for sql in [
+        "UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING ALL",
+        "UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING BOGUS",
+        "UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING ALL NEWX *",
+        "DELETE FROM \"t\" WHERE pk = 'a' RETURNING BOGUS",
+    ] {
+        assert_eq!(err(sql), element, "{sql}");
+    }
 }

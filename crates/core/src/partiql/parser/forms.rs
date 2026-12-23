@@ -57,7 +57,7 @@ impl Parser {
             None
         };
         let clauses = self.dml_clauses()?;
-        let returning = self.returning(false)?;
+        let returning = self.returning()?;
         Ok(UpdateStatement {
             table,
             sets: clauses.sets,
@@ -313,12 +313,17 @@ impl Parser {
             return None;
         };
         // The service refuses the call before it meets a bag in its arguments
-        // (measured 2026-12-10: `'v': size(<<>>)`).
+        // (measured 2026-12-10: `'v': size(<<>>)`), also when a refusal of the
+        // arguments follows the bag (`size(<<>>, <<'a','a'>>)`, #886 review).
+        // Only a syntax error in the arguments comes first.
         let before = self.first_value_state();
-        if let Err(e) = self.call_args() {
+        let args = self.call_args();
+        self.restore_first_value(before);
+        if let Err(e) = args
+            && e.is_syntax()
+        {
             return Some(e);
         }
-        self.restore_first_value(before);
         Some(ParseError::new(format!(
             "Unsupported data type: {} under key root at {at}",
             name.to_ascii_lowercase()
