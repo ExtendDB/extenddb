@@ -752,13 +752,14 @@ class TestNestingDepth:
         "ValidationException",
         LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault with its own text (#1077). A third
-    # member of a row's answer holds the words of the fault that this text
-    # holds too. The test checks them through `pytest.fail`, which the mark
-    # does not expect, so the mark covers the wording alone.
-    EXISTS_TEXT = pytest.mark.xfail(
+    # ExtendDB answers an `Exists` fault and an unknown `ComparisonOperator`
+    # with its own text (#1077). A third member of a row's answer holds the
+    # words of the fault that this text holds too. The test checks them
+    # through `pytest.fail`, which the mark does not expect, so the mark
+    # covers the wording alone.
+    OWN_TEXT = pytest.mark.xfail(
         not _is_real_dynamodb(),
-        reason="ExtendDB answers an Exists fault with its own text (#1077)",
+        reason="ExtendDB answers an Exists fault and an unknown operator with its own text (#1077)",
         raises=AssertionError,
         strict=True,
     )
@@ -766,6 +767,13 @@ class TestNestingDepth:
     EXPECTED_NUMBER = (
         "ValidationException",
         "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
+    )
+    EXPECTED_OPERATOR = (
+        "ValidationException",
+        "1 validation error detected: Value 'FOO' at 'expected.a.member.comparisonOperator' failed to "
+        "satisfy constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, NOT_CONTAINS, "
+        "EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]",
+        "FOO",
     )
 
     # `Expected` maps for an item whose `a` is "x", with the answer of
@@ -869,7 +877,7 @@ class TestNestingDepth:
                 "Exists and ComparisonOperator cannot be used together for Attribute: a",
                 "Exists and ComparisonOperator cannot be used together",
             ),
-            marks=EXISTS_TEXT,
+            marks=OWN_TEXT,
             id="exists-operator-bad-number",
         ),
         pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
@@ -937,9 +945,26 @@ class TestNestingDepth:
                 "ValidationException",
                 "1 validation error detected: One or more parameter values were invalid: "
                 "Value cannot be used when Exists is false for Attribute: z",
+                "Value cannot be used when Exists is",
             ),
-            marks=EXISTS_TEXT,
+            marks=OWN_TEXT,
             id="deep-then-exists-false-with-value",
+        ),
+        # An unknown operator in `a` beside a value of 32 levels in a later
+        # entry: the value passes the depth check, and the operator is
+        # refused (us-east-1, 2026-12-19, four sends of each request on each
+        # operation).
+        pytest.param(
+            {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_map(32)}},
+            EXPECTED_OPERATOR,
+            marks=OWN_TEXT,
+            id="unknown-operator-then-maps-32",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_list(32)}},
+            EXPECTED_OPERATOR,
+            marks=OWN_TEXT,
+            id="unknown-operator-then-lists-32",
         ),
         # The request body holds 128 JSON levels or more.
         pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
@@ -1513,6 +1538,8 @@ class TestDuplicateSetRejection:
 # Reject SET into path with missing parent attribute (342612e)
 # ---------------------------------------------------------------------------
 
+_INVALID_PATH = "The document path provided in the update expression is invalid for update"
+
 
 class TestSetMissingParentPath:
     """SET into a nested path where the parent attribute doesn't exist is rejected."""
@@ -1567,6 +1594,99 @@ class TestSetMissingParentPath:
                 ExpressionAttributeValues={":v": {"S": "x"}},
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+
+    # A SET path that goes on through an index past the end of a list is
+    # invalid for update, also when an earlier SET clause of the request
+    # appends the element that the path goes through. The item holds
+    # k = [4, 5] and e = [], and no zz. :m is {} and :v is 1, and a PartiQL
+    # statement takes them as parameters (measured in us-east-1 on 2026-12-18,
+    # each request sent twice).
+    @pytest.mark.parametrize(
+        ("operation", "update"),
+        [
+            pytest.param("execute-statement", "SET k[5].x = :v", id="execute-statement"),
+            pytest.param("transact-write", "SET k[5].x = :v", id="transact-write"),
+            *[
+                pytest.param(operation, update, id=f"{operation}-{name}")
+                for name, update in {
+                    "appended-past-the-end": "SET k[5] = :m, k[2].x = :v",
+                    "appended-at-the-end": "SET k[3] = :m, k[2].x = :v",
+                    "appended-to-an-empty-list": "SET e[5] = :m, e[0].x = :v",
+                }.items()
+                for operation in (
+                    "update-item",
+                    "transact-write",
+                    "execute-statement",
+                    "execute-transaction",
+                    "batch-execute-statement",
+                )
+            ],
+            pytest.param(
+                "update-item", "SET k[2].x = :v, k[5] = :m", id="update-item-appended-after"
+            ),
+            pytest.param(
+                "update-item",
+                "SET k[5] = :m, k[2].x = zz",
+                id="update-item-appended-past-the-end-with-a-missing-value",
+            ),
+        ],
+    )
+    def test_set_through_an_index_past_the_end_rejected(
+        self, dynamodb_client, path_table, operation, update
+    ):
+        key = {"pk": {"S": f"past-end-{uuid.uuid4().hex[:8]}"}}
+        item = {**key, "k": {"L": [{"N": "4"}, {"N": "5"}]}, "e": {"L": []}}
+        dynamodb_client.put_item(TableName=path_table, Item=item)
+        values = {":m": {"M": {}}, ":v": {"N": "1"}}
+        names = [word.rstrip(",") for word in update.split() if word.startswith(":")]
+        request = {
+            "TableName": path_table,
+            "Key": key,
+            "UpdateExpression": update,
+            "ExpressionAttributeValues": {name: values[name] for name in names},
+        }
+        clauses = update.replace(":m", "?").replace(":v", "?")
+        statement = {
+            "Statement": f"UPDATE \"{path_table}\" {clauses} WHERE pk = '{key['pk']['S']}'",
+            "Parameters": [values[name] for name in names],
+        }
+        if operation == "batch-execute-statement":
+            resp = dynamodb_client.batch_execute_statement(Statements=[statement])
+            assert resp["Responses"] == [
+                {
+                    "Error": {"Code": "ValidationError", "Message": _INVALID_PATH},
+                    "TableName": path_table,
+                }
+            ]
+        else:
+            with pytest.raises(ClientError) as exc_info:
+                if operation == "update-item":
+                    dynamodb_client.update_item(**request)
+                elif operation == "transact-write":
+                    dynamodb_client.transact_write_items(TransactItems=[{"Update": request}])
+                elif operation == "execute-statement":
+                    dynamodb_client.execute_statement(**statement)
+                else:
+                    dynamodb_client.execute_transaction(TransactStatements=[statement])
+            response = exc_info.value.response
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            if operation in ("transact-write", "execute-transaction"):
+                assert response["Error"] == {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled, please refer cancellation reasons for "
+                    "specific reasons [ValidationError]",
+                }
+                assert response["CancellationReasons"] == [
+                    {"Code": "ValidationError", "Message": _INVALID_PATH}
+                ]
+            else:
+                assert response["Error"] == {
+                    "Code": "ValidationException",
+                    "Message": _INVALID_PATH,
+                }
+                assert "CancellationReasons" not in response
+        stored = dynamodb_client.get_item(TableName=path_table, Key=key, ConsistentRead=True)
+        assert stored["Item"] == item
 
 
 # ---------------------------------------------------------------------------
