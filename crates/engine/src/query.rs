@@ -658,7 +658,6 @@ fn validate_select(input: &extenddb_core::types::QueryInput) -> Result<(), Dynam
             .as_ref()
             .is_some_and(|a| !a.is_empty()),
         input.index_name.is_some(),
-        extenddb_core::validation::IS_QUERY,
     )
 }
 

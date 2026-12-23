@@ -81,3 +81,30 @@ def test_scan(dynamodb_client, table):
         lambda: dynamodb_client.scan(TableName=table, Select="ALL_PROJECTED_ATTRIBUTES")
     )
     assert msg == MESSAGE
+
+
+@pytest.mark.parametrize(
+    "kwargs, body",
+    [
+        (
+            {"Select": "SPECIFIC_ATTRIBUTES"},
+            "Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES",
+        ),
+        (
+            {"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "pk"},
+            "Cannot specify the ProjectionExpression when choosing to get ALL_ATTRIBUTES",
+        ),
+        (
+            {"Select": "COUNT", "ProjectionExpression": "pk"},
+            "Cannot specify the ProjectionExpression when choosing to get only the Count",
+        ),
+        (
+            {"Select": "ALL_PROJECTED_ATTRIBUTES", "ProjectionExpression": "pk"},
+            "Cannot specify the ProjectionExpression when choosing to get ALL_PROJECTED_ATTRIBUTES",
+        ),
+    ],
+)
+def test_scan_select_rules_carry_the_prefix(dynamodb_client, table, kwargs, body):
+    # Measured twice on Amazon DynamoDB, us-east-1, 2026-12-23: Scan sends the prefix.
+    msg = _message(lambda: dynamodb_client.scan(TableName=table, **kwargs))
+    assert msg == "1 validation error detected: " + body

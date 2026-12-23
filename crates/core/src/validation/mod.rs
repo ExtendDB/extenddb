@@ -2601,12 +2601,6 @@ pub fn validate_index_key_literal_operands(
     Ok(())
 }
 
-/// Readable flags for the `is_query` parameter of [`validate_select_projection`].
-/// Real DynamoDB prepends `1 validation error detected: ` to some rejections for
-/// Query but not for Scan, so callers pass one of these instead of a bare bool.
-pub const IS_QUERY: bool = true;
-pub const IS_SCAN: bool = false;
-
 /// Validate the `Select` value against `ProjectionExpression` / `AttributesToGet`
 /// presence and `IndexName`. Shared by Query and Scan so both reject the same
 /// invalid combinations with the same messages.
@@ -2626,7 +2620,6 @@ pub fn validate_select_projection(
     has_projection: bool,
     has_attributes_to_get: bool,
     has_index_name: bool,
-    is_query: bool,
 ) -> Result<(), DynamoDbError> {
     if has_projection {
         let incompatible = match select {
@@ -2636,33 +2629,20 @@ pub fn validate_select_projection(
             _ => None,
         };
         if let Some(what) = incompatible {
-            // Real DynamoDB prepends "1 validation error detected: " to this
-            // rejection for Query, but NOT for Scan.
-            let body =
-                format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            let msg = if is_query {
-                format!("1 validation error detected: {body}")
-            } else {
-                body
-            };
-            return Err(DynamoDbError::ValidationException(msg));
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get {what}"
+            )));
         }
     }
     if matches!(select, Some(Select::SpecificAttributes))
         && !has_projection
         && !has_attributes_to_get
     {
-        // Same envelope split as the incompatible-Select rejection above:
-        // Query carries the "1 validation error detected: " prefix, Scan does
-        // not (both measured, 2026-08-24 ground-truth runs).
-        let body = "Must specify the AttributesToGet or ProjectionExpression \
-                    when choosing to get SPECIFIC_ATTRIBUTES";
-        let msg = if is_query {
-            format!("1 validation error detected: {body}")
-        } else {
-            body.to_owned()
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(DynamoDbError::ValidationException(
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
+                .to_owned(),
+        ));
     }
     if matches!(select, Some(Select::AllProjectedAttributes)) && !has_index_name {
         return Err(DynamoDbError::ValidationException(
@@ -5173,17 +5153,11 @@ mod tests {
         for (select, what) in cases {
             let body =
                 format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            // Query prepends the "1 validation error detected: " prefix.
-            let q =
-                validate_select_projection(Some(select), true, false, true, IS_QUERY).unwrap_err();
+            let err = validate_select_projection(Some(select), true, false, true).unwrap_err();
             assert_eq!(
-                q.to_string(),
+                err.to_string(),
                 format!("1 validation error detected: {body}")
             );
-            // Scan does NOT prepend the prefix (matches real DynamoDB).
-            let s =
-                validate_select_projection(Some(select), true, false, true, IS_SCAN).unwrap_err();
-            assert_eq!(s.to_string(), body);
         }
     }
 
@@ -5191,62 +5165,33 @@ mod tests {
     fn select_specific_attributes_requires_projection() {
         // No projection and no AttributesToGet -> rejected.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_err()
+            validate_select_projection(Some(Select::SpecificAttributes), false, false, false)
+                .is_err()
         );
         // A projection satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                true,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), true, false, false)
+                .is_ok()
         );
         // Legacy AttributesToGet satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                true,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), false, true, false)
+                .is_ok()
         );
     }
 
     #[test]
     fn select_all_projected_requires_index() {
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            false,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, false)
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
         );
         assert!(
-            validate_select_projection(
-                Some(Select::AllProjectedAttributes),
-                false,
-                false,
-                true,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, true)
+                .is_ok()
         );
     }
 
@@ -5321,14 +5266,9 @@ mod tests {
     fn select_projection_rule_precedes_index_rule() {
         // ALL_PROJECTED_ATTRIBUTES + ProjectionExpression + no IndexName: the
         // ProjectionExpression rule is reported, not the IndexName one.
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            true,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), true, false, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("ALL_PROJECTED_ATTRIBUTES")
                 && err

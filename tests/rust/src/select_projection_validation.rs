@@ -64,7 +64,7 @@ async fn query_all_projected_attributes_without_index_rejected() {
 }
 
 #[tokio::test]
-async fn scan_specific_attributes_without_projection_rejected_clean_prefix() {
+async fn scan_specific_attributes_without_projection_rejected_with_prefix() {
     let c = client();
     let t = tables().await;
     let err = c
@@ -80,11 +80,9 @@ async fn scan_specific_attributes_without_projection_rejected_clean_prefix() {
         "{}",
         err_msg(&err)
     );
-    // Regression: the message must NOT carry the stray accumulating-validator
-    // prefix "1 validation error detected:".
-    assert!(
-        !err_msg(&err).contains("validation error detected"),
-        "Scan SPECIFIC_ATTRIBUTES message should not carry the count prefix, got: {}",
-        err_msg(&err)
+    assert_eq!(
+        err_msg(&err),
+        "1 validation error detected: Must specify the AttributesToGet or \
+         ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES"
     );
 }
