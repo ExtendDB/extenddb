@@ -53,11 +53,13 @@ pub fn desugar_expected(
 
     for (i, (attr_name, expected_val)) in sorted_entries.iter().enumerate() {
         // An entry with an unknown `ComparisonOperator` is refused after the
-        // numbers of the entries after it, as ExtendDB 1.2.0 refused it after
-        // every number. The service answered its text for the operator or the
-        // number of another entry, from one request to the next (measured
-        // 2026-12-18). The engine's text for the operator is not the
-        // service's (#1077), so the number is the answer that matches.
+        // number and depth checks of the values of the entries after it
+        // ([`check_value`]). The service answered its text for the operator
+        // or the fault of a value of another entry, from one request to the
+        // next: the number text, or the nesting text for a value of 33 levels
+        // (measured 2026-12-18). The engine's text for the operator is not
+        // the service's (#1077), so the fault of the value is the answer that
+        // matches.
         if expected_val
             .comparison_operator
             .as_deref()
@@ -68,7 +70,7 @@ pub fn desugar_expected(
                     .value
                     .iter()
                     .chain(later.attribute_value_list.iter().flatten())
-                    .try_for_each(expected_value)?;
+                    .try_for_each(check_value)?;
             }
         }
         let path = Expr::Path(vec![PathElement::Attribute((*attr_name).clone())]);

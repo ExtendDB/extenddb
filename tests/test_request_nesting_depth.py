@@ -497,8 +497,8 @@ def _operator(entry: str) -> str:
     )
 
 
-def _action(entry: str) -> str:
-    return _value_set("BOGUS", f"attributeUpdates.{entry}.member.action", ["ADD", "DELETE", "PUT"])
+def _action(entry: str, value: str = "BOGUS") -> str:
+    return _value_set(value, f"attributeUpdates.{entry}.member.action", ["ADD", "DELETE", "PUT"])
 
 
 def _entries_bad_operator(*entries: str) -> dict:
@@ -1021,6 +1021,26 @@ OLDER_FORM_ROWS = [
         {"AttributeUpdates": _bad_actions("zeta", "alpha")},
         _faults(_action("zeta"), _action("alpha")),
         id="update-two-entry-actions",
+    ),
+    # The action fault in a request below 128 levels, which the service reads
+    # in the newer form. It lists the actions in the same order, and answers
+    # the action fault ahead of an `Expected` number that it cannot read
+    # (us-east-1, 2026-12-19, 2 of 2 sends per row).
+    *(
+        pytest.param(
+            "UpdateItem",
+            {
+                "Expected": expected,
+                "AttributeUpdates": {"c": {"Action": action, "Value": {"S": "x"}}},
+            },
+            _faults(_action("c", action)),
+            id=f"update-entry-action-{label}-newer-form",
+        )
+        for label, action, expected in (
+            ("bogus", "BOGUS", LEFT_OUT),
+            ("bogus-beside-an-expected-number", "BOGUS", {"a": {"Value": {"N": "bob"}}}),
+            ("empty", "", LEFT_OUT),
+        )
     ),
     # A member of the wrong JSON type gets the typed read's answer (the
     # texts differ, #1012).

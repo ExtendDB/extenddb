@@ -907,12 +907,13 @@ fn get_records_limit(limit: Option<i64>, shard_iterator: &str) -> Result<i64, Dy
     }
 }
 
-fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
+pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
     match e {
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
         StorageError::TableNotFound(name) => DynamoDbError::ResourceNotFoundException(name),
+        StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
         other => {
-            tracing::error!(internal_error = %other, "storage internal error");
+            log_storage_fault!(other, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
     }

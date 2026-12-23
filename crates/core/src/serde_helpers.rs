@@ -756,13 +756,13 @@ mod tests {
                     .to_owned(),
             ),
             // A `BS` whose members decode alike once a missing padding is
-            // read, ahead of a malformed key (2026-12-13). The service writes
-            // the members padded and quoted (#1312).
+            // read, ahead of a malformed key (2026-12-13). The service also
+            // quotes the members (#1312).
             (
                 "values",
                 r#""b":{"S":"p"}"#,
                 r#"":c":{"BS":["YQ","YQ=="]}"#,
-                "One or more parameter values were invalid: Input collection [YQ, YQ==]of \
+                "One or more parameter values were invalid: Input collection [YQ==, YQ==]of \
                  type BS contains duplicates."
                     .to_owned(),
             ),
