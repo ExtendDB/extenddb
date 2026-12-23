@@ -68,6 +68,10 @@ mod write;
 /// The confined PartiQL surface, implemented once for [`OperationContext`].
 pub trait PartiqlExecutor {
     /// `ExecuteStatement`: one statement, response under `Items`.
+    ///
+    /// `body` is read as the server's `mark_integer_members` leaves it: a
+    /// `-0` or an integer past the `u64` or `i64` range is an integer `Number`
+    /// there, and a caller that does not mark them gets the decimal text.
     fn execute_statement(
         &self,
         body: Value,
@@ -89,10 +93,17 @@ pub trait PartiqlExecutor {
 impl PartiqlExecutor for OperationContext {
     async fn execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
         let ctx = &translation_context(self);
-        check_request_parameter_types([body.get("Parameters")])?;
+        check_member_types(&body)?;
         request_checks::check_execute_statement(&body)?;
         check_parameters(body.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
-        let req = SingleRequest::from_body(&body)?;
+        let mut req = SingleRequest::from_body(&body)?;
+        // A string the service reads as a boolean is read as that boolean
+        // (measured 2026-12-17: 1.0 RCU for `"true"`, `"TRUE"`, `"yes"` and
+        // `"1"`, 0.5 for `"false"`, `"0"` and `"no"`). A batch or transaction
+        // member keeps `from_body`'s reading, which is not measured.
+        if let Some(Value::String(text)) = body.get("ConsistentRead") {
+            req.consistent_read = crate::query_key_values::boolean_text(text).unwrap_or(false);
+        }
         // The parse refuses an EXISTS statement (see
         // `parse_for_execute_statement`), after a parameter refused for its
         // content (measured 2026-11-18).
@@ -367,6 +378,109 @@ pub(crate) fn check_request_parameter_types<'a>(
         }
     }
     Ok(())
+}
+
+/// The JSON types of an `ExecuteStatement`'s members, checked in the order the
+/// request writes them: the service reports the first member of the wrong type
+/// (measured 2026-11-20 for `Limit` and `Parameters`; 2026-12-14 for every JSON
+/// type of `NextToken`, and for `Parameters`). The members checked are
+/// `Parameters`, `Limit`, the four String members (see [`is_string_member`])
+/// and the Boolean `ConsistentRead`. The request body keeps its members in the
+/// client's order (see `extenddb-server`'s `serde_json` features).
+///
+/// Of the other members, a reviewer measured on 2026-12-17 `Statement` and
+/// `ReturnValuesOnConditionCheckFailure` as `5` with a later `NextToken: true`,
+/// `Statement: {}`, `ReturnConsumedCapacity: true`, and `ConsistentRead` as
+/// `"x"`, `5`, `1.5`, `1e20`, `-0.0`, `1.` and `[]`. Every other cell (a
+/// decimal, a boolean, an array or a `-0` for the String members, an object
+/// or another integer for `ConsistentRead`) takes the texts measured for
+/// `NextToken`, by analogy, and has not been measured.
+///
+/// A `ConsistentRead` string is refused unless the service reads it as a boolean
+/// (see `boolean_text`), a decimal number or an array is refused as the service
+/// does (measured 2026-12-17: `1.5`, `1e20`, `-0.0` and `1.` as
+/// `DECIMAL_VALUE cannot be converted to Boolean`, `[]` with no message), and
+/// `null` is skipped.
+///
+/// A number is a `DECIMAL_VALUE` when its `Number` is an `f64`. The server
+/// writes an integer token that `serde_json` reads as an `f64` (`-0`, one past
+/// `u64` or below `i64`) as the integer `0` before this runs (see
+/// `extenddb-server`'s `mark_integer_members`). A caller that skips that step
+/// gets `DECIMAL_VALUE` for those tokens; [`PartiqlExecutor::execute_statement`]
+/// has the same contract.
+///
+/// # Errors
+///
+/// The `SerializationException` of the first member of the wrong type.
+fn check_member_types(body: &Value) -> Result<(), DynamoDbError> {
+    let Some(members) = body.as_object() else {
+        return Ok(());
+    };
+    for (name, value) in members {
+        let message = match (name.as_str(), value) {
+            ("Parameters", Value::Array(_)) => {
+                check_request_parameter_types([Some(value)])?;
+                continue;
+            }
+            ("Parameters", Value::Object(_)) => STRUCTURE_TEXT,
+            ("Parameters", Value::String(_) | Value::Number(_) | Value::Bool(_)) => {
+                "Unexpected field type"
+            }
+            ("Limit", _) => {
+                let _ = crate::int32_member::read(Some(value))?;
+                continue;
+            }
+            (_, Value::Number(n)) if is_string_member(name) => {
+                if n.is_f64() {
+                    "DECIMAL_VALUE cannot be converted to String"
+                } else {
+                    "NUMBER_VALUE cannot be converted to String"
+                }
+            }
+            (_, Value::Bool(true)) if is_string_member(name) => {
+                "TRUE_VALUE cannot be converted to String"
+            }
+            (_, Value::Bool(false)) if is_string_member(name) => {
+                "FALSE_VALUE cannot be converted to String"
+            }
+            (_, Value::Object(_)) if is_string_member(name) => STRUCTURE_TEXT,
+            // The service answers an array with no Message, as for a `Limit`.
+            (_, Value::Array(_)) if is_string_member(name) => "",
+            // A string the service reads as a boolean (see
+            // `crate::query_key_values::boolean_text`) is no fault.
+            ("ConsistentRead", Value::String(text)) => {
+                if crate::query_key_values::reads_as_boolean(text) {
+                    continue;
+                }
+                "Unexpected token received from parser"
+            }
+            ("ConsistentRead", Value::Object(_)) => STRUCTURE_TEXT,
+            ("ConsistentRead", Value::Number(n)) => {
+                if n.is_f64() {
+                    "DECIMAL_VALUE cannot be converted to Boolean"
+                } else {
+                    "NUMBER_VALUE cannot be converted to Boolean"
+                }
+            }
+            ("ConsistentRead", Value::Array(_)) => "",
+            _ => continue,
+        };
+        return Err(DynamoDbError::SerializationException(message.to_owned()));
+    }
+    Ok(())
+}
+
+const STRUCTURE_TEXT: &str = "Start of structure or map found where not expected";
+
+/// The members of an `ExecuteStatement` request that are of type String.
+fn is_string_member(name: &str) -> bool {
+    matches!(
+        name,
+        "Statement"
+            | "NextToken"
+            | "ReturnConsumedCapacity"
+            | "ReturnValuesOnConditionCheckFailure"
+    )
 }
 
 /// The `Parameters` of each member of a request's statement list (the
@@ -660,6 +774,173 @@ mod tests {
         let body = serde_json::json!({ "Parameters": [{"SS": []}, {"X": 1}, {"S": null}] });
         assert!(check_request_parameter_types([body.get("Parameters")]).is_ok());
         assert!(check_request_parameter_types(member_parameters(None)).is_ok());
+    }
+
+    #[test]
+    fn the_first_member_of_the_wrong_json_type_in_written_order_is_refused() {
+        // The first five rows are the issue's, measured 2026-11-20.
+        let first = |json: &str| match check_member_types(&serde_json::from_str(json).unwrap()) {
+            Err(DynamoDbError::SerializationException(m)) => m,
+            other => panic!("expected a SerializationException, got {other:?}"),
+        };
+        assert_eq!(
+            first(r#"{"Limit": "2", "Parameters": [1]}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        // The `Parameters` text itself is #884's.
+        assert_ne!(
+            first(r#"{"Parameters": [1], "Limit": "2"}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"Limit": true, "Parameters": [{"S": 1}]}"#),
+            "TRUE_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"NextToken": 5, "Limit": "2"}"#),
+            "NUMBER_VALUE cannot be converted to String"
+        );
+        assert_eq!(
+            first(r#"{"Limit": "2", "NextToken": 5}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"NextToken": 5}"#),
+            "NUMBER_VALUE cannot be converted to String"
+        );
+        for (body, message) in [
+            (
+                r#"{"NextToken": true, "Limit": "2"}"#,
+                "TRUE_VALUE cannot be converted to String",
+            ),
+            (
+                r#"{"NextToken": false}"#,
+                "FALSE_VALUE cannot be converted to String",
+            ),
+            (r#"{"NextToken": {"a": 1}}"#, STRUCTURE_TEXT),
+            (r#"{"NextToken": []}"#, ""),
+            (r#"{"NextToken": ["a"]}"#, ""),
+            (
+                r#"{"Parameters": "x", "Limit": "2"}"#,
+                "Unexpected field type",
+            ),
+            (
+                r#"{"Parameters": 5, "NextToken": 5}"#,
+                "Unexpected field type",
+            ),
+            (r#"{"Parameters": true}"#, "Unexpected field type"),
+            (r#"{"Parameters": {}, "Limit": "2"}"#, STRUCTURE_TEXT),
+        ] {
+            assert_eq!(first(body), message, "{body}");
+        }
+        // The other String members are given the texts measured for
+        // `NextToken`, the first member written winning over a later one. Of
+        // these 18 cells, a reviewer measured on 2026-12-17 `Statement: 5`,
+        // `Statement: {}`, `ReturnConsumedCapacity: true` and
+        // `ReturnValuesOnConditionCheckFailure: 5`; the others are unmeasured.
+        for member in [
+            "Statement",
+            "ReturnConsumedCapacity",
+            "ReturnValuesOnConditionCheckFailure",
+        ] {
+            for (value, message) in [
+                ("5", "NUMBER_VALUE cannot be converted to String"),
+                ("5.5", "DECIMAL_VALUE cannot be converted to String"),
+                ("true", "TRUE_VALUE cannot be converted to String"),
+                ("false", "FALSE_VALUE cannot be converted to String"),
+                ("{}", STRUCTURE_TEXT),
+                ("[]", ""),
+            ] {
+                let body = format!(r#"{{"{member}": {value}, "NextToken": true, "Limit": "2"}}"#);
+                assert_eq!(first(&body), message, "{body}");
+            }
+            let body = format!(r#"{{"{member}": "x", "NextToken": true}}"#);
+            assert_eq!(first(&body), "TRUE_VALUE cannot be converted to String");
+        }
+        for (value, message) in [
+            ("5", "NUMBER_VALUE cannot be converted to Boolean"),
+            ("{}", STRUCTURE_TEXT),
+            (r#""x""#, "Unexpected token received from parser"),
+            (r#""""#, "Unexpected token received from parser"),
+            (r#"" true""#, "Unexpected token received from parser"),
+            (r#""null""#, "Unexpected token received from parser"),
+            ("1.5", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("1e20", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("-0.0", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("[]", ""),
+        ] {
+            let body = format!(r#"{{"ConsistentRead": {value}, "NextToken": 5}}"#);
+            assert_eq!(first(&body), message, "{body}");
+        }
+        // A boolean, null and a string the service reads as a boolean (any
+        // ASCII case) are no fault, so the later `NextToken` is answered.
+        for value in [
+            "true",
+            "false",
+            "null",
+            r#""true""#,
+            r#""false""#,
+            r#""TRUE""#,
+            r#""True""#,
+            r#""FALSE""#,
+            r#""1""#,
+            r#""0""#,
+            r#""yes""#,
+            r#""tRuE""#,
+        ] {
+            let body = format!(r#"{{"ConsistentRead": {value}, "NextToken": 5}}"#);
+            assert_eq!(
+                first(&body),
+                "NUMBER_VALUE cannot be converted to String",
+                "{body}"
+            );
+        }
+        // A literal with a fraction or an exponent parses as an `f64`.
+        for literal in [
+            "5.0",
+            "5.5",
+            "-5.5",
+            "5e0",
+            "1e5",
+            "1E2",
+            "1e-5",
+            "-0.0",
+            "-0e0",
+            "-1e19",
+            "-1.5e19",
+            "2e19",
+            "18446744073709551616.5",
+            "1e20",
+        ] {
+            assert_eq!(
+                first(&format!(r#"{{"NextToken": {literal}}}"#)),
+                "DECIMAL_VALUE cannot be converted to String",
+                "{literal}"
+            );
+        }
+        // The server writes an integer token that parses as an `f64` (`-0`,
+        // `18446744073709551616`, `100000000000000000000`) as `0`.
+        for body in [
+            serde_json::json!({"NextToken": 5}),
+            serde_json::json!({"NextToken": 0}),
+            serde_json::json!({"NextToken": -9_223_372_036_854_775_808_i64}),
+            serde_json::json!({"NextToken": u64::MAX}),
+        ] {
+            match check_member_types(&body) {
+                Err(DynamoDbError::SerializationException(m)) => {
+                    assert_eq!(m, "NUMBER_VALUE cannot be converted to String", "{body}");
+                }
+                other => panic!("expected a SerializationException, got {other:?}"),
+            }
+        }
+        for body in [
+            r#"{"NextToken": null}"#,
+            r#"{"NextToken": ""}"#,
+            r#"{"Parameters": null}"#,
+        ] {
+            assert!(check_member_types(&serde_json::from_str(body).unwrap()).is_ok());
+        }
+        assert!(check_member_types(&serde_json::json!({"NextToken": "t"})).is_ok());
     }
 
     #[test]
