@@ -99,8 +99,9 @@ pub(crate) async fn handle_update_item_with(
     }
 
     // Validate Update/Condition expressions (and AttributeUpdates
-    // desugaring) before the existence check; item-content nesting and the
-    // no-key-update checks stay after (post-existence on Amazon DynamoDB).
+    // desugaring) and the AttributeUpdates value nesting before the existence
+    // check; the no-key-update checks stay after (post-existence on Amazon
+    // DynamoDB).
 
     let has_update_expr = input
         .update_expression
