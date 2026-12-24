@@ -12,6 +12,7 @@ mod account;
 pub(crate) use account::generate_account_id;
 mod admin;
 mod assume_role;
+mod body;
 /// Shared with the web console so both write surfaces validate a trust
 /// policy the same way.
 pub(crate) use assume_role::validate_trust_policy;
@@ -34,7 +35,7 @@ mod settings;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{MethodRouter, delete, get, post, put};
 
 pub use auth::CallerIdentity;
 
@@ -66,18 +67,35 @@ pub struct ManagementState {
 
 /// Build the management API router.
 pub fn router() -> Router<Arc<ManagementState>> {
+    routes().layer(axum::middleware::from_fn(body::discard_refused))
+}
+
+/// A route that takes a body: its answer carries [`body::takes_body`]'s
+/// mark, so that [`body::discard_refused`] reads the rest of a refused body.
+fn with_body(route: MethodRouter<Arc<ManagementState>>) -> MethodRouter<Arc<ManagementState>> {
+    route.layer(axum::middleware::map_response(body::takes_body))
+}
+
+/// The routes of the management API, without [`body::discard_refused`].
+fn routes() -> Router<Arc<ManagementState>> {
     Router::new()
         // Admin user endpoints
-        .route("/admins", post(admin::create_admin))
+        .route("/admins", with_body(post(admin::create_admin)))
         .route("/admins", get(admin::list_admins))
         .route("/admins/{name}", delete(admin::delete_admin))
-        .route("/admins/{name}/password", put(admin::change_admin_password))
+        .route(
+            "/admins/{name}/password",
+            with_body(put(admin::change_admin_password)),
+        )
         // Account endpoints
-        .route("/accounts", post(account::create_account))
+        .route("/accounts", with_body(post(account::create_account)))
         .route("/accounts", get(account::list_accounts))
         .route("/accounts/{id}", delete(account::delete_account))
         // IAM user endpoints (admin only)
-        .route("/accounts/{id}/users", post(iam_user::create_user))
+        .route(
+            "/accounts/{id}/users",
+            with_body(post(iam_user::create_user)),
+        )
         .route("/accounts/{id}/users", get(iam_user::list_users))
         .route("/accounts/{id}/users/{name}", delete(iam_user::delete_user))
         // IAM user self-service endpoints
@@ -91,7 +109,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         .route(
             "/accounts/{id}/users/{name}/access-keys/import",
-            post(iam_user_self::import_access_key),
+            with_body(post(iam_user_self::import_access_key)),
         )
         .route(
             "/accounts/{id}/users/{name}/access-keys/{key_id}",
@@ -99,10 +117,13 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         .route(
             "/accounts/{id}/users/{name}/password",
-            put(iam_user_self::change_user_password),
+            with_body(put(iam_user_self::change_user_password)),
         )
         // IAM group endpoints (admin only)
-        .route("/accounts/{id}/groups", post(iam_group::create_group))
+        .route(
+            "/accounts/{id}/groups",
+            with_body(post(iam_group::create_group)),
+        )
         .route("/accounts/{id}/groups", get(iam_group::list_groups))
         .route(
             "/accounts/{id}/groups/{name}",
@@ -110,21 +131,27 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         .route(
             "/accounts/{id}/groups/{name}/members",
-            post(iam_group::add_member),
+            with_body(post(iam_group::add_member)),
         )
         .route(
             "/accounts/{id}/groups/{name}/members/{user}",
             delete(iam_group::remove_member),
         )
         // IAM role endpoints (admin only)
-        .route("/accounts/{id}/roles", post(iam_role::create_role))
+        .route(
+            "/accounts/{id}/roles",
+            with_body(post(iam_role::create_role)),
+        )
         .route("/accounts/{id}/roles", get(iam_role::list_roles))
         .route("/accounts/{id}/roles/{name}", delete(iam_role::delete_role))
         // IAM role tag endpoints (admin only)
-        .route("/accounts/{id}/roles/{name}/tags", put(iam_role::tag_role))
         .route(
             "/accounts/{id}/roles/{name}/tags",
-            delete(iam_role::untag_role),
+            with_body(put(iam_role::tag_role)),
+        )
+        .route(
+            "/accounts/{id}/roles/{name}/tags",
+            with_body(delete(iam_role::untag_role)),
         )
         .route(
             "/accounts/{id}/roles/{name}/tags",
@@ -133,12 +160,12 @@ pub fn router() -> Router<Arc<ManagementState>> {
         // AssumeRole endpoint (admin only)
         .route(
             "/accounts/{id}/roles/{name}/assume",
-            post(assume_role::assume_role),
+            with_body(post(assume_role::assume_role)),
         )
         // IAM policy endpoints (admin only)
         .route(
             "/accounts/{id}/users/{name}/policy/{policy}",
-            put(iam_policy::put_user_policy),
+            with_body(put(iam_policy::put_user_policy)),
         )
         .route(
             "/accounts/{id}/users/{name}/policies",
@@ -150,7 +177,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         .route(
             "/accounts/{id}/groups/{name}/policy/{policy}",
-            put(iam_policy::put_group_policy),
+            with_body(put(iam_policy::put_group_policy)),
         )
         .route(
             "/accounts/{id}/groups/{name}/policies",
@@ -163,7 +190,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         // Role policy endpoints (admin only)
         .route(
             "/accounts/{id}/roles/{name}/policy/{policy}",
-            put(iam_policy::put_role_policy),
+            with_body(put(iam_policy::put_role_policy)),
         )
         .route(
             "/accounts/{id}/roles/{name}/policies",
@@ -174,10 +201,13 @@ pub fn router() -> Router<Arc<ManagementState>> {
             delete(iam_policy::delete_role_policy),
         )
         // IAM user tag endpoints (admin only)
-        .route("/accounts/{id}/users/{name}/tags", put(iam_user::tag_user))
         .route(
             "/accounts/{id}/users/{name}/tags",
-            delete(iam_user::untag_user),
+            with_body(put(iam_user::tag_user)),
+        )
+        .route(
+            "/accounts/{id}/users/{name}/tags",
+            with_body(delete(iam_user::untag_user)),
         )
         .route(
             "/accounts/{id}/users/{name}/tags",
@@ -186,7 +216,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         // Permissions boundary endpoints (admin only)
         .route(
             "/accounts/{id}/users/{name}/permissions-boundary",
-            put(permissions_boundary::set_user_boundary),
+            with_body(put(permissions_boundary::set_user_boundary)),
         )
         .route(
             "/accounts/{id}/users/{name}/permissions-boundary",
@@ -198,7 +228,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         .route(
             "/accounts/{id}/roles/{name}/permissions-boundary",
-            put(permissions_boundary::set_role_boundary),
+            with_body(put(permissions_boundary::set_role_boundary)),
         )
         .route(
             "/accounts/{id}/roles/{name}/permissions-boundary",
@@ -211,7 +241,7 @@ pub fn router() -> Router<Arc<ManagementState>> {
         // Settings endpoints (admin only)
         .route("/settings", get(settings::list_settings))
         .route("/settings/{key}", get(settings::get_setting))
-        .route("/settings/{key}", put(settings::set_setting))
+        .route("/settings/{key}", with_body(put(settings::set_setting)))
         // Cache observability (admin only). Exposes per-cache hit/miss/
         // refresh counters and current entry counts. Authenticated via the
         // standard admin Basic auth.
@@ -221,7 +251,10 @@ pub fn router() -> Router<Arc<ManagementState>> {
         )
         // Manual cache invalidation (admin only break-glass tool).
         // See docs/design/12-auth-authz-cache.md §6.1.
-        .route("/cache/invalidate", post(cache_invalidate::invalidate))
+        .route(
+            "/cache/invalidate",
+            with_body(post(cache_invalidate::invalidate)),
+        )
 }
 
 /// Validate an IAM name the way the management API does: 1-128 ASCII bytes of
@@ -324,10 +357,22 @@ fn is_iam_tag_char(c: char) -> bool {
 mod admin_handler_tests;
 
 #[cfg(test)]
+mod body_after_auth_tests;
+
+#[cfg(test)]
+mod body_revocation_tests;
+
+#[cfg(test)]
 pub(crate) mod create_cached_created_at_tests;
 
 #[cfg(test)]
 pub(crate) mod hooked_catalog_tests;
+
+#[cfg(test)]
+mod refused_body_timing_tests;
+
+#[cfg(test)]
+mod verify_again_tests;
 
 #[cfg(test)]
 mod tag_validation_tests {
