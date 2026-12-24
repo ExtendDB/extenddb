@@ -311,27 +311,33 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
             "{src}: got {fault:?}"
         );
     }
-    for (src, text) in [
-        ("((#v = :v))", "The expression has redundant parentheses;"),
-        // The service reads a parenthesised operand (#1507).
-        ("#v = (:v)", "expected attribute path or value placeholder"),
-    ] {
-        let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
-        let want = format!("Invalid ConditionExpression: {text}");
+    // Redundant parentheses come ahead of a reserved word on the service
+    // (measured 2026-12-24), so they are the syntax variant.
+    let src = "((#v = :v))";
+    let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
+    assert!(
+        matches!(&fault, ConditionFault::Syntax(DynamoDbError::ValidationException(msg))
+            if msg == "Invalid ConditionExpression: The expression has redundant parentheses;"),
+        "got {fault:?}"
+    );
+    // The service reads a parenthesised operand (#1507).
+    let src = "#v = (:v)";
+    let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
+    assert!(
+        matches!(&fault, ConditionFault::Other(DynamoDbError::ValidationException(msg))
+            if msg == "Invalid ConditionExpression: expected attribute path or value placeholder"),
+        "got {fault:?}"
+    );
+    // Depth is the other variant too, with the depth limit of the call, for a
+    // NOT and for a parenthesised operand.
+    for src in ["NOT NOT #v = :v", "#v = ((:v)", "#v = ((:v"] {
+        let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 1).unwrap_err();
         assert!(
             matches!(&fault, ConditionFault::Other(DynamoDbError::ValidationException(msg))
-                if *msg == want),
+                if msg == "Invalid ConditionExpression: expression nesting depth exceeded"),
             "{src}: got {fault:?}"
         );
     }
-    // Depth is the other variant too, with the depth limit of the call.
-    let src = "NOT NOT #v = :v";
-    let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 1).unwrap_err();
-    assert!(
-        matches!(&fault, ConditionFault::Other(DynamoDbError::ValidationException(msg))
-            if msg == "Invalid ConditionExpression: expression nesting depth exceeded"),
-        "got {fault:?}"
-    );
 }
 
 /// `parse_condition_right_nested` nests each chain from the right and keeps

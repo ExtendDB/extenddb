@@ -5,8 +5,8 @@
 
 use super::ast::PathElement;
 use super::kind::ExpressionKind;
-use super::syntax_error::{syntax_error as kind_syntax_error, token_text};
-use super::tokenizer::{Token, syntax_error};
+use super::syntax_error::syntax_error;
+use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
 /// Parse a document path from a token stream.
@@ -22,8 +22,9 @@ use crate::error::DynamoDbError;
 /// answers token "1", near ".1 ="). `source` is the text the tokens came
 /// from, or empty.
 ///
-/// An index of two or more digits that starts with `0` is a syntax error (see
-/// [`leading_zero_error`]). An index above 2147483647 parses here. The
+/// The tokenizer reads `0` as a number of its own, so `l[01]` is the index `0`
+/// and then the token `1`, a syntax error at the `1` (measured 2026-11-14,
+/// 2026-11-17 and 2026-12-24). An index above 2147483647 parses here. The
 /// semantic pass refuses it in an update or condition expression,
 /// `Projection::compile` in a projection, and [`check_list_indexes`] in a key
 /// condition.
@@ -43,13 +44,10 @@ pub fn parse_path(
             *pos += 1;
             match tokens.get(*pos) {
                 Some(Token::Ident(digits)) if digits.bytes().all(|b| b.is_ascii_digit()) => {
-                    if digits.len() > 1 && digits.starts_with('0') {
-                        return Err(leading_zero_error(digits, tokens.get(*pos + 1)));
-                    }
                     elements.push(PathElement::Index(digits.parse().unwrap_or(usize::MAX)));
                     *pos += 1;
                 }
-                _ => return Err(kind_syntax_error(kind, source, tokens, *pos)),
+                _ => return Err(syntax_error(kind, source, tokens, *pos)),
             }
             expect(kind, tokens, source, pos, &Token::RBracket)?;
         } else {
@@ -73,7 +71,7 @@ fn parse_name(
             PathElement::Attribute(name.clone())
         }
         Some(Token::NameRef(name)) => PathElement::Attribute(format!("#{name}")),
-        _ => return Err(kind_syntax_error(kind, source, tokens, *pos)),
+        _ => return Err(syntax_error(kind, source, tokens, *pos)),
     };
     *pos += 1;
     Ok(element)
@@ -89,7 +87,7 @@ pub fn expect(
     expected: &Token,
 ) -> Result<(), DynamoDbError> {
     if tokens.get(*pos) != Some(expected) {
-        return Err(kind_syntax_error(kind, source, tokens, *pos));
+        return Err(syntax_error(kind, source, tokens, *pos));
     }
     *pos += 1;
     Ok(())
@@ -121,25 +119,6 @@ pub fn check_list_indexes(tokens: &[Token]) -> Result<(), DynamoDbError> {
 /// Amazon DynamoDB's refusal of a list index out of range.
 pub(crate) fn list_index_range_refusal(index: &str) -> String {
     format!("List index is not within the allowable range; index: [{index}]")
-}
-
-/// The syntax error of a list index of two or more digits that starts with
-/// `0`. Amazon DynamoDB reads an index as `0` or as a number that starts with
-/// 1 to 9, so `l[01]` is the index `0` followed by the token `1` (measured
-/// 2026-11-14 and 2026-11-17). The near text is the token before, the token
-/// and the token after. `next` is the token after the digits. The tokens keep
-/// no white space, so `l[01 ]` is near `01]` here and near `01 ]` on DynamoDB.
-fn leading_zero_error(digits: &str, next: Option<&Token>) -> DynamoDbError {
-    fn first(text: &str) -> (&str, &str) {
-        text.split_at(if text.starts_with('0') { 1 } else { text.len() })
-    }
-    let (token, rest) = first(&digits[1..]);
-    let after = if rest.is_empty() {
-        next.map(token_text).unwrap_or_default()
-    } else {
-        first(rest).0.to_owned()
-    };
-    validation_err(&syntax_error(token, &format!("0{token}{after}")))
 }
 
 /// Expect a specific token at the current position.

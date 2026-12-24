@@ -130,9 +130,11 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 /// `check_expression_size_with`). Also returns the first list index of the
 /// expression above 2147483647, which the semantic pass refuses.
 ///
-/// A syntax error comes ahead of a reserved word, and a reserved word ahead
-/// of the parser's other refusals (measured 2026-12-24: `status` answers
-/// token "<EOF>", near "status"; `status = :v` answers the reserved word).
+/// A syntax error and redundant parentheses come ahead of a reserved word,
+/// and a reserved word ahead of the parser's other refusals (measured
+/// 2026-12-24: `status` answers token "<EOF>", near "status"; `((status =
+/// :v))` answers the redundant parentheses; `status = :v` answers the
+/// reserved word).
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///

@@ -59,7 +59,7 @@ pub fn token_text(token: &Token) -> String {
 /// a keyword (`AND`, `OR`, `NOT`, `BETWEEN`, `IN`, `SET`, `REMOVE`, `ADD`,
 /// `DELETE`). The key condition parser answers the service's syntax error for
 /// these where an operand is required. It runs after the condition grammar,
-/// which answers that error for every token it cannot take.
+/// which answers that error for every token it reads.
 #[must_use]
 pub fn is_operator_or_keyword(token: &Token) -> bool {
     !matches!(

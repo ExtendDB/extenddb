@@ -42,10 +42,10 @@ use crate::error::DynamoDbError;
 pub enum ConditionFault {
     /// A token the grammar cannot take, or the end of input where it needs
     /// one, worded as the service words it (`Syntax error; token: "=",
-    /// near: "= = :v"`).
+    /// near: "= = :v"`), and redundant parentheses.
     Syntax(DynamoDbError),
-    /// Any other refusal: redundant parentheses, the nesting depth, the name
-    /// of the call that crosses it, and a parenthesised operand.
+    /// Any other refusal: the nesting depth, the name of the call that
+    /// crosses it, and a parenthesised operand.
     Other(DynamoDbError),
 }
 
@@ -105,9 +105,9 @@ pub fn parse_condition_from(
 ///
 /// # Errors
 ///
-/// Returns [`ConditionFault::Syntax`] for a token the grammar cannot take or
-/// an early end of input, and [`ConditionFault::Other`] for every other
-/// refusal.
+/// Returns [`ConditionFault::Syntax`] for a token the grammar cannot take,
+/// an early end of input or redundant parentheses, and
+/// [`ConditionFault::Other`] for every other refusal.
 pub fn parse_condition_classified(
     tokens: &[Token],
     source: &str,
@@ -168,8 +168,13 @@ fn parse_condition_joined(
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
-    parser_common::check_redundant_parens(tokens)
-        .map_err(|body| validation_err(&format!("Invalid ConditionExpression: {body}")))?;
+    // The service reports redundant parentheses as it reports a syntax error,
+    // ahead of a reserved word (measured 2026-12-24: `((status = :v))`).
+    parser_common::check_redundant_parens(tokens).map_err(|body| {
+        ConditionFault::Syntax(DynamoDbError::ValidationException(format!(
+            "Invalid ConditionExpression: {body}"
+        )))
+    })?;
     let mut pos = 0;
     let mut depth = 0;
     let expr = parse_or(tokens, source, &mut pos, &mut depth, max_depth, join)?;
@@ -391,9 +396,10 @@ fn parse_operand(
             Ok(Expr::Path(elements))
         }
         // A parenthesised operand nests one level. The service reads one
-        // (#1507); this parser still refuses it once the operand inside parses,
-        // and answers the syntax error of an operand that does not (measured
-        // 2026-12-24: `#v = (` answers token "<EOF>", near "(").
+        // (#1507); this parser still refuses it once the operand inside parses
+        // and a `)` follows. It answers the syntax error when the operand
+        // inside does not parse or no `)` follows it (measured 2026-12-24:
+        // `#v = (` answers token "<EOF>", near "(").
         Token::LParen => {
             *pos += 1;
             *depth += 1;

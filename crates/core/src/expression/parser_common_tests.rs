@@ -10,11 +10,11 @@ use std::collections::HashMap;
 use super::list_index_out_of_range;
 use crate::error::DynamoDbError;
 use crate::expression::key_condition::parse_key_condition;
-use crate::expression::parser::parse_condition;
-use crate::expression::projection::{self, parse_projection};
+use crate::expression::parser::{parse_condition, parse_condition_from};
+use crate::expression::projection::{self, parse_projection, parse_projection_from};
 use crate::expression::resolver::ExpressionMaps;
 use crate::expression::tokenizer::tokenize;
-use crate::expression::update_parser::parse_update;
+use crate::expression::update_parser::{parse_update, parse_update_from};
 
 /// A parser whose paths `parse_path` reads. A projection is also compiled
 /// with no names, as its paths are resolved.
@@ -89,8 +89,26 @@ fn an_index_above_2147483647_is_refused() {
     }
 }
 
+/// The message `grammar` refuses `text` with when it reads the source, as the
+/// engine reads it. A key condition is read with the condition grammar first.
+fn sourced_refusal(grammar: Grammar, text: &str) -> Option<String> {
+    let tokens = tokenize(text).expect("tokens");
+    let parsed = match grammar {
+        Projection => parse_projection_from(&tokens, text).map(drop),
+        Update => parse_update_from(&tokens, text, 150).map(drop),
+        Condition | KeyCondition => parse_condition_from(&tokens, text, 150).map(drop),
+    };
+    match parsed {
+        Ok(()) => None,
+        Err(DynamoDbError::ValidationException(message)) => Some(message),
+        Err(other) => panic!("{text}: {other:?}"),
+    }
+}
+
 /// An index of two or more digits that starts with `0` is a syntax error, ahead
-/// of an index out of range anywhere in the expression.
+/// of an index out of range anywhere in the expression. The tokenizer reads `0`
+/// as a number of its own, and the window keeps the source's spaces (measured
+/// 2026-12-24: `a[ 01 ] = :v` answers near "01 ]").
 #[test]
 fn an_index_with_a_leading_zero_is_a_syntax_error() {
     let rows = [
@@ -116,10 +134,20 @@ fn an_index_with_a_leading_zero_is_a_syntax_error() {
         (Condition, "l[00] = :v", "0", "00]"),
         (Condition, "attribute_exists(l[01])", "1", "01]"),
         (KeyCondition, "pk = :p AND l[01] = :v", "1", "01]"),
+        (Condition, "a[ 01 ] = :v", "1", "01 ]"),
     ];
     for (grammar, text, token, near) in rows {
+        let kind = match grammar {
+            Projection => "ProjectionExpression",
+            Update => "UpdateExpression",
+            Condition | KeyCondition => "ConditionExpression",
+        };
         let expected =
-            format!("Invalid expression: Syntax error; token: \"{token}\", near: \"{near}\"");
-        assert_eq!(refusal(grammar, text), Some(expected), "{grammar:?} {text}");
+            format!("Invalid {kind}: Syntax error; token: \"{token}\", near: \"{near}\"");
+        assert_eq!(
+            sourced_refusal(grammar, text),
+            Some(expected),
+            "{grammar:?} {text}"
+        );
     }
 }

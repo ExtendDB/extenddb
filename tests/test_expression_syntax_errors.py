@@ -6,14 +6,16 @@
 Amazon DynamoDB answers every grammar fault with ``Invalid <Kind>: Syntax
 error; token: "<t>", near: "<window>"``. The token is the one where the
 grammar stops, or ``<EOF>``, and the window runs from the token before it to
-the token after it. The syntax error comes ahead of a reserved word. On
-PutItem and UpdateItem the message starts with ``1 validation error
-detected: ``.
+the token after it. The tokenizer reads ``0`` as a number of its own. The
+syntax error and redundant parentheses come ahead of a reserved word. On
+PutItem, UpdateItem and DeleteItem the message starts with ``1 validation
+error detected: ``.
 
 Every expected text was measured against Amazon DynamoDB (us-east-1) on
 2026-12-24, each request twice with the same answer, with no item stored
 under the key. Each ``#x`` in an expression is defined as ``x`` and each
-``:x`` as an S value, ``:n`` as the N value 1. GetItem sends no values.
+``:x`` as an S value, ``:n`` as the N value 1. The projection requests
+send no values.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -58,6 +60,14 @@ FILTER_ROWS = [
     ("#v = :v AND (", "Invalid FilterExpression: Syntax error; token: \"<EOF>\", near: \"(\""),
     ("#v = (:v,", "Invalid FilterExpression: Syntax error; token: \",\", near: \":v,\""),
     ("attribute_exists()", "Invalid FilterExpression: Syntax error; token: \")\", near: \"()\""),
+    ("a = 01", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"= 01\""),
+    ("a = 001", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"= 00\""),
+    ("012 = :v", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"012\""),
+    ("a.01 = :v", "Invalid FilterExpression: Syntax error; token: \"0\", near: \".01\""),
+    ("a[ 01 ] = :v", "Invalid FilterExpression: Syntax error; token: \"1\", near: \"01 ]\""),
+    ("a = 10", "Invalid FilterExpression: Syntax error; token: \"10\", near: \"= 10\""),
+    ("a = 0", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"= 0\""),
+    ("#v = :v AND ((status = :v))", "Invalid FilterExpression: The expression has redundant parentheses;"),
 ]
 
 CONDITION_ROWS = [
@@ -73,6 +83,8 @@ CONDITION_ROWS = [
     ("attribute_exists(pk AND", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"AND\", near: \"pk AND\""),
     ("#v IN (:v", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"<EOF>\", near: \":v\""),
     ("attribute_exists()", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \")\", near: \"()\""),
+    ("((status = :v))", "1 validation error detected: Invalid ConditionExpression: The expression has redundant parentheses;"),
+    ("status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
 ]
 
 UPDATE_ROWS = [
@@ -108,6 +120,10 @@ UPDATE_ROWS = [
     ("SET a.1 = :v", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"1\", near: \".1 =\""),
     ("SET a = list_append(), b = :v", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \")\", near: \"(),\""),
     ("SET a = (:v", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \":v\""),
+    ("SET 01 = :v", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"0\", near: \"SET 01\""),
+    ("SET status = :v", "1 validation error detected: Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("SET status", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"status\""),
+    ("SET a = status", "1 validation error detected: Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: status"),
 ]
 
 KEY_CONDITION_ROWS = [
@@ -121,6 +137,10 @@ KEY_CONDITION_ROWS = [
     ("pk = :p AND sk = :s )", "Invalid KeyConditionExpression: Syntax error; token: \")\", near: \":s )\""),
     ("(pk = :p", "Invalid KeyConditionExpression: Syntax error; token: \"<EOF>\", near: \":p\""),
     ("pk = :p AND sk = (:s", "Invalid KeyConditionExpression: Syntax error; token: \"<EOF>\", near: \":s\""),
+    ("pk = 01", "Invalid KeyConditionExpression: Syntax error; token: \"0\", near: \"= 01\""),
+    ("((status = :p))", "Invalid KeyConditionExpression: The expression has redundant parentheses;"),
+    ("pk = :p AND ((status = :s))", "Invalid KeyConditionExpression: The expression has redundant parentheses;"),
+    ("status = :p", "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
 ]
 
 GET_PROJECTION_ROWS = [
@@ -144,10 +164,25 @@ GET_PROJECTION_ROWS = [
     ("a.[0]", "Invalid ProjectionExpression: Syntax error; token: \"[\", near: \".[0\""),
     ("a.1", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \".1\""),
     ("status", "Invalid ProjectionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("01", "Invalid ProjectionExpression: Syntax error; token: \"0\", near: \"01\""),
+    ("l[01]", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \"01]\""),
 ]
 
 QUERY_PROJECTION_ROWS = [
     ("a,,b", "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""),
+]
+
+
+# The same faults through the other operations that read an expression.
+OPERATION_ROWS = [
+    ("delete_item", "((status = :v))", "1 validation error detected: Invalid ConditionExpression: The expression has redundant parentheses;"),
+    ("delete_item", "status", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"<EOF>\", near: \"status\""),
+    ("update_item_condition", "a b", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"b\", near: \"a b\""),
+    ("transact_condition_check", "#v = :v )", "Invalid ConditionExpression: Syntax error; token: \")\", near: \":v )\""),
+    ("query_filter", "status", "Invalid FilterExpression: Syntax error; token: \"<EOF>\", near: \"status\""),
+    ("scan_projection", "a.1", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \".1\""),
+    ("batch_get_item", "a,,b", "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""),
+    ("transact_get_items", "some-name", "Invalid ProjectionExpression: Syntax error; token: \"-\", near: \"some-name\""),
 ]
 
 
@@ -258,3 +293,40 @@ def test_query_projection(dynamodb_client, table, expr, message):
         )
         == message
     )
+
+
+def _send(client, table, operation, expr):
+    if operation == "delete_item":
+        return client.delete_item(TableName=table, Key=KEY, ConditionExpression=expr, **_maps(expr))
+    if operation == "update_item_condition":
+        return client.update_item(
+            TableName=table,
+            Key=KEY,
+            UpdateExpression="SET fresh = :v",
+            ConditionExpression=expr,
+            **_maps("SET fresh = :v " + expr),
+        )
+    if operation == "transact_condition_check":
+        check = {"TableName": table, "Key": KEY, "ConditionExpression": expr, **_maps(expr)}
+        return client.transact_write_items(TransactItems=[{"ConditionCheck": check}])
+    if operation == "query_filter":
+        return client.query(
+            TableName=table,
+            KeyConditionExpression="pk = :p",
+            FilterExpression=expr,
+            **_maps("pk = :p " + expr),
+        )
+    if operation == "scan_projection":
+        return client.scan(TableName=table, ProjectionExpression=expr, **_maps(expr, values=False))
+    projected = {"ProjectionExpression": expr, **_maps(expr, values=False)}
+    if operation == "batch_get_item":
+        return client.batch_get_item(RequestItems={table: {"Keys": [KEY], **projected}})
+    if operation == "transact_get_items":
+        get = {"TableName": table, "Key": KEY, **projected}
+        return client.transact_get_items(TransactItems=[{"Get": get}])
+    raise ValueError(operation)
+
+
+@pytest.mark.parametrize("operation, expr, message", OPERATION_ROWS)
+def test_other_operations(dynamodb_client, table, operation, expr, message):
+    assert _message(lambda: _send(dynamodb_client, table, operation, expr)) == message
