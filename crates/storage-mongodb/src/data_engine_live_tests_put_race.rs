@@ -81,7 +81,7 @@ async fn live_unconditional_put_retries_a_lost_create_race_and_then_gives_up() {
 
         let want = format!("could not create the item after {TRANSIENT_RETRY_ATTEMPTS} attempts");
         match res {
-            Err(StorageError::Internal(msg)) => assert!(
+            Err(StorageError::Transient(msg)) => assert!(
                 msg.contains(&want),
                 "{table_id}: want the create race error, got: {msg}"
             ),

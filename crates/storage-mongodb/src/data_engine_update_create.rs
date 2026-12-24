@@ -80,8 +80,8 @@ impl MongoEngine {
     /// `key` and `key_info` supply the `$setOnInsert` fields that make a
     /// created document match what PutItem writes. Attempts that lose the
     /// create race share the transient retry budget and back off between
-    /// them; when every attempt loses, the error is the same
-    /// `TransactionConflict` the transaction path returns.
+    /// them; when every attempt loses, the error is `Transient` (HTTP 503),
+    /// as for a PutItem that gives up on the create race. No attempt wrote.
     pub(crate) async fn upsert_native_update(
         &self,
         coll: &mongodb::Collection<StoredDoc>,
@@ -109,9 +109,10 @@ impl MongoEngine {
                 Err(e) => return Err(StorageError::Internal(e.to_string())),
             }
         }
-        Err(StorageError::TransactionConflict(
-            "UpdateItem: too many concurrent write conflicts, giving up".to_owned(),
-        ))
+        Err(StorageError::Transient(format!(
+            "UpdateItem could not create the item after {TRANSIENT_RETRY_ATTEMPTS} attempts: \
+             each upsert lost the create race to a concurrent writer"
+        )))
     }
 }
 

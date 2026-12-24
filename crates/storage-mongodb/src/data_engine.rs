@@ -4181,11 +4181,12 @@ pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
 /// next attempt read it; on the transaction path, `TRANSIENT_RETRY_ATTEMPTS`
 /// attempts met a document that holds the item's `_id` without matching the
 /// key filter.
-/// `attempt` is the number of attempts made. The message is the internal
-/// error (HTTP 500) the `PostgreSQL` backend returns when its own retries of
-/// this race run out.
+/// `attempt` is the number of attempts made. No attempt wrote, so the error is
+/// `Transient` (HTTP 503, which the SDKs retry, and a BatchWriteItem request
+/// left in `UnprocessedItems`), with the message the `PostgreSQL` backend
+/// returns when its own retries of this race run out.
 fn create_race_exhausted(attempt: u32) -> StorageError {
-    StorageError::Internal(format!(
+    StorageError::Transient(format!(
         "PutItem could not create the item after {attempt} attempts: each insert lost the \
          create race to a concurrent writer"
     ))

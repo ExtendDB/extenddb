@@ -667,8 +667,8 @@ async fn create_race_churn_gives_up(test: &str, range: bool) {
         panic!("{e}; the put returned {result:?}");
     }
     match result {
-        Err(StorageError::Internal(m)) => assert!(m.contains("after 5 attempts"), "{m}"),
-        other => panic!("expected Internal after 5 inserts, got {other:?}"),
+        Err(StorageError::Transient(m)) => assert!(m.contains("after 5 attempts"), "{m}"),
+        other => panic!("expected Transient after 5 inserts, got {other:?}"),
     }
     assert_eq!(
         stored_v(&s).await,

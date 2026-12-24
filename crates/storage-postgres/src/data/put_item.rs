@@ -527,10 +527,12 @@ impl PostgresEngine {
 /// bound as `UpdateItem`.
 const MAX_CREATE_RACE_ATTEMPTS: u32 = 5;
 
-/// The error after `MAX_CREATE_RACE_ATTEMPTS` lost create races. Like the one
-/// `UpdateItem` returns, it is an internal error (HTTP 500).
+/// The error after `MAX_CREATE_RACE_ATTEMPTS` lost create races. The put
+/// wrote nothing (its transaction is not committed), so like the one
+/// `UpdateItem` returns it is `Transient`: HTTP 503, which the SDKs retry, and
+/// a BatchWriteItem request left in `UnprocessedItems`.
 fn create_race_exhausted(attempt: u32) -> StorageError {
-    StorageError::Internal(format!(
+    StorageError::Transient(format!(
         "PutItem could not create the item after {attempt} attempts: each insert lost the \
          create race to a concurrent writer"
     ))
