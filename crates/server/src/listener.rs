@@ -136,11 +136,18 @@ fn with_request_timeouts<A: axum_server::Address, Acc>(
     mut server: axum_server::Server<A, Acc>,
     request_timeout: Duration,
 ) -> axum_server::Server<A, Acc> {
+    // `half_close`: an HTTP/1 connection that reads the end of the stream
+    // after a whole request still runs the request. Without it hyper ends
+    // the connection when it reads the end of the stream in the same pass
+    // as the request, and drops the request's future before it was polled
+    // once, so `run_to_completion` never starts it: a client that closed
+    // right after it sent the request lost the request.
     server
         .http_builder()
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(request_timeout);
+        .header_read_timeout(request_timeout)
+        .half_close(true);
     server
         .http_builder()
         .http2()

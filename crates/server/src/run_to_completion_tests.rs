@@ -79,6 +79,10 @@ fn app(trace: Arc<Trace>, requests: Requests, layered: bool) -> Router {
     }
 }
 
+/// Serve `app` through `axum::serve`. Its HTTP/1 connection ends when the
+/// client closes it, as a connection of the server's listener ends on an
+/// HTTP/2 reset or at the drain bound. The listener's own HTTP/1 connection
+/// does not end at a close (`half_close`).
 async fn serve(app: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -216,7 +220,7 @@ async fn after_the_listener_the_server_returns_whether_the_requests_ended() {
 }
 
 /// With one slot, a second request waits for it, and a second request whose
-/// client leaves while it waits never starts.
+/// connection ends while it waits never starts.
 #[tokio::test]
 async fn requests_beyond_the_bound_wait_and_a_waiting_one_whose_client_leaves_never_starts() {
     let trace = Arc::new(Trace::default());
@@ -236,6 +240,39 @@ async fn requests_beyond_the_bound_wait_and_a_waiting_one_whose_client_leaves_ne
     server.abort();
     assert_eq!(trace.started.load(Ordering::SeqCst), 1);
     assert_eq!(trace.ended.load(Ordering::SeqCst), 1);
+}
+
+/// Through the server's listener, with the one slot held, a second request
+/// whose client closes while it waits keeps its connection and starts once
+/// the slot frees within the wait (`half_close` in
+/// `listener::with_request_timeouts`).
+#[tokio::test]
+async fn through_the_listener_a_waiting_request_whose_client_leaves_starts_when_the_slot_frees() {
+    let trace = Arc::new(Trace::default());
+    let requests = Requests::new(1, Duration::from_secs(30));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(crate::listener::serve_app(
+        listener,
+        app(trace.clone(), requests, true),
+        Duration::from_secs(30),
+        None,
+        None,
+        Admission::default(),
+    ));
+    let first = send(addr).await;
+    trace.started_signal.notified().await;
+    let second = send(addr).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(trace.started.load(Ordering::SeqCst), 1);
+    drop(second);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    trace.release.add_permits(2);
+    let t = trace.clone();
+    until(move || t.ended.load(Ordering::SeqCst) == 2).await;
+    server.abort();
+    assert_eq!(trace.started.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
