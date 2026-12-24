@@ -213,55 +213,9 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 mod index_name_tests;
 
 /// The length bounds of an attribute name in a `KeySchema` or
-/// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
-
-/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
-/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
-/// `DynamoDB` lists them: the key schema of each global secondary index, the
-/// table's key schema, the attribute definitions, then the key schema of
-/// each local secondary index. These members have no pattern. The length is
-/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
-/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
-/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
-///
-/// Only `CreateTable` calls this. A restore does not, so that the backup of
-/// a table that an earlier release created with a longer name still
-/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
-/// it either, although `DynamoDB` refuses such a name in both (#2271).
-///
-/// # Errors
-///
-/// `ValidationException` with one clause per name outside the bounds, up to
-/// 10 (`CLAUSE_LIMIT`).
-pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    fn push_keys<'a>(
-        members: &mut Vec<(&'a str, String)>,
-        prefix: &str,
-        schema: &'a [KeySchemaElement],
-    ) {
-        members.extend(schema.iter().enumerate().map(|(n, key)| {
-            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
-            (key.attribute_name.as_str(), path)
-        }));
-    }
-    let mut members = Vec::new();
-    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &gsi.key_schema);
-    }
-    push_keys(&mut members, "", &input.key_schema);
-    for (n, definition) in input.attribute_definitions.iter().enumerate() {
-        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
-        members.push((definition.attribute_name.as_str(), path));
-    }
-    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &lsi.key_schema);
-    }
-    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
-}
+/// `AttributeDefinitions` member, in characters. `CreateTable` checks them
+/// with its other member constraints, in the engine.
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 #[cfg(test)]
 mod key_attribute_name_length_tests;

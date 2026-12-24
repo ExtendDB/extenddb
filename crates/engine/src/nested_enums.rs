@@ -24,7 +24,7 @@
 
 use serde_json::Value;
 
-use extenddb_core::error::{DynamoDbError, validation_errors};
+use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 
 /// The values of `ProjectionType`, in the service's order.
 const PROJECTION_TYPES: &[&str] = &["ALL", "INCLUDE", "KEYS_ONLY"];
@@ -241,10 +241,12 @@ const UPDATE_TABLE: &[(&str, Shape)] = &[
     ),
 ];
 
-/// Each member outside its set or over its length: the value sent, the
-/// member's path and the constraint it fails.
+/// Each member constraint fault of the body: the value sent (`None` for a
+/// missing member, which the service writes as `Value null`), the member's
+/// path and the constraint it fails. [`crate::table_constraints`] records
+/// the faults this module does not.
 #[derive(Default)]
-pub(crate) struct EnumFaults(Vec<(String, String, String)>);
+pub(crate) struct EnumFaults(pub(crate) Vec<(Option<String>, String, String)>);
 
 impl EnumFaults {
     pub(crate) fn create_table(body: &mut Value) -> Result<Self, DynamoDbError> {
@@ -253,6 +255,8 @@ impl EnumFaults {
         faults.sse_specification(body);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
+        faults.table_members(body);
+        faults.create_table_members(body);
         faults.member_types(body, CREATE_TABLE)
     }
 
@@ -260,6 +264,8 @@ impl EnumFaults {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexUpdates", true);
         faults.stream_view_type(body);
+        faults.table_members(body);
+        faults.update_table_members(body);
         faults.member_types(body, UPDATE_TABLE)
     }
 
@@ -281,15 +287,27 @@ impl EnumFaults {
             return Ok(());
         }
         // The first ten faults in the service's order, and the count says 10
-        // too (measured 2026-12-02 with twelve enum faults).
-        let faults: Vec<(&str, &str, &str)> = self
-            .0
-            .iter()
+        // too (measured 2026-12-02 with twelve enum faults and 2026-12-24
+        // with eleven faults of five members).
+        let mut faults: Vec<_> = self.0.iter().collect();
+        faults.sort_by_cached_key(|(_, path, _)| crate::table_constraints::member_order(path));
+        let clauses: Vec<String> = faults
+            .into_iter()
             .take(crate::request_limits::MAX_PARTS)
-            .map(|(value, path, constraint)| (value.as_str(), path.as_str(), constraint.as_str()))
+            .map(|(value, path, constraint)| match value {
+                Some(value) => {
+                    format!(
+                        "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
+                    )
+                }
+                None => {
+                    format!("Value null at '{path}' failed to satisfy constraint: {constraint}")
+                }
+            })
             .collect();
-        let message = validation_errors(&faults);
-        Err(DynamoDbError::ValidationException(message))
+        Err(DynamoDbError::ValidationException(
+            validation_errors_detected(&clauses),
+        ))
     }
 
     /// The `Projection.ProjectionType` of each element of the list `member`,
@@ -319,7 +337,7 @@ impl EnumFaults {
                 crate::request_limits::length_constraint(key, KMS_MASTER_KEY_ID_MAX)
         {
             self.0.push((
-                key.to_owned(),
+                Some(key.to_owned()),
                 "sSESpecification.kMSMasterKeyId".to_owned(),
                 constraint,
             ));
@@ -341,13 +359,13 @@ impl EnumFaults {
 
     /// A string `value` outside `valid`. The member then holds the first
     /// value of `valid`, so that the read goes on past it.
-    fn one_of(&mut self, value: Option<&mut Value>, path: String, valid: &[&str]) {
+    pub(crate) fn one_of(&mut self, value: Option<&mut Value>, path: String, valid: &[&str]) {
         if let Some(value) = value
             && let Some(sent) = value.as_str()
             && !valid.contains(&sent)
         {
             let constraint = crate::enum_constraint(valid);
-            self.0.push((sent.to_owned(), path, constraint));
+            self.0.push((Some(sent.to_owned()), path, constraint));
             *value = Value::from(valid[0]);
         }
     }

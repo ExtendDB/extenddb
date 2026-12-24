@@ -487,14 +487,15 @@ fn a_deleting_table_has_its_own_sentence() {
 /// refuses it as a `SerializationException`, as before the member check.
 #[test]
 fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
+    use crate::nested_enums::EnumFaults;
     let null_member = "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null";
     for spec in [
         serde_json::json!({}),
         serde_json::json!({"StreamViewType": "KEYS_ONLY"}),
         serde_json::json!({"StreamEnabled": null}),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        match crate::require_stream_enabled_member(&body) {
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        match EnumFaults::update_table(&mut body).and_then(|faults| faults.check()) {
             Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, null_member),
             other => panic!("{other:?}"),
         }
@@ -505,8 +506,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
         serde_json::json!([]),
         serde_json::json!(true),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        crate::require_stream_enabled_member(&body).expect("not the member check's case");
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        EnumFaults::update_table(&mut body)
+            .and_then(|faults| faults.check())
+            .expect("not the member check's case");
         let err = serde_json::from_value::<UpdateTableInput>(body)
             .map_err(crate::deserialize_error)
             .expect_err("a non-object specification does not deserialise");
@@ -515,8 +518,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
             "{err:?}"
         );
     }
-    let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
-    crate::require_stream_enabled_member(&body).expect("an absent member");
+    let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
+    EnumFaults::update_table(&mut body)
+        .and_then(|faults| faults.check())
+        .expect("an absent member");
 }
 
 /// A table that is not ACTIVE, and an index `Create` naming an index the

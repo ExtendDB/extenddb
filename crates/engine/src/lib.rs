@@ -78,6 +78,7 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
+mod table_constraints;
 pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
@@ -324,26 +325,6 @@ pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -
     }
     log_storage_fault!(e, "storage internal error");
     DynamoDbError::InternalServerError("Internal server error".to_owned())
-}
-
-/// The null-member sentence for a `StreamSpecification` object without
-/// `StreamEnabled`, on `CreateTable` and `UpdateTable` alike (measured
-/// 2026-10-24). Checked before the body is deserialised, where the missing
-/// field would otherwise surface as a serialization error; its order against
-/// the other request checks is not measured. A `StreamSpecification` that is
-/// not an object is left to deserialisation, which refuses it as a
-/// `SerializationException`.
-pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<(), DynamoDbError> {
-    if let Some(spec) = body.get("StreamSpecification").filter(|v| v.is_object())
-        && spec
-            .get("StreamEnabled")
-            .is_none_or(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// Map a serde deserialization error to the appropriate `DynamoDB` error type.
