@@ -44,6 +44,9 @@
 //! * a pause in a write that stores a stream record, between taking the
 //!   record's sequence number and the batch that stores the record, so a test
 //!   can store a record with a higher number in that gap and read the shard;
+//! * a pause in UpdateTable between its read of the row and its write of
+//!   the `tables` row, so a test can change the row in that gap and see the
+//!   write's conditions and the refusal after an unapplied write;
 //! * a pause in a TTL sweep between taking the REMOVE record's number and
 //!   the claim LWT, so a test can read the shard while only the taken number
 //!   holds it;
@@ -225,6 +228,7 @@ mod armed {
         pub(super) gsi_worker_before_wait: HashMap<String, Arc<Pause>>,
         pub(super) before_stream_record_batch: HashMap<String, Arc<Pause>>,
         pub(super) before_ttl_claim: HashMap<String, Arc<Pause>>,
+        pub(super) before_update_table_write: HashMap<String, Arc<Pause>>,
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
         pub(super) rollback_write_failures: std::collections::HashSet<(String, String)>,
@@ -1198,6 +1202,32 @@ pub fn pause_before_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
             .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
     });
     pause
+}
+
+/// Arm a pause in the next UpdateTable of `account_id`, after it read the row
+/// and before it writes the `tables` row. The pause is taken once and then
+/// disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_update_table_write(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_update_table_write
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for the UpdateTable write of
+/// `account_id`.
+pub(crate) async fn before_update_table_write(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.before_update_table_write.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Hold here if a test armed a pause for a TTL claim of `account_id`.
