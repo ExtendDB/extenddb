@@ -5,9 +5,9 @@
 //! `BatchWriteItem`: the gate answers it with the member's lower bound, ahead
 //! of the name faults it answers itself, and lists it with the names over
 //! 1024 characters. Each row is the service's answer, measured in us-east-1
-//! on 2026-12-24, each request sent twice, except that `BatchGetItem` listed
-//! an empty key and a key over 1024 characters in either order and the gate
-//! lists them sorted.
+//! on 2026-12-24, each request sent twice, except that `BatchGetItem` and
+//! `BatchWriteItem` listed an empty key and a key over 1024 characters in
+//! either order and the gate lists them sorted.
 
 use serde_json::{Value, json};
 
@@ -151,4 +151,127 @@ fn without_an_empty_name_the_gate_answers_as_before() {
     let input = json!({ "TransactItems": [put("abc"), put("bad name!")] });
     let m = message("TransactWriteItems", &input).expect("refused");
     assert!(m.contains("regular expression pattern"), "{m}");
+}
+
+fn at(n: usize, op: &str) -> String {
+    format!("TransactItems.{n}.member.{op}.TableName")
+}
+
+/// An action's members come in the order `ConditionCheck`, `Delete`, `Put`,
+/// `Update`, for empty names and for names over 1024 characters beside a
+/// name outside the pattern.
+#[test]
+fn the_members_of_one_action_are_listed_in_the_measured_order() {
+    let (l, m, n) = ("a".repeat(1025), "b".repeat(1025), "c".repeat(1025));
+    let key = json!({ "pk": { "S": "a" } });
+    let check = |t: &str| json!({ "TableName": t, "Key": key, "ConditionExpression": "attribute_exists(pk)" });
+    let update = |t: &str| {
+        json!({ "TableName": t, "Key": key, "UpdateExpression": "SET x = :v",
+        "ExpressionAttributeValues": { ":v": { "S": "1" } } })
+    };
+    let delete = |t: &str| json!({ "TableName": t, "Key": key });
+    let item = |t: &str| json!({ "TableName": t, "Item": key });
+    let (cc, del, put_at, upd) = (
+        at(0, "ConditionCheck"),
+        at(0, "Delete"),
+        at(0, "Put"),
+        at(0, "Update"),
+    );
+    let rows = [
+        (
+            json!([{ "Put": item(""), "Delete": delete("") }]),
+            vec![
+                (del.as_str(), AT_LEAST_ONE),
+                (put_at.as_str(), AT_LEAST_ONE),
+            ],
+        ),
+        (
+            json!([{ "Update": update(""), "Put": item(""), "Delete": delete(""), "ConditionCheck": check("") }]),
+            vec![
+                (cc.as_str(), AT_LEAST_ONE),
+                (del.as_str(), AT_LEAST_ONE),
+                (put_at.as_str(), AT_LEAST_ONE),
+                (upd.as_str(), AT_LEAST_ONE),
+            ],
+        ),
+        (
+            json!([{ "Put": item(&l), "Delete": delete(&m), "ConditionCheck": check(&n) }, put("bad name!")]),
+            vec![
+                (cc.as_str(), AT_MOST_1024),
+                (del.as_str(), AT_MOST_1024),
+                (put_at.as_str(), AT_MOST_1024),
+            ],
+        ),
+        (
+            json!([{ "Update": update(&l), "Put": item(&m) }, put("bad name!")]),
+            vec![
+                (put_at.as_str(), AT_MOST_1024),
+                (upd.as_str(), AT_MOST_1024),
+            ],
+        ),
+    ];
+    for (items, faults) in rows {
+        let input = json!({ "TransactItems": items });
+        assert_eq!(
+            message("TransactWriteItems", &input),
+            clauses(&faults),
+            "{input}"
+        );
+    }
+}
+
+/// At most 10 clauses; a table ARN over 1024 characters beside an empty name;
+/// and a value of another JSON type, which the handler answers first.
+#[test]
+fn the_list_is_capped_takes_long_arns_and_waits_for_a_type_fault() {
+    let eleven: Vec<Value> = (0..11).map(|_| put("")).collect();
+    let ten_at: Vec<String> = (0..10).map(|n| at(n, "Put")).collect();
+    let ten: Vec<(&str, &str)> = ten_at.iter().map(|l| (l.as_str(), AT_LEAST_ONE)).collect();
+    let input = json!({ "TransactItems": eleven });
+    assert_eq!(message("TransactWriteItems", &input), clauses(&ten));
+
+    let arn = format!(
+        "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+        "a".repeat(2000)
+    );
+    let input = json!({ "TransactItems": [put(&arn), put("")] });
+    let want = clauses(&[
+        (at(0, "Put").as_str(), AT_MOST_1024),
+        (at(1, "Put").as_str(), AT_LEAST_ONE),
+    ]);
+    assert_eq!(message("TransactWriteItems", &input), want);
+    let arn_at = format!("RequestItems.{arn}");
+    for (operation, entry) in [
+        ("BatchGetItem", json!({ "Keys": [{ "pk": { "S": "a" } }] })),
+        (
+            "BatchWriteItem",
+            json!([{ "PutRequest": { "Item": { "pk": { "S": "a" } } } }]),
+        ),
+    ] {
+        let input = json!({ "RequestItems": { "": entry, arn.as_str(): entry } });
+        let want = clauses(&[
+            ("RequestItems.", AT_LEAST_ONE),
+            (arn_at.as_str(), AT_MOST_1024),
+        ]);
+        assert_eq!(message(operation, &input), want, "{operation}");
+    }
+
+    let typed = [
+        (
+            "TransactWriteItems",
+            json!({ "TransactItems": [put(""), { "Put": { "TableName": 5, "Item": {} } }] }),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "": { "Keys": [{ "pk": { "S": "a" } }], "ConsistentRead": "x" } } }),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "": { "Keys": "x" } } }),
+        ),
+        ("BatchWriteItem", json!({ "RequestItems": { "": "x" } })),
+    ];
+    for (operation, input) in typed {
+        assert_eq!(message(operation, &input), None, "{operation} {input}");
+    }
 }

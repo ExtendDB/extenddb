@@ -10,9 +10,12 @@ fault comes ahead of a missing table, a name of 2 characters, a name outside
 the pattern, a table ARN of a bad length, an action with no operation, an
 unknown ReturnConsumedCapacity and a projection fault, and is listed with a
 name over 1024 characters. Measured in us-east-1 on 2026-12-24, each request
-sent twice with the same answer, except that BatchGetItem listed an empty key
-and a key over 1024 characters in either order; these tests send the empty
-key first, the order ExtendDB lists them in.
+sent twice with the same answer, except that BatchGetItem and BatchWriteItem
+listed an empty key and a key over 1024 characters in either order, so the
+batch tests compare the clauses in any order. The members of one action come
+in the order ConditionCheck, Delete, Put, Update, and one message lists at
+most 10 clauses. A value of another JSON type comes first, as
+SerializationException.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import pytest
 
 from conftest import refused, scoped_table
+from raw_signed_request import client_post
 
 AT_LEAST_ONE = "Member must have length greater than or equal to 1"
 AT_MOST_1024 = "Member must have length less than or equal to 1024"
@@ -31,6 +35,13 @@ def clauses(*faults: tuple[str, str]) -> str:
     parts = [f"Value at '{at}' failed to satisfy constraint: {c}" for at, c in faults]
     head = "1 validation error detected" if len(parts) == 1 else f"{len(parts)} validation errors detected"
     return f"{head}: " + "; ".join(parts)
+
+
+def unordered(message: str) -> tuple[str, list[str]]:
+    """The head and the sorted clauses of a message, for the batch rows whose
+    clause order the service varies."""
+    head, _, rest = message.partition(": ")
+    return head, sorted(rest.split("; "))
 
 
 def put(table: str, pk: str = "a") -> dict:
@@ -83,6 +94,25 @@ def transact_rows(table: str) -> list[tuple[str, list, str]]:
         ("before_missing_table", [put(""), put(table + "-absent")], clauses(empty_at(0))),
         ("item_without_key", [{"Put": {"TableName": "", "Item": {"x": {"S": "1"}}}}], clauses(empty_at(0))),
         (
+            "put_and_delete",
+            [{"Put": {"TableName": "", "Item": KEY}, "Delete": {"TableName": "", "Key": KEY}}],
+            clauses(empty_at(0, "Delete"), empty_at(0)),
+        ),
+        (
+            "all_four_members",
+            [{"Update": {"TableName": "", "Key": KEY, "UpdateExpression": "SET x = :v",
+                         "ExpressionAttributeValues": {":v": {"S": "1"}}},
+              "Put": {"TableName": "", "Item": KEY},
+              "Delete": {"TableName": "", "Key": KEY},
+              "ConditionCheck": {"TableName": "", "Key": KEY, "ConditionExpression": "attribute_exists(pk)"}}],
+            clauses(empty_at(0, "ConditionCheck"), empty_at(0, "Delete"), empty_at(0), empty_at(0, "Update")),
+        ),
+        (
+            "eleven_empty_names_list_ten",
+            [put("", str(n)) for n in range(11)],
+            clauses(*[empty_at(n) for n in range(10)]),
+        ),
+        (
             "two_members",
             [{"Put": {"TableName": "", "Item": KEY},
               "ConditionCheck": {"TableName": "", "Key": KEY, "ConditionExpression": "attribute_exists(pk)"}}],
@@ -130,14 +160,14 @@ WRITE_ENTRY = [{"PutRequest": {"Item": KEY}}]
 def test_batch_get_item_refuses_an_empty_table_name(dynamodb_client_no_validation, table, row):
     _, request_items, want = batch_rows(table, GET_ENTRY)[row]
     client = dynamodb_client_no_validation
-    assert refused(lambda: client.batch_get_item(RequestItems=request_items)) == want
+    assert unordered(refused(lambda: client.batch_get_item(RequestItems=request_items))) == unordered(want)
 
 
 @pytest.mark.parametrize("row", range(len(batch_rows("t", WRITE_ENTRY))), ids=[r[0] for r in batch_rows("t", WRITE_ENTRY)])
 def test_batch_write_item_refuses_an_empty_table_name(dynamodb_client_no_validation, table, row):
     _, request_items, want = batch_rows(table, WRITE_ENTRY)[row]
     client = dynamodb_client_no_validation
-    assert refused(lambda: client.batch_write_item(RequestItems=request_items)) == want
+    assert unordered(refused(lambda: client.batch_write_item(RequestItems=request_items))) == unordered(want)
 
 
 def test_batch_get_item_empty_name_comes_ahead_of_a_projection_fault_and_an_unknown_enum(
@@ -151,3 +181,20 @@ def test_batch_get_item_empty_name_comes_ahead_of_a_projection_fault_and_an_unkn
         RequestItems={"": GET_ENTRY}, ReturnConsumedCapacity="BAD")) == want
     assert refused(lambda: client.batch_write_item(
         RequestItems={"": WRITE_ENTRY}, ReturnConsumedCapacity="BAD")) == want
+
+
+@pytest.mark.parametrize(
+    "operation,request_body",
+    [
+        ("TransactWriteItems", {"TransactItems": [put(""), {"Put": {"TableName": 5, "Item": KEY}}]}),
+        ("BatchGetItem", {"RequestItems": {"": {"Keys": [KEY], "ConsistentRead": "x"}}}),
+        ("BatchGetItem", {"RequestItems": {"": {"Keys": "x"}}}),
+        ("BatchWriteItem", {"RequestItems": {"": "x"}}),
+    ],
+    ids=["transact_number_name", "batch_get_consistent_read_string", "batch_get_keys_string", "batch_write_string"],
+)
+def test_a_value_of_another_json_type_comes_ahead_of_an_empty_name(
+    dynamodb_client_no_validation, operation, request_body
+):
+    status, body = client_post(dynamodb_client_no_validation, operation, request_body)
+    assert (status, body.get("__type", "").rsplit("#", 1)[-1]) == (400, "SerializationException"), body
