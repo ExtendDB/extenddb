@@ -261,6 +261,44 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
     }
 }
 
+/// While a table is CREATING the service answers `UpdateTimeToLive` as for a
+/// missing table, an enable and a disable alike, and `DescribeTimeToLive`
+/// with its CREATING sentence (measured 2026-12-24, twice each).
+#[tokio::test]
+async fn update_time_to_live_answers_a_creating_table_as_missing() {
+    let (ctx, settings) = context().await;
+    set_delay(&settings, "3600").await;
+    let mut body = request("tbl", &on_demand());
+    body["KeySchema"] = json!([{"AttributeName": KEY, "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([{"AttributeName": KEY, "AttributeType": "S"}]);
+    call(&ctx, "CreateTable", body).await.expect("CreateTable");
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
+
+    for enabled in [true, false] {
+        let err = call(
+            &ctx,
+            "UpdateTimeToLive",
+            json!({"TableName": "tbl",
+                "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
+        )
+        .await
+        .expect_err("refused while CREATING");
+        assert!(
+            matches!(&err, DynamoDbError::ResourceNotFoundException(_)),
+            "Enabled {enabled}: {err:?}"
+        );
+    }
+    let err = call(&ctx, "DescribeTimeToLive", json!({"TableName": "tbl"}))
+        .await
+        .expect_err("refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m.contains("while table is in CREATING state")),
+        "{err:?}"
+    );
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
+}
+
 /// Of capacity changes sent at the same moment, one applies and the others
 /// get the IOPS sentence: the backend decides in the write that opens the
 /// window, not from a status the engine read before it.

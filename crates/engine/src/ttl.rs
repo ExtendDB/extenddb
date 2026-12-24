@@ -129,7 +129,8 @@ fn check_ttl_transition(
 /// Returns `ValidationException` if the attribute name is empty, if TTL is
 /// already in the requested state (idempotency check), or if TTL is enabled
 /// on an attribute other than the one the request names.
-/// Returns `ResourceNotFoundException` if the table does not exist.
+/// Returns `ResourceNotFoundException` if the table does not exist or is
+/// `CREATING`.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
     body: Value,
@@ -140,6 +141,19 @@ pub async fn handle_update_time_to_live(
 
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
+
+    // The service answers a CREATING table, a restore target too, as a missing
+    // one, in both directions and ahead of the TTL state checks (measured
+    // 2026-12-24). UPDATING is never stored, so the write below serves it.
+    let status = crate::table_lifecycle::read_table_description(&input.table_name, ctx)
+        .await
+        .map_err(storage_to_dynamo)?
+        .table_status;
+    if status == TableStatus::Creating {
+        return Err(storage_to_dynamo(StorageError::TableNotFound(
+            input.table_name,
+        )));
+    }
 
     let current = ctx
         .storage
@@ -305,11 +319,11 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
         // TTL on a table with an asynchronously propagated GSI): a client
         // error, which SDKs do not retry.
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
-        StorageError::TableNotFound(_name) => {
+        // `update_ttl` refuses only a CREATING row, one that turned CREATING
+        // after the status read (deleted and created again): the service
+        // answers that table as a missing one.
+        StorageError::TableNotFound(_) | StorageError::TableNotActive(_) => {
             DynamoDbError::ResourceNotFoundException("Requested resource not found".to_string())
-        }
-        StorageError::TableNotActive(name) => {
-            DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
         StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
         other => {
@@ -377,6 +391,18 @@ mod tests {
                 "{status:?} must be served"
             );
         }
+    }
+
+    /// A storage refusal of a CREATING row gets the missing-table answer.
+    #[test]
+    fn a_creating_row_is_answered_as_missing() {
+        let missing = storage_to_dynamo(StorageError::TableNotFound("t".to_owned()));
+        let creating = storage_to_dynamo(StorageError::TableNotActive("t".to_owned()));
+        assert!(
+            matches!(&missing, DynamoDbError::ResourceNotFoundException(_)),
+            "{missing:?}"
+        );
+        assert_eq!(format!("{creating:?}"), format!("{missing:?}"));
     }
 
     #[test]
