@@ -129,6 +129,7 @@ mod update_item;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
+mod write_read_prefix;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
 
@@ -390,7 +391,7 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
 /// When `TableName`, `Item` or `Key` is absent or null, the service lists that
 /// member beside the value set fault in one message. This read does not give
 /// that message (#2576). Any other error of the read goes to
-/// [`deserialize_error`].
+/// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T, DynamoDbError> {
@@ -405,6 +406,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(serde_json::Value::Object(entries)) => Some(entries.len()),
         Some(_) => None,
     };
+    let prefix = write_read_prefix::WriteReadPrefix::of(&body);
     read_body(body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
@@ -412,7 +414,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
                 extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
             });
         refusal.map_or_else(
-            || deserialize_error(e),
+            || prefix.apply(deserialize_error(e)),
             expression_helpers::single_item_write_prefix,
         )
     })

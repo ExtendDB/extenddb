@@ -127,6 +127,11 @@ where
     for (key, _) in &members {
         validate_placeholder_key(key, prefix, field_name).map_err(de::Error::custom)?;
     }
+    if kind == MapKind::Values
+        && let Some(refusal) = crate::value_faults::keyed_values_refusal(&members)
+    {
+        return Err(de::Error::custom(refusal));
+    }
     let mut out = HashMap::with_capacity(members.len());
     for (key, value) in members {
         if kind == MapKind::Values {
@@ -223,19 +228,8 @@ where
         ':',
         "ExpressionAttributeValues",
         MapKind::Values,
-        |key, value| {
-            // Empty AttributeValue (no datatype). Caught here so the error names
-            // its key. Mirrors the empty-object check in `types::attribute_value`;
-            // keep in sync. Only the empty case is prefixed, matching DynamoDB.
-            if value.as_object().is_some_and(serde_json::Map::is_empty) {
-                return Err(format!(
-                    "ExpressionAttributeValues contains invalid value: Supplied \
-                     AttributeValue is empty, must contain exactly one of the \
-                     supported datatypes for key {key}"
-                ));
-            }
-            Ok(())
-        },
+        // An empty value is named with its key by `value_faults`.
+        |_, _| Ok(()),
         serde_json::from_value::<AttributeValue>,
     )
 }
@@ -342,7 +336,8 @@ pub(crate) fn typed_members(members: &Map<String, Value>) -> impl Iterator<Item 
 }
 
 /// The `AttributeValue` type descriptors ExtendDB recognizes.
-const KNOWN_DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
+pub(crate) const KNOWN_DESCRIPTORS: &[&str] =
+    &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
 
 /// Read one `ExclusiveStartKey` value, and each value nested in its `L` or
 /// `M`, as DynamoDB does when each payload is valid (measured 2026-12-01,
@@ -746,13 +741,15 @@ mod tests {
                 values_key.to_owned(),
             ),
             ("names", r#""b":"x""#, r##""#c":"""##, empty_name("#c")),
-            // A value refused for its content is met in its bucket.
+            // Beside an empty value, a value refused for its content is
+            // named with its key (2026-12-24).
             (
                 "values",
                 r#"":b":{"NULL":false}"#,
                 r#"":a":{}"#,
-                "One or more parameter values were invalid: Null attribute value types \
-                 must have the value of true"
+                "ExpressionAttributeValues contains invalid value: One or more parameter \
+                 values were invalid: Null attribute value types must have the value of \
+                 true for key :b"
                     .to_owned(),
             ),
             // A `BS` whose members decode alike once a missing padding is
