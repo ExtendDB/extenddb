@@ -324,8 +324,8 @@ pub fn resolve_condition(
     // The whole condition, syntax and semantics, is checked here before the
     // caller looks at any other expression, as the service does. The operator
     // count follows the semantic pass, before the unused placeholder check and
-    // the table lookup. TransactWriteItems has no count: it does not call this
-    // function, and the service counts it the same way (measured 2026-11-19).
+    // the table lookup. TransactWriteItems counts in `parse_write_expressions`
+    // in the same order (measured 2026-11-19 and 2026-12-24).
     // The size of the condition with its names and values follows the count
     // (measured 2026-12-15).
     let condition = match condition_expression {
