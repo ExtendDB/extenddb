@@ -95,6 +95,14 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             if let Some(key) = size_of_key(&operands, keys) {
                 return Role::PathAndKey(key);
             }
+            // A list of one is the equality it is split into when it holds a
+            // value, and the service refuses `sk IN [size(sk)]` (measured
+            // 2026-12-24) where `sk IN ['a', size(sk)]` runs.
+            if let [only] = items.as_slice()
+                && let Some(key) = size_of_key(&[only], keys)
+            {
+                return Role::PathAndKey(key);
+            }
             if bare_key(v, keys).is_some() {
                 return Role::OnKey;
             }
@@ -345,19 +353,27 @@ fn mirror(op: CompareOp) -> CompareOp {
 /// The key attribute a `size` call among `operands` takes as its argument
 /// (measured 2026-12-07 on #1673: `size(sk) IN [1]` and `size(sk) BETWEEN 1
 /// AND 1` are refused as a filter on a key, `size(sk) = 1` runs).
-// shortcut: only the first argument of `size` is read, so `size(sk, 1) IN [1]`
-// (a wrong operand count, whose service answer is not measured) is refused as
-// a filter on the key; read every argument if the service answers the arity error.
+///
+/// Measured 2026-12-24 beside `pk = 'p0'`: a bare key attribute as the first
+/// operand keeps its role, and the call is not asked about (`sk IN ['a',
+/// size(sk)]`, `sk NOT IN [size(sk)]` and `sk NOT BETWEEN size(sk) AND 'z'`
+/// run, `sk BETWEEN size(pk) AND 'z'` names sk). A call with more or fewer
+/// than one argument is the operand count refusal of the service, which is
+/// answered before this one (`a IN [size(sk, 1)]`).
 fn size_of_key<'a>(operands: &[&'a Operand], keys: KeyNames<'_>) -> Option<&'a str> {
+    if operands
+        .first()
+        .is_some_and(|v| bare_key(v, keys).is_some())
+    {
+        return None;
+    }
     operands.iter().find_map(|op| match op {
-        Operand::Function(name, args) if name == "size" => {
-            args.first().and_then(|arg| match arg {
-                // A path into a key names the key too (measured 2026-12-16:
-                // `size(sk.x) IN [1]` and `size(sk[0]) IN [1]`).
-                Operand::Path(path) if keys.is_key(&path.root) => Some(path.root.as_str()),
-                _ => None,
-            })
-        }
+        Operand::Function(name, args) if name == "size" && args.len() == 1 => match &args[0] {
+            // A path into a key names the key too (measured 2026-12-16:
+            // `size(sk.x) IN [1]` and `size(sk[0]) IN [1]`).
+            Operand::Path(path) if keys.is_key(&path.root) => Some(path.root.as_str()),
+            _ => None,
+        },
         _ => None,
     })
 }

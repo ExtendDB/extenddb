@@ -716,6 +716,42 @@ fn the_size_of_a_key_before_in_or_between_is_a_filter_on_the_key() {
     assert_eq!(refusal("size(sk) = 1"), None);
     assert_eq!(refusal("size(m) IN [1]"), None);
     assert_eq!(refusal("size(m) NOT IN [1]"), None);
+    // A bare key attribute as the first operand keeps its role and the later
+    // operands are not asked (measured 2026-12-24: the service names sk for
+    // `sk BETWEEN size(pk) AND 'z'`, and refuses `sk IN [size(sk)]` where
+    // `sk IN ['a', size(sk)]` runs).
+    for condition in [
+        "sk BETWEEN size(pk) AND 'z'",
+        "sk BETWEEN 'a' AND size(pk)",
+        "sk IN [size(sk)]",
+    ] {
+        assert_eq!(refusal(condition), named("sk"), "{condition}");
+    }
+    for condition in [
+        "sk NOT IN [size(sk)]",
+        "NOT sk BETWEEN size(pk) AND 'z'",
+        "sk NOT IN [size(pk)]",
+        "NOT sk IN [size(pk)]",
+        "sk NOT BETWEEN size(sk) AND 'z'",
+        "sk IN ['a', size(sk)]",
+        "sk IN [size(sk), 'a']",
+        "sk IN ['a', 'b', size(sk)]",
+        "sk IN ['a', size(sk.x)]",
+        "sk NOT IN [size(pk.x)]",
+        // The operand count refusal of `size` comes before this one.
+        "a IN [size(sk, 1)]",
+        "a BETWEEN size(sk, 1) AND 3",
+        "sk IN [size(sk, 1)]",
+        "size(sk, 1) IN [2]",
+    ] {
+        // The condition alone: the key reading may not take it as a filter
+        // on the key (`PathAndKey`).
+        let w = where_of(&select(condition));
+        assert!(
+            !matches!(roles::role(&w, KEYS), roles::Role::PathAndKey(_)),
+            "{condition}"
+        );
+    }
 }
 
 #[test]
