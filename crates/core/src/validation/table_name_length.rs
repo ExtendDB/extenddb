@@ -60,7 +60,7 @@ pub const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
 /// The clause of a table name under the minimum length. It names the
 /// service's minimum, 3, whatever the deployment's is, as the sentence of
 /// [`validate_table_name`] does.
-pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
+pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.

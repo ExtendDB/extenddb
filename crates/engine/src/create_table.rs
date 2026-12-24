@@ -24,6 +24,17 @@ fn input_error(e: serde_json::Error) -> DynamoDbError {
     crate::deserialize_error(e)
 }
 
+/// The service's answer to an empty `TableName` on `CreateTable` and
+/// `UpdateTable`: the length clause of its bound of 3 and the pattern
+/// clause (measured 2026-12-24).
+pub(crate) fn empty_table_name() -> DynamoDbError {
+    use extenddb_core::validation::table_name_length::{PATTERN_CLAUSE, TOO_SHORT};
+    DynamoDbError::ValidationException(extenddb_core::error::validation_errors(&[
+        ("", "tableName", TOO_SHORT),
+        ("", "tableName", PATTERN_CLAUSE),
+    ]))
+}
+
 fn missing_table_name() -> DynamoDbError {
     DynamoDbError::ValidationException(
         "The parameter 'TableName' is required but was not present in the request".to_owned(),
@@ -76,6 +87,9 @@ pub async fn handle_create_table(
         return Err(missing_table_name());
     }
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        if name.is_empty() {
+            return Err(empty_table_name());
+        }
         validate_table_name(name, &ctx.limits)?;
         validate_tags_member(&body)?;
         // The service answers a TableClass outside its set after the table

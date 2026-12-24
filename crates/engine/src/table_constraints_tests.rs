@@ -72,6 +72,35 @@ fn a_key_attribute_name_is_counted_in_characters() {
     }
 }
 
+/// A long list records at most ten faults of its own, and only ten are
+/// listed, so a body of many bad elements keeps a small record.
+#[test]
+fn a_long_list_keeps_the_record_small() {
+    let many = |element: Value| Value::Array(vec![element; 100_000]);
+    let index = serde_json::json!({"Projection": {"ProjectionType": "X"}});
+    let mut body = serde_json::json!({
+        "BillingMode": "BOGUS",
+        "KeySchema": many(serde_json::json!({})),
+        "AttributeDefinitions": many(serde_json::json!({})),
+        "GlobalSecondaryIndexes": many(index.clone()),
+        "LocalSecondaryIndexes": many(index),
+    });
+    let faults = crate::nested_enums::EnumFaults::create_table(&mut body).unwrap();
+    // Six list walks (the projection types and the other members of both
+    // index lists, the keys and the definitions) each stop after the
+    // element that brings their own count to ten, and an element adds at
+    // most four faults.
+    assert!(faults.0.len() <= 1 + 6 * (10 + 3), "{}", faults.0.len());
+    let mut update = serde_json::json!({
+        "TableName": "t",
+        "GlobalSecondaryIndexUpdates": many(serde_json::json!({"Delete": {}})),
+        "ReplicaUpdates": many(serde_json::json!({"Delete": {}})),
+        "GlobalTableWitnessUpdates": many(serde_json::json!({"Create": {}})),
+    });
+    let faults = crate::nested_enums::EnumFaults::update_table(&mut update).unwrap();
+    assert!(faults.0.len() <= 3 * 10, "{}", faults.0.len());
+}
+
 /// The request's members in a table of 32 buckets, a structure's in one of
 /// 16, and the elements of a list in their order.
 #[test]

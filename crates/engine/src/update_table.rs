@@ -36,17 +36,36 @@ pub async fn handle_update_table(
     // and a KeyType or AttributeType outside its set, which the typed read
     // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
-    // A bare name of a bad length answers ahead of the TableClass and of the
-    // member constraint faults (measured 2026-12-24). The server gate has
-    // checked an ARN and a name outside the pattern.
-    let name = body.get("TableName").and_then(Value::as_str);
-    if let Some(name) = name.filter(|n| !n.is_empty() && !n.starts_with("arn:")) {
-        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+    // A missing, null or empty name, or a bare name of a bad length, answers
+    // alone, after a member of the wrong JSON type and ahead of the
+    // TableClass and of the member constraint faults (measured 2026-12-24).
+    // The server gate has checked an ARN and a name outside the pattern.
+    match body.get("TableName") {
+        None | Some(Value::Null) => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body).unwrap_or_else(
+                    || {
+                        DynamoDbError::ValidationException(
+                            "1 validation error detected: Value null at 'tableName' failed to \
+                             satisfy constraint: Member must not be null"
+                                .to_owned(),
+                        )
+                    },
+                ),
+            );
+        }
+        Some(Value::String(name)) if name.is_empty() => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                    .unwrap_or_else(crate::create_table::empty_table_name),
+            );
+        }
+        Some(Value::String(name)) if !name.starts_with("arn:") => {
+            extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+        }
+        _ => {}
     }
-    if let Some(fault) = crate::nested_enums::table_class_fault(&body)
-        && let Some(name) = name
-    {
-        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
         return Err(fault);
     }
     // Then every member constraint fault in one message (see

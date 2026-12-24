@@ -275,6 +275,12 @@ impl EnumFaults {
     /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
     /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
     /// not hold.
+    /// The `SerializationException` of an `UpdateTable` member of the wrong
+    /// JSON type, whatever else the body holds.
+    pub(crate) fn update_table_type_fault(body: &Value) -> Option<DynamoDbError> {
+        wrong_type(body, &[TABLE, UPDATE_TABLE])
+    }
+
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
         if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
@@ -320,8 +326,14 @@ impl EnumFaults {
             ("/Projection/ProjectionType", "")
         };
         let path = format!("{}{}", member[..1].to_ascii_lowercase(), &member[1..]);
+        let start = self.0.len();
         let elements = body.get_mut(member).and_then(Value::as_array_mut);
         for (i, element) in elements.into_iter().flatten().enumerate() {
+            // Later faults of a long list are never listed; see
+            // `crate::table_constraints`.
+            if self.0.len() - start >= crate::request_limits::MAX_PARTS {
+                break;
+            }
             let at = format!("{path}.{}.member{segment}.projection.projectionType", i + 1);
             self.one_of(element.pointer_mut(pointer), at, PROJECTION_TYPES);
         }
@@ -397,9 +409,13 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
                 None
             }
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
-                .iter()
-                .find_map(|element| wrong_type(element, &[inner])),
+            // The service skips a null element (measured 2026-12-24).
+            (&List(inner), Value::Array(list))
+                if list.iter().all(|e| e.is_object() || e.is_null()) =>
+            {
+                list.iter()
+                    .find_map(|element| wrong_type(element, &[inner]))
+            }
             _ => Some(crate::serialization_exception(name.clone())),
         }
     })
