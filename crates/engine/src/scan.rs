@@ -212,7 +212,6 @@ pub async fn handle_scan(
             .as_ref()
             .is_some_and(|a| !a.is_empty()),
         input.index_name.is_some(),
-        extenddb_core::validation::IS_SCAN,
     )?;
 
     // Validate unused expression attributes
