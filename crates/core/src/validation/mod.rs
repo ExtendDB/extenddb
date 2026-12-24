@@ -2885,6 +2885,30 @@ pub fn validate_update_item_size(
     Ok(())
 }
 
+/// Size a transacted `Update` by its statement alone, before the transaction
+/// opens: the figure of [`update_statement_size`] against `max_bytes`, with the
+/// update wording. The service refuses the whole call with this top-level
+/// error, ahead of every condition (measured 2026-12-23). An update translated
+/// from a PartiQL `UPDATE` (`maps.finished_item_sizing`) has no statement
+/// figure and passes.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the update wording when the
+/// statement figure exceeds `max_bytes`.
+pub fn validate_update_statement_size(
+    actions: &[crate::expression::UpdateAction],
+    maps: &crate::expression::ExpressionMaps,
+    max_bytes: usize,
+) -> Result<(), DynamoDbError> {
+    if !maps.finished_item_sizing && update_statement_size(actions, maps)? > max_bytes {
+        return Err(DynamoDbError::ValidationException(
+            ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The bytes of the value placeholders in the operand of a `SET` or `ADD`
 /// clause, each at its item size, once for each use. A document path operand
 /// and the value read through it count nothing, and a function or an
@@ -2938,8 +2962,8 @@ fn update_statement_size(
 /// update wording. Measured against the service (us-east-1, 2026-10-19): a
 /// transacted Update accepts a finished item of exactly the limit and cancels
 /// one byte over with this wording. The service also holds a transacted Update
-/// to the statement figure of [`update_statement_size`], which ExtendDB does
-/// not check here (#937).
+/// to the statement figure of [`update_statement_size`], which the engine
+/// checks before the transaction opens with [`validate_update_statement_size`].
 ///
 /// # Errors
 ///
@@ -5542,7 +5566,10 @@ mod update_size_tests {
     //! These assert it at the function boundary so a developer can run them
     //! with `cargo test` and no server.
 
-    use super::{ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size};
+    use super::{
+        ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size,
+        validate_update_statement_size,
+    };
     use crate::expression::{ExpressionMaps, UpdateAction, parse_update, tokenize};
     use crate::types::{AttributeValue, Item};
 
@@ -5697,5 +5724,16 @@ mod update_size_tests {
         assert!(validate_update_item_size(&finished, &actions, &maps, 2).is_ok());
         let err = validate_update_item_size(&finished, &actions, &maps, 1).unwrap_err();
         assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+    }
+
+    #[test]
+    fn a_transacted_update_is_held_to_its_statement_before_the_transaction() {
+        let (actions, mut maps, _) = statement_over_a_small_item();
+        assert!(validate_update_statement_size(&actions, &maps, 11).is_ok());
+        let err = validate_update_statement_size(&actions, &maps, 10).unwrap_err();
+        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+        // A PartiQL UPDATE has no statement figure.
+        maps.finished_item_sizing = true;
+        assert!(validate_update_statement_size(&actions, &maps, 1).is_ok());
     }
 }

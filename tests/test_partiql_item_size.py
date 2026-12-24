@@ -207,3 +207,47 @@ def test_a_transacted_update_one_byte_over_cancels_the_transaction(dynamodb_clie
         ("ValidationError", UPDATE_WORDING)
     ]
     assert _stored(dynamodb_client, table, "t02") == 7
+
+
+@refused_on_default_backends_only
+def test_a_transacted_update_past_the_limit_cancels_with_its_reason(dynamodb_client, table):
+    """The statement is over the limit too, and a PartiQL member is still
+    sized by its finished item alone (measured us-east-1, 2026-12-23)."""
+    _base(dynamodb_client, table, "t03")
+    with pytest.raises(ClientError) as e:
+        _transact(dynamodb_client, table, "t03", "v" * (LIMIT + 100))
+    resp = e.value.response
+    assert resp["Error"]["Code"] == "TransactionCanceledException"
+    assert [(r.get("Code"), r.get("Message")) for r in resp["CancellationReasons"]] == [
+        ("ValidationError", UPDATE_WORDING)
+    ]
+    assert _stored(dynamodb_client, table, "t03") == 7
+
+
+def _if_not_exists_member(table: str, key: str) -> dict:
+    return {
+        "Statement": f'UPDATE "{table}" SET p = if_not_exists(p, ?) WHERE pk = ?',
+        "Parameters": [{"S": "v" * LIMIT}, {"S": key}],
+    }
+
+
+def test_a_transacted_value_that_if_not_exists_keeps_out_adds_nothing(dynamodb_client, table):
+    """TransactWriteItems refuses the same statement in an Update before the
+    transaction runs (measured us-east-1, 2026-12-23)."""
+    _base(dynamodb_client, table, "t04")
+    dynamodb_client.execute_transaction(TransactStatements=[_if_not_exists_member(table, "t04")])
+    assert _stored(dynamodb_client, table, "t04") == 7
+
+
+def test_a_false_where_on_another_member_cancels_the_transaction(dynamodb_client, table):
+    _base(dynamodb_client, table, "t05")
+    _base(dynamodb_client, table, "t06")
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[_if_not_exists_member(table, "t05"), {
+            "Statement": f'UPDATE "{table}" SET p = \'y\' WHERE pk = ? AND p = \'zz\'',
+            "Parameters": [{"S": "t06"}],
+        }])
+    resp = e.value.response
+    assert resp["Error"]["Code"] == "TransactionCanceledException"
+    assert [r.get("Code") for r in resp["CancellationReasons"]] == ["None", "ConditionalCheckFailed"]
+    assert _stored(dynamodb_client, table, "t05") == 7

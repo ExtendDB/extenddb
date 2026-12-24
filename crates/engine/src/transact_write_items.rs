@@ -132,8 +132,10 @@ pub(crate) async fn handle_compared_transact_write_items(
     //      schema, a key attribute named in an Update or a path into a key
     //      attribute (TransactionCanceledException with a ValidationError
     //      reason on the first offending item and None on every other;
-    //      conditions are not evaluated when any item fails here), then an
-    //      empty key value (top-level ValidationException),
+    //      conditions are not evaluated when any item fails here), with an
+    //      Update statement over the item size limit after the item's key
+    //      schema fault, then an empty key value (top-level
+    //      ValidationException each),
     //   5. duplicate targets (top-level ValidationException),
     //   6. a value an Update stores that is as deep as an item may not hold
     //      (ValidationError reason on that item).
@@ -147,7 +149,13 @@ pub(crate) async fn handle_compared_transact_write_items(
 
     let mut prepared: Vec<PreparedOp> = Vec::with_capacity(input.transact_items.len());
     for (twi, exprs) in input.transact_items.iter().zip(parsed) {
-        prepared.push(prepare_write_op(twi, exprs, ctx).await?);
+        let mut op = prepare_write_op(twi, exprs, ctx).await?;
+        // A PartiQL UPDATE member is sized by its finished item alone, as in
+        // ExecuteStatement (measured 2026-12-23).
+        if !strict_vector_bound && let PreparedOp::Update { maps, .. } = &mut op {
+            maps.finished_item_sizing = true;
+        }
+        prepared.push(op);
     }
 
     // The 4 MB request total comes after every table is looked up and before
