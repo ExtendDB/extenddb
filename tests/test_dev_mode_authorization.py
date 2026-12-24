@@ -396,7 +396,7 @@ class TestDevModeHostGuard:
     def test_browser_request_under_a_rebinding_host_is_refused(self, endpoint_url):
         resp = _list_tables_unsigned(endpoint_url, {"Origin": f"http://{_REBIND_HOST}"})
         assert resp.status_code == 403, resp.text
-        message = resp.json()["message"]
+        message = resp.json()["Message"]
         assert _GUARD_MESSAGE in message
         assert _REBIND_HOST in message
         _assert_security_headers(resp)
@@ -415,7 +415,7 @@ class TestDevModeHostGuard:
             timeout=10,
         )
         assert resp.status_code == 403, resp.text
-        assert _GUARD_MESSAGE in resp.json()["message"]
+        assert _GUARD_MESSAGE in resp.json()["Message"]
         _assert_security_headers(resp)
 
     def test_admin_get_under_the_endpoint_host_is_not_refused(self, endpoint_url):

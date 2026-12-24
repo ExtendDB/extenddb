@@ -112,7 +112,7 @@ def test_import_denies_the_name_to_every_caller_without_a_reason(callers, kind, 
     status, body = send(callers, kind, "ImportTable", import_body(name))
     assert status == 400, body
     assert body["__type"].endswith("AccessDeniedException"), body
-    assert body["message"] == denial(users[kind][0], account, "ImportTable", name)
+    assert body["Message"] == denial(users[kind][0], account, "ImportTable", name)
 
 
 @pytest.mark.parametrize("name", SUB_RESOURCE_NAMES)
@@ -121,7 +121,7 @@ def test_restore_denies_the_target_on_scan_after_the_backup_is_authorized(caller
     status, body = send(callers, "admin", "RestoreTableFromBackup", restore_body(account, name))
     assert status == 400, body
     assert body["__type"].endswith("AccessDeniedException"), body
-    assert body["message"] == denial(users["admin"][0], account, "Scan", name)
+    assert body["Message"] == denial(users["admin"][0], account, "Scan", name)
 
 
 def test_restore_keeps_the_backup_denial_for_a_caller_without_the_action(callers):
@@ -131,8 +131,8 @@ def test_restore_keeps_the_backup_denial_for_a_caller_without_the_action(callers
     )
     assert status == 400, body
     assert body["__type"].endswith("AccessDeniedException"), body
-    assert "dynamodb:RestoreTableFromBackup on resource" in body["message"], body
-    assert body["message"].endswith(
+    assert "dynamodb:RestoreTableFromBackup on resource" in body["Message"], body
+    assert body["Message"].endswith(
         "because no identity-based policy allows the dynamodb:RestoreTableFromBackup action"
     )
 
@@ -182,11 +182,11 @@ def test_an_own_account_arn_is_denied_like_any_other_sub_resource_name(callers, 
         status, body = send(callers, kind, "ImportTable", import_body(name))
         assert status == 400, body
         assert body["__type"].endswith("AccessDeniedException"), body
-        assert body["message"] == denial(users[kind][0], account, "ImportTable", name)
+        assert body["Message"] == denial(users[kind][0], account, "ImportTable", name)
     status, body = send(callers, "admin", "RestoreTableFromBackup", restore_body(account, name))
     assert status == 400, body
-    assert body["message"] == denial(users["admin"][0], account, "Scan", name)
+    assert body["Message"] == denial(users["admin"][0], account, "Scan", name)
     status, body = send(
         callers, "nopolicy", "RestoreTableFromBackup", restore_body(account, name)
     )
-    assert "dynamodb:RestoreTableFromBackup on resource" in body["message"], body
+    assert "dynamodb:RestoreTableFromBackup on resource" in body["Message"], body
