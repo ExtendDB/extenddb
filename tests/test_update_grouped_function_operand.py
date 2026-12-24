@@ -7,12 +7,16 @@
 around one function operand and a group around a whole SET value are
 accepted (#1156).
 
-Measured in us-east-1 on 2026-12-24, each request twice with the same answer.
+A call whose only operand is a group still answers redundant parentheses
+(#2787). Measured in us-east-1 on 2026-12-24, each request twice with the
+same answer.
 Dual-target: the same assertions run against DynamoDB and against an ExtendDB
 server (selected by EXTENDDB_TEST_ENDPOINT, see conftest).
 """
 
 from __future__ import annotations
+
+import uuid
 
 import pytest
 from botocore.exceptions import ClientError
@@ -91,10 +95,67 @@ def test_a_sum_in_a_function_operand_group_is_a_syntax_error(
 def test_transact_write_items_refuses_it_before_the_transaction(
     dynamodb_client, table, value, near
 ):
+    put_key = {"pk": {"S": f"{PK}-put"}}
+    for key in (put_key, {"pk": {"S": PK}}):
+        dynamodb_client.delete_item(TableName=table, Key=key)
     with pytest.raises(ClientError) as exc_info:
-        dynamodb_client.transact_write_items(TransactItems=[{"Update": _update(table, value)}])
+        dynamodb_client.transact_write_items(
+            TransactItems=[
+                {"Put": {"TableName": table, "Item": put_key}},
+                {"Update": _update(table, value)},
+            ]
+        )
     error = exc_info.value.response["Error"]
     assert (error["Code"], error["Message"]) == ("ValidationException", _syntax("+", near))
+    for key in (put_key, {"pk": {"S": PK}}):
+        assert "Item" not in dynamodb_client.get_item(
+            TableName=table, Key=key, ConsistentRead=True
+        )
+
+
+def test_a_reserved_word_ahead_of_the_depth_crossing_in_a_call_group(dynamodb_client, table):
+    """The 151st nesting level is the group of a function operand."""
+    for steps in (75, 76):
+        expression = (
+            "SET out = :n, b = (" + "if_not_exists(b, (" * steps + ":n" + "))" * steps + ")"
+        )
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_item(
+                TableName=table,
+                Key={"pk": {"S": PK}},
+                UpdateExpression=expression,
+                ExpressionAttributeValues={":n": VALUES[":n"]},
+            )
+        error = exc_info.value.response["Error"]
+        assert (error["Code"], error["Message"]) == (
+            "ValidationException",
+            PREFIX
+            + "Invalid UpdateExpression: Attribute name is a reserved keyword; "
+            "reserved keyword: out",
+        ), steps
+
+
+def test_a_token_retry_compares_the_translated_statement(dynamodb_client, table):
+    """`1.0` for `1` replays under one token; `+ 2` for `+ 1` does not."""
+    dynamodb_client.put_item(TableName=table, Item={"pk": {"S": PK}, "a": {"N": "1"}})
+    token = f"t1156-{uuid.uuid4().hex[:16]}"
+
+    def send(value: str) -> None:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[
+                {"Statement": f"UPDATE \"{table}\" SET a = {value} WHERE pk = '{PK}'"}
+            ],
+            ClientRequestToken=token,
+        )
+
+    send("if_not_exists(q, (a + 1) + 1)")
+    send("if_not_exists(q, (a + 1.0) + 1)")
+    with pytest.raises(ClientError) as exc_info:
+        send("if_not_exists(q, (a + 1) + 2)")
+    assert exc_info.value.response["Error"]["Code"] == "IdempotentParameterMismatchException"
+    item = dynamodb_client.get_item(TableName=table, Key={"pk": {"S": PK}}, ConsistentRead=True)
+    assert item["Item"]["a"] == {"N": "3"}
+    dynamodb_client.delete_item(TableName=table, Key={"pk": {"S": PK}})
 
 
 @pytest.mark.parametrize(

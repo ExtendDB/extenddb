@@ -142,6 +142,8 @@ pub(crate) async fn handle_compared_transact_write_items(
     let parsed: Vec<ParsedExpressions> = input
         .transact_items
         .iter()
+        // Only an ExecuteTransaction passes `strict_vector_bound` false, and its
+        // members are updates translated from PartiQL.
         .map(|twi| parse_write_expressions(twi, &ctx.limits, !strict_vector_bound))
         .collect::<Result<_, _>>()?;
 

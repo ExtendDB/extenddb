@@ -274,7 +274,7 @@ fn add_and_delete_values_answer_the_syntax_error() {
 
 #[test]
 fn a_group_in_a_function_operand_holds_one_operand() {
-    // Measured 2026-12-24 (us-east-1), twice each, probe rows in brackets.
+    // Measured 2026-12-24 (us-east-1), twice each, probe rows first.
     let rows = [
         ("R1", "SET a = if_not_exists(a, (:n + :n))", "+", ":n + :n"),
         ("R2", "SET a = if_not_exists(a, (:n - :n))", "-", ":n - :n"),
@@ -335,6 +335,25 @@ fn a_group_in_a_function_operand_holds_one_operand() {
             ":l + :l",
         ),
         ("Z4", "SET a = if_not_exists(a, (:n :n))", ":n", ":n :n)"),
+        (
+            "U6",
+            "SET a = if_not_exists(a, (b.c[0] + :n))",
+            "+",
+            "] + :n",
+        ),
+        ("E2", "SET a = if_not_exists(a, ((:n) + :n))", "+", ") + :n"),
+        (
+            "E3",
+            "SET a = list_append(a, ((:l + :l) + :l))",
+            "+",
+            ":l + :l",
+        ),
+        (
+            "U11",
+            "SET b = :n, a = list_append((:l - :l), :l)",
+            "-",
+            ":l - :l",
+        ),
         ("Z5", "SET a = if_not_exists(a, (:n", "<EOF>", ":n"),
     ];
     for (case, src, token, near) in rows {

@@ -330,6 +330,16 @@ fn crossing_call(call: &str) -> String {
     format!("{}{call}{}", "list_append(b, ".repeat(150), ")".repeat(150))
 }
 
+/// `SET out = :n, b = (` then `steps` calls, each with its second operand in
+/// a group, around `:n`.
+fn call_groups(steps: usize) -> String {
+    format!(
+        "SET out = :n, b = ({}:n{})",
+        "if_not_exists(b, (".repeat(steps),
+        "))".repeat(steps)
+    )
+}
+
 fn deep(levels: usize) -> String {
     let open = "list_append(b, ".repeat(levels);
     let close = ")".repeat(levels);
@@ -361,6 +371,10 @@ fn update_reserved_word_before_the_depth_crossing() {
         format!("SET b = list_append(out, {})", deep(150)),
         format!("SET out = :n, a = {}", crossing_call("foo(:n)")),
         format!("SET out = :n, a = {}", crossing_call("size(:n)")),
+        // The 151st level is the group of a function operand (measured
+        // 2026-12-24, 75 and 76 steps of a call and a group).
+        call_groups(75),
+        call_groups(76),
     ] {
         assert_eq!(update_err(&expr), reserved, "{expr}");
     }
