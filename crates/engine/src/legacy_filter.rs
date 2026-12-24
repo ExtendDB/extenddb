@@ -604,8 +604,8 @@ fn check_condition_operator(
         _ => {
             return Err(DynamoDbError::ValidationException(format!(
                 "Value '{operator}' at '{member}.member.comparisonOperator' failed to satisfy \
-                 constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, \
-                 NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+                 constraint: {}",
+                crate::enum_constraint(crate::older_form::COMPARISON_OPERATORS)
             )));
         }
     };
