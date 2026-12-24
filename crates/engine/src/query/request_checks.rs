@@ -44,7 +44,7 @@ pub(super) fn check_request(
     mut body: Value,
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
-    crate::query_key_values::validate_query_request_body(&body)?;
+    crate::query_key_values::validate_query_request_body(&body, limits)?;
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -310,8 +310,9 @@ fn key_condition_refs(
 /// `ExpressionAttributeNames` without the `#`. Authorization calls this before
 /// the IAM decision. The service refuses a duplicate for every principal
 /// (measured 2026-11-19, us-east-1). For an invalid `Select`, every principal
-/// gets the `Select` text or a fault that `check_request` reports ahead of it.
-/// That answer is not measured for a principal the policy denies.
+/// gets the fault `check_request` reports first. A bad `AttributesToGet` name
+/// beside an invalid `Select` is answered with the name, as the service does
+/// (2026-12-12, us-east-1).
 ///
 /// # Errors
 ///
@@ -444,5 +445,48 @@ mod tests {
                 "{label}: {got:?}"
             );
         }
+    }
+
+    /// A bad `AttributesToGet` name beside an invalid `Select`: ahead of the
+    /// IAM decision the body gets the name, as the service answers (2026-12-12,
+    /// us-east-1). A good list leaves the `Select` text.
+    #[test]
+    fn a_bad_name_beside_an_invalid_select_is_the_answer_ahead_of_authorization() {
+        let legacy =
+            json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+        let select = |names: Value| {
+            let body = json!({"TableName": "t", "KeyConditions": legacy, "Select": "BOGUS",
+                              "AttributesToGet": names});
+            refuse_duplicate_key_condition(&body, &HashMap::new(), &LimitsConfig::default())
+        };
+        for (names, want) in [
+            (
+                json!(["a", "a"]),
+                "One or more parameter values were invalid: Duplicate value in attribute name: a",
+            ),
+            (json!([""]), "Empty attribute name"),
+        ] {
+            let got = select(names.clone());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
+                "{names}: {got:?}"
+            );
+        }
+        let got = select(json!(["a", "b"]));
+        assert!(
+            matches!(&got, Err(DynamoDbError::ValidationException(msg))
+                if msg.contains("at 'select'")),
+            "{got:?}"
+        );
+        // A mix is refused with the name, ahead of the mix.
+        let mix = json!({"TableName": "t", "KeyConditionExpression": "pk = :own AND pk = :b",
+                         "ExpressionAttributeValues": {":own": {"S": "x"}, ":b": {"S": "y"}},
+                         "AttributesToGet": ["a", "a"]});
+        let got = refuse_duplicate_key_condition(&mix, &HashMap::new(), &LimitsConfig::default());
+        assert!(
+            matches!(&got, Err(DynamoDbError::ValidationException(msg))
+                if msg.ends_with("Duplicate value in attribute name: a")),
+            "{got:?}"
+        );
     }
 }

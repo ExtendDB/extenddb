@@ -244,6 +244,32 @@ def test_a_shape_fault_and_an_unreadable_value_come_first(
         assert answer.get("message", answer.get("Message")) == message, answer
 
 
+def test_a_scan_select_beside_an_unreadable_value_and_a_name_gets_the_select_text(
+        dynamodb_client, table):
+    """A value with two type descriptors keeps Select ahead of an empty or
+    repeated AttributesToGet name (us-east-1, 2026-12-13, twice each, a table
+    that exists): with no filter, an empty filter and `x = :v` for `["a","a"]`,
+    and with no filter for `[""]`. With a readable value the name is the answer."""
+    two_types = {":v": {"S": "x", "N": "1"}}
+    rows = [
+        {"AttributesToGet": ["a", "a"]},
+        {"AttributesToGet": ["a", "a"], "FilterExpression": ""},
+        {"AttributesToGet": ["a", "a"], "FilterExpression": "x = :v"},
+        {"AttributesToGet": [""]},
+    ]
+    for extra in rows:
+        body = {"TableName": table, "Select": "BOGUS", "ExpressionAttributeValues": two_types,
+                **extra}
+        status, got = client_post(dynamodb_client, "Scan", body)
+        assert (status, got.get("message") or got.get("Message")) == (400, SELECT), (extra, got)
+    body = {"TableName": table, "Select": "BOGUS", "ExpressionAttributeValues": V,
+            "AttributesToGet": ["a", "a"]}
+    status, got = client_post(dynamodb_client, "Scan", body)
+    assert (status, got.get("message") or got.get("Message")) == (
+        400, "One or more parameter values were invalid: Duplicate value in attribute name: a"
+    ), got
+
+
 @pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
 @pytest.mark.parametrize("total", [0, 1000001], ids=["zero", "over-limit"])
 def test_the_total_segments_range_comes_first(

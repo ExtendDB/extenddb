@@ -187,7 +187,7 @@ fn null_value() -> Value {
 pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
-    validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
+    validate_parameter_mix: &dyn Fn(&Value) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     let mut violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),

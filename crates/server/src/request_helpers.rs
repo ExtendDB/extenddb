@@ -274,10 +274,19 @@ pub(crate) async fn authorize_request(
     // and a `Segment` of -1 each answer ValidationException). The checks read
     // only the request body.
     match operation {
-        "Query" => extenddb_engine::query_key_values::validate_query_request_body(input)?,
-        "Scan" => extenddb_engine::scan_request::validate_scan_request_body(input)?,
+        "Query" => {
+            extenddb_engine::query_key_values::validate_query_request_body(input, &state.limits)?
+        }
+        "Scan" => extenddb_engine::scan_request::validate_scan_request_body(input, &state.limits)?,
         _ => {}
     }
+
+    // An empty, oversized or repeated AttributesToGet name of a GetItem or
+    // BatchGetItem is refused here too (a Scan's is a request-time check of
+    // `validate_scan_request_body` above, a Query's of its own), as the service answers a
+    // caller whose policy denies the operation; see
+    // `extenddb_engine::refuse_before_authorization`.
+    extenddb_engine::refuse_before_authorization(operation, input, &state.limits)?;
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
     // (DescribeBackup, DeleteBackup) that is not a well-formed ARN of that kind,

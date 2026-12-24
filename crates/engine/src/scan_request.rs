@@ -18,7 +18,11 @@
 //!    `Limit` outside the int32 range. The length of the table name of a
 //!    table ARN in `TableName` comes next (see `validate_table_arn`);
 //! 2. the `ReturnConsumedCapacity` enum;
-//! 3. the expression and non-expression parameter mix;
+//! 3. an empty, oversized or repeated `AttributesToGet` name (see
+//!    `attributes_to_get`; measured 2026-12-11 and 2026-12-12: the name comes
+//!    after `ReturnConsumedCapacity`, `Limit` 0 and `TotalSegments` 0, and
+//!    ahead of the mix, the names checks and an invalid `Select`), then the
+//!    expression and non-expression parameter mix;
 //! 4. the `ExpressionAttributeNames` checks (see `validate_names`);
 //! 5. every number in `ExpressionAttributeValues`, `NS` members and values
 //!    nested in `L` and `M` included, whether a `FilterExpression` reads the
@@ -36,7 +40,10 @@
 //! `Select` and `ReturnConsumedCapacity` are reported together, with the
 //! range faults in an older form, then the table ARN, the mix, the names and
 //! the values. Here the range checks above come first, then
-//! `unreadable_value_checks`.
+//! `unreadable_value_checks`, with a bad `AttributesToGet` name after the
+//! table ARN and ahead of the mix. An invalid `Select` beside a value with
+//! two type descriptors answers ahead of a bad name, as the service does
+//! (measured 2026-12-13).
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -50,6 +57,7 @@
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ScanInput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -79,14 +87,17 @@ use crate::query_key_values::{
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    scan_request_checks(body)
+pub fn validate_scan_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    scan_request_checks(body, limits)
         .map_err(|check| shape_fault_first::<ScanInput>(&readable_for_shape_check(body), check))
 }
 
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
-fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     validate_ranges(body)?;
 
     let values = body
@@ -95,7 +106,11 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values
         && values.values().any(unreadable)
     {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+        return unreadable_value_checks(body, values, &|body| {
+            validate_table_arn(body)?;
+            crate::attributes_to_get::check_raw(body, limits)?;
+            validate_parameter_mix(body)
+        });
     }
 
     validate_table_arn(body)?;
@@ -108,6 +123,11 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         }],
     )?;
 
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // ranges, the table ARN and the ReturnConsumedCapacity enum, and ahead of
+    // the parameter mix, the ExpressionAttributeNames checks (an empty map
+    // included), the values and the Select enum.
+    crate::attributes_to_get::check_raw(body, limits)?;
     validate_parameter_mix(body)?;
     validate_names(body)?;
 
@@ -144,13 +164,6 @@ fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
         Some(name) => extenddb_core::validation::table_name_length::validate_table_arn_length(name),
         None => Ok(()),
     }
-}
-
-/// The checks `unreadable_value_checks` makes after the enums: the table ARN,
-/// then the parameter mix.
-fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
-    validate_table_arn(body)?;
-    validate_parameter_mix(body)
 }
 
 /// The expression and non-expression parameter mix check.

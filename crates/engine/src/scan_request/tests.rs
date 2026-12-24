@@ -12,6 +12,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
+use extenddb_core::limits::LimitsConfig;
 
 const NUMERIC_BOB: &str = "The parameter cannot be converted to a numeric value: bob";
 const LIMIT_RANGE: &str = "Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
@@ -29,7 +30,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
 }
 
 fn check(body: &Value) -> Option<String> {
-    message(validate_scan_request_body(body))
+    message(validate_scan_request_body(body, &LimitsConfig::default()))
 }
 
 /// A Scan whose filter reads `:n = {"N": "bob"}`.
@@ -383,7 +384,7 @@ fn a_shape_fault_anywhere_in_the_body_is_reported_first() {
     for body in shape_faults {
         assert!(
             matches!(
-                validate_scan_request_body(&body),
+                validate_scan_request_body(&body, &LimitsConfig::default()),
                 Err(DynamoDbError::SerializationException(_))
             ),
             "{body}"
