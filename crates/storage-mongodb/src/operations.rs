@@ -16,7 +16,11 @@ impl OperationsEngine for MongoOperationsEngine {
     fn parse_connection_string(&self, s: &str) -> Result<ConnectionParts, StorageError> {
         // Best-effort parse of `mongodb[+srv]://[user[:pass]@]host[:port][/db][?...]`.
         // The mongo driver owns full URI validation at connect time; this is only
-        // for display and CLI-side identifier extraction.
+        // for display and CLI-side identifier extraction. `verify` prints the
+        // database before anything connects, and in a string the guarded client
+        // refuses that text may be part of the password, so the same refusal
+        // runs first.
+        uri_redact::refuse_embedded_option(s)?;
         let scheme_end = s
             .find("://")
             .ok_or_else(|| StorageError::Internal("connection string has no scheme".to_owned()))?
@@ -118,6 +122,35 @@ impl OperationsEngine for MongoOperationsEngine {
 mod tests {
     use super::MongoOperationsEngine;
     use extenddb_storage::operations::OperationsEngine;
+
+    /// A string the guarded client refuses is refused by the parse too, with
+    /// no part of it in the message, so `verify` prints no database read from
+    /// a password that holds a `/`, an `@` and a `?`.
+    #[test]
+    fn a_refused_string_is_refused_before_its_parts_are_read() {
+        for (uri, refusal) in [
+            (
+                "mongodb://u:Zq7@Wx9/VbKp3?Ab8@127.0.0.1:27096/",
+                "holds an `@` both before and after its first `?`",
+            ),
+            (
+                "mongodb://u:Zq7/VbKp3?Ab8@127.0.0.1:27096/",
+                "holds an `@` only after its first `?`",
+            ),
+        ] {
+            let Err(error) = MongoOperationsEngine.parse_connection_string(uri) else {
+                panic!("{uri}: the parse read the string");
+            };
+            let message = error.to_string();
+            assert!(
+                !["Zq7", "Wx9", "VbKp3", "Ab8"]
+                    .iter()
+                    .any(|part| message.contains(part)),
+                "{uri}: {message}"
+            );
+            assert!(message.contains(refusal), "{uri}: {message}");
+        }
+    }
 
     /// A `/` in the password is not read as the start of the database.
     #[test]
