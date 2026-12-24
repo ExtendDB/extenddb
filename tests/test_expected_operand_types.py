@@ -194,18 +194,10 @@ ACCEPTED = [
     ("value-without-operator-set", {"tags": {"Value": SS_A}}, False),
 ]
 
-# ExtendDB answers these field faults with its own text (#1077).
-OWN_TEXT = pytest.mark.xfail(
-    not _is_real_dynamodb(),
-    reason="ExtendDB answers an Exists fault and an empty entry with its own text (#1077)",
-    raises=AssertionError,
-    strict=True,
-)
 # An unknown operator in `a` beside a number that does not parse in a later
 # entry: the service answered the enum text of the operator or the number,
-# from one request to the next (2026-12-18, eight sends each). ExtendDB words
-# the operator's refusal in its own way (#1077) and answers the number, as
-# ExtendDB 1.2.0 did. Beside a value of 33 levels in a later entry, alone or
+# from one request to the next (2026-12-18, eight sends each, and 2026-12-24).
+# ExtendDB answers the number, as ExtendDB 1.2.0 did. Beside a value of 33 levels in a later entry, alone or
 # ahead of such a number, the service answered the enum text or the nesting
 # text (2026-12-18, eight sends each), and ExtendDB answers the nesting text.
 # These rows run on ExtendDB only.
@@ -219,9 +211,11 @@ EQ_X = _c("EQ", [_s("x")])
 # on 2026-12-14), so only the EITHER_ENTRY rows hold two. (id,
 # ConditionalOperator, Expected, message, marks)
 TWO_ENTRIES = [
-    ("z-exists-with-operator", None, {"a": GT_SS, "z": {**EQ_X, "Exists": True}}, INVALID + "Exists and ComparisonOperator cannot be used together for Attribute: z", OWN_TEXT),
-    ("z-empty-entry", None, {"a": GT_SS, "z": {}}, INVALID + "Value must be provided when Exists is null for Attribute: z", OWN_TEXT),
-    ("z-exists-false-with-value", None, {"a": GT_SS, "z": {"Exists": False, "Value": _s("x")}}, INVALID + "Value cannot be used when Exists is false for Attribute: z", OWN_TEXT),
+    ("z-exists-with-operator", None, {"a": GT_SS, "z": {**EQ_X, "Exists": True}}, INVALID + "Exists and ComparisonOperator cannot be used together for Attribute: z", ()),
+    ("z-empty-entry", None, {"a": GT_SS, "z": {}}, INVALID + "Value must be provided when Exists is null for Attribute: z", ()),
+    ("z-exists-false-with-value", None, {"a": GT_SS, "z": {"Exists": False, "Value": _s("x")}}, INVALID + "Value cannot be used when Exists is false for Attribute: z", ()),
+    ("z-exists-true-without-value", None, {"a": GT_SS, "z": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: z", ()),
+    ("z-exists-true-without-value-a-number", None, {"a": {"Value": _n("abc")}, "z": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: z", ()),
     ("z-value-and-list", None, {"a": GT_SS, "z": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("z"), ()),
     ("z-operator-without-value", None, {"a": GT_SS, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
     ("z-list-without-operator", None, {"a": GT_SS, "z": {"AttributeValueList": [_s("x")]}}, ONLY.format("z"), ()),

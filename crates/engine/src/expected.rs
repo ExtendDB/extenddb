@@ -57,9 +57,7 @@ pub fn desugar_expected(
         // ([`check_value`]). The service answered its text for the operator
         // or the fault of a value of another entry, from one request to the
         // next: the number text, or the nesting text for a value of 33 levels
-        // (measured 2026-12-18). The engine's text for the operator is not
-        // the service's (#1077), so the fault of the value is the answer that
-        // matches.
+        // (measured 2026-12-18 and 2026-12-24).
         if expected_val
             .comparison_operator
             .as_deref()
@@ -73,10 +71,8 @@ pub fn desugar_expected(
                     .try_for_each(check_value)?;
             }
         }
-        let path = Expr::Path(vec![PathElement::Attribute((*attr_name).clone())]);
-
         let condition = desugar_one(
-            &path,
+            attr_name,
             expected_val,
             &mut value_map,
             &mut placeholder_counter,
@@ -143,19 +139,21 @@ pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were inval
 /// The checks of the fields an entry holds, in this order: `Exists` beside a
 /// `ComparisonOperator`; a `Value` beside an `AttributeValueList`; an
 /// `AttributeValueList` with no `ComparisonOperator`, beside `Exists` or not,
-/// whatever the types of its values; `Exists` false beside a `Value`; neither
-/// a `Value` nor a `ComparisonOperator`; and a `ComparisonOperator` beside
-/// neither when it takes values. The service checks the two
+/// whatever the types of its values; `Exists` false beside a `Value`, and
+/// `Exists` true without one; neither a `Value` nor a `ComparisonOperator`;
+/// and a `ComparisonOperator` beside neither when it takes values. Each text
+/// carries the prefix and names the attribute (measured 2026-12-24 on
+/// `PutItem`, `UpdateItem` and `DeleteItem`, also on a table that does not
+/// exist). The service checks the two
 /// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
 /// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
 /// parser refuses (`{}`, a value with two types, an empty set; #2339) gets its
 /// own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if expected.exists.is_some() && expected.comparison_operator.is_some() {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together"
-                .to_owned(),
-        ));
+        return Err(single_write(format!(
+            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together for Attribute: {attr_name}"
+        )));
     }
     match (&expected.attribute_value_list, &expected.value) {
         (Some(_), Some(_)) => {
@@ -167,20 +165,21 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
         _ => {}
     }
     if let Some(exists) = expected.exists {
-        if !exists && expected.value.is_some() {
-            return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Value cannot be used when Exists is set to false"
-                    .to_owned(),
-            ));
-        }
-        return Ok(());
+        return match (exists, &expected.value) {
+            (false, Some(_)) => Err(single_write(format!(
+                "One or more parameter values were invalid: Value cannot be used when Exists is false for Attribute: {attr_name}"
+            ))),
+            (true, None) => Err(single_write(format!(
+                "One or more parameter values were invalid: Value must be provided when Exists is true for Attribute: {attr_name}"
+            ))),
+            _ => Ok(()),
+        };
     }
     let Some(op_str) = expected.comparison_operator.as_deref() else {
         if expected.value.is_none() {
-            return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
-                    .to_owned(),
-            ));
+            return Err(single_write(format!(
+                "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: {attr_name}"
+            )));
         }
         return Ok(());
     };
@@ -238,12 +237,14 @@ fn check_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
 /// the server's handler removes the prefix there.
 #[allow(clippy::too_many_lines)]
 fn desugar_one(
-    path: &Expr,
+    attr_name: &str,
     expected: &ExpectedAttributeValue,
     values: &mut HashMap<String, AttributeValue>,
     counter: &mut u32,
 ) -> Result<Expr, DynamoDbError> {
-    // Case 1: Exists = true/false
+    let path = &Expr::Path(vec![PathElement::Attribute(attr_name.to_owned())]);
+    // Case 1: Exists. [`check_shape`] leaves `Exists: true` with a `Value`
+    // and `Exists: false` without one.
     if let Some(exists) = expected.exists {
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
@@ -256,13 +257,8 @@ fn desugar_one(
                 right: Box::new(Expr::Placeholder(placeholder)),
             });
         }
-        let fn_name = if exists {
-            "attribute_exists"
-        } else {
-            "attribute_not_exists"
-        };
         return Ok(Expr::Function {
-            name: fn_name.to_owned(),
+            name: "attribute_not_exists".to_owned(),
             args: vec![path.clone()],
         });
     }
@@ -286,10 +282,9 @@ fn desugar_one(
     // REQ-DATA-013), an empty list as zero values, and NULL and NOT_NULL take
     // zero values (measured in us-east-1 on 2026-11-14 and 2026-11-17).
     let Some(op_str) = expected.comparison_operator.as_deref() else {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
-                .to_owned(),
-        ));
+        return Err(single_write(format!(
+            "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: {attr_name}"
+        )));
     };
     let value_as_list;
     let vals: &[AttributeValue] = match (expected.attribute_value_list.as_deref(), &expected.value)
@@ -310,8 +305,9 @@ fn desugar_one(
         "IN" => !vals.is_empty(),
         "NULL" | "NOT_NULL" => vals.is_empty(),
         other => {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: unknown ComparisonOperator: {other}"
+            return Err(single_write(format!(
+                "Value '{other}' at 'expected.{attr_name}.member.comparisonOperator' failed to satisfy constraint: Member must satisfy enum value set: [{}]",
+                COMPARISON_OPERATORS.join(", ")
             )));
         }
     };
