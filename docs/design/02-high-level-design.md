@@ -350,10 +350,11 @@ UpdateItem is more complex than PutItem because the storage backend must also ap
    - Execute query for one chunk after the cursor (first chunk 128 items, later chunks sized from the average item size seen so far, at most 1,024)
    - Return items + whether more exist
 7. For each returned item, in arrival order:
-   a. Stop if the item would take evaluated bytes past 1 MB and at least one item has been evaluated (the page is full; nothing further is read from storage)
+   a. Evaluate the item and add its size to the evaluated bytes
    b. If FilterExpression: evaluate against item, exclude non-matching
    c. If ProjectionExpression: project to requested attributes only
-8. Repeat step 6 from the last evaluated item until the page is full, Limit items have been evaluated, or storage is exhausted; set LastEvaluatedKey when more data may exist
+   d. End the page on this item if it brought the evaluated bytes to 1,048,064 (512 bytes below 1 MB) or more; the item is kept and nothing further is read from storage
+8. Repeat step 6 from the last evaluated item until the page ends, Limit items have been evaluated, or storage is exhausted. Set LastEvaluatedKey when Limit items have been evaluated or more data may exist; a Scan whose page ends at 1 MB sets it in every case
 9. Calculate consumed capacity (evaluated item sizes → RCU)
 10. Format response (Items, Count, ScannedCount, LastEvaluatedKey, ConsumedCapacity)
 ```
