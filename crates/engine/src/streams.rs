@@ -7,7 +7,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
+    stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -778,6 +779,7 @@ pub async fn handle_get_records(
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {
         r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
+        report_size_bytes(&mut r.dynamodb);
     }
 
     let output = GetRecordsOutput {
@@ -785,6 +787,14 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
+}
+
+/// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
+/// record carries. The stored value is the item size, which only the page
+/// total reads (`records_in_page`).
+fn report_size_bytes(data: &mut StreamRecordData) {
+    data.size_bytes =
+        stream_record_size_bytes(&data.keys, data.new_image.as_ref(), data.old_image.as_ref());
 }
 
 /// The answer for a token that carries no stream ARN, the same one
