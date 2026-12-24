@@ -125,7 +125,7 @@ pub(super) fn check_expressions(
         parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
     }
     if let Some(update) = update {
-        parse_update_expr_checked(update, &maps, limits)?;
+        parse_update_expr_checked(update, &maps, limits, true)?;
     }
     Ok(())
 }
