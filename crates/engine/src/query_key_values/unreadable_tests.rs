@@ -483,7 +483,7 @@ fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_u
                "QueryFilter": {"a": {"ComparisonOperator": "EQ",
                                      "AttributeValueList": [{"S": "x", "N": "1"}]}}}),
     ] {
-        let mut body = json!({"TableName": "t", "KeyConditions": key_conditions});
+        let mut body = json!({"TableName": "tbl", "KeyConditions": key_conditions});
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
@@ -494,11 +494,35 @@ fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_u
         );
     }
     // A KeyConditionExpression reads the values: the text of the value stays.
-    let body = json!({"TableName": "t", "KeyConditionExpression": "pk = :v",
+    let body = json!({"TableName": "tbl", "KeyConditionExpression": "pk = :v",
                       "ExpressionAttributeValues": {":v": {}}});
     assert!(
         message(validate_query_request_body(&body))
             .unwrap()
             .contains("contains invalid value")
+    );
+}
+
+#[test]
+fn a_query_does_not_read_the_values_of_a_scan_filter() {
+    // Measured 2026-12-24 (each request twice): the answer has no suffix.
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+        "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+    assert_eq!(message(validate_query_request_body(&body)), None);
+}
+
+#[test]
+fn a_query_checks_the_parameter_mix_ahead_of_the_unused_maps() {
+    // Measured 2026-12-24 (each request twice).
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {}}, "ProjectionExpression": "a",
+        "AttributesToGet": ["a"]});
+    assert!(
+        message(validate_query_request_body(&body))
+            .unwrap()
+            .starts_with("Can not use both expression and non-expression")
     );
 }

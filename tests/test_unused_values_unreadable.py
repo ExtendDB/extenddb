@@ -42,6 +42,11 @@ QUERY_USAGE = (
     "ValidationException",
     USAGE + "FilterExpression and KeyConditionExpression are null",
 )
+BARE_USAGE = (
+    400,
+    "ValidationException",
+    "ExpressionAttributeValues can only be specified when using expressions",
+)
 NAMES_USAGE = (
     400,
     "ValidationException",
@@ -159,6 +164,60 @@ ROWS = [
     pytest.param("Query", lambda t: _query(
         t, ProjectionExpression="a", ExpressionAttributeValues={":v": {}}),
         QUERY_USAGE, id="query_projection_does_not_read_values"),
+    # A QueryFilter or KeyConditions entry is not read by a Scan, and a
+    # ScanFilter entry is not read by a Query.
+    pytest.param("Scan", lambda t: _scan(
+        t, ExpressionAttributeValues={":v": P},
+        QueryFilter={"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}),
+        BARE_USAGE, id="scan_ignores_query_filter"),
+    pytest.param("Scan", lambda t: _scan(
+        t, ExpressionAttributeValues={":v": P},
+        KeyConditions={"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}),
+        BARE_USAGE, id="scan_ignores_key_conditions"),
+    pytest.param("Query", lambda t: _query(
+        t, ExpressionAttributeValues={":v": P},
+        ScanFilter={"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}),
+        BARE_USAGE, id="query_ignores_scan_filter"),
+    # A value the deserializer refuses for its content, in a start key or a
+    # legacy list, answers the text without the suffix.
+    *[
+        pytest.param(op, lambda t, v=v, b=b: b(t, ExpressionAttributeValues={":v": P},
+                                               ExclusiveStartKey={"pk": v}),
+                     BARE_USAGE, id=f"{op.lower()}_start_key_{name}")
+        for op, b in (("Scan", _scan), ("Query", _query))
+        for name, v in (("null_false", {"NULL": False}), ("empty_set", {"NS": []}),
+                        ("duplicate_set", {"SS": ["a", "a"]}))
+    ],
+    *[
+        pytest.param("Scan", lambda t, v=v: _scan(
+            t, ExpressionAttributeValues={":v": P},
+            ScanFilter={"a": {"ComparisonOperator": "EQ", "AttributeValueList": [v]}}),
+            BARE_USAGE, id=f"scan_filter_{name}")
+        for name, v in (("null_false", {"NULL": False}), ("empty_set", {"NS": []}))
+    ],
+    # ProjectionExpression reads names, and a missing table or index is
+    # reported after the maps.
+    pytest.param("Scan", lambda t: _scan(
+        t, ProjectionExpression="#a", ExpressionAttributeNames={"#a": "a"},
+        ExpressionAttributeValues={":v": {}}),
+        SCAN_USAGE, id="scan_projection_reads_names"),
+    pytest.param("Query", lambda t: _query(
+        t, ProjectionExpression="#a", ExpressionAttributeNames={"#a": "a"},
+        ExpressionAttributeValues={":v": {}}),
+        QUERY_USAGE, id="query_projection_reads_names"),
+    pytest.param("Scan", lambda t: _scan(
+        t + "-missing", ExpressionAttributeValues={":v": {}}),
+        SCAN_USAGE, id="scan_missing_table"),
+    pytest.param("Scan", lambda t: _scan(
+        t, IndexName="missing-index", ExpressionAttributeValues={":v": {}}),
+        SCAN_USAGE, id="scan_missing_index"),
+    pytest.param("Query", lambda t: _query(
+        t, ExpressionAttributeValues={":v": P}, ExclusiveStartKey={"pk": None}),
+        QUERY_USAGE, id="query_start_key_null"),
+    pytest.param("Query", lambda t: _query(
+        t, ExpressionAttributeValues={":v": {}}, ProjectionExpression="a",
+        AttributesToGet=["a"]),
+        MIX, id="query_mix_first"),
     # The names text comes ahead of the values text, for a map that is empty
     # too, and ahead of the key check of a name.
     pytest.param("Scan", lambda t: _scan(

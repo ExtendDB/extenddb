@@ -29,7 +29,7 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
+    Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
@@ -45,7 +45,7 @@ pub(crate) mod unreadable;
 use condition_values::validate_condition_value_numbers;
 use unreadable::has_null_name;
 pub(crate) use unreadable::{
-    readable_for_shape_check, takes_unreadable_order, unreadable_value_checks,
+    QUERY, SCAN, readable_for_shape_check, takes_unreadable_order, unreadable_value_checks,
 };
 
 /// The service's text for a key condition value of the wrong type.
@@ -169,7 +169,9 @@ fn shape_fault_ahead_of(
     body: &Value,
     checked: Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
-    checked.map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    checked.map_err(|check| {
+        shape_fault_first::<QueryInput>(&readable_for_shape_check(body, &QUERY), check)
+    })
 }
 
 /// When a request-time check has failed with `check`, the deserializer's
@@ -320,21 +322,17 @@ fn shape_fault<T: DeserializeOwned>(body: Value) -> Option<DynamoDbError> {
 /// one of the service's.
 const UNKNOWN_TYPE_DESCRIPTOR: &str = "unknown AttributeValue type descriptor";
 
-/// The expressions of a `Query` that can read a `:value`.
-const QUERY_VALUE_EXPRESSIONS: &[ExpressionKind] =
-    &[ExpressionKind::Filter, ExpressionKind::KeyCondition];
-
 /// The `Query` checks in the service's order; see
 /// [`validate_query_request_body`].
 fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if has_null_name(body) || takes_unreadable_order(body, QUERY_VALUE_EXPRESSIONS) {
+    if has_null_name(body) || takes_unreadable_order(body, &QUERY) {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            QUERY_VALUE_EXPRESSIONS,
+            &QUERY,
             validate_no_parameter_mix,
         );
     }

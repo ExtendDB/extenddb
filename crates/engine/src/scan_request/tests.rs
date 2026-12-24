@@ -683,36 +683,83 @@ fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_u
                  FilterExpression is null";
     let names = "ExpressionAttributeNames can only be specified when using expressions";
     for body in [
-        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {}}}),
-        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x", "Z": "1"}}}),
-        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {}}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x", "Z": "1"}}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
                "ExclusiveStartKey": {"pk": {}}}),
-        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
                "ExclusiveStartKey": {"pk": null}}),
-        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
                "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [null]}}}),
-        json!({"TableName": "t", "ProjectionExpression": "a",
+        json!({"TableName": "tbl", "ProjectionExpression": "a",
                "ExpressionAttributeValues": {":v": {}}}),
     ] {
         assert_eq!(check(&body).as_deref(), Some(usage), "{body}");
     }
     // The names text first, for an empty map and a bad key too.
     for map in [json!({}), json!({"a": "b"}), json!({"#a": "a"})] {
-        let body = json!({"TableName": "t", "ExpressionAttributeNames": map,
+        let body = json!({"TableName": "tbl", "ExpressionAttributeNames": map,
                           "ExpressionAttributeValues": {":v": {}}});
         assert_eq!(check(&body).as_deref(), Some(names), "{body}");
     }
     // A FilterExpression, even an empty one, reads the values: the text of
     // the value stays.
     for filter in ["a = :v", ""] {
-        let body = json!({"TableName": "t", "FilterExpression": filter,
+        let body = json!({"TableName": "tbl", "FilterExpression": filter,
                           "ExpressionAttributeValues": {":v": {}}});
         let text = check(&body).unwrap_or_default();
         assert!(text.contains("contains invalid value"), "{filter}: {text}");
     }
     // An unreadable start key beside no maps keeps its own answer.
     assert_eq!(
-        check(&json!({"TableName": "t", "ExclusiveStartKey": {"pk": {}}})),
+        check(&json!({"TableName": "tbl", "ExclusiveStartKey": {"pk": {}}})),
         None
     );
+}
+
+#[test]
+fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
+    // Measured 2026-12-24 (each request twice): the service answers these
+    // members' own text where a value it cannot read beside an unused map
+    // answers the usage text. The request keeps the order it had.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    for extra in [
+        json!({"ConditionalOperator": "XOR"}),
+        json!({"AttributesToGet": []}),
+        json!({"ScanFilter": {"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}}),
+        json!({"TableName": "ab"}),
+    ] {
+        let mut body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                              "ExclusiveStartKey": {"pk": {}}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let text = check(&body).unwrap_or_default();
+        assert!(!text.contains(usage), "{body}: {text}");
+    }
+}
+
+#[test]
+fn a_scan_does_not_read_the_values_of_a_query_filter_or_key_conditions() {
+    // Measured 2026-12-24 (each request twice): the answer has no suffix.
+    for member in ["QueryFilter", "KeyConditions"] {
+        let body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                          member: {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+        assert_eq!(check(&body), None, "{member}");
+    }
+}
+
+#[test]
+fn a_value_the_deserializer_refuses_in_a_start_key_answers_the_text_without_the_suffix() {
+    // Measured 2026-12-24 (each request twice).
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    for value in [
+        json!({"NULL": false}),
+        json!({"NS": []}),
+        json!({"SS": ["a", "a"]}),
+    ] {
+        let body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                          "ExclusiveStartKey": {"pk": value}});
+        assert_eq!(check(&body).as_deref(), Some(usage), "{value}");
+    }
 }
