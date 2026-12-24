@@ -465,14 +465,21 @@ impl DataEngine for CassandraEngine {
                     ));
                 }
             }
+            let committed = std::sync::atomic::AtomicBool::new(false);
             let result = self
                 .transact_write_items_impl(
                     &borrowed_ops,
                     idempotency.as_ref().map(|(account, token, fingerprint)| {
                         (account.as_str(), token.as_str(), fingerprint.as_str())
                     }),
+                    &committed,
                 )
                 .await;
+            // Once a member is stored the answer must not claim that nothing
+            // was written, so the error stands.
+            if committed.load(std::sync::atomic::Ordering::Relaxed) {
+                return result;
+            }
             let infos: Vec<_> = owned_ops.iter().map(|op| &op.1).collect();
             self.table_gone(&infos, result).await
         })

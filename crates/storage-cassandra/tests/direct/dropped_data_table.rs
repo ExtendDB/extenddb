@@ -7,7 +7,7 @@
 //! table, before it removes the catalog row. A request that holds a cached
 //! `TableKeyInfo` reaches a dropped table in that interval. Amazon DynamoDB
 //! answers 200 early in the DELETING window and ResourceNotFoundException for
-//! the rest of it, never a 500 (measured 2026-12-18). Each request here must
+//! the rest of it (measured 2026-12-18; a few samples also answered 500). Each request here must
 //! return its result or `TableNotFound`, never `Internal`.
 
 use extenddb_core::expression::{Expr, ExpressionMaps, KeyCondition, PathElement};
@@ -322,5 +322,64 @@ async fn requests_during_delete_table_never_answer_internal() {
     assert_eq!(
         not_found, names,
         "operations that never met the dropped table"
+    );
+}
+
+/// [Put kept `a`, Put dropped `a`] with the second table deleted after the
+/// first member committed. The kept table holds the item, so the answer must
+/// not be `TableNotFound`, which tells the client nothing was written.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_transaction_that_committed_a_member_does_not_answer_not_found() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = Arc::new(setup_engine().await);
+    let gone = TestTable::new(&engine, TABLE, false).await;
+    let kept = TestTable::with_account_and_schema(
+        &engine,
+        &gone.key_info.account_id,
+        "KeptTable",
+        None,
+        false,
+    )
+    .await;
+    let item: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("a".to_owned()))].into();
+    let maps = ExpressionMaps::default();
+    let put = |key_info| TransactWriteOp::Put {
+        key_info,
+        item: &item,
+        condition: None,
+        maps: &maps,
+        return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+        stream: None,
+    };
+    let ops = [put(&kept.key_info), put(&gone.key_info)];
+    let pause = extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_first_commit(
+        &gone.key_info.account_id,
+    );
+    let transaction = engine.transact_write_items(&ops, None);
+    let drop = async {
+        pause.reached().await;
+        engine
+            .delete_table(
+                &gone.key_info.account_id,
+                DeleteTableInput {
+                    table_name: TABLE.to_owned(),
+                },
+            )
+            .await
+            .expect("delete_table");
+        pause.release();
+    };
+    let (result, ()) = tokio::join!(transaction, drop);
+    let stored = engine
+        .get_item(&kept.key_info, &item, ReadOptions::new(true))
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(item.clone()), "the first member is stored");
+    assert!(
+        !matches!(result, Err(StorageError::TableNotFound(_))),
+        "answered not found with a member stored: {result:?}"
     );
 }

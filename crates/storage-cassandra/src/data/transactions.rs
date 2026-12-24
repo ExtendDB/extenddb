@@ -399,10 +399,13 @@ impl CassandraEngine {
     /// Implements a two-phase commit protocol using Lightweight Transactions (LWT):
     /// 1. PREPARE: Mark all items with transaction ID using LWT
     /// 2. COMMIT/ROLLBACK: Apply or revert changes atomically
+    ///
+    /// `committed` is set once a member is stored.
     pub(crate) async fn transact_write_items_impl(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
@@ -487,6 +490,7 @@ impl CassandraEngine {
                     &prepared_items,
                     txn_id,
                     started_at,
+                    committed,
                 )
                 .await?;
                 // The (old, new) image of each member: PREPARE's read for the
@@ -1074,6 +1078,7 @@ impl CassandraEngine {
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<(), StorageError> {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
@@ -1081,12 +1086,20 @@ impl CassandraEngine {
         // The recovery worker commits a transaction whose ledger row is
         // COMMITTING, so a read that fails from here on has not kept the
         // request from applying.
-        self.commit_members(account_keyspace, ops, prepared_items, txn_id, txn_timestamp)
-            .await
-            .map_err(crate::cassandra_util::written)
+        self.commit_members(
+            account_keyspace,
+            ops,
+            prepared_items,
+            txn_id,
+            txn_timestamp,
+            committed,
+        )
+        .await
+        .map_err(crate::cassandra_util::written)
     }
 
-    /// The COMMIT phase after the ledger row is COMMITTING.
+    /// The COMMIT phase after the ledger row is COMMITTING. `committed` is set
+    /// once a member is stored.
     async fn commit_members(
         &self,
         account_keyspace: &str,
@@ -1094,6 +1107,7 @@ impl CassandraEngine {
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<(), StorageError> {
         crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(()), Err)?;
 
@@ -1139,6 +1153,7 @@ impl CassandraEngine {
                 &sys_delay,
             )
             .await?;
+            committed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         for (op, old_image) in ops.iter().zip(&pre_commit_images) {

@@ -100,7 +100,8 @@ impl crate::CassandraEngine {
     /// info before then meets the drop: Cassandra fails the statement ("table
     /// ... does not exist", "Unknown CF", a write timeout), or the index
     /// lookup finds no row. The service answers ResourceNotFoundException for
-    /// that part of the DELETING window, never a 500 (measured 2026-12-18).
+    /// that part of the DELETING window (measured 2026-12-18; a few samples also
+    /// answered 500).
     /// An error that may be the drop is checked against the schema: when the
     /// base data table is gone the request answers not found, else the error
     /// stands. Errors that are answers (a failed condition, a validation)
@@ -129,22 +130,16 @@ impl crate::CassandraEngine {
         Err(error)
     }
 
-    /// Whether the schema still holds `key_info`'s base data table. A failed
-    /// read counts as present, so the caller keeps its own error.
+    /// Whether every live node's schema still holds `key_info`'s base data
+    /// table. A node that does not answer counts as holding it, so the caller
+    /// keeps its own error.
     async fn data_table_exists(&self, key_info: &extenddb_core::types::TableKeyInfo) -> bool {
-        let query = "SELECT table_name FROM system_schema.tables \
-                     WHERE keyspace_name = ? AND table_name = ?";
-        crate::cassandra_util::system_read::<StorageError>(
+        crate::migrations::table_listed_on_every_node(
             &self.session_arc(),
-            query,
-            cdrs_tokio::query_values!(
-                self.account_keyspace(&key_info.account_id),
-                ddl::data_table_name(&key_info.table_id)
-            ),
-            "data_table_exists",
+            &self.account_keyspace(&key_info.account_id),
+            &ddl::data_table_name(&key_info.table_id),
         )
         .await
-        .map_or(true, |rows| !rows.is_empty())
     }
 }
 
