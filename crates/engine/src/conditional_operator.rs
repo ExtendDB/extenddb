@@ -46,11 +46,11 @@ pub(crate) fn take_invalid_conditional_operator(body: &mut Value) -> Result<(), 
 /// caller took out of the body failed with `deferred`. A value of the wrong
 /// JSON type comes first. A null or missing member, such as a null filter
 /// entry or no `TableName`, and a value the read refuses as a
-/// `ValidationException` (an empty AttributeValue, one with two types, a
+/// `ValidationException` (an empty `AttributeValue`, one with two types, a
 /// duplicate set member) come after the deferred fault (measured 2026-12-24,
 /// us-east-1, each request twice: beside `XOR` and two filter entries, the
 /// service answers the `XOR` clause for each of these). The null payload of
-/// an AttributeValue, such as `{"S": null}`, is not covered: the read gives
+/// an `AttributeValue`, such as `{"S": null}`, is not covered: the read gives
 /// it the text of a payload of the wrong JSON type, so it answers
 /// `SerializationException` first (#2773).
 pub(crate) fn read_fault_or_deferred(
