@@ -674,9 +674,16 @@ pub async fn handle_get_records(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // Before the typed parse and the Limit checks, so a Limit of any JSON
+    // number gets the iterator's answer (measured 2026-12-18 and 2026-12-23).
+    if body
+        .as_object()
+        .is_some_and(|members| members.get("ShardIterator").is_none_or(Value::is_null))
+    {
+        return Err(get_records_iterator_fault(&body));
+    }
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
-    // Before the Limit checks (measured 2026-12-18 beside Limit 0).
     let Some(shard_iterator) = input.shard_iterator.as_deref() else {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::error::MISSING_SHARD_ITERATOR.to_owned(),
@@ -923,6 +930,8 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 }
 
 mod describe_filter;
+mod get_records_iterator;
+pub use get_records_iterator::get_records_iterator_fault;
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]

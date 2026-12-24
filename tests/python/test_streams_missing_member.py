@@ -9,9 +9,11 @@ null answers 400 ValidationException "Invalid StreamArn", also beside a
 Limit of 0, an ExclusiveStartShardId or a ShardFilter with a bad Type. A
 GetRecords whose ShardIterator is absent or null answers 400
 ValidationException "Invalid ShardIterator: Missing ShardIterator", also
-beside a Limit of 0 or 5. An empty ShardIterator answers "Invalid
-ShardIterator". A Limit of the wrong JSON type answers
-SerializationException before either missing member. No stream is needed.
+beside a Limit of 0 or 5, and (2026-12-23) of 1.5. An empty ShardIterator
+answers "Invalid ShardIterator". A Limit of the wrong JSON type answers
+SerializationException before either missing member; on GetRecords the
+message is "STRING_VALUE cannot be converted to Integer" for a string and
+"TRUE_VALUE cannot be converted to Integer" for true. No stream is needed.
 """
 
 from __future__ import annotations
@@ -48,6 +50,8 @@ def test_describe_stream_without_a_stream_arn(raw_streams_client, params):
         ({"ShardIterator": None}, MISSING_SHARD_ITERATOR),
         ({"Limit": 0}, MISSING_SHARD_ITERATOR),
         ({"Limit": 5}, MISSING_SHARD_ITERATOR),
+        ({"Limit": 1.5}, MISSING_SHARD_ITERATOR),
+        ({"ShardIterator": None, "Limit": 1.5}, MISSING_SHARD_ITERATOR),
         ({"ShardIterator": ""}, "Invalid ShardIterator"),
     ],
 )
@@ -57,20 +61,26 @@ def test_get_records_without_a_shard_iterator(raw_streams_client, params, messag
     assert_validation(exc.value, message)
 
 
+STRING_VALUE = "STRING_VALUE cannot be converted to Integer"
+
+
 @pytest.mark.parametrize(
-    ("method", "params"),
+    ("method", "params", "message"),
     [
-        ("describe_stream", {"Limit": "x"}),
-        ("describe_stream", {"StreamArn": None, "Limit": "x"}),
-        ("get_records", {"Limit": "x"}),
-        ("get_records", {"ShardIterator": None, "Limit": "x"}),
-        ("get_records", {"ShardIterator": "", "Limit": "x"}),
-        ("get_records", {"Limit": True}),
+        ("describe_stream", {"Limit": "x"}, None),
+        ("describe_stream", {"StreamArn": None, "Limit": "x"}, None),
+        ("get_records", {"Limit": "x"}, STRING_VALUE),
+        ("get_records", {"ShardIterator": None, "Limit": "x"}, STRING_VALUE),
+        ("get_records", {"ShardIterator": "", "Limit": "x"}, STRING_VALUE),
+        ("get_records", {"Limit": True}, "TRUE_VALUE cannot be converted to Integer"),
     ],
 )
 def test_wrong_type_limit_is_answered_before_the_missing_member(
-    raw_streams_client, method, params
+    raw_streams_client, method, params, message
 ):
     with pytest.raises(ClientError) as exc:
         getattr(raw_streams_client, method)(**params)
-    assert exc.value.response["Error"]["Code"].endswith("SerializationException")
+    error = exc.value.response["Error"]
+    assert error["Code"].endswith("SerializationException")
+    if message is not None:
+        assert error["Message"] == message

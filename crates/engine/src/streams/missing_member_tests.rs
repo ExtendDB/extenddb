@@ -16,9 +16,15 @@
 //! 400 ValidationException "Invalid ShardIterator: Missing ShardIterator"
 //! GetRecords {"ShardIterator": ""}:
 //! 400 ValidationException "Invalid ShardIterator"
+//! GetRecords {"Limit": 1.5}, {"ShardIterator": null, "Limit": 1.5},
+//! {"Limit": 1e20} (2026-12-23):
+//! 400 ValidationException "Invalid ShardIterator: Missing ShardIterator"
 //! DescribeStream {"Limit": "x"}, {"StreamArn": null, "Limit": "x"}, and
 //! GetRecords {"Limit": "x"}, {"ShardIterator": null, "Limit": "x"}:
-//! 400 SerializationException (a member of the wrong type comes first)
+//! 400 SerializationException (a member of the wrong type comes first);
+//! for GetRecords "STRING_VALUE cannot be converted to Integer", and for
+//! {"ShardIterator": null, "Limit": true} (2026-12-23) "TRUE_VALUE cannot be
+//! converted to Integer"
 //! ```
 
 use serde_json::{Value, json};
@@ -62,6 +68,18 @@ async fn get_records_without_a_shard_iterator_is_missing_shard_iterator() {
             json!({ "Limit": 0 }),
             extenddb_core::error::MISSING_SHARD_ITERATOR,
         ),
+        (
+            json!({ "Limit": 1.5 }),
+            extenddb_core::error::MISSING_SHARD_ITERATOR,
+        ),
+        (
+            json!({ "ShardIterator": null, "Limit": 1.5 }),
+            extenddb_core::error::MISSING_SHARD_ITERATOR,
+        ),
+        (
+            json!({ "Limit": 1e20 }),
+            extenddb_core::error::MISSING_SHARD_ITERATOR,
+        ),
         (json!({ "ShardIterator": "" }), "Invalid ShardIterator"),
     ] {
         let got = validation(handle_get_records(body.clone(), &ctx).await);
@@ -82,14 +100,23 @@ async fn a_wrong_type_member_is_answered_before_the_missing_one() {
             "{body}: {got:?}"
         );
     }
-    for body in [
-        json!({ "Limit": "x" }),
-        json!({ "ShardIterator": null, "Limit": "x" }),
+    for (body, want) in [
+        (
+            json!({ "Limit": "x" }),
+            "STRING_VALUE cannot be converted to Integer",
+        ),
+        (
+            json!({ "ShardIterator": null, "Limit": "x" }),
+            "STRING_VALUE cannot be converted to Integer",
+        ),
+        (
+            json!({ "ShardIterator": null, "Limit": true }),
+            "TRUE_VALUE cannot be converted to Integer",
+        ),
     ] {
-        let got = handle_get_records(body.clone(), &ctx).await;
-        assert!(
-            matches!(got, Err(DynamoDbError::SerializationException(_))),
-            "{body}: {got:?}"
-        );
+        match handle_get_records(body.clone(), &ctx).await {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, want, "{body}"),
+            other => panic!("{body}: expected SerializationException, got {other:?}"),
+        }
     }
 }

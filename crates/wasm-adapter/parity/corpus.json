@@ -5547,7 +5547,7 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a string Limit answers SerializationException",
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a string Limit answers STRING_VALUE",
       "op": "GetRecords",
       "body": {
         "Limit": "x"
@@ -5556,7 +5556,65 @@
       "checks": [
         {
           "path": "/Message",
-          "equals": "invalid type: string \"x\", expected i64"
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a true Limit answers TRUE_VALUE",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": true
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "TRUE_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside an out-of-range Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1e+20
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },

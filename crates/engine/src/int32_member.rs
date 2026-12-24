@@ -17,7 +17,7 @@ use serde_json::Value;
 /// # Errors
 ///
 /// The service's `SerializationException` for a member of another JSON type.
-pub fn read(member: Option<&Value>) -> Result<Option<i32>, DynamoDbError> {
+pub(crate) fn read(member: Option<&Value>) -> Result<Option<i32>, DynamoDbError> {
     let message = match member {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Number(number)) => return Ok(Some(saturated_int32(number))),

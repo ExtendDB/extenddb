@@ -313,17 +313,7 @@ pub(crate) async fn authorize_request(
                 ));
             }
             authz_resource::GetRecordsResource::Invalid => {
-                // A Limit of the wrong JSON type is a type fault first (measured
-                // 2026-12-18, beside a null iterator and beside an empty one).
-                extenddb_engine::int32_member::read(input.get("Limit"))?;
-                // An absent or null iterator has its own text (measured
-                // 2026-12-18); the handler gives the same one.
-                let message = if input.get("ShardIterator").is_none_or(Value::is_null) {
-                    extenddb_core::error::MISSING_SHARD_ITERATOR
-                } else {
-                    "Invalid ShardIterator"
-                };
-                return Err(DynamoDbError::ValidationException(message.to_owned()));
+                return Err(extenddb_engine::get_records_iterator_fault(input));
             }
         }
     } else {
