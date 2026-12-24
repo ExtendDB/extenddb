@@ -412,13 +412,13 @@ fn backup_type_field() -> crate::EnumField<'static> {
 /// absent (the service model's default), every type for `ALL`. Every ExtendDB
 /// backup is `USER`, so `SYSTEM` and `AWS_BACKUP` list nothing.
 /// `TimeRangeLowerBound` keeps
-/// backups created at or after it, `TimeRangeUpperBound` those created
-/// before it (the service model documents the lower bound as inclusive and
-/// the upper as exclusive). Bounds are epoch seconds, as the JSON protocol
-/// sends a timestamp. A bound before the epoch is refused, and so is a lower
-/// bound above the upper bound, with the service's text (both measured on
-/// DynamoDB; the text for a bound before the epoch was not
-/// captured). Equal bounds list nothing.
+/// backups created at or after it, `TimeRangeUpperBound` those created at or
+/// before it. Bounds are epoch seconds, as the JSON protocol sends a
+/// timestamp, rounded to the millisecond; `with_bounds` refuses the bounds
+/// the service refuses, with its texts. Measured in us-east-1 on 15 Dec 2026
+/// with a backup created at C ms: the listing has the backup for an upper
+/// bound of C - 0.5 ms, a lower bound of C + 0.4 ms and two bounds of C, and
+/// not for an upper bound of C - 0.6 ms or a lower bound of C + 0.5 ms.
 #[derive(Debug, Default)]
 struct ListBackupsFilter {
     backup_type: Option<String>,
@@ -451,24 +451,25 @@ impl ListBackupsFilter {
         })
     }
 
-    /// `self` with the time bounds of `body`.
+    /// `self` with the time bounds of `body`, checked as the service checks
+    /// them (measured in us-east-1 on 15 Dec 2026): each bound as whole
+    /// milliseconds ([`epoch_millis_half_up`]), the two compared first, then
+    /// the lower and then the upper bound against the epoch and
+    /// 5138-11-16T09:46:39.999Z. Two bounds of 2^63 ms or more saturate to
+    /// one count, so the lower bound gets the limit text.
+    ///
+    /// [`epoch_millis_half_up`]: crate::streams_iterator_params::epoch_millis_half_up
     fn with_bounds(self, body: &Value) -> Result<Self, DynamoDbError> {
         let bound = |member: &str| match body.get(member) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let at = v.as_f64().ok_or_else(|| {
+            Some(v) => v
+                .as_f64()
+                .map(|at| Some(crate::streams_iterator_params::epoch_millis_half_up(at)))
+                .ok_or_else(|| {
                     DynamoDbError::SerializationException(format!(
                         "Start of structure or map found where not expected: {member}"
                     ))
-                })?;
-                if at < 0.0 || !at.is_finite() {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "Invalid Request: {member} must be a timestamp at or after \
-                         1970-01-01T00:00:00Z"
-                    )));
-                }
-                Ok(Some(at))
-            }
+                }),
         };
         let lower = bound("TimeRangeLowerBound")?;
         let upper = bound("TimeRangeUpperBound")?;
@@ -476,12 +477,30 @@ impl ListBackupsFilter {
             && lower > upper
         {
             return Err(DynamoDbError::ValidationException(
-                "Time range lower bound must be less than or equal to upper bound".to_owned(),
+                "One or more parameter values were invalid: Time range lower bound must be \
+                 less than or equal to upper bound"
+                    .to_owned(),
             ));
         }
+        for (member, at) in [
+            ("TimeRangeLowerBound", lower),
+            ("TimeRangeUpperBound", upper),
+        ] {
+            let refusal = match at {
+                Some(ms) if ms < 0 => "before 1970-01-01T00:00:00Z",
+                Some(ms) if ms > 99_999_999_999_999 => "after 5138-11-16T09:46:39.999Z",
+                _ => continue,
+            };
+            return Err(DynamoDbError::ValidationException(format!(
+                "Invalid Request: The supplied {member} must not be {refusal}"
+            )));
+        }
+        // Each count is now at most 99_999_999_999_999, exact in an `f64`.
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = |ms: Option<i64>| ms.map(|ms| ms as f64 / 1000.0);
         Ok(Self {
-            lower,
-            upper,
+            lower: seconds(lower),
+            upper: seconds(upper),
             ..self
         })
     }
@@ -492,7 +511,7 @@ impl ListBackupsFilter {
             .as_deref()
             .is_none_or(|t| summary.backup_type == t)
             && self.lower.is_none_or(|lower| created >= lower)
-            && self.upper.is_none_or(|upper| created < upper)
+            && self.upper.is_none_or(|upper| created <= upper)
     }
 }
 
