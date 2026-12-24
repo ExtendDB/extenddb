@@ -261,6 +261,9 @@ pub(crate) async fn authorize_request(
     ) && let Some(arn) = input.get("ResourceArn").and_then(Value::as_str)
         && !arn.is_empty()
     {
+        if let Some(refusal) = authz_resource::short_tag_arn::refusal(operation, input, arn) {
+            return Err(refusal);
+        }
         authz_resource::validate_tag_resource_arn_shape(arn)?;
     }
 

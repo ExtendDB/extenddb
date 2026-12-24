@@ -311,6 +311,7 @@ mod tests {
             ("arn::", "Partition must be non-empty"),
             ("arn:::", "Partition must be non-empty"),
             ("arn::dynamodb:us-east-1:1", "Partition must be non-empty"),
+            ("arn:aws:", "Third colon vendor not found"),
             ("arn:aws:dynamodb", "Third colon vendor not found"),
             ("arn:aws::", "Vendor must be non-empty"),
             ("arn:aws::us-east-1:1", "Vendor must be non-empty"),
@@ -321,6 +322,10 @@ mod tests {
             (
                 "arn:aws:s3:us-east-1/table/t",
                 "Fourth colon (region/namespace delimiter) not found",
+            ),
+            (
+                "arn:aws:dynamodb::",
+                "Fifth colon (namespace/relative-id delimiter) not found",
             ),
             (
                 "arn:aws:dynamodb:us-east-1:",
