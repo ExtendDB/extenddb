@@ -106,7 +106,9 @@ pub enum StorageError {
     /// message names the operation, the bound that ended the retries (the
     /// attempts or the seconds) and the last error that ended an attempt. The
     /// engine logs the message and answers HTTP 503 `ServiceUnavailable`, which
-    /// the SDKs retry.
+    /// the SDKs retry. The MongoDB and PostgreSQL backends return it as well
+    /// for a put or an update of a missing item that gives up on the create
+    /// race, which writes nothing.
     #[error("{0}")]
     Transient(String),
     /// The backend discarded a consistent snapshot before the reader drained
