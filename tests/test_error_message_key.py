@@ -9,8 +9,8 @@ and ``message`` on ConditionalCheckFailedException and ValidationException
 (raw bodies measured in us-east-1 on 2026-10-29, 2026-11-03 and 2026-11-19).
 It also sends ``Message`` on TransactionInProgressException,
 AccessDeniedException and SerializationException, and the
-``com.amazon.coral.service`` namespace on AccessDeniedException (2026-11-18
-and 2026-12-24). REQ-ERR-002 in
+``com.amazon.coral.service`` namespace on AccessDeniedException (2026-12-24).
+REQ-ERR-002 in
 docs/design/01-requirements.md lists the errors measured. DynamoDB writes
 ``__type`` first in each of these bodies (2026-11-20), so the tests read the
 keys in the order of the raw bytes. botocore reads
@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import boto3
 import pytest
 from botocore import xform_name
 from botocore.exceptions import ClientError
@@ -59,7 +60,7 @@ def _error_code_and_body(client, operation: str, call) -> tuple[str, dict, int]:
     def capture(response_dict, **_kwargs):
         raw.append(response_dict["body"])
 
-    event = f"before-parse.dynamodb.{operation}"
+    event = f"before-parse.{client.meta.service_model.service_id.hyphenize()}.{operation}"
     client.meta.events.register(event, capture)
     try:
         with pytest.raises(ClientError) as exc_info:
@@ -205,8 +206,8 @@ def test_validation_error_carries_message_under_lower_case(dynamodb_client, hash
     assert list(body) == ["__type", "message"]
 
 
-# Raw bodies measured in us-east-1 on 2026-11-18, 2026-11-20 and 2026-12-24,
-# each request sent twice. No account 000000000000 or 111111111111 exists.
+# Raw bodies measured in us-east-1 on 2026-12-24, each request sent twice.
+# No account 000000000000 or 111111111111 exists.
 @pytest.mark.parametrize(
     "operation, params",
     [
@@ -237,6 +238,30 @@ def test_access_denied_is_sent_as_the_service_sends_it(dynamodb_client, operatio
     call = getattr(dynamodb_client, xform_name(operation))
     code, body, status = _error_code_and_body(
         dynamodb_client, operation, lambda: call(**params)
+    )
+    assert (status, code) == (400, "AccessDeniedException")
+    assert body == {
+        "__type": "com.amazon.coral.service#AccessDeniedException",
+        "Message": "Access is denied",
+    }
+    assert list(body) == ["__type", "Message"]
+
+
+def test_access_denied_is_sent_as_the_service_sends_it_on_streams(endpoint_url, dynamodb_client):
+    # Measured in us-east-1 on 2026-12-24, each request sent twice, for the
+    # accounts 000000000000 and 999999999999.
+    kwargs: dict = {"region_name": dynamodb_client.meta.region_name}
+    if endpoint_url:
+        kwargs["endpoint_url"] = endpoint_url
+        kwargs["verify"] = not endpoint_url.startswith("https://")
+    streams = boto3.client("dynamodbstreams", **kwargs)
+    region = kwargs["region_name"]
+    arn = (
+        f"arn:aws:dynamodb:{region}:000000000000:table/{MISSING_TABLE}"
+        "/stream/2026-01-01T00:00:00.000"
+    )
+    code, body, status = _error_code_and_body(
+        streams, "DescribeStream", lambda: streams.describe_stream(StreamArn=arn)
     )
     assert (status, code) == (400, "AccessDeniedException")
     assert body == {
