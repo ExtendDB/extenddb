@@ -325,7 +325,7 @@ impl PostgresEngine {
             if attempt >= MAX_CREATE_RACE_ATTEMPTS {
                 return Err(StorageError::Transient(format!(
                     "UpdateItem could not create the item after {attempt} attempts: a \
-                     concurrent writer repeatedly created and rolled back the row"
+                     concurrent writer repeatedly created and deleted the row"
                 )));
             }
         };

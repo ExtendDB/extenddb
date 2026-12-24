@@ -7,7 +7,8 @@
 //! shape of a winner that is created and deleted again before each re-read.
 //! The update gives up after its fifth insert with a `Transient` error, which
 //! the engine answers with HTTP 503 and BatchWriteItem would leave in
-//! `UnprocessedItems`, and it writes nothing.
+//! `UnprocessedItems`. Nothing is written ahead of the insert, so the row
+//! count afterwards is a sanity check, not a pinned property.
 //!
 //! Requires `EXTENDDB_TEST_PG_CONNECTION_STRING` (see `ttl_index_drop_lock.rs`).
 //! Without it the test reports a skip and passes.
@@ -17,6 +18,7 @@
 mod fixture;
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use extenddb_core::expression;
 use extenddb_core::types::{AttributeValue, Item};
@@ -24,18 +26,26 @@ use fixture::*;
 
 const TABLE: &str = "t_update_create_race";
 
-#[tokio::test]
-async fn an_update_that_keeps_losing_the_create_race_gives_up_with_a_transient_error() {
-    if base_conn().is_none() {
-        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
-        return;
+/// Create the table, keyed on `pk` and, when `range` is set, also on `sk`,
+/// with a trigger that drops every insert into its data table. Returns the
+/// key info and the data table name.
+async fn losing_table(s: &Scratch, range: bool) -> (extenddb_core::types::TableKeyInfo, String) {
+    let mut input = table_input(TABLE, false);
+    if range {
+        input.key_schema.push(KeySchemaElement {
+            attribute_name: "sk".to_owned(),
+            key_type: KeyType::Range,
+        });
+        input.attribute_definitions.push(AttributeDefinition {
+            attribute_name: "sk".to_owned(),
+            attribute_type: ScalarAttributeType::S,
+        });
     }
-    let s = scratch().await;
     s.engine
-        .create_table(ACCOUNT, table_input(TABLE, false))
+        .create_table(ACCOUNT, input)
         .await
         .expect("create the table");
-    activate(&s, TABLE).await;
+    activate(s, TABLE).await;
     let key_info = s
         .engine
         .table_key_info(ACCOUNT, TABLE)
@@ -52,18 +62,33 @@ async fn an_update_that_keeps_losing_the_create_race_gives_up_with_a_transient_e
     .execute(&s.db)
     .await
     .expect("install the trigger");
+    (key_info, data)
+}
 
-    let key: Item = BTreeMap::from([("pk".to_owned(), AttributeValue::S("c".to_owned()))]);
+async fn gives_up(range: bool) {
+    if base_conn().is_none() {
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
+        return;
+    }
+    let s = scratch().await;
+    let (key_info, data) = losing_table(&s, range).await;
+    let mut key: Item = BTreeMap::from([("pk".to_owned(), AttributeValue::S("c".to_owned()))]);
+    if range {
+        key.insert("sk".to_owned(), AttributeValue::S("1".to_owned()));
+    }
     let tokens = expression::tokenize("SET v = :v").expect("tokenize");
     let actions = expression::parse_update(&tokens).expect("parse");
     let maps = ExpressionMaps::new(
         HashMap::new(),
         HashMap::from([("v".to_owned(), AttributeValue::S("new".to_owned()))]),
     );
-    let result = s
-        .engine
-        .update_item(&key_info, &key, &actions, false, false, None, &maps, None)
-        .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        s.engine
+            .update_item(&key_info, &key, &actions, false, false, None, &maps, None),
+    )
+    .await
+    .expect("the update gives up within 30 s");
     match result {
         Err(StorageError::Transient(m)) => assert!(m.contains("after 5 attempts"), "{m}"),
         other => panic!("expected Transient after 5 inserts, got {other:?}"),
@@ -74,4 +99,14 @@ async fn an_update_that_keeps_losing_the_create_race_gives_up_with_a_transient_e
         .expect("count the rows");
     assert_eq!(rows, 0, "the update that gave up wrote nothing");
     s.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_update_that_keeps_losing_the_create_race_gives_up_with_a_transient_error() {
+    gives_up(false).await;
+}
+
+#[tokio::test]
+async fn an_update_that_keeps_losing_the_create_race_gives_up_on_a_range_table() {
+    gives_up(true).await;
 }

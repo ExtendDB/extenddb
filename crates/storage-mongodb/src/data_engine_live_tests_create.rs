@@ -234,12 +234,12 @@ async fn live_concurrent_creating_updates_on_one_key_all_apply() {
 
 /// A creating upsert whose insert always collides on `_id` (another document
 /// holds the key text as its `_id` under a different `pk`) exhausts the
-/// retry budget and answers `TransactionConflict`, which the server maps to
-/// `TransactionConflictException`, not an internal error: the duplicate-key
-/// command error `findAndModify` returns is recognised.
+/// retry budget and answers `Transient`, which the server maps to HTTP 503
+/// `ServiceUnavailable`, not an internal error: the duplicate-key command
+/// error `findAndModify` returns is recognised.
 #[tokio::test]
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
-async fn live_creating_update_that_always_loses_on_id_answers_transaction_conflict() {
+async fn live_creating_update_that_always_loses_on_id_answers_transient() {
     let engine = scratch_engine().await;
     let key_info = table(&engine, "collide-hash", false);
     let key = item_key(false);
@@ -267,8 +267,8 @@ async fn live_creating_update_that_always_loses_on_id_answers_transaction_confli
         .await
         .expect_err("the insert cannot succeed");
     assert!(
-        matches!(err, StorageError::TransactionConflict(_)),
-        "expected TransactionConflict, got {err:?}"
+        matches!(&err, StorageError::Transient(m) if m.contains("could not create the item")),
+        "expected Transient, got {err:?}"
     );
     finish(engine).await;
 }
