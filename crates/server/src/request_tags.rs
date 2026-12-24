@@ -42,7 +42,10 @@ use serde_json::Value;
 ///
 /// `Tags` is read as the engine reads it, as a `Vec<Tag>`. serde accepts a tag
 /// as an object (`{"Key": "k", "Value": "v"}`) and as a two-element array
-/// (`["k", "v"]`), and the engine stores both, so both populate the keys. A
+/// (`["k", "v"]`), so both populate the keys. The server refuses a tag written
+/// as an array before it authorizes the request
+/// (`extenddb_engine::check_read_through_members`, #1106); reading it here
+/// too keeps a Deny on its key should a request reach authorization. A
 /// `Tags` value that does not parse as `Vec<Tag>` (an entry without a `Key` or
 /// a `Value`, a non-string member, a wrong-length array) populates neither key:
 /// the engine answers it with a `SerializationException` before it writes

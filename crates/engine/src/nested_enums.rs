@@ -15,10 +15,10 @@
 //!
 //! The typed read takes a structure written as a JSON array and an enum
 //! written as a JSON object, which the service refuses while it reads the
-//! body (#1106). It takes any JSON value for some members of the model, and
-//! it does not read others. With a value replaced, a member of the wrong JSON
-//! type would then no longer stop the read, so [`EnumFaults`] refuses it as
-//! the service does. The typed read also stops at a missing member or an
+//! body (#1106), so [`EnumFaults`] refuses them first. The typed read also
+//! takes any JSON value for some members of the model, and it does not read
+//! others. With a value replaced, a member of the wrong JSON type would then
+//! no longer stop the read, so [`EnumFaults`] refuses it as the service does. The typed read also stops at a missing member or an
 //! enum value outside its set, where the service reads on and refuses a
 //! member of the wrong JSON type after it (measured 2026-12-19).
 
@@ -105,6 +105,20 @@ const PROVISIONED_OVERRIDE: Shape = Structure(&[("ReadCapacityUnits", Number)]);
 
 const KEY_SCHEMA: Shape = List(&[("AttributeName", Text), ("KeyType", Enum)]);
 
+const SSE: Shape = Structure(&[
+    ("Enabled", Flag),
+    ("KMSMasterKeyId", Text),
+    ("SSEType", Enum),
+]);
+
+const LSI: Shape = List(&[
+    ("IndexName", Text),
+    ("KeySchema", KEY_SCHEMA),
+    ("Projection", PROJECTION),
+]);
+
+const TAGS: Shape = List(&[("Key", Text), ("Value", Text)]);
+
 const PROJECTION: Shape = Structure(&[("NonKeyAttributes", Texts), ("ProjectionType", Enum)]);
 
 /// A `GlobalSecondaryIndexes` element, or the `Create` action of a
@@ -163,14 +177,7 @@ const TABLE: &[(&str, Shape)] = &[
     ("GlobalTableSettingsReplicationMode", Enum),
     ("OnDemandThroughput", ON_DEMAND),
     ("ProvisionedThroughput", PROVISIONED),
-    (
-        "SSESpecification",
-        Structure(&[
-            ("Enabled", Flag),
-            ("KMSMasterKeyId", Text),
-            ("SSEType", Enum),
-        ]),
-    ),
+    ("SSESpecification", SSE),
     (
         "StreamSpecification",
         Structure(&[("StreamEnabled", Flag), ("StreamViewType", Enum)]),
@@ -186,16 +193,9 @@ const CREATE_TABLE: &[(&str, Shape)] = &[
     ("GlobalSecondaryIndexes", List(INDEX)),
     ("GlobalTableSourceArn", Text),
     ("KeySchema", KEY_SCHEMA),
-    (
-        "LocalSecondaryIndexes",
-        List(&[
-            ("IndexName", Text),
-            ("KeySchema", KEY_SCHEMA),
-            ("Projection", PROJECTION),
-        ]),
-    ),
+    ("LocalSecondaryIndexes", LSI),
     ("ResourcePolicy", Text),
-    ("Tags", List(&[("Key", Text), ("Value", Text)])),
+    ("Tags", TAGS),
     ("VectorIndexes", List(VECTOR_INDEX)),
 ];
 
@@ -270,10 +270,14 @@ impl EnumFaults {
     /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
     /// not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() && table_class_fault(body).is_none() {
+        let fault = wrong_type(body, &[TABLE, members]);
+        if self.0.is_empty()
+            && table_class_fault(body).is_none()
+            && !fault.as_ref().is_some_and(is_read_through)
+        {
             return Ok(self);
         }
-        wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
+        fault.map_or(Ok(self), Err)
     }
 
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
@@ -364,8 +368,11 @@ impl EnumFaults {
 /// for a string in place of a number, and `Unexpected token received from
 /// parser` for a string in place of a boolean that it does not read as one
 /// (measured 2026-11-17, 2026-11-18, 2026-12-02, 2026-12-07, 2026-12-14 and
-/// 2026-12-19). For such a string the text here is the service's. Otherwise
-/// it names the member.
+/// 2026-12-19). It gives no message for a JSON array in place of a list
+/// element either (measured 2026-12-24). For such a string, for an array in
+/// place of a structure or a list element and for an object in place of an
+/// enum or a boolean, the text here is the service's. Otherwise it names the
+/// member.
 fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError> {
     value.as_object()?.iter().find_map(|(name, member)| {
         let (_, shape) = model.iter().copied().flatten().find(|(n, _)| n == name)?;
@@ -382,9 +389,75 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
             (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
                 .iter()
                 .find_map(|element| wrong_type(element, &[inner])),
+            (&Structure(_), Value::Array(_)) => {
+                Some(DynamoDbError::SerializationException(String::new()))
+            }
+            (&List(_), Value::Array(list))
+                if list
+                    .iter()
+                    .find(|e| !e.is_object() && !e.is_null())
+                    .is_some_and(Value::is_array) =>
+            {
+                Some(DynamoDbError::SerializationException(String::new()))
+            }
+            (&Enum | &Flag, Value::Object(_)) => Some(DynamoDbError::SerializationException(
+                OBJECT_IN_PLACE.to_owned(),
+            )),
             _ => Some(crate::serialization_exception(name.clone())),
         }
     })
+}
+
+/// The service's text for a JSON object in place of an enum or a boolean.
+const OBJECT_IN_PLACE: &str = "Start of structure or map found where not expected";
+
+/// Whether `fault` is one of [`wrong_type`] that the typed read lets
+/// through: a JSON array in place of a structure or of a list element, which
+/// it reads as the members in their declaration order, and a JSON object in
+/// place of an enum, which it reads as the one key (#1106). The typed read
+/// refuses every other member of the wrong JSON type itself.
+fn is_read_through(fault: &DynamoDbError) -> bool {
+    matches!(fault, DynamoDbError::SerializationException(m) if m.is_empty() || m == OBJECT_IN_PLACE)
+}
+
+/// The overrides of a `RestoreTableFromBackup` body.
+const RESTORE: &[(&str, Shape)] = &[
+    ("BillingModeOverride", Enum),
+    ("GlobalSecondaryIndexOverride", List(INDEX)),
+    ("LocalSecondaryIndexOverride", LSI),
+    ("OnDemandThroughputOverride", ON_DEMAND),
+    ("ProvisionedThroughputOverride", PROVISIONED),
+    ("SSESpecificationOverride", SSE),
+    ("VectorIndexOverride", List(VECTOR_INDEX)),
+];
+
+/// The members of a `TagResource` body.
+const TAG_RESOURCE: &[(&str, Shape)] = &[("ResourceArn", Text), ("Tags", TAGS)];
+
+/// The `SerializationException` the service answers while it reads a
+/// `CreateTable`, `UpdateTable`, `TagResource` or `RestoreTableFromBackup`
+/// body with a member that the typed read lets through (see
+/// [`is_read_through`]). The service answers it ahead of authorization, the
+/// table name, the ARN and the table lookup (measured 2026-12-24 with a
+/// caller denied the action), so the HTTP server calls this before it
+/// authorizes the request, and each handler calls it before its typed read.
+/// The first member of the wrong JSON type in body order answers, so a
+/// member that the typed read refuses ahead of it leaves the body to that
+/// read. Reads no storage.
+// Public for the HTTP server's `serve_request`, not for other users of the
+// crate.
+#[doc(hidden)]
+pub fn check_read_through_members(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+    let model: &[&[(&str, Shape)]] = match operation {
+        "CreateTable" => &[TABLE, CREATE_TABLE],
+        "UpdateTable" => &[TABLE, UPDATE_TABLE],
+        "TagResource" => &[TAG_RESOURCE],
+        "RestoreTableFromBackup" => &[RESTORE],
+        _ => return Ok(()),
+    };
+    wrong_type(body, model)
+        .filter(is_read_through)
+        .map_or(Ok(()), Err)
 }
 
 // The row test takes its context from `partiql::test_context`, so it runs
@@ -392,3 +465,7 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
 #[cfg(all(test, feature = "partiql"))]
 #[path = "nested_enums_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "nested_enums_read_through_tests.rs"]
+mod read_through_tests;

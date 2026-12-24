@@ -84,11 +84,10 @@
 //!   `VectorIndexOverride` and the entries of the index lists), and so are
 //!   the account and the shape of the `BackupArn`
 //!   (`extenddb_engine::check_restore_backup_arn`: an absent or malformed one
-//!   is `Invalid Backup ARN`, measured 2026-11-21). The kind check accepts a
-//!   `ProvisionedThroughputOverride` list of two integers and a
-//!   `BillingModeOverride` object whose one key is `PROVISIONED` or
-//!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
-//!   before the name (#1106).
+//!   is `Invalid Backup ARN`, measured 2026-11-21). A structure override
+//!   written as a JSON array and a `BillingModeOverride` written as a JSON
+//!   object are refused before this gate runs
+//!   (`extenddb_engine::check_read_through_members`, #1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
 //!   DescribeBackup or DeleteBackup `BackupArn` and a
 //!   DescribeContinuousBackups or UpdateContinuousBackups `TableName` that
