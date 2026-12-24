@@ -91,5 +91,39 @@ fn without_a_shape_fault_the_value_fault_stands() {
             "{err:?}"
         );
     }
-    assert_eq!(serialization(scan(&segment)), STRING_LIMIT);
+}
+
+#[test]
+fn a_scan_segment_or_total_segments_of_another_type_is_a_shape_fault() {
+    for (member, value, text) in [
+        ("Segment", json!("0"), STRING_LIMIT),
+        (
+            "Segment",
+            json!(true),
+            "TRUE_VALUE cannot be converted to Integer",
+        ),
+        ("TotalSegments", json!("2"), STRING_LIMIT),
+    ] {
+        let mut body = json!({"TableName": "t",
+            "ExpressionAttributeValues": {":a": {"NS": []}}, "Segment": 0, "TotalSegments": 2});
+        body[member] = value;
+        assert_eq!(serialization(scan(&body)), text, "{body}");
+    }
+}
+
+#[test]
+fn a_table_name_fault_is_answered_in_written_order() {
+    // TableName 5 written after Limit, a null TableName, and none.
+    for table_name in [Some(json!(5)), Some(Value::Null), None] {
+        let mut body = json!({"KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "x"}, ":a": {"NS": []}}, "Limit": "0"});
+        if let Some(table_name) = table_name {
+            body["TableName"] = table_name;
+        }
+        assert_eq!(serialization(query(&body)), STRING_LIMIT, "{body}");
+        assert_eq!(serialization(scan(&body)), STRING_LIMIT, "{body}");
+    }
+    // A TableName of another JSON type written first is the answer.
+    let body = json!({"TableName": 5, "Limit": "0"});
+    assert_ne!(serialization(query(&body)), STRING_LIMIT);
 }

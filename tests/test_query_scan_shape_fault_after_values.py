@@ -6,7 +6,8 @@ AttributeValue fault that the deserializer raises: an empty NS, a duplicate SS
 or a NULL of false, in ExpressionAttributeValues, ExclusiveStartKey,
 KeyConditions, QueryFilter or ScanFilter. The service answers the member's
 SerializationException in either member order. Every expected answer was
-measured against the service in us-east-1 on 2026-12-23, each body twice.
+measured against the service in us-east-1 on 2026-12-23 and 2026-12-24, each
+body twice.
 
 boto3 refuses these bodies, so they go out as written.
 
@@ -31,6 +32,8 @@ SS_DUP = {"SS": ["a", "a"]}
 NULL_FALSE = {"NULL": False}
 STRING_INT = "STRING_VALUE cannot be converted to Integer"
 TRUE_INT = "TRUE_VALUE cannot be converted to Integer"
+FALSE_INT = "FALSE_VALUE cannot be converted to Integer"
+MAP_FOUND = "Start of structure or map found where not expected"
 EMPTY_NS = "One or more parameter values were invalid: An number set  may not be empty"
 KCE = {"KeyConditionExpression": "pk = :p"}
 P = {":p": {"S": "alice"}}
@@ -67,7 +70,30 @@ def rows(op: str) -> list[tuple[str, dict, str | None]]:
         ("start key then Select number",
          {**key, **start, "ExclusiveStartKey": {"pk": SS_DUP}, "Select": 5}, None),
         ("Limit string alone", {**key, "Limit": "5"}, STRING_INT),
+        ("value then Limit false",
+         {**key, "FilterExpression": "x = :a", "ExpressionAttributeValues": values(op, NS0),
+          "Limit": False}, FALSE_INT),
+        ("value then Limit map",
+         {**key, "FilterExpression": "x = :a", "ExpressionAttributeValues": values(op, NS0),
+          "Limit": {}}, MAP_FOUND),
+        # The Limit fault comes ahead of the Select check of the handler.
+        ("value then Limit string then invalid Select",
+         {**key, "FilterExpression": "x = :a", "ExpressionAttributeValues": values(op, NS0),
+          "Limit": "0", "Select": "NOPE"}, STRING_INT),
     ]
+
+
+SCAN_SEGMENTS = [
+    ("value then TotalSegments string",
+     {"FilterExpression": "x = :a", "ExpressionAttributeValues": {":a": NS0},
+      "Segment": 0, "TotalSegments": "2"}, STRING_INT),
+    ("TotalSegments string alone", {"Segment": 0, "TotalSegments": "2"}, STRING_INT),
+    ("value then Segment true",
+     {"FilterExpression": "x = :a", "ExpressionAttributeValues": {":a": NS0},
+      "Segment": True, "TotalSegments": 2}, TRUE_INT),
+    ("start key then Segment string",
+     {"ExclusiveStartKey": {"pk": NS0}, "Segment": "0", "TotalSegments": 2}, STRING_INT),
+]
 
 
 LEGACY = [
@@ -85,6 +111,7 @@ LEGACY = [
 
 CASES = [(op, row, body, msg) for op in ("Query", "Scan") for row, body, msg in rows(op)]
 CASES += [(op, row, body, STRING_INT) for op, row, body in LEGACY]
+CASES += [("Scan", row, body, msg) for row, body, msg in SCAN_SEGMENTS]
 
 
 def message(payload: dict) -> str | None:
@@ -118,3 +145,35 @@ def test_query_segment_string_is_not_a_member(dynamodb_client, ss_table):
     assert status == 400, payload
     assert payload.get("__type", "").endswith("ValidationException"), payload
     assert message(payload) == EMPTY_NS, payload
+
+
+@pytest.mark.parametrize("op,body", [
+    ("Scan", {"FilterExpression": "x = :a", "ExpressionAttributeValues": {":a": NS0}, "Limit": [1]}),
+    ("Query", {**KCE, "Limit": [1]}),
+], ids=["Scan value then Limit list", "Query Limit list alone"])
+def test_a_limit_list_has_no_message(dynamodb_client, ss_table, op, body):
+    status, payload = client_post(dynamodb_client, op, {"TableName": ss_table, **body})
+    assert status == 400, payload
+    assert payload.get("__type", "").endswith("SerializationException"), payload
+    assert message(payload) is None, payload
+
+
+# A TableName fault is answered where the body writes it: a Limit fault
+# written ahead of TableName 5, beside a null TableName, or with no TableName
+# is the answer (measured 2026-12-24).
+TABLE_NAME_ROWS = [
+    ("Limit string then TableName number", {"Limit": "0", "TableName": 5}),
+    ("Limit string beside a null TableName", {"Limit": "0", "TableName": None}),
+    ("value then Limit string without TableName",
+     {"ExpressionAttributeValues": {":a": NS0}, "Limit": "0"}),
+]
+
+
+@pytest.mark.parametrize("op", ["Query", "Scan"])
+@pytest.mark.parametrize("row,members", TABLE_NAME_ROWS, ids=[r[0] for r in TABLE_NAME_ROWS])
+def test_a_limit_fault_ahead_of_a_table_name_fault(dynamodb_client, op, row, members):
+    key = {**KCE} if op == "Query" else {}
+    status, payload = client_post(dynamodb_client, op, {**key, "FilterExpression": "x = :a", **members})
+    assert status == 400, payload
+    assert payload.get("__type", "").endswith("SerializationException"), payload
+    assert message(payload) == STRING_INT, payload

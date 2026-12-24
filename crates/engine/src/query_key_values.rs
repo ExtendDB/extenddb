@@ -180,9 +180,12 @@ fn shape_fault_ahead_of(
 /// empty `NS` in another value, each with a `Limit` of 0, answer
 /// `SerializationException: NUMBER_VALUE cannot be converted to String` on
 /// `Query`, and the first of them on `Scan` too). So each member is
-/// deserialized on its own as a `T`, beside the body's `TableName` (the one
-/// member `T` must have), and each `ExpressionAttributeValues` entry on its
-/// own. The answer is the first shape fault in the map's iteration order (see
+/// deserialized on its own as a `T`, beside a placeholder `TableName` (the
+/// one member `T` must have), and each `ExpressionAttributeValues` entry on
+/// its own. So an absent, null or mistyped `TableName` is no fault of the
+/// other members, and a `TableName` of another JSON type is a fault at its own
+/// place (measured 2026-12-24: `Limit: "0"` ahead of `TableName: 5`, beside
+/// `TableName: null` or with no `TableName` answers the `Limit` text). The answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
 /// first fault. The members are read in one [`read_request`], as the handler
 /// reads the body (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}`
@@ -232,11 +235,7 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
 /// The first shape fault of `body`; see [`shape_fault_first`].
 fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
     let read = |name: &str, value: Value| {
-        let mut one: Map<String, Value> = body
-            .get("TableName")
-            .map(|table_name| ("TableName".to_owned(), table_name.clone()))
-            .into_iter()
-            .collect();
+        let mut one = Map::from_iter([("TableName".to_owned(), Value::from("t"))]);
         one.insert(name.to_owned(), value);
         shape_fault::<T>(Value::Object(one))
     };
