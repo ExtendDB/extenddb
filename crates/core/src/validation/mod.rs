@@ -418,8 +418,8 @@ fn validate_create_table_definition_with(
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_index_lists_not_empty(input, limits, !recorded)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    validate_gsi_key_schemas(input, !recorded)?;
-    validate_lsi_key_schemas(input, !recorded)?;
+    validate_gsi_key_schemas(input, limits, !recorded)?;
+    validate_lsi_key_schemas(input, limits, !recorded)?;
     validate_gsi_provisioned_throughput(input)?;
     validate_attribute_definitions(input, recorded)?;
     validate_lsi_count(input, limits)?;
@@ -533,6 +533,8 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 #[cfg(test)]
 mod empty_index_list_tests;
 #[cfg(test)]
+mod hash_and_range_tests;
+#[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
@@ -548,7 +550,7 @@ fn validate_local_index_faults(
 ) -> Result<(), DynamoDbError> {
     validate_table_key_definitions(input)?;
     let recorded = !refuse_repeated_key_attribute;
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(input, limits, refuse_repeated_key_attribute)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
@@ -1386,7 +1388,7 @@ fn validate_key_schema(
     {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         return Err(DynamoDbError::ValidationException(
-            "Second KeySchemaElement is not a RANGE type".to_owned(),
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
         ));
     }
     Ok(())
@@ -1446,10 +1448,12 @@ fn validate_multipart_key_schema(
 /// Multi-part keys are always allowed on GSIs.
 fn validate_gsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     validate_gsi_key_schema_list(
         input,
+        limits,
         input
             .global_secondary_indexes
             .as_deref()
@@ -1461,15 +1465,34 @@ fn validate_gsi_key_schemas(
 /// [`validate_gsi_key_schemas`] for the given indexes of `input`.
 fn validate_gsi_key_schema_list(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     gsis: &[crate::types::GsiInput],
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    for gsi in gsis {
+    for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
             validate_gsi_provisioned_throughput(input)?;
             validate_table_key_definitions(input)?;
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the faults of the
+        // LSIs, the GSI billing checks, and the key definitions and
+        // projection of each earlier GSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
+        {
+            validate_local_index_faults(input, limits, true)?;
+            validate_unique_lsi_names(input)?;
+            validate_gsi_provisioned_throughput(input)?;
+            validate_earlier_indexes(
+                input,
+                gsis[..position]
+                    .iter()
+                    .map(|g| (&g.key_schema, &g.projection)),
+            )?;
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            return Err(refusal);
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
@@ -1492,16 +1515,34 @@ fn validate_gsi_key_schema_list(
 /// LSIs do not support multi-part keys (same as real `DynamoDB`).
 fn validate_lsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
+    for (position, lsi) in lsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
             validate_table_key_definitions(input)?;
             validate_distinct_key_attributes(&lsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the LSI count, a
+        // table with no range key, and the key definitions and projection of
+        // each earlier LSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
+        {
+            validate_table_key_definitions(input)?;
+            validate_lsi_count(input, limits)?;
+            validate_lsi_requires_range_key(input)?;
+            validate_earlier_indexes(
+                input,
+                lsis[..position]
+                    .iter()
+                    .map(|l| (&l.key_schema, &l.projection)),
+            )?;
+            return Err(refusal);
         }
         match lsi.key_schema.as_slice() {
             [hash, range] => {
@@ -1696,6 +1737,35 @@ fn validate_gsi_count(
         )));
     }
     Ok(())
+}
+
+/// Rules 1 and 4 of `key_definitions.rs`, then the projection, of each
+/// index that the service checks before an index whose HASH and RANGE
+/// elements name one attribute.
+fn validate_earlier_indexes<'a>(
+    input: &CreateTableInput,
+    earlier: impl Iterator<Item = (&'a Vec<KeySchemaElement>, &'a crate::types::Projection)>,
+) -> Result<(), DynamoDbError> {
+    for (key_schema, projection) in earlier {
+        validate_index_key_definitions(key_schema, &input.attribute_definitions, false)?;
+        check_projection(projection)?;
+    }
+    Ok(())
+}
+
+/// The duplicate index name among the LSIs, which the service answers ahead
+/// of a GSI whose HASH and RANGE elements name one attribute (measured
+/// 2026-12-24). A GSI name repeated elsewhere answers after that GSI.
+fn validate_unique_lsi_names(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    let mut names = std::collections::HashSet::with_capacity(lsis.len());
+    match lsis.iter().find(|lsi| !names.insert(&lsi.index_name)) {
+        Some(lsi) => Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Duplicate index name: {}",
+            lsi.index_name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn validate_lsi_count(
