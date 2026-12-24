@@ -9,6 +9,7 @@
 //! Architecture: `input string → tokenizer → tokens → parser → AST → evaluator → result`
 
 mod ast;
+mod deep_nest;
 #[cfg(test)]
 mod depth_tests;
 mod evaluator;
@@ -36,6 +37,7 @@ mod update_evaluator;
 mod update_parser;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
+pub use deep_nest::{condition_past_depth, update_past_depth};
 pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{

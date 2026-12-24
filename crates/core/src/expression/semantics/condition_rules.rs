@@ -5,6 +5,7 @@
 //! documentation in the parent module for the order the service checks them in.
 
 use super::super::ast::Expr;
+use super::super::deep_nest::passed_leaf;
 use super::super::evaluator::between_bounds_fault;
 use super::super::kind::ExpressionKind;
 use super::super::projection::{render_path, resolve_paths};
@@ -120,6 +121,18 @@ fn walk_condition(
     }
 }
 
+/// Walk a chunk of a condition nested past the depth limit, a function
+/// operand (see `deep_nest`), `function_operands` as at its leaf.
+pub(in crate::expression) fn walk_condition_chunk(
+    expr: &Expr,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    kind: ExpressionKind,
+    function_operands: bool,
+) -> Result<(), DynamoDbError> {
+    walk_condition_operand(expr, list_index, maps, kind, function_operands)
+}
+
 /// A node in operand position: a side of a comparison, a BETWEEN bound, an
 /// IN member, or a function operand. With `function_operands`, a call other
 /// than `size` is checked as a condition (see [`validate_condition_semantics`]).
@@ -131,6 +144,7 @@ fn walk_condition_operand(
     function_operands: bool,
 ) -> Result<(), DynamoDbError> {
     match expr {
+        Expr::Function { args, .. } if args.is_empty() && passed_leaf(function_operands) => Ok(()),
         Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Function { name, args } => {

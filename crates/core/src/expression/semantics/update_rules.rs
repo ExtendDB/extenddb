@@ -6,6 +6,7 @@
 
 use super::super::ast::PathElement;
 use super::super::ast::{ArithOp, Expr, UpdateAction};
+use super::super::deep_nest::passed_leaf;
 use super::super::kind::ExpressionKind;
 use super::super::reserved_words::is_reserved;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
@@ -101,12 +102,30 @@ impl Refs<'_> {
     }
 }
 
+/// Walk a chunk of a SET value nested past the depth limit (see
+/// `deep_nest`), `nested` as at its leaf.
+pub(in crate::expression) fn walk_update_chunk(
+    expr: &Expr,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    enforce_reserved: bool,
+    nested: bool,
+) -> Result<(), DynamoDbError> {
+    let refs = Refs {
+        list_index,
+        maps,
+        enforce_reserved,
+    };
+    walk_set_value(expr, &refs, nested)
+}
+
 /// Walk a SET value. `nested` is true inside a function's operands or an
 /// arithmetic operand, where `list_append` is refused.
 fn walk_set_value(expr: &Expr, refs: &Refs<'_>, nested: bool) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
     let maps = refs.maps;
     match expr {
+        Expr::Function { args, .. } if args.is_empty() && passed_leaf(nested) => Ok(()),
         Expr::Path(path) => refs.path(path),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Arithmetic { left, op, right } => {

@@ -21,9 +21,11 @@
 //! recurses further, so the stack a parse takes stays bounded whatever the
 //! size and token limits allow. The call that crosses the limit is checked by
 //! name, and a call the semantic pass refuses gets that refusal instead of the
-//! depth error. No other call is checked.
+//! depth error. No other call is checked. The handlers answer such an
+//! expression with `deep_nest`, which reads it to the end in chunks.
 
 use super::ast::{ArithOp, Expr, UpdateAction};
+use super::deep_nest::{self, Cuts};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::reserved_words::validate_no_reserved_words;
@@ -39,20 +41,33 @@ const KIND: ExpressionKind = ExpressionKind::Update;
 const DEFAULT_MAX_DEPTH: usize = 150;
 
 /// The nesting levels a parse has entered, and the most it may enter.
-struct Nesting {
+struct Nesting<'c> {
     depth: usize,
     max_depth: usize,
     /// Report a reserved word written ahead of the crossing before the
     /// refusal of the crossing (see [`parse_update_sections_reserved`]).
     reserved_ahead: bool,
+    /// With chunks, a call that crosses the limit ends the chunk (see
+    /// `deep_nest`).
+    cuts: Option<&'c mut Cuts>,
 }
 
-impl Nesting {
+impl<'c> Nesting<'c> {
     fn new(max_depth: usize, reserved_ahead: bool) -> Self {
         Self {
             depth: 0,
             max_depth,
             reserved_ahead,
+            cuts: None,
+        }
+    }
+
+    fn cutting(max_depth: usize, cuts: &'c mut Cuts) -> Self {
+        Self {
+            depth: 0,
+            max_depth,
+            reserved_ahead: false,
+            cuts: Some(cuts),
         }
     }
 
@@ -69,9 +84,7 @@ impl Nesting {
     fn enter(&mut self) -> Result<(), DynamoDbError> {
         self.depth += 1;
         if self.depth > self.max_depth {
-            return Err(validation_err(
-                "Invalid UpdateExpression: expression nesting depth exceeded",
-            ));
+            return Err(too_deep());
         }
         Ok(())
     }
@@ -179,6 +192,37 @@ pub fn parse_update_sections_reserved(
     max_depth: usize,
     reserved_ahead: bool,
 ) -> Result<ParsedUpdate, DynamoDbError> {
+    parse_sections(tokens, source, &mut Nesting::new(max_depth, reserved_ahead))
+}
+
+/// [`parse_update_sections`] cutting the expression into chunks at the
+/// calls that cross `max_depth` (see `deep_nest`).
+pub(super) fn parse_sections_cutting(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    cuts: &mut Cuts,
+) -> Result<ParsedUpdate, DynamoDbError> {
+    parse_sections(tokens, source, &mut Nesting::cutting(max_depth, cuts))
+}
+
+/// Parse the SET operand at `*pos`, a call that crossed `max_depth`, as a
+/// chunk of its own (see `deep_nest`).
+pub(super) fn parse_operand_cutting(
+    tokens: &[Token],
+    source: &str,
+    pos: &mut usize,
+    max_depth: usize,
+    cuts: &mut Cuts,
+) -> Result<Expr, DynamoDbError> {
+    parse_set_operand(tokens, source, pos, &mut Nesting::cutting(max_depth, cuts))
+}
+
+fn parse_sections(
+    tokens: &[Token],
+    source: &str,
+    nesting: &mut Nesting<'_>,
+) -> Result<ParsedUpdate, DynamoDbError> {
     parser_common::check_redundant_parens(tokens).map_err(|msg| {
         DynamoDbError::ValidationException(format!("Invalid UpdateExpression: {msg}"))
     })?;
@@ -186,14 +230,13 @@ pub fn parse_update_sections_reserved(
     let mut pos = 0;
     let mut actions = Vec::new();
     let mut sections: Vec<UpdateSection> = Vec::new();
-    let mut nesting = Nesting::new(max_depth, reserved_ahead);
 
     while pos < tokens.len() {
         let start = actions.len();
         let keyword = match &tokens[pos] {
             Token::Set => {
                 pos += 1;
-                parse_set_actions(tokens, source, &mut pos, &mut actions, &mut nesting)?;
+                parse_set_actions(tokens, source, &mut pos, &mut actions, nesting)?;
                 "SET"
             }
             Token::Remove => {
@@ -268,7 +311,7 @@ fn parse_set_actions(
     src: &str,
     pos: &mut usize,
     actions: &mut Vec<UpdateAction>,
-    nesting: &mut Nesting,
+    nesting: &mut Nesting<'_>,
 ) -> Result<(), DynamoDbError> {
     loop {
         let path = parse_action_path(tokens, src, pos)?;
@@ -324,7 +367,7 @@ fn parse_value_expr(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    nesting: &mut Nesting,
+    nesting: &mut Nesting<'_>,
 ) -> Result<Expr, DynamoDbError> {
     let left = parse_set_operand(tokens, src, pos, nesting)?;
 
@@ -363,7 +406,7 @@ fn parse_set_operand(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    nesting: &mut Nesting,
+    nesting: &mut Nesting<'_>,
 ) -> Result<Expr, DynamoDbError> {
     if *pos >= tokens.len() {
         // `SET #v = :v +` answers token "<EOF>", near "+" (measured 2026-10-25).
@@ -380,6 +423,10 @@ fn parse_set_operand(
             if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
                 nesting.check_ahead(tokens, *pos)?;
                 if nesting.depth >= nesting.max_depth {
+                    if let Some(cuts) = nesting.cuts.as_deref_mut() {
+                        cuts.cross(pos, too_deep())?;
+                        return Ok(deep_nest::leaf(name));
+                    }
                     check_update_call_name(name)?;
                 }
                 nesting.enter()?;
@@ -419,7 +466,7 @@ fn parse_set_function_call(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    nesting: &mut Nesting,
+    nesting: &mut Nesting<'_>,
 ) -> Result<Expr, DynamoDbError> {
     let name = match &tokens[*pos] {
         Token::Ident(n) => n.clone(),
@@ -509,6 +556,10 @@ fn parse_add_delete_value(
         }
         _ => Err(syntax_error(KIND, src, tokens, *pos)),
     }
+}
+
+fn too_deep() -> DynamoDbError {
+    validation_err("Invalid UpdateExpression: expression nesting depth exceeded")
 }
 
 fn validation_err(msg: &str) -> DynamoDbError {

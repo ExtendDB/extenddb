@@ -364,14 +364,18 @@ fn update_reserved_word_before_the_depth_crossing() {
     ] {
         assert_eq!(update_err(&expr), reserved, "{expr}");
     }
+    // Without the reserved word, the walk over the whole value names the
+    // nested `list_append` (measured 2026-12-24, twice).
     assert_eq!(
         update_err(&format!("SET b = {}", deep(151))),
-        "Invalid UpdateExpression: expression nesting depth exceeded"
+        NESTED_LIST_APPEND
     );
 }
 
-/// With the reserved word check off, the crossing is refused with the depth
-/// text, not the call name or a reserved word.
+const NESTED_LIST_APPEND: &str = "Invalid UpdateExpression: The function is not allowed to be used this way in an expression; function: list_append";
+
+/// With the reserved word check off, the walk names the nested `list_append`
+/// past the limit, not a reserved word.
 #[test]
 fn update_depth_crossing_with_reserved_check_off() {
     let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
@@ -382,10 +386,37 @@ fn update_depth_crossing_with_reserved_check_off() {
     };
     let expr = format!("SET out = :n, b = {}", deep(151));
     match parse_update_expr_checked(&expr, &maps, &limits) {
-        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
-            msg,
-            "Invalid UpdateExpression: expression nesting depth exceeded"
-        ),
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, NESTED_LIST_APPEND),
         other => panic!("got {other:?}"),
+    }
+}
+
+/// A filter of `size` calls nested past the limit names `size` of type N,
+/// and one of `foo` calls around an undefined `:u` names `:u` (measured
+/// 2026-12-24, Scan, twice each).
+#[test]
+fn filter_calls_past_the_limit_answer_the_first_fault() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    for (expr, expected) in [
+        (
+            format!("{}a{} > :n", "size(".repeat(151), ")".repeat(151)),
+            "Invalid FilterExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N",
+        ),
+        (
+            format!("{}:u{} = :n", "foo(".repeat(151), ")".repeat(151)),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :u",
+        ),
+    ] {
+        match parse_condition_checked(
+            &expr,
+            &maps,
+            &LimitsConfig::default(),
+            true,
+            ExpressionKind::Filter,
+        ) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
     }
 }

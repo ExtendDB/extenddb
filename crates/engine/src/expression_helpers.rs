@@ -9,11 +9,11 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
     UpdateAction, check_expression_size, check_expression_size_with,
-    check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
-    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
-    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
-    validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
-    validate_update_semantics,
+    check_resolved_expression_size, condition_past_depth, list_index_out_of_range,
+    parse_condition_classified, parse_condition_from, parse_key_condition_with_maps,
+    parse_projection_from, parse_update_from, parse_update_sections_reserved, tokenize_for,
+    tokenize_with_limit, update_past_depth, validate_condition_semantics,
+    validate_no_reserved_words, validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -193,30 +193,31 @@ pub fn parse_update_expr_checked(
     limits: &LimitsConfig,
 ) -> Result<Vec<UpdateAction>, DynamoDbError> {
     check_expression_size(update_expr, ExpressionKind::Update, limits)?;
-    let (parsed, list_index) = tokenize_for(
+    let update_tokens = tokenize_for(
         update_expr,
         limits.max_expression_tokens,
         ExpressionKind::Update,
     )
-    .and_then(|update_tokens| {
-        let parsed = parse_update_sections_reserved(
+    .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
+    let list_index = list_index_out_of_range(&update_tokens);
+    let parsed = parse_update_sections_reserved(
+        &update_tokens,
+        update_expr,
+        limits.max_expression_depth,
+        limits.enforce_reserved_keywords,
+    )
+    .map_err(|e| {
+        let past_depth = update_past_depth(
             &update_tokens,
             update_expr,
             limits.max_expression_depth,
+            list_index,
+            maps,
             limits.enforce_reserved_keywords,
-        )?;
-        Ok((
-            parsed,
-            list_index_out_of_range(&update_tokens).map(str::to_owned),
-        ))
-    })
-    .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
-    validate_update_semantics(
-        &parsed,
-        list_index.as_deref(),
-        maps,
-        limits.enforce_reserved_keywords,
-    )?;
+        );
+        prefix_expression_error(past_depth.unwrap_or(e), ExpressionKind::Update)
+    })?;
+    validate_update_semantics(&parsed, list_index, maps, limits.enforce_reserved_keywords)?;
     Ok(parsed.actions)
 }
 
@@ -241,8 +242,24 @@ pub fn parse_condition_checked(
     kind: ExpressionKind,
 ) -> Result<Expr, DynamoDbError> {
     empty::refuse_empty_expression(Some(expr), kind)?;
-    let (parsed, list_index) = parse_condition_expr_with(expr, limits, include_length)
-        .map_err(|e| prefix_expression_error(e, kind))?;
+    let (parsed, list_index) =
+        parse_condition_expr_with(expr, limits, include_length).map_err(|e| {
+            let past_depth = check_expression_size_with(expr, kind, limits, include_length)
+                .and_then(|()| tokenize_expression(expr, limits))
+                .ok()
+                .and_then(|tokens| {
+                    condition_past_depth(
+                        &tokens,
+                        expr,
+                        limits.max_expression_depth,
+                        list_index_out_of_range(&tokens),
+                        maps,
+                        kind,
+                        limits.condition_function_operands,
+                    )
+                });
+            prefix_expression_error(past_depth.unwrap_or(e), kind)
+        })?;
     validate_condition_semantics(
         &parsed,
         list_index.as_deref(),
