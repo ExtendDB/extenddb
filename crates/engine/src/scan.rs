@@ -212,7 +212,6 @@ pub async fn handle_scan(
             .as_ref()
             .is_some_and(|a| !a.is_empty()),
         input.index_name.is_some(),
-        extenddb_core::validation::IS_SCAN,
     )?;
 
     // Validate unused expression attributes
@@ -459,6 +458,7 @@ pub async fn handle_scan(
         maps: &combined_maps,
         lek_key_schema: &lek_key_schema,
         select: input.select.as_ref(),
+        key_at_budget: true,
         index_proj,
         base_key_schema: &key_info.key_schema,
     };

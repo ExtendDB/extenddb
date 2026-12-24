@@ -173,6 +173,84 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
     }
 }
 
+/// The served keys and the keys of `UnprocessedKeys`, per table, sorted.
+fn served_and_left(body: &Value, table: &str) -> (Vec<String>, Vec<String>) {
+    let sorted = |list: &Value| {
+        let mut v: Vec<String> = pks(list).into_iter().map(str::to_owned).collect();
+        v.sort();
+        v
+    };
+    let left = body["UnprocessedKeys"][table]["Keys"].clone();
+    (sorted(&body["Responses"][table]), sorted(&left))
+}
+
+fn names(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{prefix}{i:02}")).collect()
+}
+
+fn keys_of(pks: &[String]) -> Value {
+    keys_json(&pks.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// A key throttled before a table's byte budget runs out is listed in the
+/// same `UnprocessedKeys` entry as the keys the budget leaves over, so the
+/// answer holds every key of the request once.
+#[tokio::test]
+async fn batch_get_throttled_keys_join_the_keys_a_table_budget_leaves() {
+    let all = names("b", 40);
+    let store = Arc::new(
+        FailingStore::throttling()
+            .with_sized_items(&all, 389_120)
+            .failing_on(&["b02", "b05", "b35"]),
+    );
+    let body = json!({"RequestItems": {"TTT": {"Keys": keys_of(&all)}}});
+
+    let result = handle_batch_get_item(body, &ctx(store))
+        .await
+        .expect("partial success is a 200");
+
+    let (served, left) = served_and_left(&result.body, "TTT");
+    assert_eq!((served.len(), left.len()), (17, 23));
+    assert!(left.contains(&"b02".to_owned()) && left.contains(&"b05".to_owned()));
+    let mut every: Vec<String> = served.into_iter().chain(left).collect();
+    every.sort();
+    assert_eq!(every, all);
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
+}
+
+/// The same holds when the request total, not a table budget, leaves the
+/// keys over: two tables of 20 keys of 389 KB, one key throttled.
+#[tokio::test]
+async fn batch_get_throttled_keys_join_the_keys_the_request_total_leaves() {
+    let (t, u) = (names("t", 20), names("u", 20));
+    let store = Arc::new(
+        FailingStore::throttling()
+            .with_sized_items(&t, 389_120)
+            .with_sized_items(&u, 389_120)
+            .failing_on(&["t01"]),
+    );
+    let body =
+        json!({"RequestItems": {"TTT": {"Keys": keys_of(&t)}, "UUU": {"Keys": keys_of(&u)}}});
+
+    let result = handle_batch_get_item(body, &ctx(store))
+        .await
+        .expect("partial success is a 200");
+
+    for (table, all) in [("TTT", &t), ("UUU", &u)] {
+        let (served, left) = served_and_left(&result.body, table);
+        assert!(
+            !left.is_empty(),
+            "{table}: the request total cuts each table"
+        );
+        let mut every: Vec<String> = served.into_iter().chain(left).collect();
+        every.sort();
+        assert_eq!(&every, all, "{table}");
+    }
+    let (_, left) = served_and_left(&result.body, "TTT");
+    assert!(left.contains(&"t01".to_owned()));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
+}
+
 /// Two tables: one throttled on every key, the other fully served. The
 /// throttled table lists all its keys under `UnprocessedKeys` and is absent
 /// from `Responses` and `ConsumedCapacity`; the served table is absent from
