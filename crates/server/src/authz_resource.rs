@@ -576,10 +576,11 @@ fn backup_wildcard(region: &str, account_id: &str) -> String {
 /// Validate the shape of a tag operation's `ResourceArn` before authorization,
 /// as the service does (measured live). The service returns ValidationException
 /// to every principal, before the IAM decision, for an ARN that does not start
-/// with `arn:`, a DynamoDB ARN whose resource is not a table or stream, or an
-/// index ARN (tags are accepted only on a table or stream). A table or stream
-/// ARN passes; so does a foreign-service ARN (for example an S3 bucket), which
-/// authorization then denies. The partition, service, region, and existence of
+/// with `arn:`, an ARN with fewer than five fields, a DynamoDB ARN whose
+/// resource is not a table or stream, or an index ARN (tags are accepted only
+/// on a table or stream). A table or stream ARN passes; so does a
+/// foreign-service ARN (for example an S3 bucket), which authorization then
+/// denies. The partition, service, region, and existence of
 /// a table or stream ARN are checked after authorization by the engine
 /// handler, so for those a no-permissions principal is denied first and only an
 /// authorized principal sees the shape error: the service runs the IAM
@@ -593,6 +594,11 @@ pub(crate) fn validate_tag_resource_arn_shape(arn: &str) -> Result<(), DynamoDbE
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: ARNs must start with 'arn:': {arn}"
         )));
+    }
+    // An ARN with fewer than five fields is refused for its first missing
+    // colon or empty field, before the IAM decision (measured 2026-12-24).
+    if let Some(message) = extenddb_core::arn::short_arn_fault(arn) {
+        return Err(DynamoDbError::ValidationException(message));
     }
     match parse_resource_identity(arn) {
         Some(ResourceId {

@@ -1,0 +1,99 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""A tag operation's ResourceArn with fewer than five fields.
+
+TagResource, UntagResource and ListTagsOfResource refuse an ``arn:`` string
+with fewer than five colon-separated fields with ValidationException. The text
+names the first fault read left to right: no second colon, an empty partition,
+no third colon, an empty service, no fourth colon, no fifth colon. The check
+runs before the tags, the account and the IAM decision. Every expected
+response in this file was measured against DynamoDB in us-east-1 on
+2026-12-24, each request twice.
+
+REQ-TEST-001
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from test_query_leading_keys_values import ManagementPrincipals
+from test_tag_validation import assert_validation
+
+P = "One or more parameter values were invalid: "
+SECOND = "Second colon partition not found"
+PARTITION = "Partition must be non-empty"
+THIRD = "Third colon vendor not found"
+VENDOR = "Vendor must be non-empty"
+FOURTH = "Fourth colon (region/namespace delimiter) not found"
+FIFTH = "Fifth colon (namespace/relative-id delimiter) not found"
+
+# (ResourceArn, reason). The account field is not read at this step: the
+# caller's account and another account got the same answer.
+ACCT = "111122223333"
+ROWS = [
+    ("arn:", SECOND),
+    ("arn:aws", SECOND),
+    ("arn::", PARTITION),
+    ("arn:::", PARTITION),
+    ("arn::dynamodb", PARTITION),
+    ("arn::dynamodb:us-east-1", PARTITION),
+    ("arn::dynamodb:us-east-1:" + ACCT, PARTITION),
+    ("arn:aws:dynamodb", THIRD),
+    ("arn:aws::", VENDOR),
+    ("arn:aws::us-east-1", VENDOR),
+    ("arn:aws::us-east-1:" + ACCT, VENDOR),
+    ("arn:aws:dynamodb:", FOURTH),
+    ("arn:aws:dynamodb:us-east-1", FOURTH),
+    ("arn:aws:dynamodb:us-west-2", FOURTH),
+    ("arn:aws-cn:dynamodb:cn-north-1", FOURTH),
+    ("arn:aws:s3:us-east-1", FOURTH),
+    ("arn:aws:dynamodb:us-east-1/table/t", FOURTH),
+    ("arn:aws:dynamodb:us-east-1\u0001", FOURTH),
+    ("arn:aws:dynamodb:" + "r" * 1600, FOURTH),
+    ("arn:aws:dynamodb:us-east-1:", FIFTH),
+    ("arn:aws:dynamodb:us-east-1:" + ACCT, FIFTH),
+    ("arn:aws:dynamodb:us-east-1:" + "1" * 1600, FIFTH),
+]
+
+CALLS = {
+    "TagResource": lambda c, arn: c.tag_resource(ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}]),
+    "UntagResource": lambda c, arn: c.untag_resource(ResourceArn=arn, TagKeys=["k"]),
+    "ListTagsOfResource": lambda c, arn: c.list_tags_of_resource(ResourceArn=arn),
+}
+
+# Other faults in the same request; the ARN text still wins.
+BESIDE = {
+    "bad key": lambda c, arn: c.tag_resource(ResourceArn=arn, Tags=[{"Key": "k!", "Value": "v"}]),
+    "aws: key": lambda c, arn: c.tag_resource(ResourceArn=arn, Tags=[{"Key": "aws:x", "Value": "v"}]),
+    "empty Tags": lambda c, arn: c.tag_resource(ResourceArn=arn, Tags=[]),
+    "empty TagKeys": lambda c, arn: c.untag_resource(ResourceArn=arn, TagKeys=[]),
+    "NextToken": lambda c, arn: c.list_tags_of_resource(ResourceArn=arn, NextToken="x"),
+}
+
+
+@pytest.mark.parametrize("op", sorted(CALLS))
+@pytest.mark.parametrize("arn,reason", ROWS)
+def test_a_short_arn_names_its_first_fault(dynamodb_client_no_validation, op, arn, reason):
+    assert_validation(lambda: CALLS[op](dynamodb_client_no_validation, arn), P + reason + ": " + arn)
+
+
+@pytest.mark.parametrize("beside", sorted(BESIDE))
+@pytest.mark.parametrize("arn,reason", [("arn:aws:dynamodb:us-east-1", FOURTH),
+                                        ("arn:aws:dynamodb:us-east-1:" + ACCT, FIFTH)])
+def test_the_arn_text_comes_before_the_other_faults(dynamodb_client_no_validation, beside, arn, reason):
+    assert_validation(lambda: BESIDE[beside](dynamodb_client_no_validation, arn), P + reason + ": " + arn)
+
+
+class TestBeforeAuthorization(ManagementPrincipals):
+    """extenddb only: a principal with no policy gets the ARN text, as the
+    service gives it to a role not allowed the tag operations."""
+
+    @pytest.mark.parametrize("op", sorted(CALLS))
+    def test_a_principal_with_no_policy_gets_the_arn_text(self, op):
+        client = self._client(None)
+        for arn, reason in (("arn:aws:dynamodb:us-east-1", FOURTH),
+                            (f"arn:aws:dynamodb:us-east-1:{self.account_id}", FIFTH),
+                            ("arn:aws::us-east-1", VENDOR)):
+            assert_validation(lambda arn=arn: CALLS[op](client, arn), P + reason + ": " + arn)

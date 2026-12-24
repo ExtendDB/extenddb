@@ -85,6 +85,29 @@ pub fn fields(arn: &str) -> Option<ArnFields<'_>> {
     })
 }
 
+/// The `ValidationException` text the service gives an `arn:` string with
+/// fewer than five fields, read left to right: a missing colon, or an empty
+/// partition or service met before it (measured on the tag operations,
+/// 2026-12-24). `None` for five fields or no `arn:` prefix.
+#[must_use]
+pub fn short_arn_fault(arn: &str) -> Option<String> {
+    let parts: Vec<&str> = arn.strip_prefix("arn:")?.splitn(5, ':').collect();
+    if parts.len() == 5 {
+        return None;
+    }
+    let reason = match parts.as_slice() {
+        [_] => "Second colon partition not found",
+        ["", ..] => "Partition must be non-empty",
+        [_, _] => "Third colon vendor not found",
+        [_, "", ..] => "Vendor must be non-empty",
+        [_, _, _] => "Fourth colon (region/namespace delimiter) not found",
+        _ => "Fifth colon (namespace/relative-id delimiter) not found",
+    };
+    Some(format!(
+        "One or more parameter values were invalid: {reason}: {arn}"
+    ))
+}
+
 /// Parse an ARN that names a `DynamoDB` table resource.
 ///
 /// Returns `Some` only for
@@ -278,5 +301,52 @@ mod tests {
         // No `arn:` prefix: the A2 bypass input is rejected here, so every
         // caller built on this parser rejects it.
         assert_eq!(parse("xrn:aws:dynamodb:us-east-1:1:table/T/stream/x"), None);
+    }
+
+    #[test]
+    fn short_arn_fault_names_the_first_missing_colon_or_empty_field() {
+        let rows = [
+            ("arn:", "Second colon partition not found"),
+            ("arn:aws", "Second colon partition not found"),
+            ("arn::", "Partition must be non-empty"),
+            ("arn:::", "Partition must be non-empty"),
+            ("arn::dynamodb:us-east-1:1", "Partition must be non-empty"),
+            ("arn:aws:dynamodb", "Third colon vendor not found"),
+            ("arn:aws::", "Vendor must be non-empty"),
+            ("arn:aws::us-east-1:1", "Vendor must be non-empty"),
+            (
+                "arn:aws:dynamodb:",
+                "Fourth colon (region/namespace delimiter) not found",
+            ),
+            (
+                "arn:aws:s3:us-east-1/table/t",
+                "Fourth colon (region/namespace delimiter) not found",
+            ),
+            (
+                "arn:aws:dynamodb:us-east-1:",
+                "Fifth colon (namespace/relative-id delimiter) not found",
+            ),
+            (
+                "arn:aws:dynamodb:us-east-1:1",
+                "Fifth colon (namespace/relative-id delimiter) not found",
+            ),
+        ];
+        for (arn, reason) in rows {
+            assert_eq!(
+                short_arn_fault(arn),
+                Some(format!(
+                    "One or more parameter values were invalid: {reason}: {arn}"
+                )),
+                "{arn}"
+            );
+        }
+        for arn in [
+            "banana",
+            "arn:aws:dynamodb:us-east-1:1:",
+            "arn::::1:table/t",
+            "arn:aws:dynamodb:r:1:table/t",
+        ] {
+            assert_eq!(short_arn_fault(arn), None, "{arn}");
+        }
     }
 }
