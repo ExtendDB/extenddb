@@ -6,23 +6,24 @@ Measured on DynamoDB (us-east-1, 2026-12-18, each request twice):
   `{N,HD,DOUBLE,FLOAT}`. The service's order of the names varies, so the tests
   compare the set. It does so for a sum of literals, a sum that reads attributes,
   and a difference, and before the condition of the request.
-- ExecuteStatement names five types, `{HD, N, FLOAT, DOUBLE, INT}` (15 of 15
-  samples). ExecuteTransaction and BatchExecuteStatement name six, with DECIMAL.
+- ExecuteStatement names five types, `{HD, N, FLOAT, DOUBLE, INT}` on a GSI
+  made by CreateTable (43 of 43 samples; on a GSI added by UpdateTable it names
+  six, #2678, which these tests do not cover). ExecuteTransaction and BatchExecuteStatement name six, with DECIMAL.
 - With more than one faulty index key, an UpdateExpression request reports the
   first index in byte order of the names, each index's key attributes in key
   schema order, whatever the order of the actions and the kind of operand. A
   PartiQL UPDATE walks the indexes in an order that is a function of the names
   and not their order, so these tests send it one fault.
 
-The service answered the computed value wording instead for the first four
-requests of a new client (measured, three runs), which these tests do not follow.
-
-Run with EXTENDDB_TEST_ENDPOINT unset to assert the same against the service.
+On the service, a new table with several GSIs answers the computed value wording
+for its first requests. The `arith_table` fixture sends a bounded warm-up before
+the tests, so the file can run against the service as well as against ExtendDB.
 """
 
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 from botocore.exceptions import ClientError
@@ -59,7 +60,7 @@ def arith_table(dynamodb_client):
                 "KeySchema": [{"AttributeName": attr, "KeyType": "HASH"}],
                 "Projection": {"ProjectionType": "ALL"},
             }
-            for name, attr in [("gsi_b", "sa"), ("gsi_c", "bb"), ("gsi_a", "na"), ("Beta", "be"), ("alpha", "al")]
+            for name, attr in [("gsi_b", "sa"), ("gsi_c", "bb"), ("gsi_a", "na"), ("alpha", "al"), ("Beta", "be")]
         ]
         + [
             {
@@ -72,7 +73,24 @@ def arith_table(dynamodb_client):
             }
         ],
     ) as name:
+        _warm_up(dynamodb_client, name)
         yield name
+
+
+def _warm_up(client, table: str) -> None:
+    """Send the probe until the service answers the type mismatch text, at most 40 times.
+
+    shortcut: bounded retry on a service-side warm-up, drop once the service stops needing it."""
+    for _ in range(40):
+        try:
+            client.update_item(
+                TableName=table, Key={"pk": {"S": "k"}}, UpdateExpression="SET sa = :one - :one",
+                ExpressionAttributeValues=ONE,
+            )
+        except ClientError as err:
+            if err.response["Error"]["Message"].startswith(HEAD):
+                return
+            time.sleep(0.25)
 
 
 def _parse(message: str) -> tuple[str, str, str, set[str], str]:

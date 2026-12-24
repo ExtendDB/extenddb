@@ -2520,14 +2520,15 @@ fn literal_operand_type(
 /// `ADD` of a number onto a number key keeps the key's type and passes. `ADD`
 /// or `DELETE` of a set onto any index key, and `ADD` of a number onto a
 /// string or binary key, are type mismatches, because the result cannot be a
-/// scalar of the declared type. Indexes are checked in name order and actions
-/// in statement order.
+/// scalar of the declared type. The indexes are walked in byte order of their
+/// names and each index's key attributes in key schema order, whatever the
+/// order of the actions.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the index-key type
 /// mismatch wording naming the attribute, the expected and actual types and
-/// the alphabetically-first index that keys the attribute.
+/// the first index in that walk that keys the attribute.
 pub fn validate_index_key_literal_operands(
     actions: &[crate::expression::UpdateAction],
     indexes: &[IndexKeyRef<'_>],
@@ -2544,15 +2545,17 @@ pub fn validate_index_key_literal_operands(
 
 /// The API a statement came in by, which decides the `Actual` text of an
 /// arithmetic value and the order in which the faults of several index keys
-/// are reported (measured 2026-12-18; the service varies the order of the
-/// names inside the braces from request to request).
+/// are reported (measured 2026-12-18; the order of the names inside the
+/// braces varies on the service, so tests compare them as a set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKeyDialect {
     /// `UpdateItem` and `TransactWriteItems`: `{N,HD,DOUBLE,FLOAT}`. The
     /// indexes are walked in name order, each one's key attributes in key
     /// schema order, whatever the order of the actions.
     UpdateExpression,
-    /// `ExecuteStatement`: five names, no `DECIMAL`.
+    /// `ExecuteStatement`: five names, no `DECIMAL`. The service names six on
+    /// a GSI that `UpdateTable` added (#2678); ExtendDB keeps no record of how
+    /// a GSI was created and names five on every index.
     ExecuteStatement,
     /// `ExecuteTransaction` and `BatchExecuteStatement`: six names.
     PartiqlWrite,
