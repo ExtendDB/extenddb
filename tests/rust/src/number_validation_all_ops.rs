@@ -644,8 +644,7 @@ async fn put_batch_and_transact_paths_read_a_64_bit_exponent() {
     // Measured 2026-11-11, each value twice on each path: `10E2147483647` and
     // `1E2147483648` are a `Number overflow` on PutItem, BatchWriteItem,
     // TransactWriteItems and TransactGetItems. DynamoDB puts the prefix on
-    // the PutItem message and ExtendDB does not, so PutItem is matched on
-    // the message body.
+    // the PutItem message.
     let t = tables().await;
     for value in ["10E2147483647", "1E2147483648"] {
         let mut item = string_key("x618");
@@ -656,11 +655,7 @@ async fn put_batch_and_transact_paths_read_a_64_bit_exponent() {
             .set_item(Some(item.clone()))
             .send()
             .await;
-        let err = refused(put);
-        assert!(
-            err.starts_with("ValidationException:") && err.ends_with(OVERFLOW),
-            "PutItem {value}: {err}"
-        );
+        assert_refused(&refused(put), &format!("{PREFIX}{OVERFLOW}"));
 
         let err = batch_write(&t.simple_key_string, vec![put_request(item.clone())]).await;
         assert_refused(&err.unwrap_err(), OVERFLOW);

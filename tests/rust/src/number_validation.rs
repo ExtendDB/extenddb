@@ -25,13 +25,21 @@ async fn put_with_raw_number(table: &str, raw_n: &str) -> Result<(), String> {
         .map_err(|e| format!("{}:{}", err_code(&e).unwrap_or("None"), err_msg(&e)))
 }
 
+/// The answer `put_with_raw_number` gives for a refused number: PutItem puts
+/// `1 validation error detected: ` ahead of the number message.
+fn refusal(message: &str) -> String {
+    format!("ValidationException:1 validation error detected: {message}")
+}
+
+const NUMERIC: &str = "The parameter cannot be converted to a numeric value";
+
 #[tokio::test]
 async fn put_item_rejects_number_with_leading_whitespace() {
     let t = tables().await;
     let err = put_with_raw_number(&t.simple_key_string, " 5")
         .await
         .expect_err("leading-whitespace number must be rejected");
-    assert!(err.starts_with("ValidationException"), "got: {err}");
+    assert_eq!(err, refusal(&format!("{NUMERIC}:  5")));
 }
 
 #[tokio::test]
@@ -40,7 +48,7 @@ async fn put_item_rejects_number_with_trailing_whitespace() {
     let err = put_with_raw_number(&t.simple_key_string, "5 ")
         .await
         .expect_err("trailing-whitespace number must be rejected");
-    assert!(err.starts_with("ValidationException"), "got: {err}");
+    assert_eq!(err, refusal(&format!("{NUMERIC}: 5 ")));
 }
 
 #[tokio::test]
@@ -49,11 +57,17 @@ async fn put_item_rejects_bare_dot_number() {
     let err = put_with_raw_number(&t.simple_key_string, ".")
         .await
         .expect_err("bare-dot number must be rejected");
-    assert!(err.starts_with("ValidationException"), "got: {err}");
-    assert!(
-        err.contains("numeric value"),
-        "expected 'cannot be converted to a numeric value', got: {err}"
-    );
+    assert_eq!(err, refusal(&format!("{NUMERIC}: .")));
+}
+
+#[tokio::test]
+async fn put_item_empty_number_keeps_the_colon() {
+    // Measured 2026-12-24, twice, with the whitespace and bare dot values.
+    let t = tables().await;
+    let err = put_with_raw_number(&t.simple_key_string, "")
+        .await
+        .expect_err("an empty number must be rejected");
+    assert_eq!(err, refusal(&format!("{NUMERIC}: ")));
 }
 
 #[tokio::test]
@@ -65,26 +79,22 @@ async fn put_item_accepts_valid_number() {
 }
 
 // DynamoDB's answers below were measured with PutItem on 2026-10-27, each value
-// twice. It prefixes each message with "1 validation error detected: ", which
-// ExtendDB does not, so the checks match on the message body.
+// twice, and the prefix on 2026-12-24.
 
 #[tokio::test]
 async fn put_item_exponent_near_i32_limits_is_overflow_or_underflow() {
     let t = tables().await;
     for (n, want) in [
-        ("10E2147483647", "Number overflow."),
-        ("12E2147483647", "Number overflow."),
-        ("1E2147483648", "Number overflow."),
-        ("1.5E-2147483648", "Number underflow."),
-        ("1E-2147483649", "Number underflow."),
+        ("10E2147483647", OVERFLOW_MESSAGE),
+        ("12E2147483647", OVERFLOW_MESSAGE),
+        ("1E2147483648", OVERFLOW_MESSAGE),
+        ("1.5E-2147483648", UNDERFLOW_MESSAGE),
+        ("1E-2147483649", UNDERFLOW_MESSAGE),
     ] {
         let err = put_with_raw_number(&t.simple_key_string, n)
             .await
             .expect_err("out-of-range number must be rejected");
-        assert!(
-            err.starts_with("ValidationException") && err.contains(want),
-            "{n}: got {err}"
-        );
+        assert_eq!(err, refusal(want), "{n}");
     }
 }
 
@@ -95,27 +105,20 @@ async fn put_item_exponent_outside_i64_is_malformed() {
     let err = put_with_raw_number(&t.simple_key_string, n)
         .await
         .expect_err("exponent outside i64 must be rejected");
-    assert!(
-        err.starts_with("ValidationException")
-            && err.contains(&format!("cannot be converted to a numeric value: {n}")),
-        "got {err}"
-    );
+    assert_eq!(err, refusal(&format!("{NUMERIC}: {n}")));
 }
 
 #[tokio::test]
 async fn put_item_zero_with_exponent_outside_i32_is_rejected() {
     let t = tables().await;
     for (n, want) in [
-        ("0E2147483648", "Number overflow."),
-        ("0E-9223372036854775808", "Number underflow."),
+        ("0E2147483648", OVERFLOW_MESSAGE),
+        ("0E-9223372036854775808", UNDERFLOW_MESSAGE),
     ] {
         let err = put_with_raw_number(&t.simple_key_string, n)
             .await
             .expect_err("zero with an out-of-range exponent must be rejected");
-        assert!(
-            err.starts_with("ValidationException") && err.contains(want),
-            "{n}: got {err}"
-        );
+        assert_eq!(err, refusal(want), "{n}");
     }
     for n in ["0E125", "0.0E126", "0E-130"] {
         put_with_raw_number(&t.simple_key_string, n)
@@ -126,9 +129,7 @@ async fn put_item_zero_with_exponent_outside_i32_is_rejected() {
 
 // DynamoDB's answers below were measured with PutItem in us-east-1 on
 // 2026-11-09, each value twice with the same answer both times, except the
-// values marked with another date. The checks match on the full message body,
-// which DynamoDB prefixes with "1 validation error detected: " and ExtendDB
-// does not.
+// values marked with another date, and the prefix on 2026-12-24.
 const OVERFLOW_MESSAGE: &str =
     "Number overflow. Attempting to store a number with magnitude larger than supported range";
 pub(crate) const UNDERFLOW_MESSAGE: &str =
@@ -148,10 +149,7 @@ async fn put_item_zero_with_exponent_at_i64_max_is_underflow() {
         let err = put_with_raw_number(&t.simple_key_string, n)
             .await
             .expect_err("zero with an exponent at the i64 limit must be rejected");
-        assert!(
-            err.starts_with("ValidationException") && err.contains(want),
-            "{n}: got {err}"
-        );
+        assert_eq!(err, refusal(want), "{n}");
     }
 }
 
@@ -181,10 +179,7 @@ async fn put_item_magnitude_at_i64_max_is_overflow_before_digit_count() {
         let err = put_with_raw_number(&t.simple_key_string, n)
             .await
             .expect_err("forty digits with an out-of-range magnitude must be rejected");
-        assert!(
-            err.starts_with("ValidationException") && err.contains(want),
-            "{n}: got {err}"
-        );
+        assert_eq!(err, refusal(want), "{n}");
     }
 }
 
@@ -252,9 +247,6 @@ async fn put_item_magnitude_below_i64_min_is_underflow_before_digit_count() {
         let err = put_with_raw_number(&t.simple_key_string, n)
             .await
             .expect_err("more than 38 digits with an out-of-range magnitude must be rejected");
-        assert!(
-            err.starts_with("ValidationException") && err.contains(want),
-            "{n}: got {err}"
-        );
+        assert_eq!(err, refusal(want), "{n}");
     }
 }

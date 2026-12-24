@@ -212,14 +212,15 @@ pub fn condition_values(
 /// that answered the same on both sends; two other rows answered nesting on
 /// one send and the number on the other.
 ///
-/// The message carries no prefix, as `PutItem`'s item errors already ship
-/// without one.
+/// A number fault answers with the prefix, and an empty `N` with the colon,
+/// at the top level and inside an `NS`, `L` or `M` (measured 2026-12-24,
+/// each request twice).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    crate::validation::validate_item_numbers(&input.item)?;
+    item_numbers(EmptyText::WithColon, &input.item).map_err(single_write)?;
     crate::validation::validate_item_nesting_depth(&input.item)
 }
 
