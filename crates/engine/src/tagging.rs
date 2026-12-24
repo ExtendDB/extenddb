@@ -8,7 +8,9 @@ use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
     UntagResourceInput,
 };
-use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_core::validation::{
+    validate_folded_tag_prefix, validate_tag_count, validate_tag_keys, validate_tags,
+};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -332,6 +334,17 @@ pub async fn handle_tag_resource(
         Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
         Err(other) => return Err(other),
     };
+    if deleting.is_none() {
+        // shortcut: the stored tags are read before the write, so two
+        // concurrent TagResource calls can together pass 50; move the count
+        // into storage when a backend needs it exact.
+        let stored = ctx
+            .storage
+            .list_tags(&input.resource_arn)
+            .await
+            .map_err(sanitize_storage_error)?;
+        validate_tag_count(&stored, &input.tags)?;
+    }
     validate_folded_tag_prefix(&input.tags)?;
     if let Some(refusal) = deleting {
         return Err(refusal);
