@@ -67,6 +67,7 @@ fn run(rows: &[ReadRow], limit: Option<i64>, select: Option<&Select>) -> PageRea
         maps: &maps,
         lek_key_schema: &schema,
         select,
+        key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
     };
@@ -153,6 +154,7 @@ fn a_run_of_held_keys_under_a_limit_takes_few_fetches() {
         maps: &maps,
         lek_key_schema: &schema,
         select: None,
+        key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
     };
