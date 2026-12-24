@@ -16,6 +16,12 @@ pub(crate) fn number_byte(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
 }
 
+/// The first byte of `body` after whitespace as [`skip_value`] reads it, or
+/// `None` when there is none.
+pub(crate) fn first_token(body: &[u8]) -> Option<u8> {
+    Scan { body, at: 0 }.token()
+}
+
 /// A cursor over a request body, for [`skip_value`].
 struct Scan<'a> {
     body: &'a [u8],
@@ -110,9 +116,10 @@ impl Scan<'_> {
 /// 2026-11-24, us-east-1, at 63 and 20000 wrappers: unsigned, each is a
 /// `MissingAuthenticationTokenException`); and the four bytes after `\u` may
 /// be any byte from `0` to `g` ([`Scan::skip_string`]). Bytes after the value
-/// are not read. The closers of the open containers sit on a heap stack, one
-/// byte per level, so the loop never recurses.
-pub(crate) fn skip_value(body: &[u8]) -> Result<(), &'static str> {
+/// are not read: the answer is the offset just past the value. The closers of
+/// the open containers sit on a heap stack, one byte per level, so the loop
+/// never recurses.
+pub(crate) fn skip_value(body: &[u8]) -> Result<usize, &'static str> {
     let mut scan = Scan { body, at: 0 };
     let mut open: Vec<u8> = Vec::new();
     'value: loop {
@@ -149,7 +156,7 @@ pub(crate) fn skip_value(body: &[u8]) -> Result<(), &'static str> {
         // next member, or the outermost container closes.
         loop {
             let Some(&closer) = open.last() else {
-                return Ok(());
+                return Ok(scan.at);
             };
             match scan.token() {
                 Some(b',') => {
