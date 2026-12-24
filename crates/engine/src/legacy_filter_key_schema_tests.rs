@@ -475,5 +475,29 @@ fn desugared_key_condition_names_cannot_be_written_in_a_request() {
         seen += 1;
         assert!(!writable(name), "{name} can be written in a request");
     }
-    assert_eq!(seen, 11, "every desugared value was checked");
+    // Non-equalities on a key schema with several RANGE attributes are renamed
+    // with a per-clause prefix.
+    let ranges = schema(&[
+        ("a", KeyType::Hash, ScalarAttributeType::S),
+        ("r1", KeyType::Range, ScalarAttributeType::S),
+        ("r2", KeyType::Range, ScalarAttributeType::S),
+    ]);
+    for (op, values) in [
+        ("GE", vec![s("1")]),
+        ("BEGINS_WITH", vec![s("1")]),
+        ("BETWEEN", vec![s("1"), s("2")]),
+    ] {
+        let conditions = kc(vec![
+            ("a", cond("EQ", vec![s("x")])),
+            ("r1", cond("EQ", vec![s("m")])),
+            ("r2", cond(op, values)),
+        ]);
+        let (_, maps) =
+            desugar_key_conditions(&conditions, &ranges.0, &ranges.1).expect("desugars");
+        for name in maps.values.keys() {
+            seen += 1;
+            assert!(!writable(name), "{op}: {name} can be written in a request");
+        }
+    }
+    assert_eq!(seen, 21, "every desugared value was checked");
 }
