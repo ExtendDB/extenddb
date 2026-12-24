@@ -19,7 +19,9 @@ use extenddb_storage::{
 use super::index::{
     IndexMeta, db_error, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes,
 };
-use super::key_text::{NUL_IN_KEY, pk_to_text, refuse_nul_index_keys, refuse_nul_key};
+use super::key_text::{
+    NUL_IN_KEY, holds_nul_key, pk_to_text, refuse_nul_index_keys, refuse_nul_key,
+};
 use super::tx_helpers::{
     check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
     insert_item_if_absent_in_tx, stream_record_shard_in_tx, upsert_item_in_tx,
@@ -179,13 +181,19 @@ impl PostgresEngine {
                 });
             }
         }
-        // A member key, or an index key of a Put item, that this backend
-        // cannot store refuses the request before any row is locked.
+        // A Put or Update key, or an index key of a Put item, that this
+        // backend cannot store refuses the request before any row is locked.
+        // A Delete or ConditionCheck of such a key finds no item.
         for op in ops {
-            let (key_info, key) = transact_op_key(op);
-            refuse_nul_key(key, &key_info.key_schema)?;
-            if let TransactWriteOp::Put { item, .. } = op {
-                refuse_nul_index_keys(item, &table_indexes[transact_op_table_name(op)])?;
+            match op {
+                TransactWriteOp::Put { key_info, item, .. } => {
+                    refuse_nul_key(item, &key_info.key_schema)?;
+                    refuse_nul_index_keys(item, &table_indexes[transact_op_table_name(op)])?;
+                }
+                TransactWriteOp::Update { key_info, key, .. } => {
+                    refuse_nul_key(key, &key_info.key_schema)?;
+                }
+                TransactWriteOp::Delete { .. } | TransactWriteOp::ConditionCheck { .. } => {}
             }
         }
 
@@ -942,6 +950,10 @@ async fn reserve_missing_item(
     key_info: &TableKeyInfo,
     key: &Item,
 ) -> Result<Option<Item>, TxnOpError> {
+    if holds_nul_key(key, &key_info.key_schema) {
+        // No write can create the key, so there is nothing to hold.
+        return Ok(None);
+    }
     for _ in 0..MAX_CREATE_RACE_ATTEMPTS {
         if insert_item_if_absent_in_tx(tx, key_info, key)
             .await

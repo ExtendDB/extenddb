@@ -8,7 +8,9 @@
 //! DynamoDB allows anywhere in a string key. The key columns hold the text the
 //! shared helpers give, as every earlier release stored it, and these wrappers
 //! refuse a string key value that holds U+0000 with a `ValidationException`
-//! ([`NUL_IN_KEY`]) instead of a statement that fails. Numbers and base64
+//! ([`NUL_IN_KEY`]) instead of a statement that fails. So no row holds such a
+//! key, and a read, a delete or a condition check of one ([`holds_nul_key`])
+//! answers as for a missing item without a statement. Numbers and base64
 //! binaries never hold U+0000. The item documents in `item_data` hold U+0000
 //! through the escape of `data::item_to_json`; the key columns are not escaped,
 //! so a key keeps the bytes and the length an earlier release stored for it.
@@ -72,12 +74,17 @@ pub(crate) fn parse_sk(
     Ok(sk)
 }
 
+/// Whether `value` is a string with U+0000, which no key column holds.
+pub(crate) fn holds_nul(value: &AttributeValue) -> bool {
+    matches!(value, AttributeValue::S(s) if s.contains('\0'))
+}
+
 /// Whether one of the attributes of `key_schema` that `item` holds is a string
 /// with U+0000.
 pub(crate) fn holds_nul_key(item: &Item, key_schema: &[KeySchemaElement]) -> bool {
-    key_schema.iter().any(
-        |ks| matches!(item.get(&ks.attribute_name), Some(AttributeValue::S(s)) if s.contains('\0')),
-    )
+    key_schema
+        .iter()
+        .any(|ks| item.get(&ks.attribute_name).is_some_and(holds_nul))
 }
 
 /// Refuse `item` when its key under `key_schema` holds U+0000, with the error
@@ -190,5 +197,27 @@ mod tests {
         // A U+0000 outside the key does not concern the key.
         assert!(refuse_nul_key(&item, &schema).is_ok());
         assert!(refuse_nul_key(&item, &[ks("v", KeyType::Range)]).is_err());
+    }
+
+    #[test]
+    fn only_a_string_with_u0000_holds_it() {
+        assert!(holds_nul(&AttributeValue::S("a\u{0}".into())));
+        assert!(holds_nul(&AttributeValue::S("\u{0}".into())));
+        for value in [
+            AttributeValue::S("a\u{1}\u{1}".into()),
+            AttributeValue::S(String::new()),
+            AttributeValue::B(vec![0]),
+            AttributeValue::N("0".into()),
+        ] {
+            assert!(!holds_nul(&value), "{value:?}");
+        }
+        let mut key = Item::new();
+        key.insert("h".to_owned(), AttributeValue::S("a".into()));
+        key.insert("r".to_owned(), AttributeValue::S("b\u{0}".into()));
+        assert!(holds_nul_key(
+            &key,
+            &[ks("h", KeyType::Hash), ks("r", KeyType::Range)]
+        ));
+        assert!(!holds_nul_key(&key, &[ks("h", KeyType::Hash)]));
     }
 }
