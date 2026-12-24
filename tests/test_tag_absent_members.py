@@ -6,8 +6,9 @@
 The service reads an absent or null ``Key`` or ``Value`` of a tag, and a null
 entry of ``TagKeys``, as an invalid key or value named ``null``. It reports it
 in the place of that key or value: tags in request order, the key of a tag
-before its value, after the ARN checks and before the table lookup on
-TagResource, and after a missing or bad TableName and before the rest of the
+before its value, after the ARN account check and before a table segment
+outside the pattern and the table lookup on TagResource and UntagResource, and
+after a missing or bad TableName and before the rest of the
 request on CreateTable. Every expected response in this file was measured
 against DynamoDB in us-east-1 on 2026-12-24, each request twice.
 
@@ -90,6 +91,21 @@ class TestTagResource:
         got = refusal(*client_post(dynamodb_client, "TagResource",
                                    {"ResourceArn": ":".join(fields), "Tags": [{"Value": "v"}]}))
         assert got == (400, "AccessDeniedException", "Access is denied")
+
+    @pytest.mark.parametrize(
+        "operation,members,expected",
+        [
+            ("TagResource", {"Tags": [{"Value": "v"}]}, KEY_NULL),
+            ("TagResource", {"Tags": [{"Key": "k", "Value": None}]}, VALUE_NULL),
+            ("UntagResource", {"TagKeys": [None]}, KEY_NULL),
+        ],
+        ids=["no-key", "null-value", "null-untag-key"],
+    )
+    def test_before_a_table_segment_outside_the_pattern(self, dynamodb_client, tag_table, operation, members,
+                                                        expected):
+        bad = tag_table.rsplit("/", 1)[0] + "/bad name!"
+        got = refusal(*client_post(dynamodb_client, operation, {"ResourceArn": bad, **members}))
+        assert got == validation(expected)
 
     def test_no_tag_is_written(self, dynamodb_client, tag_table):
         assert dynamodb_client.list_tags_of_resource(ResourceArn=tag_table)["Tags"] == []
