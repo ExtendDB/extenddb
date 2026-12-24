@@ -197,13 +197,14 @@ async fn decreases(
         (3, last)
     );
 
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     set_delay("3600").await;
     let lowered = update(engine, account_id, table, &units(2, 2))
         .await
-        .expect("a decrease inside no window");
+        .expect("a decrease sent with a window of 3600 s");
     assert_eq!(lowered.table_status, TableStatus::Updating);
     let (count, stamp) = counts(&lowered);
-    assert_eq!((count, stamp >= last), (3, true), "the response");
+    assert_eq!((count, stamp > last), (3, true), "the response");
     assert_eq!(
         counts(&describe(engine, account_id, table).await).0,
         3,

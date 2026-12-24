@@ -70,18 +70,25 @@ def _stamp(throughput: dict, member: str):
 
 
 @pytest.mark.parametrize(
-    ("step", "count"),
-    [("lower_both", 1), ("lower_read", 2), ("lower_write_raise_read", 3)],
+    ("step", "count", "previous"),
+    [
+        ("lower_both", 1, None),
+        ("lower_read", 2, "lower_both"),
+        ("lower_write_raise_read", 3, "lower_read"),
+    ],
 )
-def test_a_decrease_is_stamped_at_once_and_counted_once_active(decreases, step, count):
+def test_a_decrease_is_stamped_at_once_and_counted_once_active(decreases, step, count, previous):
     sent = decreases[step]["sent"]
     response = decreases[step]["response"]["ProvisionedThroughput"]
     settled = decreases[step]["settled"]["ProvisionedThroughput"]
-    if decreases[step]["response"]["TableStatus"] == "UPDATING":
-        assert response["NumberOfDecreasesToday"] == count - 1
+    assert decreases[step]["response"]["TableStatus"] == "UPDATING"
+    assert response["NumberOfDecreasesToday"] == count - 1
     assert settled["NumberOfDecreasesToday"] == count
     for throughput in (response, settled):
         assert sent - CLOCK_SLACK_SECONDS <= _stamp(throughput, "LastDecreaseDateTime") <= time.time()
+    if previous:
+        earlier = decreases[previous]["settled"]["ProvisionedThroughput"]
+        assert _stamp(response, "LastDecreaseDateTime") > _stamp(earlier, "LastDecreaseDateTime")
 
 
 def test_a_request_that_lowers_one_unit_and_raises_the_other_stamps_both(decreases):
