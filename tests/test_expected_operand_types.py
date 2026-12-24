@@ -35,6 +35,10 @@ COUNT = INVALID + "Invalid number of argument(s) for the {} ComparisonOperator"
 BOTH = INVALID + "Value and AttributeValueList cannot be used together for Attribute: {}"
 ONLY = INVALID + "AttributeValueList can only be used with a ComparisonOperator for Attribute: {}"
 NOT_A_NUMBER = "1 validation error detected: The parameter cannot be converted to a numeric value: {}"
+ENUM = (
+    "1 validation error detected: Value '{}' at 'expected.{}.member.comparisonOperator' failed to satisfy constraint: "
+    "Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+)
 NEST = (
     "1 validation error detected: Nesting Levels have exceeded supported limits: "
     "Attributes in the item have nested levels beyond supported limit"
@@ -115,6 +119,18 @@ REFUSED = [
     # A number that does not parse is reported ahead of these checks.
     ("put-tags-gt-ns-abc", "put", "k1", {"tags": _c("GT", [{"NS": ["abc"]}])}, NOT_A_NUMBER.format("abc")),
     ("put-s-in-s-n-abc", "put", "k1", {"s": _c("IN", [_s("x"), _n("abc")])}, NOT_A_NUMBER.format("abc")),
+    # `Exists` true with no `Value` is refused, and the write does not run,
+    # whether the item holds the attribute or not (us-east-1, 2026-12-24).
+    ("put-s-exists-true-alone", "put", "k1", {"s": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: s"),
+    ("update-s-exists-true-alone", "update", "k1", {"s": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: s"),
+    ("delete-s-exists-true-alone", "delete", "k1", {"s": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: s"),
+    ("put-zz-exists-true-alone", "put", "k1", {"zz": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: zz"),
+    ("update-zz-exists-true-alone", "update", "k1", {"zz": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: zz"),
+    ("delete-zz-exists-true-alone", "delete", "k1", {"zz": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: zz"),
+    # An unknown operator alone gets the enum text at its entry's path.
+    ("put-s-unknown-operator", "put", "k1", {"s": _c("FOO", [_s("beta")])}, ENUM.format("FOO", "s")),
+    ("update-s-unknown-operator-value", "update", "k1", {"s": _c("BOGUS", value=_s("beta"))}, ENUM.format("BOGUS", "s")),
+    ("delete-s-lower-case-operator", "delete", "k1", {"s": _c("eq", [_s("beta")])}, ENUM.format("eq", "s")),
     # A `Value` beside an empty list is a `Value` beside a list.
     ("put-s-gt-value-and-empty-list", "put", "k1", {"s": _c("GT", [], value=SS_A)}, BOTH.format("s")),
     ("update-s-gt-value-and-empty-list", "update", "k1", {"s": _c("GT", [], value=SS_A)}, BOTH.format("s")),
@@ -146,6 +162,13 @@ MISSING = [
     ("put-value-and-list-33", "put", {"a": {"Value": _s("x"), "AttributeValueList": [M33]}}, BOTH.format("a")),
     ("update-exists-true-list", "update", {"a": {"Exists": True, "AttributeValueList": [_s("x")]}}, ONLY.format("a")),
     ("delete-value-and-list", "delete", {"a": {"Value": _s("x"), "AttributeValueList": [_s("x")]}}, BOTH.format("a")),
+    ("put-exists-true-alone", "put", {"a": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: a"),
+    ("update-exists-true-alone", "update", {"a": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: a"),
+    ("delete-exists-true-alone", "delete", {"a": {"Exists": True}}, INVALID + "Value must be provided when Exists is true for Attribute: a"),
+    ("put-empty-entry", "put", {"a": {}}, INVALID + "Value must be provided when Exists is null for Attribute: a"),
+    ("update-exists-false-with-value", "update", {"a": {"Exists": False, "Value": _s("x")}}, INVALID + "Value cannot be used when Exists is false for Attribute: a"),
+    ("delete-exists-with-operator", "delete", {"a": {**_c("EQ", [_s("x")]), "Exists": True}}, INVALID + "Exists and ComparisonOperator cannot be used together for Attribute: a"),
+    ("put-unknown-operator-value", "put", {"a": _c("BOGUS", value=_s("x"))}, ENUM.format("BOGUS", "a")),
     # A number that does not parse in the list comes after the field checks.
     ("put-list-without-operator-abc", "put", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
     ("update-list-without-operator-abc", "update", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),

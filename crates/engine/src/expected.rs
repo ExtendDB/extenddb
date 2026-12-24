@@ -136,6 +136,21 @@ pub const VALUE_AND_LIST: &str = "One or more parameter values were invalid: Val
 /// `ComparisonOperator`, up to the attribute name.
 pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: ";
 
+/// The text of an entry with `Exists` and a `ComparisonOperator`, up to the
+/// attribute name.
+pub const EXISTS_AND_OPERATOR: &str = "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together for Attribute: ";
+
+/// The text of an entry with `Exists` false and a `Value`, up to the
+/// attribute name.
+pub const VALUE_WITH_EXISTS_FALSE: &str = "One or more parameter values were invalid: Value cannot be used when Exists is false for Attribute: ";
+
+/// The text of an entry with `Exists` true and no `Value`, up to the
+/// attribute name.
+pub const NO_VALUE_WITH_EXISTS_TRUE: &str = "One or more parameter values were invalid: Value must be provided when Exists is true for Attribute: ";
+
+/// The text of an entry with no field, up to the attribute name.
+pub const NO_VALUE_WITH_EXISTS_NULL: &str = "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: ";
+
 /// The checks of the fields an entry holds, in this order: `Exists` beside a
 /// `ComparisonOperator`; a `Value` beside an `AttributeValueList`; an
 /// `AttributeValueList` with no `ComparisonOperator`, beside `Exists` or not,
@@ -144,16 +159,17 @@ pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were inval
 /// and a `ComparisonOperator` beside neither when it takes values. Each text
 /// carries the prefix and names the attribute (measured 2026-12-24 on
 /// `PutItem`, `UpdateItem` and `DeleteItem`, also on a table that does not
-/// exist). The service checks the two
+/// exist). In the older form of a request of 128 JSON levels or more the
+/// server's handler removes the prefix of the four `Exists` and empty entry
+/// texts, and [`older_form_expected_fault`] puts the depth of an earlier
+/// entry ahead of them. The service checks the two
 /// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
 /// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
 /// parser refuses (`{}`, a value with two types, an empty set; #2339) gets its
 /// own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if expected.exists.is_some() && expected.comparison_operator.is_some() {
-        return Err(single_write(format!(
-            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together for Attribute: {attr_name}"
-        )));
+        return Err(single_write(format!("{EXISTS_AND_OPERATOR}{attr_name}")));
     }
     match (&expected.attribute_value_list, &expected.value) {
         (Some(_), Some(_)) => {
@@ -167,10 +183,10 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     if let Some(exists) = expected.exists {
         return match (exists, &expected.value) {
             (false, Some(_)) => Err(single_write(format!(
-                "One or more parameter values were invalid: Value cannot be used when Exists is false for Attribute: {attr_name}"
+                "{VALUE_WITH_EXISTS_FALSE}{attr_name}"
             ))),
             (true, None) => Err(single_write(format!(
-                "One or more parameter values were invalid: Value must be provided when Exists is true for Attribute: {attr_name}"
+                "{NO_VALUE_WITH_EXISTS_TRUE}{attr_name}"
             ))),
             _ => Ok(()),
         };
@@ -178,7 +194,7 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     let Some(op_str) = expected.comparison_operator.as_deref() else {
         if expected.value.is_none() {
             return Err(single_write(format!(
-                "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: {attr_name}"
+                "{NO_VALUE_WITH_EXISTS_NULL}{attr_name}"
             )));
         }
         return Ok(());
@@ -189,6 +205,54 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
         ))),
         _ => Ok(()),
     }
+}
+
+/// The answer to `err`, the refusal of [`desugar_expected`], in the older form
+/// of a request of 128 JSON levels or more. There the service checks one
+/// entry after another in name order, each entry's fields and then the depth
+/// of its values. So a value nested past the limit in an entry comes ahead
+/// of a field fault in a later entry, where [`desugar_expected`] checks the
+/// fields of every entry first (measured 2026-12-24 on `PutItem`,
+/// `UpdateItem` and `DeleteItem`, also on a table that does not exist: `a`
+/// with a `Value` of 62 maps beside `z` holding `{}`, `Exists` true and no
+/// `Value`, or `Exists` false and a `Value`). Any other `err` stays as it is.
+///
+/// shortcut: only the depth of an earlier entry is placed ahead; its numbers
+/// and value count were not measured in this form.
+#[must_use]
+pub fn older_form_expected_fault(
+    expected: &HashMap<String, ExpectedAttributeValue>,
+    err: DynamoDbError,
+) -> DynamoDbError {
+    let mut sorted: Vec<_> = expected.iter().collect();
+    sorted.sort_by_key(|(name, _)| *name);
+    let Some((i, Err(fault))) = sorted
+        .iter()
+        .map(|(name, entry)| check_shape(name, entry))
+        .enumerate()
+        .find(|(_, shape)| shape.is_err())
+    else {
+        return err;
+    };
+    let same = matches!(
+        (&fault, &err),
+        (DynamoDbError::ValidationException(a), DynamoDbError::ValidationException(b)) if a == b
+    );
+    if !same {
+        return err;
+    }
+    sorted[..i]
+        .iter()
+        .flat_map(|(_, entry)| {
+            entry
+                .value
+                .iter()
+                .chain(entry.attribute_value_list.iter().flatten())
+        })
+        .find_map(|value| {
+            extenddb_core::validation::validate_expression_value_nesting_depth(value).err()
+        })
+        .map_or(err, prefixed)
 }
 
 /// A `ValidationException` of a check of an `Expected` value, with the prefix
@@ -246,6 +310,10 @@ fn desugar_one(
     // Case 1: Exists. [`check_shape`] leaves `Exists: true` with a `Value`
     // and `Exists: false` without one.
     if let Some(exists) = expected.exists {
+        debug_assert!(
+            !exists || expected.value.is_some(),
+            "check_shape refuses Exists true without a Value"
+        );
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
             check_value(val)?;
@@ -281,9 +349,11 @@ fn desugar_one(
     // SDK sends `Value` for Expected conditions on set attributes,
     // REQ-DATA-013), an empty list as zero values, and NULL and NOT_NULL take
     // zero values (measured in us-east-1 on 2026-11-14 and 2026-11-17).
+    // [`check_shape`] refuses an entry with neither a `Value` nor a
+    // `ComparisonOperator` first.
     let Some(op_str) = expected.comparison_operator.as_deref() else {
         return Err(single_write(format!(
-            "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: {attr_name}"
+            "{NO_VALUE_WITH_EXISTS_NULL}{attr_name}"
         )));
     };
     let value_as_list;
