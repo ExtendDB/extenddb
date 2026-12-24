@@ -161,11 +161,13 @@ pub(crate) fn check_table_name_chars(
     region: &str,
 ) -> Result<(), DynamoDbError> {
     match operation {
-        "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
-        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
+        "BatchGetItem" | "BatchWriteItem" => {
+            check_request_items_keys(operation, input, account_id, region)
+        }
+        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id, region),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            check_transact_items(input, &subs, true, account_id).or_else(|e| {
+            check_transact_items(input, &subs, true, account_id, region).or_else(|e| {
                 transact_member_bound(input, &subs)?;
                 Err(e)
             })
@@ -456,6 +458,7 @@ fn check_request_items_keys(
     operation: &str,
     input: &Value,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
@@ -465,10 +468,10 @@ fn check_request_items_keys(
             continue;
         }
         if key.starts_with("arn:") {
-            if arn_gate::length_left_to_engine(key, account_id) {
+            if arn_gate::length_left_to_engine(key, account_id, region) {
                 continue;
             }
-            let refused = match arn_gate::table_arn_fault(key, false) {
+            let refused = match arn_gate::table_arn_fault(key, false, region) {
                 None => false,
                 // Only a table ARN that `arn::parse` reads goes on to the
                 // cross-account answer; a key of another resource type
@@ -508,6 +511,7 @@ fn check_transact_items(
     subs: &[&str],
     list_lengths: bool,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(items) = input.get("TransactItems").and_then(Value::as_array) else {
         return Ok(());
@@ -528,10 +532,10 @@ fn check_transact_items(
             }
             let location = transact_name_location(i, sub);
             if name.starts_with("arn:") {
-                if list_lengths && arn_gate::length_left_to_engine(name, account_id) {
+                if list_lengths && arn_gate::length_left_to_engine(name, account_id, region) {
                     continue;
                 }
-                if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
+                if let Err(e) = arn_gate::check_transact_member_arn(name, &location, region) {
                     return Err(if outside {
                         bare_names_error(&names, false)
                     } else {
