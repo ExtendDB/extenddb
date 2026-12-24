@@ -187,6 +187,12 @@ pub fn vector_index_descriptions(
 /// wire-visible, and does not matter to a write, which only asks which
 /// attributes it must look at.
 ///
+/// The indexes come back sorted by the bytes of their names, whatever order
+/// the backend read them in. A write refused by more than one index names the
+/// first of them, and DynamoDB names the first in that order: of `vixa`,
+/// `vix_b` and `Vzz`, it names `Vzz` (measured 2026-12-15). A database
+/// collation can sort these names another way.
+///
 /// # Errors
 ///
 /// Returns [`StorageError::Internal`] when a payload cannot be decoded or a
@@ -211,6 +217,7 @@ pub fn vector_index_key_info(
             active: row.index_status == "ACTIVE",
         });
     }
+    out.sort_by(|a, b| a.index_name.as_bytes().cmp(b.index_name.as_bytes()));
     Ok(out)
 }
 
@@ -337,6 +344,18 @@ mod tests {
         let info = vector_index_key_info(vec![row("ACTIVE")]).unwrap();
         assert_eq!(info[0].search_schema.len(), 1);
         assert_eq!(info[0].search_schema[0].attribute_name, "pk");
+    }
+
+    #[test]
+    fn key_info_sorts_the_indexes_by_the_bytes_of_their_names() {
+        let named = |name: &str| VectorIndexCatalogRow {
+            index_name: name.to_owned(),
+            ..row("ACTIVE")
+        };
+        let info =
+            vector_index_key_info(vec![named("vixa"), named("vix_b"), named("Vzz")]).unwrap();
+        let names: Vec<&str> = info.iter().map(|i| i.index_name.as_str()).collect();
+        assert_eq!(names, ["Vzz", "vix_b", "vixa"]);
     }
 
     #[test]

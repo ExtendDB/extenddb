@@ -51,20 +51,19 @@ pub enum BackfillRow {
 
 /// Classify one scanned base-table row for the backfill.
 ///
-/// Poison classification. The live write path treats a malformed vector
-/// as an invariant violation and errors loudly, because core validation
-/// ran before storage was reached. That reasoning is FALSE here: rows
-/// written before the index existed never passed vector validation, so
-/// a malformed or wrong-dimension vector in the base table is expected
-/// input for a backfill, not a bug. Propagating it wedged the build in
-/// an infinite recovery loop: the error left the index CREATING, the
-/// watchdog re-ran the rebuild, and the same row failed again, forever,
-/// while the CREATING hold also froze every queued index write for the
-/// table. A row whose stored bytes cannot enter the index is skipped
-/// and counted instead, exactly as a GSI omits an item whose key
-/// attribute has the wrong type. Transient failures (the row INSERT itself
-/// erroring) still propagate from the backend's batch and must not drop rows;
-/// classification never sees them.
+/// Poison classification. Rows written before the index existed never
+/// passed vector validation, so a malformed or wrong-dimension vector in
+/// the base table is expected input for a backfill, not a bug. The live
+/// write path and the restore leave such an item unindexed for the same
+/// reason. Propagating it wedged the build in an infinite recovery loop:
+/// the error left the index CREATING, the watchdog re-ran the rebuild,
+/// and the same row failed again, forever, while the CREATING hold also
+/// froze every queued index write for the table. A row whose stored
+/// bytes cannot enter the index is skipped and counted instead, exactly
+/// as a GSI omits an item whose key attribute has the wrong type.
+/// Transient failures (the row INSERT itself erroring) still propagate
+/// from the backend's batch and must not drop rows; classification never
+/// sees them.
 ///
 /// `cursor` names the row in the skip warnings, in whatever form the backend's
 /// scan uses.

@@ -35,6 +35,9 @@ mod tokenizer;
 mod update_evaluator;
 mod update_parser;
 
+pub use crate::validation::vector_stored::{
+    StoredVectors, apply_update_keeping_stored, apply_update_validated_changes,
+};
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
 pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
@@ -78,6 +81,7 @@ pub use search_condition::{
 pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
+pub(crate) use update_evaluator::apply_update;
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,

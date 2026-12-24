@@ -271,6 +271,16 @@ pub(super) async fn run(
                     && let (Some(key_info), Some(key)) = (key_info, &key)
                 {
                     capacity.add_failed(&table, failed_write_units(ctx, key_info, key).await?);
+                } else if rcc.is_some()
+                    && let Statement::Update(update) = &stmt
+                    && matches!(&error, DynamoDbError::ValidationException(m) if m == write::STORED_VECTOR_MESSAGE)
+                {
+                    // A statement whose second evaluation errs is not
+                    // charged (see `refused_stored_vector_units`).
+                    let units = super::item_depth::refused_stored_vector_units(ctx, update, &req);
+                    if let Ok(units) = units.await {
+                        capacity.add_failed(&table, units);
+                    }
                 }
                 StatementError::from_item_error(&error).into_entry(Some(&table))
             }

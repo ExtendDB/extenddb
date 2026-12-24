@@ -317,6 +317,24 @@ impl CancellationReason {
         }
     }
 
+    /// The reason for an Update member whose update failed validation on the
+    /// stored item. A stored vector attribute that is not a vector has a text
+    /// of its own here; every other fault keeps the message UpdateItem gives.
+    #[must_use]
+    pub fn update_validation_error(error: &crate::error::DynamoDbError) -> Self {
+        use crate::validation::vector_stored::{
+            STORED_VECTOR_SCHEMA_VIOLATION, STORED_VECTOR_TRANSACTION_REASON,
+        };
+        match error {
+            crate::error::DynamoDbError::ValidationException(m)
+                if m == STORED_VECTOR_SCHEMA_VIOLATION =>
+            {
+                Self::validation_error(STORED_VECTOR_TRANSACTION_REASON)
+            }
+            other => Self::validation_error(other.to_string()),
+        }
+    }
+
     /// Internal reason for a wrong-typed key found while preparing a
     /// transaction member: a table key element that does not match the
     /// schema, or a secondary-index key (on a written item or as a literal

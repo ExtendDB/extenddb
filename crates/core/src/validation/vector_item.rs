@@ -78,14 +78,13 @@ pub fn validate_vector_write_strict(
 /// Validate only the vector-relevant attributes whose value CHANGED relative
 /// to `before`.
 ///
-/// This is the UpdateItem semantics, measured live 2026-08-14 (probe table
-/// vixdelta-1786706774): the service does not re-reject a pre-existing
-/// invalid value when an unrelated attribute is updated; it validates what
-/// the write changes. Whole-image validation here would make items the
-/// backfill deliberately skipped (poison rows) permanently un-updatable,
-/// which the service does not do. The changed-only rule for the vector
-/// attribute itself follows the same measured principle; the search-schema
-/// half is the one the probe exercised directly.
+/// This is the UpdateItem semantics for search-schema attributes, measured
+/// live 2026-08-14 (probe table vixdelta-1786706774): the service does not
+/// re-reject a pre-existing invalid value when an unrelated attribute is
+/// updated; it validates what the write changes. A vector attribute left
+/// unchanged is not checked here either; an update that changes the item
+/// around a stored value that is not a vector is refused by
+/// [`super::vector_stored::validate_stored_vectors_kept`] instead.
 ///
 /// Put paths validate the full image by passing an empty `before` (a put
 /// writes every value), which is what [`validate_vector_write`] does.
@@ -141,9 +140,12 @@ fn validate_vector_write_with_bound(
 /// should use this rather than reading the attribute itself.
 ///
 /// Returns `None` when the value is not a list of numbers each parsing to a finite
-/// `f32`, which is exactly the condition `validate_vector_write` rejects. A caller
-/// that has already validated can treat `None` as an internal inconsistency rather
-/// than as bad input.
+/// `f32`, which is exactly the condition `validate_vector_write` rejects. Validation
+/// covers the values a write sets, not a value it leaves in place: an item written
+/// before its vector index existed keeps whatever it stored through an update that
+/// changes nothing, and a restore carries it as stored. A storage caller therefore
+/// treats `None` as an item that stays out of the index, not as an internal
+/// inconsistency.
 ///
 /// The narrowing to `f32` is deliberate and lossy for a caller supplying more
 /// precision: the wire type is arbitrary-precision decimal, embedding models emit
@@ -233,6 +235,18 @@ fn format_component(value: f32) -> String {
 #[must_use]
 pub fn vector_norm(components: &[f32]) -> f32 {
     components.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Validate a single vector-valued attribute against an index definition,
+/// with the finite 32-bit float rule for its components (see
+/// [`validate_vector_write_changed`]). The stored-value check of
+/// [`super::vector_stored`] uses this rule, as the write paths that store a
+/// vector without the decimal bound do.
+pub(super) fn validate_vector_attribute(
+    value: &AttributeValue,
+    index: &VectorIndexKeyInfo,
+) -> Result<(), DynamoDbError> {
+    validate_vector_attribute_with_bound(value, index, false)
 }
 
 /// Validate a single vector-valued attribute against an index definition.
@@ -380,7 +394,7 @@ fn value_matches_scalar_type(value: &AttributeValue, scalar_type: ScalarAttribut
 }
 
 /// DynamoDB type token for an attribute value (used in error messages).
-fn attribute_type_token(value: &AttributeValue) -> &'static str {
+pub(super) fn attribute_type_token(value: &AttributeValue) -> &'static str {
     match value {
         AttributeValue::S(_) => "S",
         AttributeValue::N(_) => "N",
