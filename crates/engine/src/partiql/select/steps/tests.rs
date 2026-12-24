@@ -31,14 +31,15 @@ fn a_full_page_names_the_key_of_its_last_item() {
 }
 
 #[test]
-fn a_page_takes_items_up_to_the_one_that_passes_its_budget() {
+fn a_page_takes_items_up_to_the_one_that_reaches_its_budget() {
     let item = 380 * 1024;
     // Two items read, the next one passes 1 MB and is kept.
     assert_eq!(items_to_budget(2 * item, &[item, item]), 1);
     // One item read, the second of the next two passes 1 MB.
     assert_eq!(items_to_budget(item, &[item, item, item]), 2);
-    // Exactly 1 MB does not pass it.
-    assert_eq!(items_to_budget(PAGE_BYTES - 10, &[10, 1]), 2);
+    // The item that reaches the budget ends the page; one byte short does not.
+    assert_eq!(items_to_budget(PAGE_END - 10, &[10, 1]), 1);
+    assert_eq!(items_to_budget(PAGE_END - 11, &[10, 1]), 2);
     // A page that stays within its budget takes them all.
     assert_eq!(items_to_budget(10, &[10, 10]), 2);
     assert_eq!(items_to_budget(10, &[]), 0);
