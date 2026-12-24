@@ -210,7 +210,7 @@ impl Parser {
     /// Consume a parenthesized group starting at the current `(`, nested groups
     /// included. Returns false, having consumed the rest of the statement,
     /// when the group is never closed.
-    fn skip_parenthesized(&mut self) -> bool {
+    pub(super) fn skip_parenthesized(&mut self) -> bool {
         let mut depth = 0usize;
         loop {
             match self.peek().kind {
