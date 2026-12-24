@@ -10,14 +10,16 @@
 //! reads it as an empty name and reports it last (see [`empty_name_fault`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::QueryInput;
+use extenddb_core::types::{AttributeValue, QueryInput};
 use serde_json::{Map, Value};
 
 use super::{
-    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
+    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, present, sorted_entries,
     validate_name_keys, validate_names,
 };
 
@@ -59,19 +61,98 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// `{"L": [null, {"B": "!!"}]}`, and `{"S": 5, "X": "1"}` and `{"S": 5, "N":
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
 pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
-    match body
+    let in_values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object)
-    {
-        Some(values) if values.values().any(unreadable) => {
-            let mut body = body.clone();
-            if let Some(Value::Object(values)) = body.get_mut("ExpressionAttributeValues") {
-                values.values_mut().for_each(make_readable);
-            }
-            Cow::Owned(body)
-        }
-        _ => Cow::Borrowed(body),
+        .is_some_and(|values| values.values().any(unreadable));
+    if !in_values && !unreadable_elsewhere(body) {
+        return Cow::Borrowed(body);
     }
+    let mut body = body.clone();
+    if let Some(Value::Object(values)) = body.get_mut("ExpressionAttributeValues") {
+        values.values_mut().for_each(make_readable);
+    }
+    if let Some(Value::Object(key)) = body.get_mut("ExclusiveStartKey") {
+        key.values_mut().for_each(make_readable);
+    }
+    for field in CONDITION_FIELDS {
+        if let Some(Value::Object(conditions)) = body.get_mut(field) {
+            conditions
+                .values_mut()
+                .filter_map(|condition| condition.get_mut("AttributeValueList"))
+                .filter_map(Value::as_array_mut)
+                .flatten()
+                .for_each(make_readable);
+        }
+    }
+    Cow::Owned(body)
+}
+
+/// The members that map an attribute to a condition with an
+/// `AttributeValueList`.
+const CONDITION_FIELDS: [&str; 3] = ["ScanFilter", "QueryFilter", "KeyConditions"];
+
+/// Whether `ExclusiveStartKey` or the `AttributeValueList` of a legacy filter
+/// or key condition holds a value the service cannot read as one type (see
+/// [`unreadable`]).
+fn unreadable_elsewhere(body: &Value) -> bool {
+    let in_key = body
+        .get("ExclusiveStartKey")
+        .and_then(Value::as_object)
+        .is_some_and(|key| key.values().any(unreadable));
+    in_key
+        || CONDITION_FIELDS.iter().any(|field| {
+            body.get(field)
+                .and_then(Value::as_object)
+                .is_some_and(|conditions| {
+                    conditions.values().any(|condition| {
+                        condition
+                            .get("AttributeValueList")
+                            .and_then(Value::as_array)
+                            .is_some_and(|list| list.iter().any(unreadable))
+                    })
+                })
+        })
+}
+
+/// Whether the request takes the order of [`unreadable_value_checks`]: a value
+/// in `ExpressionAttributeValues` that the service cannot read as one type, or
+/// one elsewhere (see [`unreadable_elsewhere`]) beside a map that no expression
+/// reads (see [`unused_maps_fault`]). `value_expressions` are the expressions
+/// of the operation that can read a `:value`.
+pub(crate) fn takes_unreadable_order(body: &Value, value_expressions: &[ExpressionKind]) -> bool {
+    body.get("ExpressionAttributeValues")
+        .and_then(Value::as_object)
+        .is_some_and(|values| values.values().any(unreadable))
+        || (unreadable_elsewhere(body) && unused_maps_fault(body, value_expressions).is_some())
+}
+
+/// The refusal of a map no expression reads, as the service answers it when
+/// the request holds a value it cannot read as one type (measured 2026-12-24,
+/// each request twice): `ExpressionAttributeNames` without an expression that
+/// can carry a `#name`, else `ExpressionAttributeValues` without one that can
+/// carry a `:value`, with the suffix `: <expression> is null` or `: <a> and
+/// <b> are null` that the service gives when it cannot read a value. An empty
+/// map counts as a map. An expression written as an empty string counts as
+/// present, so the empty expression refusal and the fault of the value keep
+/// their answers.
+fn unused_maps_fault(body: &Value, value_expressions: &[ExpressionKind]) -> Option<DynamoDbError> {
+    let reads_value = value_expressions
+        .iter()
+        .any(|kind| present(body, kind.as_str()));
+    let reads_name = reads_value || present(body, ExpressionKind::Projection.as_str());
+    let names = present(body, "ExpressionAttributeNames")
+        .then(|| HashMap::from([(String::new(), String::new())]));
+    let values = present(body, "ExpressionAttributeValues")
+        .then(|| HashMap::from([(String::new(), AttributeValue::Null)]));
+    extenddb_core::expression::validate_expression_param_usage(
+        names.as_ref(),
+        reads_name,
+        values.as_ref(),
+        reads_value,
+        value_expressions,
+    )
+    .err()
 }
 
 /// Replace each part of `value` the service cannot read as one type, in the
@@ -135,7 +216,8 @@ fn null_value() -> Value {
 ///    than or equal to 1`;
 /// 2. the expression and non-expression parameter mix, which
 ///    `validate_parameter_mix` checks with the operation's members;
-/// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
+/// 3. the maps no expression reads (see [`unused_maps_fault`]), then the
+///    `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
 ///    text, in either member order, and beside such a value a `Limit` of 0,
@@ -187,6 +269,7 @@ fn null_value() -> Value {
 pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
+    value_expressions: &[ExpressionKind],
     validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     let mut violations: Vec<String> = [
@@ -219,6 +302,16 @@ pub(crate) fn unreadable_value_checks(
     }
 
     validate_parameter_mix(body)?;
+    // A map no expression reads is refused ahead of the key checks and the
+    // value's own fault (measured 2026-12-24: a bad key in
+    // `ExpressionAttributeNames` beside `{"X": "1"}` and no expression
+    // answers the names usage text, and with a `FilterExpression` the key
+    // text). It applies to a value the service cannot read in this request.
+    if (values.values().any(unreadable) || unreadable_elsewhere(body))
+        && let Some(fault) = unused_maps_fault(body, value_expressions)
+    {
+        return Err(fault);
+    }
     validate_name_keys(body)?;
 
     // The values the service cannot read first, in the order it walks the map

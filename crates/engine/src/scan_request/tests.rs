@@ -674,3 +674,45 @@ fn unicode_decimal_digits_pass_the_number_check() {
         );
     }
 }
+
+#[test]
+fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_usage_text() {
+    // Measured 2026-12-24 (each request twice): the value sits in
+    // ExpressionAttributeValues or in ExclusiveStartKey or a ScanFilter list.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions: \
+                 FilterExpression is null";
+    let names = "ExpressionAttributeNames can only be specified when using expressions";
+    for body in [
+        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {}}}),
+        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x", "Z": "1"}}}),
+        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ExclusiveStartKey": {"pk": {}}}),
+        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ExclusiveStartKey": {"pk": null}}),
+        json!({"TableName": "t", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [null]}}}),
+        json!({"TableName": "t", "ProjectionExpression": "a",
+               "ExpressionAttributeValues": {":v": {}}}),
+    ] {
+        assert_eq!(check(&body).as_deref(), Some(usage), "{body}");
+    }
+    // The names text first, for an empty map and a bad key too.
+    for map in [json!({}), json!({"a": "b"}), json!({"#a": "a"})] {
+        let body = json!({"TableName": "t", "ExpressionAttributeNames": map,
+                          "ExpressionAttributeValues": {":v": {}}});
+        assert_eq!(check(&body).as_deref(), Some(names), "{body}");
+    }
+    // A FilterExpression, even an empty one, reads the values: the text of
+    // the value stays.
+    for filter in ["a = :v", ""] {
+        let body = json!({"TableName": "t", "FilterExpression": filter,
+                          "ExpressionAttributeValues": {":v": {}}});
+        let text = check(&body).unwrap_or_default();
+        assert!(text.contains("contains invalid value"), "{filter}: {text}");
+    }
+    // An unreadable start key beside no maps keeps its own answer.
+    assert_eq!(
+        check(&json!({"TableName": "t", "ExclusiveStartKey": {"pk": {}}})),
+        None
+    );
+}

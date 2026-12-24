@@ -29,7 +29,7 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
+    Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
@@ -44,7 +44,9 @@ pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
 use unreadable::has_null_name;
-pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+pub(crate) use unreadable::{
+    readable_for_shape_check, takes_unreadable_order, unreadable_value_checks,
+};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -318,16 +320,21 @@ fn shape_fault<T: DeserializeOwned>(body: Value) -> Option<DynamoDbError> {
 /// one of the service's.
 const UNKNOWN_TYPE_DESCRIPTOR: &str = "unknown AttributeValue type descriptor";
 
+/// The expressions of a `Query` that can read a `:value`.
+const QUERY_VALUE_EXPRESSIONS: &[ExpressionKind] =
+    &[ExpressionKind::Filter, ExpressionKind::KeyCondition];
+
 /// The `Query` checks in the service's order; see
 /// [`validate_query_request_body`].
 fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+    if has_null_name(body) || takes_unreadable_order(body, QUERY_VALUE_EXPRESSIONS) {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
+            QUERY_VALUE_EXPRESSIONS,
             validate_no_parameter_mix,
         );
     }

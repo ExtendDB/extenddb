@@ -50,13 +50,14 @@
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
 use extenddb_core::types::{AttributeValue, ScanInput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::query_key_values::{
     LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, non_empty, present,
-    readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
+    readable_for_shape_check, shape_fault_first, sorted_entries, takes_unreadable_order,
     unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
 };
 
@@ -84,6 +85,9 @@ pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
         .map_err(|check| shape_fault_first::<ScanInput>(&readable_for_shape_check(body), check))
 }
 
+/// The expressions of a `Scan` that can read a `:value`.
+const SCAN_VALUE_EXPRESSIONS: &[ExpressionKind] = &[ExpressionKind::Filter];
+
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
@@ -92,10 +96,13 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+    if takes_unreadable_order(body, SCAN_VALUE_EXPRESSIONS) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            SCAN_VALUE_EXPRESSIONS,
+            validate_table_arn_and_parameter_mix,
+        );
     }
 
     validate_table_arn(body)?;
