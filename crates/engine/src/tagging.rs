@@ -157,7 +157,7 @@ async fn refuse_while_deleting(
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
-/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`), unless the write changes no tag: the handlers read the tags and serve it (#1457, measured 2026-11-20) |
+/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`), unless the write changes no tag: the handlers read the tags and serve it (#1457; the reporter measured the single-key rows on 2026-11-20, the mixed rows are derived) |
 /// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
 /// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
 ///
@@ -394,6 +394,8 @@ pub async fn handle_untag_resource(
         .await
     {
         Ok(()) => {}
+        // The DELETING refusal is the only ResourceInUseException this check
+        // returns; a new in-use refusal there needs its own arm.
         Err(refusal @ DynamoDbError::ResourceInUseException(_)) => {
             // The service serves an untag that removes no tag on a DELETING table.
             let held = ctx

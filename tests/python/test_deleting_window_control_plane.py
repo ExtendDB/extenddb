@@ -217,12 +217,36 @@ class TestDeletingWindowControlPlane:
             with pytest.raises(ClientError) as exc:
                 dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["k1"])
             _assert_in_use(exc.value, name)
-            # A write that changes no tag is served (issue 1457; the service
-            # served 8 of 8 untags of an absent key and 2 of 2 tags of a held pair).
+            listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
+            assert listed == [{"Key": "k1", "Value": "v1"}]
+        finally:
+            if lock is not None:
+                lock.release()
+            if not deleted:
+                _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
+    def test_tag_writes_that_change_no_tag_are_served(self, dynamodb_client, is_extenddb):
+        """In the first seconds of the window the service answers 200 to an UntagResource of a key
+        the table does not carry (8 of 8 calls) and to a TagResource of a pair it holds (2 of 2),
+        and ResourceInUseException to a call that changes a tag (reporter's measurement in
+        issue 1457, us-east-1, 2026-11-20). The mixed rows and the key case rows are derived and
+        not yet measured on the service. The served rows go first and the table is its own, so
+        a run against the service meets them inside the window."""
+        name = unique_name("del-window")
+        lock = _open_window(dynamodb_client, is_extenddb, name)
+        deleted = False
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            _delete_table_after_tag_write(dynamodb_client, name)
+            deleted = True
             dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent"])
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["K1"])
             dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
             for tags in (
                 [{"Key": "k1", "Value": "other"}],
+                [{"Key": "k1", "Value": "V1"}],
                 [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
             ):
                 with pytest.raises(ClientError) as exc:
