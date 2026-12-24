@@ -97,11 +97,26 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
+    // A key of a bad length comes after the counts and ahead of a value fault
+    // of the read, the expression mix, every projection fault, a duplicate
+    // key and a number the service cannot read (measured 2026-12-24).
+    let check_keys = |keys: &mut dyn Iterator<Item = &String>| {
+        extenddb_core::validation::table_name_length::validate_request_items_keys(
+            "BatchGetItem",
+            keys,
+            limits,
+        )
+    };
+    let raw_keys: Vec<String> = body["RequestItems"]
+        .as_object()
+        .map(|items| items.keys().cloned().collect())
+        .unwrap_or_default();
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
         Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
-        Ok(()) => fault,
+        Ok(()) => crate::name_ahead_of_read_fault(fault, || check_keys(&mut raw_keys.iter())),
     })?;
     bounds?;
+    check_keys(&mut input.request_items.keys())?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
     // request. The check is request-wide: ProjectionExpression on one table and
@@ -209,12 +224,6 @@ pub(crate) fn check_request(
         let keys = &input.request_items[*table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
-
-    extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchGetItem",
-        input.request_items.keys(),
-        limits,
-    )?;
 
     total?;
     Ok((input, table_projections))

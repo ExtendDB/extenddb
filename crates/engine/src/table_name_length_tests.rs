@@ -96,7 +96,7 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
         "transactItems",
         "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck",
     );
-    vec![
+    let mut rows = vec![
         (
             "TransactWriteItems",
             twi(json!([{}, put("ab")])),
@@ -200,6 +200,197 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
             json!({ "TableName": ARN_AB, "Limit": 0, "KeyConditionExpression": "pk = :v",
                 "ExpressionAttributeValues": { ":v": { "S": "a" } } }),
             Some(LIMIT_BELOW_ONE.to_owned()),
+        ),
+    ];
+    rows.extend(read_order_rows());
+    rows
+}
+
+/// `GetItem` and `BatchGetItem` answer a name of a bad length ahead of a
+/// number the service cannot read, the expression mix, every projection
+/// fault and a duplicate key, in any table (measured 2026-12-24).
+fn read_order_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let n256 = "n".repeat(256);
+    let bad_number = json!({ "pk": { "N": "x" } });
+    let ab = one("ab", "tableName", LEN3);
+    let ab_key = one("ab", "requestItems", MAP_KEYS);
+    let get = |fields: Value| {
+        let mut body = json!({ "TableName": "ab", "Key": key("a") });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(fields.as_object().expect("an object").clone());
+        body
+    };
+    let bgi = |items: Value| json!({ "RequestItems": items });
+    let mut rows = vec![
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a,,b" })),
+            ab.clone(),
+        ),
+        ("GetItem", get(json!({ "Key": bad_number })), ab.clone()),
+        (
+            "GetItem",
+            get(json!({ "ExpressionAttributeNames": { "#a": "a" } })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a", "AttributesToGet": ["a"] })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "#x" })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a, a" })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a", "ExpressionAttributeNames": { "#u": "u" } })),
+            ab,
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": n256, "Key": bad_number })),
+            one(&n256, "tableName", LEN255),
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": "", "ProjectionExpression": "a,,b" })),
+            member(
+                &["TableName"],
+                "Member must have length greater than or equal to 1",
+            ),
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": "a".repeat(1025), "Key": bad_number })),
+            member(&["TableName"], LEN1024),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [bad_number] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a"), key("a")] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a,,b" } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a",
+                "AttributesToGet": ["a"] } }),
+            ),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ExpressionAttributeNames": { "#a": "a" } } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "okname": { "Keys": [bad_number] }, "ab": { "Keys": [key("a")] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "okname": { "Keys": [key("a"), key("a")] }, "ab": { "Keys": [key("a")] } }),
+            ),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ n256.as_str(): { "Keys": [bad_number] } })),
+            one(&n256, "requestItems", MAP_KEYS),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ ARN_AB: { "Keys": [bad_number] } })),
+            one(ARN_AB, "requestItems", MAP_KEYS_ARN),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a, a" } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "okname": { "Keys": [key("a")], "ProjectionExpression": "a,,b" },
+                "ab": { "Keys": [key("a")] } }),
+            ),
+            ab_key,
+        ),
+    ];
+    rows.extend(read_fault_rows());
+    rows
+}
+
+/// A value fault found while the body is read comes after a name of a bad
+/// length, and a `NULL` of false in another table too. An invalid Base64 `B`
+/// text gets `SerializationException` ahead of the name (measured
+/// 2026-12-24).
+fn read_fault_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let ab = one("ab", "tableName", LEN3);
+    let ab_key = one("ab", "requestItems", MAP_KEYS);
+    let null_false = json!({ "pk": { "NULL": false } });
+    let two_types = json!({ "pk": { "S": "a", "N": "1" } });
+    vec![
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": key("a"), "ExpressionAttributeNames": {} }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": key("a"), "ProjectionExpression": "a",
+                "ExpressionAttributeNames": { "a": "x" } }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": two_types }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": null_false }),
+            ab,
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "ab": { "Keys": [key("a")], "ExpressionAttributeNames": {} } } }),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "okname": { "Keys": [null_false] },
+                "ab": { "Keys": [key("a")] } } }),
+            ab_key,
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": { "pk": { "B": "!!!" } } }),
+            None,
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "ab": { "Keys": [{ "pk": { "B": "!!!" } }] } } }),
+            None,
         ),
     ]
 }

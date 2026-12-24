@@ -35,7 +35,26 @@ pub async fn handle_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: GetItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    // See core's table_name_length for this order. A table name of a bad
+    // length comes ahead of a value fault of the read, a number the service
+    // cannot read and every projection fault (measured 2026-12-24). An ARN is
+    // checked after the lookup.
+    let check_name = |name: &str| {
+        if name.starts_with("arn:") {
+            return Ok(());
+        }
+        extenddb_core::validation::table_name_length::validate_item_table_name(name, &ctx.limits)
+    };
+    let raw_name = body
+        .get("TableName")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let input: GetItemInput = crate::read_body(body).map_err(|e| {
+        crate::name_ahead_of_read_fault(crate::deserialize_error(e), || {
+            raw_name.as_deref().map_or(Ok(()), check_name)
+        })
+    })?;
+    check_name(&input.table_name)?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks
@@ -132,14 +151,6 @@ pub async fn handle_get_item(
         }
         None => None,
     };
-
-    // See core's table_name_length for this order. An ARN is checked after the lookup.
-    if !input.table_name.starts_with("arn:") {
-        extenddb_core::validation::table_name_length::validate_item_table_name(
-            &input.table_name,
-            &ctx.limits,
-        )?;
-    }
 
     let key_info = ctx
         .table_key_info(&input.table_name)
