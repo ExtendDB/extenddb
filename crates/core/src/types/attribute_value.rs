@@ -542,6 +542,14 @@ fn number_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
             "One or more parameter values were invalid: An number set  may not be empty".to_owned(),
         );
     }
+    // A number that cannot be normalized keeps its spelling in the set, so
+    // that the operation's number check refuses it. A zero of 19 or more
+    // characters is one of these. `PutItem`, `UpdateItem` and
+    // `TransactWriteItems` refuse it as out of range, also beside a `0`
+    // (measured 2026-12-08: `["0", "00000000000000E-131"]` is a `Number
+    // underflow`). `BatchWriteItem` and a PartiQL parameter read it as `0` and
+    // refuse the set as a duplicate; they check that themselves (see
+    // `batch_write_item` and `has_equal_parameter_numbers`).
     let set: BTreeSet<String> = arr
         .iter()
         .map(|v| {

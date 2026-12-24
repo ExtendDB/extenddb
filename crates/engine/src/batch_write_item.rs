@@ -69,10 +69,13 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(values()))
         .flatten();
-    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
-        Ok(()) => fault,
-    })?;
+    let mut input: BatchWriteItemInput =
+        request_limits::read(body).map_err(|fault| match &total {
+            Err(count) => {
+                request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread)
+            }
+            Ok(()) => fault,
+        })?;
     bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
@@ -118,6 +121,8 @@ pub(crate) fn check_request(
     // An attribute name over the size limit comes first: for one item holding
     // both, the service answered either fault (measured 2026-11-11).
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
+    // A zero of 19 or more characters passed that check and is stored as `0`.
+    extenddb_core::validation::number::operations::batch_write_item_long_zeros(&mut input);
 
     // The total, read from the body above, comes last.
     total?;

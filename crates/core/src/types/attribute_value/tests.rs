@@ -3,6 +3,36 @@
 
 use super::*;
 
+// A zero of 19 or more characters is not read as `0` here: `PutItem`,
+// `UpdateItem` and `TransactWriteItems` refuse it as out of range, also
+// beside a `0` (measured 2026-12-08). The set keeps the spelling, for the
+// operation's number check; `BatchWriteItem` and a PartiQL parameter
+// refuse the set as a duplicate themselves.
+#[test]
+fn a_number_set_keeps_a_long_zero_beside_a_zero() {
+    let long = "00000000000000E-131";
+    let other = "0".repeat(19);
+    for set in [
+        serde_json::json!(["0", long]),
+        serde_json::json!([long, "0"]),
+        serde_json::json!([long, other]),
+        serde_json::json!([long]),
+        serde_json::json!([long, "1"]),
+        serde_json::json!(["0", "1"]),
+    ] {
+        let len = set.as_array().unwrap().len();
+        let value =
+            serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap();
+        let AttributeValue::NS(members) = value else {
+            panic!("{set}");
+        };
+        assert_eq!(members.len(), len, "{set}");
+    }
+    let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": ["0", "0E0"] }))
+        .unwrap_err();
+    assert!(err.to_string().contains("contains duplicates"), "{err}");
+}
+
 #[test]
 fn string_roundtrip() {
     let val = AttributeValue::S("hello".into());

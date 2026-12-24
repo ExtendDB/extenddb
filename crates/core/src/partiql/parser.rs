@@ -244,6 +244,7 @@ fn parse_attempt_into(
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
+        written_number: None,
         number_sets: Vec::new(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
@@ -275,6 +276,10 @@ fn parse_attempt_into(
 #[allow(clippy::struct_excessive_bools)]
 struct Parser {
     tokens: Vec<Token>,
+    /// The text as written of the number literal [`Parser::literal_value`]
+    /// read last, when the lexer read it as another text (a zero past the
+    /// scale, see `number::literal_text`), with the signs folded in.
+    written_number: Option<String>,
     /// For each token, whether it opens a group that holds a comma of its own
     /// (see [`predicates::lists`]).
     lists: Vec<bool>,
