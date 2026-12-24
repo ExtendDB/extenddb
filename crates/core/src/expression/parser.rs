@@ -30,7 +30,7 @@ use super::ast::{CompareOp, Expr};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::semantics::check_condition_call_name;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::syntax_error;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
@@ -40,11 +40,12 @@ use crate::error::DynamoDbError;
 /// it in its own words.
 #[derive(Debug)]
 pub enum ConditionFault {
-    /// A repeated or misplaced operator, keyword or path, worded as the
-    /// service words it (`Syntax error; token: "=", near: "= = :v"`).
+    /// A token the grammar cannot take, or the end of input where it needs
+    /// one, worded as the service words it (`Syntax error; token: "=",
+    /// near: "= = :v"`).
     Syntax(DynamoDbError),
-    /// Any other refusal: redundant parentheses, the nesting depth, a bare
-    /// operand, a token the grammar has no rule for.
+    /// Any other refusal: redundant parentheses, the nesting depth, the name
+    /// of the call that crosses it, and a parenthesised operand.
     Other(DynamoDbError),
 }
 
@@ -104,8 +105,9 @@ pub fn parse_condition_from(
 ///
 /// # Errors
 ///
-/// Returns [`ConditionFault::Syntax`] for a repeated or misplaced operator,
-/// keyword or path, and [`ConditionFault::Other`] for every other refusal.
+/// Returns [`ConditionFault::Syntax`] for a token the grammar cannot take or
+/// an early end of input, and [`ConditionFault::Other`] for every other
+/// refusal.
 pub fn parse_condition_classified(
     tokens: &[Token],
     source: &str,
@@ -172,17 +174,10 @@ fn parse_condition_joined(
     let mut depth = 0;
     let expr = parse_or(tokens, source, &mut pos, &mut depth, max_depth, join)?;
     if pos < tokens.len() {
-        // A token after a complete condition. Measured 2026-10-25 for an
-        // operator (`#v = :v =`) and a path (`#v = :v #v = :v`); other tokens
-        // keep the previous text.
-        if is_operator_or_keyword(&tokens[pos])
-            || matches!(tokens[pos], Token::Ident(_) | Token::NameRef(_))
-        {
-            return Err(syntax_fault(source, tokens, pos));
-        }
-        return Err(validation_err(&format!(
-            "Invalid ConditionExpression: unexpected token at position {pos}"
-        )));
+        // A token after a complete condition (measured 2026-10-25: `#v = :v =`
+        // answers token "=", near ":v ="; 2026-12-24: `#v = :v )` answers
+        // token ")", near ":v )", and `#v = :v :v` token ":v").
+        return Err(syntax_fault(source, tokens, pos));
     }
     Ok(expr)
 }
@@ -272,7 +267,7 @@ fn parse_primary(
         }
         let expr = parse_or(tokens, src, pos, depth, max_depth, join)?;
         *depth -= 1;
-        parser_common::expect_token(tokens, pos, &Token::RParen, ")", "ConditionExpression")?;
+        expect(tokens, src, pos, &Token::RParen)?;
         return Ok(expr);
     }
 
@@ -310,7 +305,7 @@ fn parse_primary(
         if tokens[*pos] == Token::Between {
             *pos += 1;
             let low = parse_operand(tokens, src, pos, depth, max_depth)?;
-            parser_common::expect_token(tokens, pos, &Token::And, "AND", "ConditionExpression")?;
+            expect(tokens, src, pos, &Token::And)?;
             let high = parse_operand(tokens, src, pos, depth, max_depth)?;
             return Ok(Expr::Between {
                 operand: Box::new(left),
@@ -335,7 +330,7 @@ fn parse_primary(
                 *pos += 1;
                 list.push(parse_operand(tokens, src, pos, depth, max_depth)?);
             }
-            parser_common::expect_token(tokens, pos, &Token::RParen, ")", "ConditionExpression")?;
+            expect(tokens, src, pos, &Token::RParen)?;
             return Ok(Expr::In {
                 operand: Box::new(left),
                 list,
@@ -347,10 +342,10 @@ fn parse_primary(
         return Ok(left);
     }
 
-    // Bare operand is not a valid condition on its own
-    Err(validation_err(
-        "Invalid ConditionExpression: expected comparison operator or function call",
-    ))
+    // A bare operand is not a condition: the token after it, or the end of
+    // input, is the syntax error (measured 2026-12-24: `pk` answers token
+    // "<EOF>", near "pk"; `a b` answers token "b", near "a b").
+    Err(syntax_fault(src, tokens, *pos))
 }
 
 fn parse_operand(
@@ -388,19 +383,37 @@ fn parse_operand(
                 *depth -= 1;
                 return Ok(call);
             }
-            let elements = parser_common::parse_path(tokens, pos)?;
+            let elements = path(tokens, src, pos)?;
             Ok(Expr::Path(elements))
         }
         Token::NameRef(_) => {
-            let elements = parser_common::parse_path(tokens, pos)?;
+            let elements = path(tokens, src, pos)?;
             Ok(Expr::Path(elements))
         }
-        // An operator or keyword where an operand is required (`#v = = :v`,
-        // `#v = :v AND AND #v = :v`, `AND #v = :v`): measured 2026-10-25.
-        token if is_operator_or_keyword(token) => Err(syntax_fault(src, tokens, *pos)),
-        _ => Err(validation_err(
-            "Invalid ConditionExpression: expected attribute path or value placeholder",
-        )),
+        // A parenthesised operand nests one level. The service reads one
+        // (#1507); this parser still refuses it once the operand inside parses,
+        // and answers the syntax error of an operand that does not (measured
+        // 2026-12-24: `#v = (` answers token "<EOF>", near "(").
+        Token::LParen => {
+            *pos += 1;
+            *depth += 1;
+            if *depth > max_depth {
+                return Err(validation_err(
+                    "Invalid ConditionExpression: expression nesting depth exceeded",
+                ));
+            }
+            parse_operand(tokens, src, pos, depth, max_depth)?;
+            if tokens.get(*pos) != Some(&Token::RParen) {
+                return Err(syntax_fault(src, tokens, *pos));
+            }
+            Err(validation_err(
+                "Invalid ConditionExpression: expected attribute path or value placeholder",
+            ))
+        }
+        // An operator, a keyword or punctuation where an operand is required
+        // (`#v = = :v`, `AND #v = :v`; measured 2026-12-24: `#v IN (:v,, :v)`
+        // answers token ",", near ",, :v").
+        _ => Err(syntax_fault(src, tokens, *pos)),
     }
 }
 
@@ -421,27 +434,22 @@ fn parse_function_call(
     };
     *pos += 1;
 
-    parser_common::expect_token(tokens, pos, &Token::LParen, "(", "ConditionExpression")?;
+    expect(tokens, src, pos, &Token::LParen)?;
 
     // The grammar requires at least one operand between the parentheses. A
     // call with an empty operand list, `foo()` or `attribute_exists()`, is a
-    // grammar error on the service, reported at the `)` with the text below,
-    // before the function name or its operand count is looked at (measured
-    // 2026-10-14 and again 2026-10-23, where `attribute_exists()` and `foo()`
-    // both answered this text; `begins_with(pk)` with one operand is instead
-    // the semantic operand-count error from `validate_condition_semantics`).
-    if *pos < tokens.len() && tokens[*pos] == Token::RParen {
-        return Err(validation_err(
-            "Invalid ConditionExpression: Syntax error; token: \")\", near: \"()\"",
-        ));
-    }
+    // grammar error on the service, reported at the `)`, before the function
+    // name or its operand count is looked at (measured 2026-10-14 and
+    // 2026-10-23; 2026-12-24: `size() = :n` answers token ")", near "() =").
+    // `begins_with(pk)` with one operand is instead the semantic
+    // operand-count error from `validate_condition_semantics`.
     let mut args = vec![parse_operand(tokens, src, pos, depth, max_depth)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Comma {
         *pos += 1;
         args.push(parse_operand(tokens, src, pos, depth, max_depth)?);
     }
 
-    parser_common::expect_token(tokens, pos, &Token::RParen, ")", "ConditionExpression")?;
+    expect(tokens, src, pos, &Token::RParen)?;
 
     Ok(Expr::Function { name, args })
 }
@@ -487,6 +495,28 @@ fn is_condition_call(tokens: &[Token], pos: usize) -> bool {
 
 fn validation_err(msg: &str) -> ConditionFault {
     ConditionFault::Other(DynamoDbError::ValidationException(msg.to_owned()))
+}
+
+/// A path, with its syntax error as a [`ConditionFault::Syntax`].
+fn path(
+    tokens: &[Token],
+    src: &str,
+    pos: &mut usize,
+) -> Result<Vec<super::ast::PathElement>, ConditionFault> {
+    parser_common::parse_path(ExpressionKind::Condition, tokens, src, pos)
+        .map_err(ConditionFault::Syntax)
+}
+
+/// [`parser_common::expect`], with its syntax error as a
+/// [`ConditionFault::Syntax`].
+fn expect(
+    tokens: &[Token],
+    src: &str,
+    pos: &mut usize,
+    token: &Token,
+) -> Result<(), ConditionFault> {
+    parser_common::expect(ExpressionKind::Condition, tokens, src, pos, token)
+        .map_err(ConditionFault::Syntax)
 }
 
 /// The service's syntax error at `pos`, as a [`ConditionFault::Syntax`].

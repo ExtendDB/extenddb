@@ -200,11 +200,7 @@ fn single_parens_accepted() {
 fn unmatched_paren_rejected() {
     // Opening paren with no matching close must be a ValidationException,
     // not a panic or a silently-accepted expression.
-    let err = parse("SET c = (c - :v").unwrap_err();
-    assert!(
-        matches!(&err, DynamoDbError::ValidationException(msg) if msg.contains("closing")),
-        "Expected unmatched-paren error, got: {err:?}"
-    );
+    assert_eq!(upd_msg("SET c = (c - :v"), syntax("<EOF>", ":v"));
 }
 
 #[test]
@@ -273,13 +269,30 @@ fn add_and_delete_values_answer_the_syntax_error() {
 }
 
 #[test]
-fn other_update_texts_are_unchanged() {
-    assert_eq!(
-        upd_msg("SET #v #w = :v"),
-        "Invalid UpdateExpression: expected '='"
-    );
-    assert_eq!(
-        upd_msg("SET #v = (:v"),
-        "Invalid UpdateExpression: expected closing ')'"
-    );
+fn every_update_grammar_fault_answers_the_syntax_error() {
+    // Measured 2026-12-24 (us-east-1), UpdateItem, each request twice.
+    let rows = [
+        ("SET #v #a = :v", "#a", "#v #a ="),
+        ("SET a, b = :v", ",", "a, b"),
+        ("SET , b = :v", ",", "SET , b"),
+        ("SET a = list_append(l, :v", "<EOF>", ":v"),
+        ("SET a = if_not_exists(b, :v + :v)", "+", ":v + :v"),
+        ("SET a = (:v = :v)", "=", ":v = :v"),
+        ("SET a = (:v", "<EOF>", ":v"),
+        ("SET a = :v + (:v", "<EOF>", ":v"),
+        ("SET a..b = :v", ".", "..b"),
+        ("SET a[] = :v", "]", "[] ="),
+        ("REMOVE l[-1]", "-", "[-1"),
+        ("SET a = 1", "1", "= 1"),
+        ("SET a = 1,", "1", "= 1,"),
+        ("SET a.1 = :v", "1", ".1 ="),
+        ("SET some-name = :v", "-", "some-name"),
+        ("SET a = :v,, b = :v", ",", ",, b"),
+        ("SET a = :v, , b = :v", ",", ", , b"),
+        ("SET a = list_append(), b = :v", ")", "(),"),
+        ("SET a = if_not_exists(b, :v).c", ".", ").c"),
+    ];
+    for (src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{src}");
+    }
 }

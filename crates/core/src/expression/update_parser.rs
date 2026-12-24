@@ -28,7 +28,7 @@ use super::kind::ExpressionKind;
 use super::parser_common;
 use super::reserved_words::validate_no_reserved_words;
 use super::semantics::check_update_call_name;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::syntax_error;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
@@ -249,18 +249,15 @@ pub(crate) fn repeated_section_err(keyword: &str) -> DynamoDbError {
 }
 
 /// Parse the path that starts an action. Input that ends here (`REMOVE`,
-/// `SET #v = :v,`) or an operator here (`SET = :v`) is a syntax error in the
-/// service's wording (measured 2026-10-25).
+/// `SET #v = :v,`) or any other token than a path here (`SET = :v`, `SET ,
+/// b = :v`) is a syntax error in the service's wording (measured 2026-10-25
+/// and 2026-12-24).
 fn parse_action_path(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
 ) -> Result<Vec<super::ast::PathElement>, DynamoDbError> {
-    match tokens.get(*pos) {
-        None => Err(syntax_error(KIND, src, tokens, *pos)),
-        Some(token) if is_operator_or_keyword(token) => Err(syntax_error(KIND, src, tokens, *pos)),
-        _ => parser_common::parse_path(tokens, pos),
-    }
+    parser_common::parse_path(KIND, tokens, src, pos)
 }
 
 fn parse_set_actions(
@@ -273,21 +270,8 @@ fn parse_set_actions(
     loop {
         let path = parse_action_path(tokens, src, pos)?;
         // `SET #v :v` answers token ":v", near "#v :v" (measured 2026-10-25);
-        // end of input and an operator or keyword here follow the same rule.
-        // Any other token keeps the previous text.
-        match tokens.get(*pos) {
-            Some(Token::Eq) => {}
-            None | Some(Token::Placeholder(_)) => {
-                return Err(syntax_error(KIND, src, tokens, *pos));
-            }
-            Some(token) if is_operator_or_keyword(token) => {
-                return Err(syntax_error(KIND, src, tokens, *pos));
-            }
-            Some(_) => {
-                parser_common::expect_token(tokens, pos, &Token::Eq, "=", "UpdateExpression")?;
-            }
-        }
-        *pos += 1;
+        // `SET a, b = :v` answers token ",", near "a, b" (measured 2026-12-24).
+        parser_common::expect(KIND, tokens, src, pos, &Token::Eq)?;
         let value = parse_value_expr(tokens, src, pos, nesting)?;
         actions.push(UpdateAction::Set { path, value });
 
@@ -387,31 +371,25 @@ fn parse_set_operand(
                 nesting.leave();
                 Ok(call)
             } else {
-                parser_common::parse_path(tokens, pos).map(Expr::Path)
+                parser_common::parse_path(KIND, tokens, src, pos).map(Expr::Path)
             }
         }
-        Token::NameRef(_) => parser_common::parse_path(tokens, pos).map(Expr::Path),
+        Token::NameRef(_) => parser_common::parse_path(KIND, tokens, src, pos).map(Expr::Path),
         Token::LParen => {
             *pos += 1; // consume '('
             nesting.check_ahead(tokens, *pos)?;
             nesting.enter()?;
             let expr = parse_value_expr(tokens, src, pos, nesting)?;
             nesting.leave();
-            if *pos >= tokens.len() || tokens[*pos] != Token::RParen {
-                return Err(validation_err(
-                    "Invalid UpdateExpression: expected closing ')'",
-                ));
-            }
-            *pos += 1; // consume ')'
+            // `SET a = (:v = :v)` answers token "=", near ":v = :v" (measured
+            // 2026-12-24).
+            parser_common::expect(KIND, tokens, src, pos, &Token::RParen)?;
             Ok(expr)
         }
-        // An operator where an operand is required: `SET #v = = :v` answers
-        // token "=", near "= = :v"; `SET #v = :v + + :v` answers token "+",
-        // near "+ + :v" (measured 2026-10-25).
-        token if is_operator_or_keyword(token) => Err(syntax_error(KIND, src, tokens, *pos)),
-        _ => Err(validation_err(
-            "Invalid UpdateExpression: expected path, placeholder, or function",
-        )),
+        // Any other token where an operand is required: `SET #v = = :v`
+        // answers token "=", near "= = :v"; `SET #v = :v + + :v` answers
+        // token "+", near "+ + :v" (measured 2026-10-25).
+        _ => Err(syntax_error(KIND, src, tokens, *pos)),
     }
 }
 
@@ -430,24 +408,19 @@ fn parse_set_function_call(
         }
     };
     *pos += 1;
-    parser_common::expect_token(tokens, pos, &Token::LParen, "(", "UpdateExpression")?;
+    parser_common::expect(KIND, tokens, src, pos, &Token::LParen)?;
 
     // The grammar requires at least one operand between the parentheses. A
     // call with an empty operand list, `foo()`, is a grammar error on the
-    // service, reported at the `)` with the text below, before the function
-    // name is looked at (measured 2026-10-14).
-    if *pos < tokens.len() && tokens[*pos] == Token::RParen {
-        return Err(validation_err(
-            "Invalid UpdateExpression: Syntax error; token: \")\", near: \"()\"",
-        ));
-    }
+    // service, reported at the `)` by `parse_set_operand`, before the
+    // function name is looked at (measured 2026-10-14).
     let mut args = vec![parse_set_operand(tokens, src, pos, nesting)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Comma {
         *pos += 1;
         args.push(parse_set_operand(tokens, src, pos, nesting)?);
     }
 
-    parser_common::expect_token(tokens, pos, &Token::RParen, ")", "UpdateExpression")?;
+    parser_common::expect(KIND, tokens, src, pos, &Token::RParen)?;
     Ok(Expr::Function { name, args })
 }
 

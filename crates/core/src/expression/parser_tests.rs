@@ -271,6 +271,35 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
         ("#v = :v #v = :v", "#v", ":v #v ="),
         ("= #v = :v", "=", "= #v"),
         ("#v IN :v", ":v", "IN :v"),
+        // Measured 2026-12-24 (us-east-1), Scan and PutItem, each twice.
+        ("#v", "<EOF>", "#v"),
+        ("(#v = :v", "<EOF>", ":v"),
+        ("#v = :v, #v = :v", ",", ":v, #v"),
+        ("#v = :v )", ")", ":v )"),
+        ("#v = :v :v", ":v", ":v :v"),
+        ("#v IN (:v,, :v)", ",", ",, :v"),
+        ("#v IN (:v", "<EOF>", ":v"),
+        ("#v = (", "<EOF>", "("),
+        ("#v = (:v", "<EOF>", ":v"),
+        ("#v = (:v,", ",", ":v,"),
+        ("size(", "<EOF>", "("),
+        ("a b", "b", "a b"),
+        ("a..b = :v", ".", "..b"),
+        ("l[-1] = :v", "-", "[-1"),
+        ("size() = :n", ")", "() ="),
+        ("attribute_exists()", ")", "()"),
+        ("some-name = :v", "-", "some-name"),
+        ("attribute_not_exists((", "<EOF>", "("),
+        ("1 = :v", "1", "1 ="),
+        ("a = 1", "1", "= 1"),
+        ("a.1 = :v", "1", ".1 ="),
+        ("1", "1", "1"),
+        ("(attribute_not_exists(n)", "<EOF>", ")"),
+        ("a[0x1] = :v", "x1", "0x1]"),
+        ("#v BETWEEN :v :v", ":v", ":v :v"),
+        ("#v BETWEEN :v OR :v", "OR", ":v OR :v"),
+        ("attribute_exists(pk AND", "AND", "pk AND"),
+        ("status", "<EOF>", "status"),
     ] {
         let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
         let want = format!(
@@ -284,9 +313,8 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
     }
     for (src, text) in [
         ("((#v = :v))", "The expression has redundant parentheses;"),
-        ("#v", "expected comparison operator or function call"),
-        ("(#v = :v", "expected ')'"),
-        ("#v = :v, #v = :v", "unexpected token at position 3"),
+        // The service reads a parenthesised operand (#1507).
+        ("#v = (:v)", "expected attribute path or value placeholder"),
     ] {
         let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
         let want = format!("Invalid ConditionExpression: {text}");
