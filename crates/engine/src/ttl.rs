@@ -142,26 +142,15 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    // The service answers a CREATING table, a restore target too, as a missing
-    // one, in both directions and ahead of the TTL state checks (measured
-    // 2026-12-24). UPDATING is never stored, so the write below serves it.
-    let status = crate::table_lifecycle::read_table_description(&input.table_name, ctx)
-        .await
-        .map_err(storage_to_dynamo)?
-        .table_status;
-    if status == TableStatus::Creating {
-        return Err(storage_to_dynamo(StorageError::TableNotFound(
-            input.table_name,
-        )));
-    }
-
     let current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
         .await
         .map_err(storage_to_dynamo)?;
 
-    check_ttl_transition(&current, &input.time_to_live_specification)?;
+    if let Err(refusal) = check_ttl_transition(&current, &input.time_to_live_specification) {
+        return Err(creating_as_missing(&input.table_name, ctx, refusal).await);
+    }
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.
@@ -173,7 +162,8 @@ pub async fn handle_update_time_to_live(
         None
     };
 
-    ctx.storage
+    match ctx
+        .storage
         .update_ttl(
             &ctx.account_id,
             &input.table_name,
@@ -181,7 +171,13 @@ pub async fn handle_update_time_to_live(
             input.time_to_live_specification.enabled,
         )
         .await
-        .map_err(storage_to_dynamo)?;
+    {
+        Ok(()) => {}
+        Err(e @ StorageError::TableNotActive(_)) => {
+            return Err(creating_as_missing(&input.table_name, ctx, storage_to_dynamo(e)).await);
+        }
+        Err(e) => return Err(storage_to_dynamo(e)),
+    }
 
     // The status decides whether the index work below runs at all. It is read
     // after the write, so a delete that marked the row at any point before
@@ -287,6 +283,38 @@ pub async fn handle_update_time_to_live(
     serialize_output(&output)
 }
 
+/// The answer to an `UpdateTimeToLive` that a TTL state check or the storage
+/// write refused: the missing-table answer when the table is `CREATING` or
+/// gone, `refusal` otherwise.
+///
+/// The service answers a `CREATING` table, a restore target too, as a missing
+/// one, for an enable and a disable, ahead of its TTL state checks (measured
+/// 2026-12-24). The status is read only on these paths, so a served request
+/// reads it once, after its write, as before. `update_ttl` refuses a
+/// `CREATING` row, and on Cassandra also an `ACTIVE` one whose conditional
+/// write lost, so the status decides. A failed read keeps `refusal`.
+async fn creating_as_missing(
+    table_name: &str,
+    ctx: &OperationContext,
+    refusal: DynamoDbError,
+) -> DynamoDbError {
+    let status = crate::table_lifecycle::read_table_description(table_name, ctx)
+        .await
+        .map(|desc| desc.table_status);
+    if is_creating_or_gone(&status) {
+        storage_to_dynamo(StorageError::TableNotFound(table_name.to_owned()))
+    } else {
+        refusal
+    }
+}
+
+fn is_creating_or_gone(status: &Result<TableStatus, StorageError>) -> bool {
+    matches!(
+        status,
+        Ok(TableStatus::Creating) | Err(StorageError::TableNotFound(_))
+    )
+}
+
 /// Validate a TTL attribute name.
 ///
 /// Real `DynamoDB` allows any UTF-8 (1–255 bytes). However, the TTL attribute
@@ -319,11 +347,11 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
         // TTL on a table with an asynchronously propagated GSI): a client
         // error, which SDKs do not retry.
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
-        // `update_ttl` refuses only a CREATING row, one that turned CREATING
-        // after the status read (deleted and created again): the service
-        // answers that table as a missing one.
-        StorageError::TableNotFound(_) | StorageError::TableNotActive(_) => {
+        StorageError::TableNotFound(_name) => {
             DynamoDbError::ResourceNotFoundException("Requested resource not found".to_string())
+        }
+        StorageError::TableNotActive(name) => {
+            DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
         StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
         other => {
@@ -393,16 +421,21 @@ mod tests {
         }
     }
 
-    /// A storage refusal of a CREATING row gets the missing-table answer.
+    /// A refused `UpdateTimeToLive` gets the missing-table answer only when
+    /// the status read finds the table `CREATING` or gone.
     #[test]
-    fn a_creating_row_is_answered_as_missing() {
-        let missing = storage_to_dynamo(StorageError::TableNotFound("t".to_owned()));
-        let creating = storage_to_dynamo(StorageError::TableNotActive("t".to_owned()));
-        assert!(
-            matches!(&missing, DynamoDbError::ResourceNotFoundException(_)),
-            "{missing:?}"
-        );
-        assert_eq!(format!("{creating:?}"), format!("{missing:?}"));
+    fn only_a_creating_or_gone_table_is_answered_as_missing() {
+        let rows = [
+            (Ok(TableStatus::Creating), true),
+            (Err(StorageError::TableNotFound("t".to_owned())), true),
+            (Ok(TableStatus::Active), false),
+            (Ok(TableStatus::Updating), false),
+            (Ok(TableStatus::Deleting), false),
+            (Err(StorageError::Internal("read failed".to_owned())), false),
+        ];
+        for (status, missing) in rows {
+            assert_eq!(is_creating_or_gone(&status), missing, "{status:?}");
+        }
     }
 
     #[test]
