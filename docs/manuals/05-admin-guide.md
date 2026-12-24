@@ -63,15 +63,13 @@ directory they run in, so run them in the directory `serve` was started in.
 
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
-# {"components":{},"status":"healthy"}
-# (the order of the keys depends on the build: the default PostgreSQL build
-# writes "status" first, the SQLite build "components" first; read the keys)
+# {"status":"healthy","components":{}}
 # with a backup store configured:
-# {"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}
+# {"status":"healthy","components":{"backup_store":{"status":"healthy","kind":"filesystem"}}}
 # while it cannot be reached:
-# {"components":{"backup_store":{"kind":"s3","reason":"unreachable","status":"unhealthy"}},"status":"degraded"}
+# {"status":"degraded","components":{"backup_store":{"status":"unhealthy","kind":"s3","reason":"unreachable"}}}
 # right after startup, before an S3 store's first check has returned:
-# {"components":{"backup_store":{"kind":"s3","status":"checking"}},"status":"healthy"}
+# {"status":"healthy","components":{"backup_store":{"status":"checking","kind":"s3"}}}
 ```
 
 `status` is `healthy`, or `degraded` when a component is unhealthy; the HTTP
@@ -232,13 +230,13 @@ Managed via `extenddb settings set`. Changes take effect within 30 seconds witho
 |---------|---------|-------------|
 | `log_level` | `info` | Log level: trace, debug, info, warn, error |
 | `sqlx_log_level` | `warn` | Log level for sqlx query traces, independent of `log_level`: trace, debug, info, warn, error |
-| `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. |
+| `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. A vector index that `UpdateTable` adds reports `Backfilling: false` for this time before its backfill starts. With `index_propagation_delay_ms` above 0, a write to its table in that time reaches the table's global secondary indexes when the vector index is `ACTIVE`. That is at the earliest this time plus 1 s after the `UpdateTable`. With this setting at 3, a `PutItem` sent right after the `UpdateTable` reached a global secondary index 4.0 s later on SQLite and PostgreSQL. That was with `index_propagation_delay_ms` at its default of 10. At 0, the `PutItem` reached the index within 20 ms. |
 | `allow_credential_import` | `false` | Whether `import-access-key` is allowed. Only `true` enables it |
 | `index_propagation_delay_ms` | `10` | Delay before an asynchronous GSI update is applied (0 = synchronous). The pre-rename key `gsi_propagation_delay_ms` is still accepted and writes to the same row |
 | `throttling_enabled` | `false` | Enforce provisioned throughput limits with a token bucket per table and partition |
 | `search_inequality_filters` | every account | The accounts whose `SearchVectors` requests accept the extended `SearchConditionExpression` grammar, which DynamoDB accepts on the accounts and regions measured (us-east-1, eu-north-1, ap-southeast-2): `all`, `off`, or a comma-separated list of 12-digit account IDs. An absent or empty value is every account. A malformed value in the catalog, which the CLI and the management API refuse to write, is no account. With `off`, or for an account the list does not name, a search condition is an AND of equalities. A server reads the setting only for a search whose answer depends on the grammar, and at most once a second, so a change applies within about a second without a restart. When a read fails or does not end within two seconds, the server uses the value of its last read that answered; before any read has answered, such a search answers `ServiceUnavailable` (HTTP 503). The [upgrade manual](07-upgrade-manual.md) says which searches read it |
 | `vector_backfill_batch_delay_ms` | `0` | **Test-oriented.** Milliseconds to pause between batches while a vector index backfills. Zero in production. A test sets it so a write is guaranteed to land while the index is still building. The pause is outside the batch transaction, so writes are still accepted throughout, but it does extend the per-table propagation hold: no index on that table advances while the build runs, GSIs included, and the accepted range goes up to 60 s per batch. |
-| `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a new vector index in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts. Zero in production. Without it the phase lasts only from the `UpdateTable` transaction, which inserts the row as `CREATING` with `Backfilling: false`, until the detached build task flips the flag, which is a window no client can time reliably rather than one that cannot exist. |
+| `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a vector index that `UpdateTable` adds in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts, when that is longer than `control_plane_delay_seconds`. Zero in production, and the phase then lasts `control_plane_delay_seconds`. In the phase, `SearchVectors` on the index answers that the table does not have the index, and an `UpdateTable` `Delete` of the index is refused. A test sets a value so that the phase lasts longer than its requests take. |
 
 ```bash
 # View all settings
@@ -1384,8 +1382,7 @@ JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
 # {"status":"healthy","components":{}}
-# (the key order depends on the build; the earlier Health Check section
-# shows the components a backup store adds)
+# (the earlier Health Check section shows the components a backup store adds)
 ```
 
 The `components` object carries the `backup_store` component when a backup

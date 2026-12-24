@@ -4,10 +4,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
-use extenddb_core::types::{CreateTableInput, CreateTableOutput};
+use extenddb_core::types::{CreateTableInput, CreateTableOutput, TableDescription, TableStatus};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
+    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
+    validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -36,9 +37,15 @@ fn is_type_fault(msg: &str) -> bool {
 }
 
 pub async fn handle_create_table(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
+    // The service refuses an `Enabled` string that it does not read as a
+    // boolean while it reads the body: ahead of the table name, a missing
+    // `TableName`, the tags, the enum checks and the stream member
+    // (measured 2026-12-14).
+    read_sse_enabled(body.get_mut("SSESpecification"))?;
     // The service checks a member of the wrong JSON type before everything
     // else (measured 2026-11-23: TableName `ab` with a Tags string, and an
     // invalid tag with a KeySchema string, both get SerializationException).
@@ -63,6 +70,14 @@ pub async fn handle_create_table(
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
         validate_tags_member(&body)?;
+        // The service answers a TableClass outside its set after the table
+        // name and the tags, and ahead of the rest of the request: the
+        // BillingMode fault, a missing StreamEnabled or KeySchema, and a
+        // KeyType or AttributeType outside its set. A missing TableName
+        // answers first (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+        if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
+            return Err(fault);
+        }
     }
 
     crate::validate_enum_fields(
@@ -83,6 +98,7 @@ pub async fn handle_create_table(
 
     crate::require_stream_enabled_member(&body)?;
     let mut input = parsed?;
+    enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     // A key that starts with `aws:` once U+017F is read as `s` is refused
@@ -93,8 +109,22 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
+    //
+    // A key attribute name of a bad length comes after the table name and
+    // before that tag key, the billing checks, a key with no definition and
+    // a third key schema element (measured 2026-12-15). The service lists
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
+    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
+    // The service answers the `SSESpecification` sentences after the
+    // throughput checks of the table and ahead of the definition checks: the
+    // key schema, the attribute definitions, the indexes, a GSI's throughput
+    // and the stream (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+    check_sse_specification(input.sse_specification.as_ref())?;
     validate_create_table_definition(&input, &ctx.limits)?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
@@ -112,17 +142,20 @@ pub async fn handle_create_table(
 
     // After the definition checks, as the service orders it: the table quota
     // and the provisioned-capacity maxima.
-    crate::table_limits::enforce_create_table(ctx, &input).await?;
+    crate::table_limits::enforce_create_table(ctx, &input, false).await?;
 
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let requested_vector_indexes = input.vector_indexes.clone();
-    let mut table_desc = ctx
-        .storage
-        .create_table(&ctx.account_id, input)
-        .await
-        .map_err(storage_err_to_dynamo)?;
+    let mut table_desc = match ctx.storage.create_table(&ctx.account_id, input).await {
+        Ok(desc) => desc,
+        // A name taken after the limits read gets the answer of one taken before it.
+        Err(extenddb_storage::error::StorageError::TableAlreadyExists(name)) => {
+            return Err(crate::table_limits::taken_name(ctx, &name).await);
+        }
+        Err(e) => return Err(storage_err_to_dynamo(e)),
+    };
 
     // A declared-capable backend must not silently drop the indexes it was asked
     // to create. The capability gate above proves only that it *can*.
@@ -159,6 +192,51 @@ pub async fn handle_create_table(
     serialize_output(&output)
 }
 
+/// The service's refusals of an `SSESpecification` whose members do not go
+/// together, once [`read_sse_enabled`] has read its `Enabled`. They come
+/// after the member faults. An `Enabled` that is not a boolean is not
+/// checked.
+fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let sse_type = spec.get("SSEType").and_then(Value::as_str);
+    let key = spec.get("KMSMasterKeyId").is_some_and(|k| !k.is_null());
+    let reason = match spec.get("Enabled").and_then(Value::as_bool) {
+        Some(false) if sse_type.is_some() => "SSEType can not be specified if Enabled is false",
+        Some(false) if key => "KMSMasterKeyId can not be specified if Enabled is false",
+        Some(true) if sse_type == Some("AES256") && key => {
+            "KMSMasterKeyId is only supported for KMS encryption type"
+        }
+        Some(true) if sse_type == Some("AES256") => "SSEType AES256 is not supported",
+        Some(true) if key && sse_type != Some("KMS") => {
+            "SSEType KMS is required if KMSMasterKeyId is specified"
+        }
+        _ => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: {reason}"
+    )))
+}
+
+/// Writes an `Enabled` given as a string back as the boolean the service
+/// reads it as, so that the checks and the backends read the same value: a
+/// string of [`crate::query_key_values::boolean_text`], in any ASCII case.
+/// The service refuses any other string while it reads the body. Measured on
+/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`,
+/// `"false"`, `"no"`, `"f"`, `"0"` and `"N"` read as false, `"TRUE"`,
+/// `"true"`, `"t"` and `"1"` as true, and `""`, `"on"` and `"maybe"` answer
+/// `Unexpected token received from parser`.
+fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+        return Ok(());
+    };
+    if let Some(text) = enabled.as_str() {
+        *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
+    }
+    Ok(())
+}
+
 /// Map a storage-layer error to its `DynamoDB` wire error.
 ///
 /// Exposed so the server's authorization path classifies a key-info lookup
@@ -182,6 +260,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             &[&name],
         )),
         StorageError::TableBeingDeleted(name) => table_being_deleted(&name),
+        StorageError::TableBeingCreated(name) => table_being_created(&name),
         // Only RestoreTableFromBackup raises this; its own mapping makes it
         // TableInUseException. Elsewhere (a plain CreateTable into a name
         // that is a CREATING restore target) the service's text is the one
@@ -201,13 +280,16 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             "{}{name}",
             extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // Only UpdateTable raises this error today, and
+        // `update_table_err_to_dynamo` maps it. This arm gives the same text,
+        // so the error has one text.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         // Raised by the backup catalog's claim alone, whose caller handles
         // it; here it is a programming error, reported without the row.
         StorageError::AlreadyExists(msg) => {
-            tracing::error!(internal_error = %msg, "unexpected already-exists storage error");
+            log_storage_fault!(msg, "unexpected already-exists storage error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
         // The resource exists and the request is well formed; its current state
@@ -219,21 +301,21 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         StorageError::LimitExceeded(msg) => DynamoDbError::LimitExceededException(msg), // Retryable by definition, so it maps like Connection: a 503 the SDKs
         // retry, rather than a 500 they surface.
         StorageError::Transient(msg) => {
-            tracing::warn!(transient_error = %msg, "transient storage error");
+            log_storage_fault!(warn, transient_error = msg, "transient storage error");
             DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned())
         }
         // Only backup and export jobs hold snapshots; a request that reaches
         // this arm lost one mid-operation. The job owner restarts it; the
         // client sees the same retryable 503 as a transient fault.
         StorageError::SnapshotExpired(msg) => {
-            tracing::warn!(snapshot_error = %msg, "storage snapshot expired");
+            log_storage_fault!(warn, snapshot_error = msg, "storage snapshot expired");
             DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned())
         }
         StorageError::DeletionProtected(arn) => DynamoDbError::ValidationException(format!(
             "Resource '{arn}' cannot be deleted as it is currently protected against deletion. Disable deletion protection first then try again."
         )),
         StorageError::Connection(msg) => {
-            tracing::error!(internal_error = %msg, "storage connection error");
+            log_storage_fault!(msg, "storage connection error");
             DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned())
         }
         // Not a fault, so deliberately not logged at error level: the backend
@@ -246,6 +328,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         StorageError::ConditionFailed(_) => DynamoDbError::ConditionalCheckFailedException(
             "The conditional request failed".to_owned(),
             None,
+            0.0,
         ),
         StorageError::TransactionCanceled(reasons) => {
             let reason_strs: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
@@ -259,10 +342,10 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         }
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
         StorageError::NoOpUpdate(msg) => DynamoDbError::ValidationException(msg),
-        StorageError::IdempotentReplay | StorageError::IdempotentMismatch => {
+        e @ (StorageError::IdempotentReplay { .. } | StorageError::IdempotentMismatch) => {
             // These are handled directly by the transact_write_items caller.
             // If they reach here, it's a programming error.
-            tracing::error!("Unexpected idempotency error in generic error handler");
+            log_storage_fault!(e, "Unexpected idempotency error in generic error handler");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
         StorageError::TransactionConflict(msg) => {
@@ -279,9 +362,31 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             // Log the raw message for debugging but do not expose storage
             // backend details (e.g. PostgreSQL error text) to the client.
             // REQ-ERR: tenet 4 — only DynamoDB-shaped errors cross the wire.
-            tracing::error!(internal_error = %msg, "storage internal error");
+            log_storage_fault!(msg, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
+        StorageError::Service(e) => service_err_to_dynamo(e),
+    }
+}
+
+/// The client error inside a [`StorageError::Service`], as every mapping in
+/// the engine returns it. The backend already classified the failure and
+/// chose the message, so the error keeps its variant and message, and it is
+/// not logged as a storage fault. The one rule the engine keeps for itself is
+/// the item and the write units on a conditional check error: they are
+/// dropped here, as the generic path drops the item of the engine's own
+/// `ConditionFailed` and counts no units for it, and only
+/// [`storage_err_to_dynamo_with_ccf`] counts the units of the item and
+/// returns it, to a request that set `ReturnValuesOnConditionCheckFailure` to
+/// `ALL_OLD`.
+///
+/// [`StorageError::Service`]: extenddb_storage::error::StorageError::Service
+pub(crate) fn service_err_to_dynamo(e: DynamoDbError) -> DynamoDbError {
+    match e {
+        DynamoDbError::ConditionalCheckFailedException(msg, ..) => {
+            DynamoDbError::ConditionalCheckFailedException(msg, None, 0.0)
+        }
+        other => other,
     }
 }
 
@@ -295,26 +400,58 @@ pub(crate) fn table_being_deleted(name: &str) -> DynamoDbError {
     ))
 }
 
+/// The service's answer to a change of a table that `CreateTable` is still
+/// creating (`UpdateTable`, a second `CreateTable` of the name):
+/// `ResourceInUseException` with the `Table is being created` sentence.
+pub(crate) fn table_being_created(name: &str) -> DynamoDbError {
+    DynamoDbError::ResourceInUseException(error_message(
+        ErrorMessageKey::TableBeingCreated,
+        &[name],
+    ))
+}
+
+/// Whether `CreateTable` is still creating the table `desc` describes: it is
+/// `CREATING` and has no restore summary, which a restore target has. The
+/// stores make the same test on their row (`refuse_unless_active`).
+pub(crate) fn is_being_created(desc: &TableDescription) -> bool {
+    desc.table_status == TableStatus::Creating && desc.restore_summary.is_none()
+}
+
 /// Like [`storage_err_to_dynamo`], but includes the old item in
 /// `ConditionalCheckFailedException` when `ReturnValuesOnConditionCheckFailure`
-/// is `ALL_OLD`.
+/// is `ALL_OLD`, and the write units the failed write consumed: those of the
+/// stored item its condition was checked on, or 1 for a key with no item,
+/// whatever item the write would have stored (measured 2026-12-19 on the
+/// `ConsumedWriteCapacityUnits` metric for `DeleteItem`, `PutItem` and
+/// `UpdateItem`).
 pub(crate) fn storage_err_to_dynamo_with_ccf(
     e: extenddb_storage::error::StorageError,
     ccf: extenddb_core::types::ReturnValuesOnConditionCheckFailure,
 ) -> DynamoDbError {
-    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_core::types::{Item, ReturnValuesOnConditionCheckFailure};
     use extenddb_storage::error::StorageError;
+    let all_old = ccf == ReturnValuesOnConditionCheckFailure::AllOld;
+    let units_of = |item: Option<&Item>| {
+        crate::capacity_helpers::write_capacity_units(
+            item.map_or(0, extenddb_core::types::item_size_bytes),
+        )
+    };
     match e {
         StorageError::ConditionFailed(item) => {
-            let return_item = if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
-                item
-            } else {
-                None
-            };
+            let units = units_of(item.as_ref());
             DynamoDbError::ConditionalCheckFailedException(
                 "The conditional request failed".to_owned(),
-                return_item,
+                item.filter(|_| all_old).map(Box::new),
+                units,
             )
+        }
+        // A backend-classified conditional check error keeps its message and
+        // takes the write units of its item, as `ConditionFailed` does, in
+        // place of any units the backend set. Its item crosses only when the
+        // caller asked for ALL_OLD, which only this mapper can see.
+        StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item, _)) => {
+            let units = units_of(item.as_deref());
+            DynamoDbError::ConditionalCheckFailedException(msg, item.filter(|_| all_old), units)
         }
         other => storage_err_to_dynamo(other),
     }
@@ -387,9 +524,11 @@ mod input_error_tests {
 #[cfg(test)]
 mod storage_error_mapping_tests {
     use extenddb_core::error::DynamoDbError;
+    use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
     use extenddb_storage::error::StorageError;
 
-    use super::storage_err_to_dynamo;
+    use super::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
+    use crate::service_error_log_tests::client_body;
 
     /// A snapshot the backend discarded is retryable, like a transient error.
     #[test]
@@ -399,5 +538,57 @@ mod storage_error_mapping_tests {
             matches!(err, DynamoDbError::ServiceUnavailable(_)),
             "{err:?}"
         );
+    }
+
+    /// Only this mapper reads `ReturnValuesOnConditionCheckFailure`: a
+    /// backend's conditional check error reaches a request that set it to
+    /// `ALL_OLD` with its own message and its item. The mappings that drop
+    /// the item, this one without `ALL_OLD` among them, are checked in
+    /// `service_error_log_tests`.
+    #[test]
+    fn a_backend_conditional_check_error_keeps_its_item_only_under_all_old() {
+        let message = "The stored item does not match the condition.";
+        let mut item = Item::new();
+        item.insert("pk".to_owned(), AttributeValue::S("stored".to_owned()));
+        let error = DynamoDbError::ConditionalCheckFailedException(
+            message.to_owned(),
+            Some(Box::new(item)),
+            0.0,
+        );
+        let got = storage_err_to_dynamo_with_ccf(
+            StorageError::Service(error),
+            ReturnValuesOnConditionCheckFailure::AllOld,
+        );
+        assert_eq!(
+            client_body(&got),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"stored"}},"message":"The stored item does not match the condition."}"#
+        );
+    }
+
+    /// A backend's conditional check error takes the write units of its item,
+    /// with or without `ALL_OLD`, as the engine's own `ConditionFailed` does,
+    /// whatever units the backend set. The generic mapping counts none: it
+    /// goes through `service_err_to_dynamo`, as every other mapping of a
+    /// backend's error does.
+    #[test]
+    fn a_backend_conditional_check_error_takes_the_units_of_its_item() {
+        let mut item = Item::new();
+        item.insert("pk".to_owned(), AttributeValue::S("s".repeat(1_500)));
+        let error = || {
+            StorageError::Service(DynamoDbError::ConditionalCheckFailedException(
+                "failed".to_owned(),
+                Some(Box::new(item.clone())),
+                5.0,
+            ))
+        };
+        for ccf in [
+            ReturnValuesOnConditionCheckFailure::AllOld,
+            ReturnValuesOnConditionCheckFailure::None,
+        ] {
+            let got = storage_err_to_dynamo_with_ccf(error(), ccf);
+            assert_eq!(got.condition_check_write_units(), 2.0, "{ccf:?}");
+        }
+        let generic = storage_err_to_dynamo(error());
+        assert_eq!(generic.condition_check_write_units(), 0.0);
     }
 }

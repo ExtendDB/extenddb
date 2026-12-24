@@ -15,7 +15,7 @@ use crate::console::ConsoleState;
 use crate::console::html;
 
 use super::account_scope::{require_account_form, require_account_session};
-use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
+use super::{CsrfOnly, is_admin, op_error_message, require_csrf};
 
 /// GET /console/accounts/{id}/new-group
 pub async fn new_group_form(
@@ -31,7 +31,7 @@ pub async fn new_group_form(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let crumbs = html::breadcrumb(&[
         ("Dashboard", Some("/console")),
@@ -92,7 +92,7 @@ pub async fn create_group(
 
     // Same name rule as the management API (`management::iam_group::create_group`).
     if !crate::management::is_valid_path_name(&form.group_name) {
-        let nav = html::nav_bar(&identity_label(&session.identity));
+        let nav = session.nav_bar();
         let content = format!(
             "<h1>Create Group</h1>{}",
             html::alert_error(
@@ -119,7 +119,7 @@ pub async fn create_group(
         ))
         .into_response(),
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Create Group</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -151,7 +151,7 @@ pub async fn group_detail(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let egn = html::escape(&group_name);
     let crumbs = html::breadcrumb(&[
@@ -308,7 +308,7 @@ pub async fn delete_group(
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Delete Group</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -368,7 +368,7 @@ pub async fn add_group_member(
             Redirect::to(&redirect).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Add Member</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -418,7 +418,7 @@ pub async fn remove_group_member(
             Redirect::to(&redirect).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Remove Member</h1>{}",
                 html::alert_error(&op_error_message(e))

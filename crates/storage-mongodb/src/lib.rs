@@ -429,13 +429,24 @@ pub struct MongoEngine {
     /// so GSI additions/removals on other ExtendDB instances converge within
     /// the TTL window.
     gsi_cache: Arc<GsiCache>,
-    /// Read concern applied to every multi-document transaction this engine
-    /// opens. Defaults to `snapshot` (real MongoDB); configurable via
+    /// Read concern of the multi-document transactions of the data path
+    /// (conditional writes, `TransactWriteItems`, `TransactGetItems`,
+    /// idempotency tokens), of the restore's `bulk_load` fence and index
+    /// backfill, of the key repair, and of the replacement that
+    /// `backup migrate-legacy` writes. Defaults to `snapshot`; configurable via
     /// [`crate::config::MongoStorageConfig::transaction_read_concern`] for
     /// MongoDB-wire-compatible backends that don't support snapshot reads.
+    /// A restore's registration and the decision of `DeleteBackup` use
+    /// [`crate::data_engine::catalog_transaction_options`] instead.
     tx_read_concern: mongodb::options::ReadConcern,
     /// Heartbeat timing of a restore's job record (see [`backup_engine`]).
     pub(crate) backup_liveness: backup_engine::BackupLiveness,
+    /// Wall-clock deadline for the contention retry loop of one request; see
+    /// [`crate::data_engine::CONTENTION_DEADLINE`], which every production
+    /// construction uses. A test sets it short to make the deadline the bound
+    /// a contended write reaches, or long to make the attempt budget the
+    /// bound, instead of racing the two.
+    pub(crate) contention_deadline: std::time::Duration,
 }
 
 /// Build a MongoDB client from a connection string, applying the shared
@@ -490,7 +501,9 @@ pub(crate) async fn guarded_client_options(
         }
     }
 
-    check_write_concern(options.write_concern.as_ref())?;
+    // The refusal quotes a `w` tag, which may be part of a hidden value.
+    check_write_concern(options.write_concern.as_ref())
+        .map_err(|e| operations::uri_redact::hide_secrets_in_error(e, connection_string))?;
 
     if warn_on_no_tls && !matches!(options.tls, Some(mongodb::options::Tls::Enabled(_))) {
         tracing::warn!(
@@ -507,9 +520,18 @@ async fn client_options_with_pool_size(
     connection_string: &str,
     max_pool_size: Option<u32>,
 ) -> Result<mongodb::options::ClientOptions, StorageError> {
+    // Before the driver reads it: see `refuse_embedded_option`.
+    operations::uri_redact::refuse_embedded_option(connection_string)?;
+    // The driver's message for a string it cannot read may quote an option
+    // value, so the values the shown string hides are hidden here too.
     let mut options = mongodb::options::ClientOptions::parse(connection_string)
         .await
-        .map_err(|e| StorageError::Connection(e.to_string()))?;
+        .map_err(|e| {
+            StorageError::Connection(operations::uri_redact::hide_secrets_in(
+                &e.to_string(),
+                connection_string,
+            ))
+        })?;
     apply_max_pool_size(&mut options, max_pool_size);
 
     Ok(options)
@@ -531,7 +553,8 @@ fn apply_max_pool_size(options: &mut mongodb::options::ClientOptions, max_pool_s
 /// the primary fails over, and `journal=false` lets a majority acknowledge a
 /// write none of them has journaled. Accepted: no write concern (the server
 /// default, `majority` on a replica set without arbiters), `w=majority`,
-/// either with `wtimeoutMS`, and `journal=true`.
+/// either with `wtimeoutMS`, and `journal=true`. The refusal names a node
+/// count and `journal=false`, and prints a tag as `w=***`.
 ///
 /// The catalog and the backup and restore copies use `majority` whatever the
 /// connection string or the server default say (see
@@ -546,7 +569,10 @@ fn check_write_concern(wc: Option<&mongodb::options::WriteConcern>) -> Result<()
     let weak = match &wc.w {
         None | Some(Acknowledgment::Majority) => None,
         Some(Acknowledgment::Nodes(n)) => Some(format!("w={n}")),
-        Some(Acknowledgment::Custom(tag)) => Some(format!("w={tag}")),
+        // A tag is not quoted: the driver reads the text after `w=` to the
+        // next `&`, which for a password that holds a raw `@` and a raw `?`
+        // is part of the password.
+        Some(Acknowledgment::Custom(_)) => Some(format!("w={}", operations::uri_redact::HIDDEN)),
         Some(other) => Some(format!("w={other:?}")),
     }
     .or_else(|| (wc.journal == Some(false)).then(|| "journal=false".to_owned()));
@@ -625,7 +651,27 @@ impl MongoEngine {
         let catalog_db = catalog_database(&client);
         let data_db = client.database("extenddb_data");
 
-        Ok(Self {
+        Ok(Self::from_parts(
+            client,
+            catalog_db,
+            data_db,
+            region,
+            tx_read_concern,
+        ))
+    }
+
+    /// The engine on `catalog_db` and `data_db` of `client`, with every other
+    /// field at the value `new` gives it. `new` and [`MongoEngine::for_test`]
+    /// both build the engine here, so a field added to `MongoEngine` is set in
+    /// this function and in no test.
+    fn from_parts(
+        client: mongodb::Client,
+        catalog_db: mongodb::Database,
+        data_db: mongodb::Database,
+        region: &str,
+        tx_read_concern: mongodb::options::ReadConcern,
+    ) -> Self {
+        Self {
             client,
             catalog_db,
             data_db,
@@ -633,12 +679,30 @@ impl MongoEngine {
             gsi_cache: Arc::default(),
             tx_read_concern,
             backup_liveness: backup_engine::BackupLiveness::default(),
-        })
+            contention_deadline: data_engine::CONTENTION_DEADLINE,
+        }
     }
 
-    /// Read concern to use for a newly-opened multi-document transaction.
-    /// See [`MongoEngine::tx_read_concern`] / `transaction_read_concern`
-    /// config for why this isn't always `snapshot`.
+    /// An engine for a test, on `catalog_db` and `data_db` of `client`, in
+    /// region `us-east-1` with snapshot read concern, and every other field
+    /// as `new` sets it. A test that needs another value for a field sets it
+    /// with struct update syntax on the result.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        client: &mongodb::Client,
+        catalog_db: mongodb::Database,
+        data_db: mongodb::Database,
+    ) -> Self {
+        Self::from_parts(
+            client.clone(),
+            catalog_db,
+            data_db,
+            "us-east-1",
+            mongodb::options::ReadConcern::snapshot(),
+        )
+    }
+
+    /// Read concern of the transactions [`MongoEngine::tx_read_concern`] names.
     pub(crate) fn transaction_read_concern(&self) -> mongodb::options::ReadConcern {
         self.tx_read_concern.clone()
     }
@@ -828,7 +892,7 @@ mod tests {
             ("&w=0", "w=0"),
             ("&w=1", "w=1"),
             ("&w=2", "w=2"),
-            ("&w=dc", "w=dc"),
+            ("&w=dc", "w=***"),
             ("&journal=false", "journal=false"),
             ("&w=majority&journal=false", "journal=false"),
             ("&w=1&wtimeoutMS=5000", "w=1"),

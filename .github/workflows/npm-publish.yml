@@ -90,9 +90,9 @@
 #             earlier.
 #
 #   promote   Runs once, after all five verify legs pass, in the `npm`
-#             environment. Re-reads every `latest` seconds before writing (the
-#             gate's read is minutes old by then), proves the dist-tag write
-#             on every package with a transient tag, then moves `latest` to
+#             environment. Proves the dist-tag write on every package with
+#             a transient tag, re-reads every `latest` seconds before writing
+#             (the gate's read is minutes old by then), then moves `latest` to
 #             X.Y.Z on each platform package and then the launcher, reads
 #             every tag back from the registry, and fails if any did not move
 #             or a probe tag remains.
@@ -696,27 +696,36 @@ jobs:
           ' "$(npm --version)"
           npm --version
 
-      - name: latest must still be at or behind this version, seconds before the write
+      - name: Write the dist-tag read helper
         run: |
-          set -euo pipefail
-          # The gate made this check minutes ago, before the verify legs and
-          # an approval wait with no deadline. A maintainer with an npm login
-          # could have moved latest ahead in that window; repeat the read here
-          # so the check and the write are seconds apart.
-          for pkg in $PLATFORMS dev; do
-            LATEST=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r '.latest // "0.0.0"' || echo unavailable)
-            [[ "$LATEST" != "unavailable" ]] \
-              || { echo "::error::@extenddb/${pkg}: could not read dist-tags from the registry; not writing blind"; exit 1; }
-            NEWEST=$(printf '%s\n%s\n' "$LATEST" "$VERSION" | sort -V | tail -n 1)
-            if [[ "$NEWEST" != "$VERSION" ]]; then
-              echo "::error::@extenddb/${pkg} latest is now ${LATEST}, ahead of ${VERSION}; refusing to move it back"
-              exit 1
-            fi
-          done
+          cat > "$RUNNER_TEMP/wait-for-tag.sh" <<'EOF'
+          # wait_for_tag PKG TAG WANT: read the dist-tags of @extenddb/PKG
+          # until TAG holds WANT, at most 6 times, 10 s apart, or return 1.
+          # A failed read counts as a mismatch. A read can also answer from
+          # before a write that npm reported less than a second earlier
+          # (twice in the 1.2.0 promotion). Leaves the last document in TAGS
+          # and the tag's value in GOT, "" when absent. After a failed read
+          # (no answer in 30 s, a non-2xx answer, or a body that is not JSON)
+          # TAGS is {} and GOT is "unavailable".
+          wait_for_tag() {
+            local pkg=$1 tag=$2 want=$3 i
+            for i in 1 2 3 4 5 6; do
+              if ! TAGS=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags") \
+                 || ! GOT=$(jq -r --arg t "$tag" '.[$t] // ""' <<<"$TAGS"); then
+                TAGS='{}'
+                GOT=unavailable
+              fi
+              [[ "$GOT" == "$want" ]] && return 0
+              [[ $i == 6 ]] || sleep 10
+            done
+            return 1
+          }
+          EOF
 
       - name: Prove the dist-tag write permission on every package before latest moves
         run: |
           set -euo pipefail
+          source "$RUNNER_TEMP/wait-for-tag.sh"
           # When the tag already holds the version, `npm dist-tag add` does
           # the OIDC exchange and reads the tags, then skips the write, and a
           # failed exchange does not fail it: npm's OIDC helper logs the
@@ -757,11 +766,33 @@ jobs:
               || { echo "::error::@extenddb/${pkg}: the OIDC exchange did not succeed (check the trusted publisher entry: workflow ${WORKFLOW_FILE}, environment npm)"; exit 1; }
             [[ "$STATUS" -eq 0 ]] \
               || { echo "::error::@extenddb/${pkg}: npm dist-tag add failed after the OIDC exchange (npm's error is above; on E401 or E403, enable \"Allow npm dist-tag\" on this entry)"; exit 1; }
-            READ=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r --arg t "$PROBE" '.[$t] // empty' || echo unavailable)
-            [[ "$READ" == "$VERSION" ]] \
-              || { echo "::error::@extenddb/${pkg}: npm reported the probe tag written, and the registry reads '${READ}'"; exit 1; }
+            wait_for_tag "$pkg" "$PROBE" "$VERSION" \
+              || { echo "::error::@extenddb/${pkg}: npm reported the probe tag written, and the registry reads '${GOT}'"; exit 1; }
             npm dist-tag rm "@extenddb/${pkg}" "$PROBE"
             echo "@extenddb/${pkg}: OIDC exchange and dist-tag write proved"
+          done
+          # Every probe tag is removed. The trap's own reads could be stale
+          # and warn about tags that are gone.
+          trap - EXIT
+
+      - name: latest must still be at or behind this version, seconds before the write
+        run: |
+          set -euo pipefail
+          # The gate made this check minutes ago, before the verify legs and
+          # an approval wait with no deadline. A maintainer with an npm login
+          # could have moved latest ahead in that window; repeat the read here
+          # so the check and the write are seconds apart. It runs after the
+          # probe step, so a promotion that it refuses has added and removed
+          # the probe tags first.
+          for pkg in $PLATFORMS dev; do
+            LATEST=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r '.latest // "0.0.0"' || echo unavailable)
+            [[ "$LATEST" != "unavailable" ]] \
+              || { echo "::error::@extenddb/${pkg}: could not read dist-tags from the registry; not writing blind"; exit 1; }
+            NEWEST=$(printf '%s\n%s\n' "$LATEST" "$VERSION" | sort -V | tail -n 1)
+            if [[ "$NEWEST" != "$VERSION" ]]; then
+              echo "::error::@extenddb/${pkg} latest is now ${LATEST}, ahead of ${VERSION}; refusing to move it back"
+              exit 1
+            fi
           done
 
       - name: Move latest to this version on every package of the release
@@ -783,22 +814,14 @@ jobs:
           # The registry is the oracle, not npm's exit code: read each tag
           # back from the public endpoint and fail on any that did not move
           # or any probe tag left behind.
+          source "$RUNNER_TEMP/wait-for-tag.sh"
           PROBE="promote-probe-${GITHUB_RUN_ID}"
           FAILED=0
           for pkg in $PLATFORMS dev; do
-            for _ in $(seq 1 6); do
-              # A failed read (network, non-2xx) is a mismatch to retry, not a
-              # reason to end the step with a bare curl exit code after the
-              # tags have already moved.
-              TAGS=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" || echo '{}')
-              LATEST=$(jq -r '.latest // "unavailable"' <<<"$TAGS")
-              [[ "$LATEST" == "$VERSION" ]] && break
-              sleep 10
-            done
-            if [[ "$LATEST" == "$VERSION" ]]; then
+            if wait_for_tag "$pkg" latest "$VERSION"; then
               echo "@extenddb/${pkg}: latest is ${VERSION}"
             else
-              echo "::error::@extenddb/${pkg}: latest reads ${LATEST}, expected ${VERSION}"
+              echo "::error::@extenddb/${pkg}: latest reads ${GOT:-unavailable}, expected ${VERSION}"
               FAILED=1
             fi
             if jq -e --arg t "$PROBE" 'has($t)' <<<"$TAGS" >/dev/null; then

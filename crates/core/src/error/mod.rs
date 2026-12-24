@@ -4,13 +4,51 @@ mod messages;
 
 pub use messages::{
     ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
-    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    error_message, hash_attributes_without_equality, missed_key_schema_element,
+    missed_range_element, query_conditions_exceed_key_attributes, validation_error,
     validation_errors, validation_errors_detected,
 };
 
 use serde::ser::{SerializeMap as _, Serializer as _};
 
 use crate::types::{CancellationReason, Item};
+
+/// One entry of the reasons list the service returns on a throttle error.
+/// Measured against Amazon DynamoDB on 2026-10-20 (435 raw throttle bodies,
+/// one Region) and 2026-10-24 (9,622, two Regions): every reasons list that
+/// was present carried exactly one entry of this shape.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThrottlingReason {
+    /// `ResourceType + OperationType + LimitType`, for example
+    /// `TableWriteProvisionedThroughputExceeded` or
+    /// `IndexReadProvisionedThroughputExceeded`.
+    pub reason: String,
+    /// The table or index ARN, the string `DescribeTable` returns as
+    /// `TableArn` or `IndexArn`.
+    pub resource: String,
+}
+
+/// The `ProvisionedThroughputExceededException` message the service sends
+/// when a table's own provisioned capacity is exceeded, on every read and
+/// write operation, and on a hot key or an index read of a provisioned
+/// table. Measured 2026-10-20 (424 of 424: 423 writes on the table's own
+/// capacity and one hot-key write) and 2026-10-24 (1,538 read throttles on
+/// the table's own capacity, 648 index reads and 162 writes in a second
+/// Region, all carrying this text; the 104 index-write bodies of that run
+/// carry a different message naming global secondary indexes, which the
+/// server does not model). Trailing period.
+pub const PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE: &str = "The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API.";
+
+/// The `ThrottlingException` message the service sends on an on-demand table
+/// whose partition is hot. Measured 2026-10-20 (11 of 11) and 2026-10-24
+/// (7,070 of 7,070, two Regions). No trailing period.
+pub const THROTTLING_EXCEPTION_MESSAGE: &str = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
+
+/// `RequestLimitExceeded` wording. The API Reference (PutItem Errors, read
+/// 2026-10-20) describes the error as throughput exceeding the account's
+/// quota and points at Support for an increase; the wire `message` field has
+/// not been measured, so this text is the documented description.
+pub const REQUEST_LIMIT_EXCEEDED_MESSAGE: &str = "Throughput exceeds the current throughput quota for your account. Please contact Amazon Web Services Support to request a quota increase.";
 
 /// The `ExpiredIteratorException` message for a shard iterator older than its
 /// 15-minute lifetime. The lifetime is documented under `GetShardIterator` in
@@ -89,8 +127,15 @@ pub enum DynamoDbError {
     /// `VECTOR_INDEX_COUNT_LIMIT_UPDATE`.
     #[error("{0}")]
     LimitExceededException(String),
+    /// HTTP 400. The message, the stored item the answer returns under
+    /// `ReturnValuesOnConditionCheckFailure` `ALL_OLD`, and the write units
+    /// the failed write consumed, which the answer does not carry (see
+    /// [`Self::condition_check_write_units`]). The item is boxed so that this
+    /// variant is not the largest one: every `Result` that carries the error
+    /// is at least as large as the error, and a PartiQL translation holds
+    /// such a `Result` on each level of its recursion.
     #[error("{0}")]
-    ConditionalCheckFailedException(String, Option<Item>),
+    ConditionalCheckFailedException(String, Option<Box<Item>>, f64),
     /// A PartiQL `INSERT` targeted a primary key that already exists.
     ///
     /// `INSERT` is create-only, so a duplicate full key fails with this error
@@ -110,20 +155,25 @@ pub enum DynamoDbError {
     IdempotentParameterMismatchException(String),
     #[error("{0}")]
     SerializationException(String),
-    /// SP-ERR-002: HTTP 404.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnknownOperationException(String),
     #[error("{0}")]
     InternalServerError(String),
+    /// HTTP 500, `com.amazon.coral.service#InternalFailure` with no message.
+    /// DescribeStream answers so a `ShardFilter` without `Type` (measured in
+    /// us-east-1 on 2026-12-12: `{"__type":"com.amazon.coral.service#InternalFailure"}`).
+    #[error("internal failure")]
+    InternalFailure,
     #[error("{0}")]
     AccessDeniedException(String),
     /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     MissingAuthenticationToken(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     IncompleteSignature(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnrecognizedClientException(String),
     /// Returned when session credentials (ASIA*) have expired.
@@ -165,15 +215,43 @@ pub enum DynamoDbError {
     /// SP-ERR-002: Concurrent modification of the same item in a transaction.
     #[error("{0}")]
     TransactionConflictException(String),
-    /// SP-ERR-002: Throughput exceeded.
-    #[error("{0}")]
-    ProvisionedThroughputExceededException(String),
-    /// SP-ERR-002: General throttling.
-    #[error("{0}")]
-    ThrottlingException(String),
-    /// SP-ERR-002: Per-account RPS cap.
-    #[error("{0}")]
-    RequestLimitExceeded(String),
+    /// SP-ERR-002: Throughput exceeded. HTTP 400. The reasons list is
+    /// rendered as `ThrottlingReasons` (capital T, measured 2026-10-20 and
+    /// 2026-10-24) and omitted when empty.
+    #[error("{message}")]
+    ProvisionedThroughputExceededException {
+        /// Human-readable message; the service's text for a table's own
+        /// capacity is [`PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE`].
+        message: String,
+        /// One entry per throttled resource.
+        reasons: Vec<ThrottlingReason>,
+    },
+    /// SP-ERR-002: General throttling. HTTP 400. The `__type` namespace is
+    /// `com.amazon.coral.availability#` and the reasons list is rendered as
+    /// `throttlingReasons` (lower t), both measured 2026-10-20 and
+    /// 2026-10-24. The list is omitted when empty, which is what the service
+    /// sends for a hot-key `Query` on an on-demand table (5,615 of 5,615
+    /// `Query` refusals); a hot-key `GetItem` carries the list.
+    #[error("{message}")]
+    ThrottlingException {
+        /// Human-readable message; [`THROTTLING_EXCEPTION_MESSAGE`] for a hot
+        /// key.
+        message: String,
+        /// One entry per throttled resource.
+        reasons: Vec<ThrottlingReason>,
+    },
+    /// SP-ERR-002: Per-account throughput quota. HTTP 400. The API Reference
+    /// documents a `ThrottlingReasons` member on this error (PutItem Errors,
+    /// read 2026-10-20); rendered with that casing and omitted when empty.
+    /// Not measured: the probes did not reach an account quota.
+    #[error("{message}")]
+    RequestLimitExceeded {
+        /// Human-readable message; [`REQUEST_LIMIT_EXCEEDED_MESSAGE`] is the
+        /// documented wording.
+        message: String,
+        /// One entry per throttled resource.
+        reasons: Vec<ThrottlingReason>,
+    },
     /// SP-ERR-002 / SP-WIRE-007: Request body exceeds 16 MB. HTTP 413.
     #[error("{0}")]
     RequestEntityTooLargeException(String),
@@ -189,9 +267,13 @@ pub enum DynamoDbError {
     /// SP-ERR-002: Per-request timeout. HTTP 408.
     #[error("{0}")]
     RequestTimeoutException(String),
-    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 403.
+    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 400.
     #[error("{0}")]
     InvalidSignatureException(String),
+    /// A query string that cannot be read, such as a `%` not followed by two
+    /// hex digits. HTTP 400.
+    #[error("{0}")]
+    InvalidQueryStringException(String),
 }
 
 impl DynamoDbError {
@@ -228,15 +310,16 @@ impl DynamoDbError {
             | Self::ContinuousBackupsUnavailableException(_)
             | Self::PointInTimeRecoveryUnavailableException(_)
             | Self::TransactionConflictException(_)
-            | Self::ProvisionedThroughputExceededException(_)
-            | Self::ThrottlingException(_)
-            | Self::RequestLimitExceeded(_)
+            | Self::ProvisionedThroughputExceededException { .. }
+            | Self::ThrottlingException { .. }
+            | Self::RequestLimitExceeded { .. }
             | Self::MalformedHttpRequestException(_)
             | Self::TransactionInProgressException(_)
             | Self::ItemCollectionSizeLimitExceededException(_)
             // SP-ERR-002: real DynamoDB returns 400 for invalid/unknown credentials.
             | Self::UnrecognizedClientException(_)
             | Self::InvalidSignatureException(_)
+            | Self::InvalidQueryStringException(_)
             // SP-ERR-002: DynamoDB returns 400 for missing/incomplete auth
             // (unlike IAM which uses 403). Verified against real DynamoDB.
             | Self::MissingAuthenticationToken(_)
@@ -248,6 +331,7 @@ impl DynamoDbError {
             // SP-ERR-002: body too large is 413
             Self::RequestEntityTooLargeException(_) => 413,
             Self::InternalServerError(_) => 500,
+            Self::InternalFailure => 500,
             Self::ServiceUnavailable(_) => 503,
         }
     }
@@ -272,6 +356,7 @@ impl DynamoDbError {
             Self::SerializationException(_) => "SerializationException",
             Self::UnknownOperationException(_) => "UnknownOperationException",
             Self::InternalServerError(_) => "InternalServerError",
+            Self::InternalFailure => "InternalFailure",
             Self::AccessDeniedException(_) => "AccessDeniedException",
             Self::MissingAuthenticationToken(_) => "MissingAuthenticationTokenException",
             Self::IncompleteSignature(_) => "IncompleteSignatureException",
@@ -287,11 +372,11 @@ impl DynamoDbError {
             }
             Self::ServiceUnavailable(_) => "ServiceUnavailable",
             Self::TransactionConflictException(_) => "TransactionConflictException",
-            Self::ProvisionedThroughputExceededException(_) => {
+            Self::ProvisionedThroughputExceededException { .. } => {
                 "ProvisionedThroughputExceededException"
             }
-            Self::ThrottlingException(_) => "ThrottlingException",
-            Self::RequestLimitExceeded(_) => "RequestLimitExceeded",
+            Self::ThrottlingException { .. } => "ThrottlingException",
+            Self::RequestLimitExceeded { .. } => "RequestLimitExceeded",
             Self::RequestEntityTooLargeException(_) => "RequestEntityTooLargeException",
             Self::MalformedHttpRequestException(_) => "MalformedHttpRequestException",
             Self::TransactionInProgressException(_) => "TransactionInProgressException",
@@ -300,6 +385,7 @@ impl DynamoDbError {
             }
             Self::RequestTimeoutException(_) => "RequestTimeoutException",
             Self::InvalidSignatureException(_) => "InvalidSignatureException",
+            Self::InvalidQueryStringException(_) => "InvalidQueryStringException",
         }
     }
 
@@ -311,27 +397,39 @@ impl DynamoDbError {
     /// - `ValidationException` → `com.amazon.coral.validate#`
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
+    ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
+    ///   `UnrecognizedClientException` (measured 2026-11-21),
+    ///   `ExpiredTokenException` (measured 2026-12-10 and 2026-12-19),
     ///   `InvalidSignatureException`)
+    /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
+    ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
+    ///   throttles)
     /// - `ExpiredIteratorException`, `TrimmedDataAccessException` →
     ///   `com.amazonaws.dynamodb.streams.v20120810#` (the expiry measured
     ///   2026-10-22, quoted in `stream_errors_use_the_streams_namespace`; the
     ///   trimmed read assumed to match it, neither measured nor documented)
     /// - All other `DynamoDB` errors → `com.amazonaws.dynamodb.v20120810#`
     ///
-    /// The other rules were verified against real `DynamoDB` 2026-05-04.
+    /// The other rules were verified against the service 2026-05-04 and
+    /// 2026-10-24.
     #[must_use]
     pub fn full_error_type(&self) -> String {
         let prefix = match self {
             Self::ValidationException(_) => "com.amazon.coral.validate#",
             Self::SerializationException(_)
             | Self::UnknownOperationException(_)
+            | Self::InvalidQueryStringException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
+            | Self::UnrecognizedClientException(_)
+            | Self::ExpiredTokenException(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
+            Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
+            Self::InternalFailure => "com.amazon.coral.service#",
             _ => "com.amazonaws.dynamodb.v20120810#",
         };
         format!("{prefix}{}", self.error_type())
@@ -350,7 +448,7 @@ impl DynamoDbError {
             | Self::TableInUseException(m)
             | Self::TableNotFoundException(m)
             | Self::LimitExceededException(m)
-            | Self::ConditionalCheckFailedException(m, _)
+            | Self::ConditionalCheckFailedException(m, ..)
             | Self::DuplicateItemException(m)
             | Self::IdempotentParameterMismatchException(m)
             | Self::SerializationException(m)
@@ -367,16 +465,18 @@ impl DynamoDbError {
             | Self::PointInTimeRecoveryUnavailableException(m)
             | Self::ServiceUnavailable(m)
             | Self::TransactionConflictException(m)
-            | Self::ProvisionedThroughputExceededException(m)
-            | Self::ThrottlingException(m)
-            | Self::RequestLimitExceeded(m)
+            | Self::ProvisionedThroughputExceededException { message: m, .. }
+            | Self::ThrottlingException { message: m, .. }
+            | Self::RequestLimitExceeded { message: m, .. }
             | Self::RequestEntityTooLargeException(m)
             | Self::MalformedHttpRequestException(m)
             | Self::TransactionInProgressException(m)
             | Self::ItemCollectionSizeLimitExceededException(m)
             | Self::RequestTimeoutException(m)
-            | Self::InvalidSignatureException(m) => m,
+            | Self::InvalidSignatureException(m)
+            | Self::InvalidQueryStringException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
+            Self::InternalFailure => "",
         }
     }
 
@@ -397,9 +497,72 @@ impl DynamoDbError {
     #[must_use]
     pub fn condition_check_item(&self) -> Option<&Item> {
         match self {
-            Self::ConditionalCheckFailedException(_, item) => item.as_ref(),
+            Self::ConditionalCheckFailedException(_, item, _) => item.as_deref(),
             _ => None,
         }
+    }
+
+    /// For `ConditionalCheckFailedException`, the write units the failed
+    /// write consumed: those of the item its condition was checked on, or 1
+    /// for a key with no item. 0 for any other error.
+    #[must_use]
+    pub fn condition_check_write_units(&self) -> f64 {
+        match self {
+            Self::ConditionalCheckFailedException(_, _, units) => *units,
+            _ => 0.0,
+        }
+    }
+
+    /// A `ProvisionedThroughputExceededException` carrying `reasons`.
+    #[must_use]
+    pub fn provisioned_throughput_exceeded(
+        message: impl Into<String>,
+        reasons: Vec<ThrottlingReason>,
+    ) -> Self {
+        Self::ProvisionedThroughputExceededException {
+            message: message.into(),
+            reasons,
+        }
+    }
+
+    /// A `ThrottlingException` carrying `reasons`.
+    #[must_use]
+    pub fn throttling(message: impl Into<String>, reasons: Vec<ThrottlingReason>) -> Self {
+        Self::ThrottlingException {
+            message: message.into(),
+            reasons,
+        }
+    }
+
+    /// A `RequestLimitExceeded` carrying `reasons`.
+    #[must_use]
+    pub fn request_limit_exceeded(
+        message: impl Into<String>,
+        reasons: Vec<ThrottlingReason>,
+    ) -> Self {
+        Self::RequestLimitExceeded {
+            message: message.into(),
+            reasons,
+        }
+    }
+
+    /// For the three throttle errors (`ProvisionedThroughputExceededException`,
+    /// `ThrottlingException`, `RequestLimitExceeded`), the per-resource
+    /// reasons, possibly empty; `None` for every other variant.
+    #[must_use]
+    pub fn throttling_reasons(&self) -> Option<&[ThrottlingReason]> {
+        match self {
+            Self::ProvisionedThroughputExceededException { reasons, .. }
+            | Self::ThrottlingException { reasons, .. }
+            | Self::RequestLimitExceeded { reasons, .. } => Some(reasons),
+            _ => None,
+        }
+    }
+
+    /// Whether this error is one of the three throttle errors.
+    #[must_use]
+    pub fn is_throttle(&self) -> bool {
+        self.throttling_reasons().is_some()
     }
 }
 
@@ -418,18 +581,23 @@ pub const SERIALIZATION_FAILURE_BODY: &[u8] =
 ///
 /// Returns the JSON body a client receives for a failed request, with its
 /// members in the order DynamoDB writes them (us-east-1, raw bodies,
-/// 2026-11-20): `__type` with its namespace prefix (REQ-ERR-001), then the
-/// `CancellationReasons` of a `TransactionCanceledException` or the `Item` of
-/// a `ConditionalCheckFailedException`, then the message under the key
+/// 2026-11-20 and 2026-12-05): `__type` with its namespace prefix
+/// (REQ-ERR-001), then the `CancellationReasons` of a
+/// `TransactionCanceledException`, the `Item` of a
+/// `ConditionalCheckFailedException` or the `ThrottlingReasons` of a
+/// `ProvisionedThroughputExceededException`, then the message under the key
 /// `message_key` picks (REQ-ERR-002), omitted when empty (REQ-ERR-003:
 /// DynamoDB omits it for `UnknownOperationException` and other messageless
-/// errors). The top-level members are written one by one, so their order does
-/// not depend on serde_json's `preserve_order` feature, which bson turns on in
-/// any build that includes the MongoDB backend. If the body cannot be
-/// serialized, the bytes are [`SERIALIZATION_FAILURE_BODY`]. This is only the
-/// body; the HTTP status line and headers belong to a transport and stay with
-/// the caller that has one. Error responses are part of the observable
-/// contract, so every entry point builds this body the same way.
+/// errors), then the `throttlingReasons` of a `ThrottlingException`. A
+/// `RequestLimitExceeded`, whose order is not measured, writes its
+/// `ThrottlingReasons` where `ProvisionedThroughputExceededException` does.
+/// The top-level members are written one by one, so their order does not
+/// depend on serde_json's `preserve_order` feature, which bson turns on in any
+/// build that includes the MongoDB backend. If the body cannot be serialized,
+/// the bytes are [`SERIALIZATION_FAILURE_BODY`]. This is only the body; the
+/// HTTP status line and headers belong to a transport and stay with the caller
+/// that has one. Error responses are part of the observable contract, so every
+/// entry point builds this body the same way.
 #[doc(hidden)]
 #[must_use]
 pub fn error_document(error: &DynamoDbError) -> Vec<u8> {
@@ -447,12 +615,30 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
     if let Some(reasons) = error.cancellation_reasons() {
         body.serialize_entry("CancellationReasons", reasons)?;
     }
+    // Throttle errors carry one reason per throttled resource. The field name
+    // differs by error class: `ThrottlingReasons` on
+    // ProvisionedThroughputExceededException and RequestLimitExceeded,
+    // `throttlingReasons` on ThrottlingException (measured against the service
+    // 2026-10-20, 2026-10-24 and 2026-12-05). Omitted when the list is empty,
+    // which is what the service sends for a hot-key Query on an on-demand
+    // table. The service writes `ThrottlingReasons` before the message and
+    // `throttlingReasons` after it (raw bodies, us-east-1, 2026-12-05).
+    // RequestLimitExceeded, whose order is not measured, follows
+    // ProvisionedThroughputExceededException.
+    let throttling = error.throttling_reasons().filter(|r| !r.is_empty());
+    let availability = matches!(error, DynamoDbError::ThrottlingException { .. });
+    if let Some(reasons) = throttling.filter(|_| !availability) {
+        body.serialize_entry("ThrottlingReasons", reasons)?;
+    }
     if let Some(item) = error.condition_check_item() {
         body.serialize_entry("Item", item)?;
     }
     let msg = error.message();
     if !msg.is_empty() {
         body.serialize_entry(message_key(error), msg)?;
+    }
+    if let Some(reasons) = throttling.filter(|_| availability) {
+        body.serialize_entry("throttlingReasons", reasons)?;
     }
     body.end()?;
     Ok(bytes)
@@ -518,7 +704,7 @@ mod tests {
         let cases: Vec<(DynamoDbError, u16)> = vec![
             (DynamoDbError::AccessDeniedException(String::new()), 400),
             (
-                DynamoDbError::ConditionalCheckFailedException(String::new(), None),
+                DynamoDbError::ConditionalCheckFailedException(String::new(), None, 1.0),
                 400,
             ),
             (
@@ -527,6 +713,7 @@ mod tests {
             ),
             (DynamoDbError::IncompleteSignature(String::new()), 400),
             (DynamoDbError::InternalServerError(String::new()), 500),
+            (DynamoDbError::InternalFailure, 500),
             (DynamoDbError::LimitExceededException(String::new()), 400),
             (
                 DynamoDbError::ItemCollectionSizeLimitExceededException(String::new()),
@@ -541,14 +728,17 @@ mod tests {
                 400,
             ),
             (
-                DynamoDbError::ProvisionedThroughputExceededException(String::new()),
+                DynamoDbError::provisioned_throughput_exceeded(String::new(), vec![]),
                 400,
             ),
             (
                 DynamoDbError::RequestEntityTooLargeException(String::new()),
                 413,
             ),
-            (DynamoDbError::RequestLimitExceeded(String::new()), 400),
+            (
+                DynamoDbError::request_limit_exceeded(String::new(), vec![]),
+                400,
+            ),
             (DynamoDbError::RequestTimeoutException(String::new()), 408),
             (DynamoDbError::ResourceInUseException(String::new()), 400),
             (
@@ -560,7 +750,7 @@ mod tests {
             (DynamoDbError::BackupInUseException(String::new()), 400),
             (DynamoDbError::SerializationException(String::new()), 400),
             (DynamoDbError::ServiceUnavailable(String::new()), 503),
-            (DynamoDbError::ThrottlingException(String::new()), 400),
+            (DynamoDbError::throttling(String::new(), vec![]), 400),
             (
                 DynamoDbError::TransactionCanceledException {
                     message: String::new(),
@@ -598,6 +788,10 @@ mod tests {
             ),
             (DynamoDbError::TableNotFoundException(String::new()), 400),
             (DynamoDbError::InvalidSignatureException(String::new()), 400),
+            (
+                DynamoDbError::InvalidQueryStringException(String::new()),
+                400,
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(
@@ -607,6 +801,26 @@ mod tests {
                 err.error_type(),
                 expected
             );
+        }
+    }
+
+    /// The `__type` the service sends for `UnrecognizedClientException`
+    /// (us-east-1, 21 Nov 2026) and `ExpiredTokenException` (us-east-1,
+    /// 10 and 19 Dec 2026), each request sent twice.
+    #[test]
+    fn error_types_carry_the_namespace_the_service_sends() {
+        let rows = [
+            (
+                DynamoDbError::UnrecognizedClientException(String::new()),
+                "com.amazon.coral.service#UnrecognizedClientException",
+            ),
+            (
+                DynamoDbError::ExpiredTokenException(String::new()),
+                "com.amazon.coral.service#ExpiredTokenException",
+            ),
+        ];
+        for (err, expected) in rows {
+            assert_eq!(err.full_error_type(), expected);
         }
     }
 
@@ -682,6 +896,10 @@ mod tests {
                 r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
             ),
             (
+                DynamoDbError::InternalFailure,
+                r#"{"__type":"com.amazon.coral.service#InternalFailure"}"#,
+            ),
+            (
                 DynamoDbError::UnknownOperationException(
                     "This operation is not supported by this endpoint".to_owned(),
                 ),
@@ -702,7 +920,11 @@ mod tests {
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
             ),
             (
-                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
+                DynamoDbError::ConditionalCheckFailedException(
+                    failed.to_owned(),
+                    Some(Box::new(item)),
+                    1.0,
+                ),
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
             ),
         ];
@@ -738,3 +960,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod throttle_tests;

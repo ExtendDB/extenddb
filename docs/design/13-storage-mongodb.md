@@ -18,9 +18,12 @@ transactions on replica sets).
 **Minimum MongoDB version:** 7.0 (multi-document transactions, snapshot reads).
 
 **Transaction read concern:** `storage.mongodb.transaction_read_concern`
-(default `"snapshot"`) controls the read concern applied to every
-multi-document transaction this backend opens (conditional writes,
-`TransactWriteItems`, `TransactGetItems`, idempotency-token checks). The only
+(default `"snapshot"`) controls the read concern of the multi-document
+transactions behind conditional writes, `TransactWriteItems`,
+`TransactGetItems` and idempotency-token checks. A restore's registration
+and the decision of `DeleteBackup` read the catalog at `"majority"`, which
+in a transaction reads the newest committed data, as `DescribeBackup` and
+`DescribeTable` do at `"local"`. The setting's only
 accepted values are `"snapshot"`, `"majority"`, and `"local"`. Snapshot is
 the default and fidelity-preserving mode. Some MongoDB-wire-compatible
 servers (e.g. DocumentDB) reject `readConcern: snapshot` transactions with
@@ -98,11 +101,15 @@ Unique index on `table_id`. Partial index on `status_transition_at` where not nu
   "projection": { ... },
   "index_status": "ACTIVE|CREATING",
   "provisioned_throughput": { ... },
-  "backfill_cursor": <bson>       // present while index_status = CREATING
+  "backfill_cursor": <bson>,      // present while index_status = CREATING
+  "restore_batches": <int64>      // restore indexes: committed batch transactions
 }
 ```
 `backfill_cursor` is written by `gsi_backfill_worker` after every batch. The
-field is unset when the index flips to `ACTIVE`.
+field is unset when the index flips to `ACTIVE`. `restore_batches` is the
+fence of a restore index's batches (section 5.4): each batch's transaction
+increments it while the index is `CREATING`, also a rerun that inserts no
+row.
 
 ### 3.4 `tags`
 ```json
@@ -546,7 +553,12 @@ provably in agreement with `evaluate_condition`:
 Not pushable: any operand of type `N` (numbers stored as strings; `"10"
 > "9"` is false lex-wise), `size` (MongoDB has no UTF-16 code-unit
 count), `BETWEEN` / `IN` (pending proptest coverage; the compiler emits
-them, the analyzer refuses them), and `NOT` around anything else.
+them, the analyzer refuses them), `NOT` around anything else, and a
+condition whose `AND`, `OR` and `NOT` nest more than 64 levels deep. The
+compiler emits one `$and`, `$or` or `$nor` level per operator, and MongoDB
+refuses a filter nested past its BSON depth limit: measured on mongo:7, the
+merged filter runs with 98 nested levels and fails with 99 (97 and 98 with
+`contains` leaves).
 
 Property tests (`tests/pushdown_parity.rs`) generate random items, whose
 attributes can hold maps and lists nested two deep with members named
@@ -661,13 +673,20 @@ runs every 5 seconds:
 A restore target's indexes (`backfill_mode: "restore"`) take the same steps
 with three differences, since the target answers no read or write until it
 is `ACTIVE`. A batch also ends at 16 MiB of base documents. Its rows go to
-the index collection in one unordered `insert_many`, and a row the
-collection already holds (same `_id`, same content) is replaced by `_id`
-without an upsert. And the worker runs up to two restore jobs at once, over
-every restore in progress on the server, not per table: one restore's GSI
-and LSI fill side by side, and two restores running together share the two
-slots. A live job writes each row in its own claim transaction, one job at a
-time, after the cycle's restore jobs.
+the index collection in one transaction: it reads which rows are present,
+inserts the others with one `insert_many`, and last, before the commit,
+increments `restore_batches` on the index's catalog document, filtered on
+the index being a `CREATING` restore index. A batch that finds the index
+`ACTIVE` or gone aborts, so none of its rows lands. From the increment to
+the commit the transaction holds the catalog document, so the update that
+turns the index `ACTIVE` comes after the batch's rows, or commits first and
+the batch conflicts, runs again and finds it `ACTIVE`. Two servers on one
+catalog can run the same job; a batch that one of them delays past the
+moment the other turns the table `ACTIVE` writes no row. And the worker runs
+up to two restore jobs at once, over every restore in progress on the
+server, not per table: one restore's GSI and LSI fill side by side, and two
+restores running together share the two slots. A live job writes each row in
+its own claim transaction, one job at a time, after the cycle's restore jobs.
 
 Live writes during the backfill window continue to hit `sync_indexes_in_session`,
 which writes to CREATING indexes too: index-catalog membership, not
@@ -771,13 +790,15 @@ re-run, and `classify_commit_error` retries `commitTransaction` in place,
 which is idempotent.
 
 **Retry loop.** Session-scoped writes (Put / Delete / Update / TWI) wrap
-the transaction body in a `for attempt in 0..TRANSIENT_RETRY_ATTEMPTS`
-loop (50 attempts). Each attempt starts a fresh transaction, runs the
-body, and either commits, aborts and retries (transient), or aborts and
-returns (fatal). Retries sleep with jittered exponential backoff:
+the transaction body in a `for attempt in 0..CONTENTION_RETRY_ATTEMPTS`
+loop (1,000 attempts). Before each attempt after the first, the loop stops
+once `CONTENTION_DEADLINE` (10 s) has passed since the request started.
+Each attempt starts a fresh transaction, runs the body, and either
+commits, aborts and retries (transient), or aborts and returns (fatal).
+Retries sleep with jittered exponential backoff:
 `backoff_sleep` waits a uniform 0 to 50 µs × 2^min(attempt, 8), which is at
-most 12.8 ms from the ninth attempt on and sums to at most about 550 ms
-over the 50 attempts (275 ms expected). Tokio's timer ticks every
+most 12.8 ms from the ninth attempt on and sums to at most about 12.7 s
+over the 1,000 attempts (6.4 s expected). Tokio's timer ticks every
 millisecond and rounds a sleep up to the next tick, so for the first five
 attempts (longest jitter under 1 ms) the wait is set by the tick, not by
 the jitter. The helpers that run inside the transaction (index entry
@@ -989,8 +1010,13 @@ copies of CreateBackup and restore, so an acknowledged claim is not rolled
 back by a failover; a connection string that sets a weaker write concern
 (`w=0`, a numeric or tagged `w`, `journal=false`) is refused at startup. Persisting the connection string in
 `settings.data_connection_string` uses the raw string as-is; the bin
-layer redacts the password from it for display via the
-`OperationsEngine::redact_connection_string` hook.
+layer shows it through the `OperationsEngine::redact_connection_string`
+hook, which hides the password and every option value that may hold a
+secret, and the driver's error for a string it cannot read has the same
+values hidden (`crates/storage-mongodb/src/uri_redact.rs` says which). A
+string whose shown option value holds a `;`, `&` or `=` (raw or still
+percent-encoded after one decoding), or whose only `@` follows the first
+`?`, is refused before the driver reads it.
 
 ## 9. Bootstrapper Flow
 
@@ -1089,7 +1115,8 @@ The backend implements every trait in `extenddb-storage`:
   applies index schema.
 - `WorkerStore`: `process_control_plane_transitions` flips tables
   from `CREATING` to `ACTIVE` once their `status_transition_at`
-  passes. `create_table_impl` (and restore) write `CREATING` with a
+  passes. The table's `CREATING` GSIs flip with it, in one
+  transaction. `create_table_impl` (and restore) write `CREATING` with a
   scheduled transition when `control_plane_delay_seconds` > 0, or
   `ACTIVE` directly when it is 0. `delete_table_impl` marks the
   document `DELETING` and finishes the delete in the request, in a task
@@ -1111,9 +1138,13 @@ The backend implements every trait in `extenddb-storage`:
   24 h retention TTL index.
 - `gsi_backfill_worker`: drain `indexes` rows in `CREATING` state,
   scan the base collection with a persistent cursor, flip to ACTIVE.
-- `control_plane_worker`: flip `tables` rows from `CREATING` to
-  `ACTIVE` once their scheduled `status_transition_at` passes, and
-  finish the deletes left `DELETING` once theirs passes.
+  It skips a GSI that CreateTable wrote with its table while the
+  table is `CREATING`. The control-plane pass activates that GSI
+  with the table.
+- `control_plane_worker`: flip `tables` rows, with the GSIs created
+  with them, from `CREATING` to `ACTIVE` once their scheduled
+  `status_transition_at` passes. Finish the deletes left `DELETING`
+  once theirs passes.
 
 ## 13. Testing Strategy
 
@@ -1165,7 +1196,7 @@ The backend implements every trait in `extenddb-storage`:
 | Sequence assignment | Inside the write session | Prevents ordering holes where a fast writer commits a higher seq before a slower earlier one does. |
 | Stream shard ID | `shardId-{table_id}-{i:012}` | Cross-tenant isolation on same-named tables. |
 | Stream retention | 24h TTL index on `stream_records.created_at` + hourly cleanup worker | Primary enforcement at storage; worker is defense in depth. |
-| WriteConflict handling | Retry with jittered exponential backoff (50 attempts); TWI exhaustion → `TransactionCanceled` with synthetic `TransactionConflict` reasons | Bounded tail latency; DDB-canonical error surface. |
+| WriteConflict handling | Retry with jittered exponential backoff (up to 1,000 attempts or 10 s, whichever comes first); TWI exhaustion → `TransactionCanceled` with synthetic `TransactionConflict` reasons | Bounded tail latency; DDB-canonical error surface. |
 | UpdateItem concurrency | Configured transaction read concern + `_v` version filter + retry; native fast-path always `$inc: {_v: 1}` | Prevents lost updates; snapshot mode additionally supplies a point-in-time read view. |
 | Idempotency retention | Unique `(account_id, token)` index + 540s TTL + 600 ms data-plane age filter | Unique-index race safety under every accepted read concern; ≤10-min worst-case retention regardless of TTL-monitor cadence. |
 | Backups | Per-backup collection via server-side `$out` aggregation | No per-item driver traffic; metadata schema decoupled from collection name. |

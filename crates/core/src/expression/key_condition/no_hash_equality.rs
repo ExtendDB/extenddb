@@ -232,7 +232,10 @@ fn single_hash_attr(key_schema: &[KeySchemaElement]) -> Option<&str> {
 
 /// The top-level attribute a path names, with `#name` resolved; `None` when
 /// the name is not defined or the path is not an attribute.
-fn attr_of<'a>(path: &'a [PathElement], names: &'a HashMap<String, String>) -> Option<&'a str> {
+pub(super) fn attr_of<'a>(
+    path: &'a [PathElement],
+    names: &'a HashMap<String, String>,
+) -> Option<&'a str> {
     match path.first()? {
         PathElement::Attribute(name) => match name.strip_prefix('#') {
             Some(ref_name) => names.get(ref_name).map(String::as_str),
