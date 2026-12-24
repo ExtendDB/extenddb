@@ -877,6 +877,7 @@ fn apply_update_core(
     if !(absent && removes_only(actions)) {
         check_update_parents(actions, item, maps)?;
     }
+    check_set_through_index_past_the_end(actions, item, maps)?;
     let ordered = normalize_update_order(actions, maps)?;
     apply_update_validated(
         &ordered,
@@ -1066,6 +1067,53 @@ fn check_update_parents(
             return Err(StorageError::Validation(
                 "The document path provided in the update expression is invalid for update".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// A SET path that goes on through a list index past the end of the stored list is
+/// invalid for update, and the service says so ahead of a missing operand of the
+/// same clause, also when another clause appends the element (measured in
+/// us-east-1 on 2026-12-18). [`normalize_update_order`] reorders the clauses, so
+/// the first clause evaluated could otherwise fail on its operand first. Checked
+/// against the stored item, only where there is a reordering to do (two or more
+/// SET or REMOVE clauses through a list index).
+fn check_set_through_index_past_the_end(
+    actions: &[UpdateAction],
+    item: &Item,
+    maps: &ExpressionMaps,
+) -> Result<(), StorageError> {
+    let indexed = |a: &UpdateAction| {
+        matches!(a, UpdateAction::Set { .. } | UpdateAction::Remove { .. })
+            && action_path(a)
+                .iter()
+                .any(|e| matches!(e, PathElement::Index(_)))
+    };
+    if actions.iter().filter(|a| indexed(a)).count() < 2 {
+        return Ok(());
+    }
+    for action in actions {
+        let UpdateAction::Set { path, .. } = action else {
+            continue;
+        };
+        for (i, element) in path.iter().enumerate() {
+            let PathElement::Index(idx) = element else {
+                continue;
+            };
+            if i == 0 || i + 1 == path.len() {
+                continue;
+            }
+            let found = extenddb_core::expression::resolve_path(&path[..i], item, maps)
+                .map_err(|e| StorageError::Validation(e.to_string()))?;
+            if let Some(AttributeValue::L(list)) = found
+                && *idx >= list.len()
+            {
+                return Err(StorageError::Validation(
+                    "The document path provided in the update expression is invalid for update"
+                        .into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -2757,6 +2805,34 @@ mod write_guard_tests {
         assert!(update(&base, "ADD n :x", &[("x", n("2"))]).is_ok());
         assert!(update(&base, "ADD st :x", &[("x", set("b"))]).is_ok());
         assert!(update(&base, "DELETE st :x", &[("x", set("a"))]).is_ok());
+    }
+
+    /// A SET path that goes on through an index past the end of a list is invalid
+    /// for update, ahead of a missing operand of that clause, also when another
+    /// clause appends the element (measured in us-east-1 on 2026-12-18). Sorting the
+    /// clauses by index (XT-17) must not put the missing operand first.
+    #[test]
+    fn a_set_through_an_index_past_the_end_is_invalid_before_a_missing_operand() {
+        let base = item(&[
+            ("pk", s("p")),
+            ("sk", s("s")),
+            ("l", AttributeValue::L(vec![m(&[])])),
+        ]);
+        let invalid = "The document path provided in the update expression is invalid for update";
+        let m_ = [("m", m(&[]))];
+        assert_eq!(
+            msg(update(&base, "SET l[5] = :m, l[1].x = zz", &m_)),
+            invalid
+        );
+        assert_eq!(
+            msg(update(&base, "SET l[1].x = zz, l[5] = :m", &m_)),
+            invalid
+        );
+        // A missing operand with a valid path is still that error.
+        assert_eq!(
+            msg(update(&base, "SET l[5] = :m, l[0].x = zz", &m_)),
+            "The provided expression refers to an attribute that does not exist in the item"
+        );
     }
 
     #[test]
