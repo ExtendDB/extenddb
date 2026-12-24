@@ -516,6 +516,11 @@ pub enum TxnFailure {
     /// A document is nested deeper than the transaction can stage it (the KV
     /// sub-document `value too deep`, status 204). Retrying cannot help.
     TooDeep,
+    /// A statement other than COMMIT was sent and got no readable answer (a
+    /// timeout, a reset, a bad body). The COMMIT was never sent, so nothing
+    /// committed and the client may retry (503). The same loss at COMMIT is
+    /// `Ambiguous`.
+    Unanswered,
     /// A definite failure: nothing committed (`cause.raise = failed`, a refused
     /// connection, a local error), and retrying will not help.
     Fatal,
@@ -549,9 +554,10 @@ impl From<TxnError> for StorageError {
             TxnFailure::Conflict => {
                 StorageError::TransactionConflict("Transaction is ongoing for the item".to_string())
             }
-            TxnFailure::Expired | TxnFailure::NotPresent | TxnFailure::ResourceLimit => {
-                StorageError::Transient(e.message)
-            }
+            TxnFailure::Expired
+            | TxnFailure::NotPresent
+            | TxnFailure::ResourceLimit
+            | TxnFailure::Unanswered => StorageError::Transient(e.message),
             TxnFailure::TooDeep => StorageError::Validation(
                 "Item is nested too deeply to be written in a transaction \
                  (Couchbase sub-document depth limit)"
@@ -996,11 +1002,7 @@ impl QueryTxn {
         // A request that never reached the node changed nothing; one that was
         // sent but got no (readable) answer has an unknown outcome.
         let lost = |what: &str, e: reqwest::Error| TxnError {
-            failure: if e.is_connect() {
-                TxnFailure::Fatal
-            } else {
-                TxnFailure::Ambiguous
-            },
+            failure: lost_request_failure(statement, e.is_connect()),
             message: format!("query-txn {what}: {e}"),
         };
         let resp = self
@@ -1021,6 +1023,24 @@ impl QueryTxn {
             return Err(classify_txn_errors(errs));
         }
         Ok((http_status, body))
+    }
+}
+
+/// What a request that got no readable answer means for `statement`. A request
+/// that never reached the node changed nothing. A COMMIT that was sent and not
+/// answered has an unknown outcome. Any other statement lost before COMMIT was
+/// sent changed nothing that is committed, so the client may retry.
+fn lost_request_failure(statement: &str, connect_failed: bool) -> TxnFailure {
+    if connect_failed {
+        TxnFailure::Fatal
+    } else if statement
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("COMMIT")
+    {
+        TxnFailure::Ambiguous
+    } else {
+        TxnFailure::Unanswered
     }
 }
 
@@ -4936,6 +4956,40 @@ pub(crate) fn bucket_problems(
 
 #[cfg(test)]
 mod tests {
+    /// A lost answer before COMMIT is retryable (503); a lost COMMIT is an
+    /// unknown outcome; a refused connection changed nothing.
+    #[test]
+    fn a_lost_answer_is_retryable_before_commit_and_unknown_at_commit() {
+        use super::{StorageError, TxnError, TxnFailure, lost_request_failure};
+        for stmt in [
+            "BEGIN WORK",
+            "SELECT 1",
+            "INSERT INTO x VALUES (1)",
+            "ROLLBACK WORK",
+        ] {
+            assert_eq!(
+                lost_request_failure(stmt, false),
+                TxnFailure::Unanswered,
+                "{stmt}"
+            );
+        }
+        assert_eq!(
+            lost_request_failure("COMMIT WORK", false),
+            TxnFailure::Ambiguous
+        );
+        assert_eq!(
+            lost_request_failure(" commit work", false),
+            TxnFailure::Ambiguous
+        );
+        assert_eq!(lost_request_failure("BEGIN WORK", true), TxnFailure::Fatal);
+        assert_eq!(lost_request_failure("COMMIT WORK", true), TxnFailure::Fatal);
+        let e = TxnError {
+            failure: TxnFailure::Unanswered,
+            message: "m".into(),
+        };
+        assert!(matches!(StorageError::from(e), StorageError::Transient(_)));
+    }
+
     /// CB-18: a data-plane Query/Scan runs at `request_plus` so a ConsistentRead
     /// read sees the caller's own write. `not_bounded` (the default when no
     /// consistency is set) passes every other test, so pin the option itself.

@@ -1198,6 +1198,12 @@ fn index_key_refs(key_info: &TableKeyInfo) -> Vec<extenddb_core::validation::Ind
 /// (ValidationError), where DynamoDB rejects the others at the top level.
 /// Upstream ships this storage-contract hook (the SQLite/PostgreSQL backends
 /// call it); this backend never did.
+/// Whether the table has a global or local secondary index, so a write has
+/// index units to rate.
+fn has_indexes(key_info: &TableKeyInfo) -> bool {
+    !key_info.global_secondary_indexes.is_empty() || !key_info.local_secondary_indexes.is_empty()
+}
+
 fn validate_index_key_types(key_info: &TableKeyInfo, item: &Item) -> Result<(), StorageError> {
     extenddb_core::validation::validate_index_key_types(
         item,
@@ -6942,6 +6948,7 @@ fn commit_outcome(e: crate::conn::TxnError) -> Result<BridgeOutcome, StorageErro
         // ambiguous too (no skip marker, leases kept). Only `raise = failed`
         // (`Fatal`) says definitely that nothing committed.
         TxnFailure::NotPresent
+        | TxnFailure::Unanswered
         | TxnFailure::Ambiguous
         | TxnFailure::Unrecognised
         | TxnFailure::ResourceLimit => Ok(BridgeOutcome::Ambiguous(e.message)),
@@ -22210,12 +22217,26 @@ impl CouchbaseEngine {
                             } else {
                                 match cond {
                                     None => {
+                                        // The write stays blind; the old image is read
+                                        // only to rate the table's index writes.
+                                        if has_indexes(key_info) {
+                                            let (raw, _) = this.pin_read(&placement, dk).await?;
+                                            images[plan_ix] = (
+                                                raw.as_ref()
+                                                    .map(crate::item::document_to_item_lenient)
+                                                    .transpose()
+                                                    .map_err(|e| StorageError::Internal(e.to_string()))?,
+                                                Some(item.clone()),
+                                            );
+                                        }
                                         bridge_ops.push(serde_json::json!({
                                             "action": "upsert", "key": dk, "doc": doc,
                                         }));
                                         reasons.push(none_reason());
                                     }
                                     Some(_) if *attr_not_exists => {
+                                        // `create` fails if the item exists, so it is new.
+                                        images[plan_ix] = (None, Some(item.clone()));
                                         bridge_ops.push(serde_json::json!({
                                             "action": "create", "key": dk, "doc": doc,
                                         }));
@@ -22292,6 +22313,16 @@ impl CouchbaseEngine {
                             } else {
                                 match cond {
                                     None => {
+                                        if has_indexes(key_info) {
+                                            let (raw, _) = this.pin_read(&placement, dk).await?;
+                                            if let Some(d) = &raw {
+                                                images[plan_ix] = (
+                                                    Some(crate::item::document_to_item_lenient(d)
+                                                        .map_err(|e| StorageError::Internal(e.to_string()))?),
+                                                    None,
+                                                );
+                                            }
+                                        }
                                         bridge_ops.push(serde_json::json!({
                                             "action": "delete", "key": dk,
                                         }));
@@ -25158,11 +25189,11 @@ impl DataEngine for CouchbaseEngine {
     }
 
     /// The `(old, new)` image of each member, for the engine to rate its index
-    /// writes from. They come from the reads the transaction already makes: an
-    /// Update (it reads the item to apply its expression) and a Put or Delete that
-    /// has a condition or a stream. A blind Put or Delete reads nothing, so its
-    /// pair is `(None, None)` and its index units are not reported; reading the
-    /// item only to rate it would add a read to the commit path.
+    /// writes from. An Update, and a Put or Delete that has a condition or a
+    /// stream, read the item anyway. A Put or Delete with no condition on a table
+    /// that has a secondary index reads it only to rate the index writes (the write
+    /// itself stays blind); on a table with no index there is nothing to rate and
+    /// no read.
     fn transact_write_items(
         &self,
         ops: &[TransactWriteOp<'_>],
