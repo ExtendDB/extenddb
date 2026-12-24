@@ -12,6 +12,7 @@ use extenddb_core::validation::{
 };
 
 use crate::OperationContext;
+use crate::backup_requests::pitr::TABLE_NAME_REQUIRED;
 use crate::serialize_output;
 
 /// The error for a `CreateTable` body that does not deserialize. A missing
@@ -20,9 +21,7 @@ use crate::serialize_output;
 fn input_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("missing field") && msg.contains("TableName") {
-        return DynamoDbError::ValidationException(
-            "The parameter 'TableName' is required but was not present in the request".to_owned(),
-        );
+        return DynamoDbError::ValidationException(TABLE_NAME_REQUIRED.to_owned());
     }
     crate::deserialize_error(e)
 }
@@ -97,6 +96,14 @@ pub async fn handle_create_table(
     )?;
 
     crate::require_stream_enabled_member(&body)?;
+    // A tag without `Key` or `Value` fails the read before its end, where an
+    // absent `TableName` is found, and the service answers the absent
+    // `TableName` first (measured 2026-12-24).
+    if parsed.is_err() && body.get("TableName").is_none() && validate_tags_member(&body).is_err() {
+        return Err(DynamoDbError::ValidationException(
+            TABLE_NAME_REQUIRED.to_owned(),
+        ));
+    }
     let mut input = parsed?;
     enum_faults.check()?;
     input.resolve_table_throughput_mode();

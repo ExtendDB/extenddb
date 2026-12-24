@@ -1,0 +1,5 @@
+### TagResource, UntagResource and CreateTable: an absent or null tag key or value is an invalid tag
+
+**What changed** (#1241). A tag with no `Key` or no `Value`, or with a null one, and a null entry of `UntagResource` `TagKeys`, answered `SerializationException` with the text `Start of structure or map found where not expected: missing field ...` or `invalid type: null ...`. It now answers `ValidationException`, `The Tag Key provided is invalid, Key: null` or `The Tag Value provided is invalid, Value: null`, as DynamoDB does. The refusal comes where an invalid key or value would: tags in request order and the key of a tag before its value. On `TagResource` and `UntagResource` it comes after the ARN account check and before the table lookup. On `CreateTable` it comes after a bad or absent `TableName` and before the rest of the request.
+
+**Who is affected.** Clients that send such a tag and match the error type or text. Nothing is written in either case. No catalog migration or configuration change is required.

@@ -54,7 +54,7 @@ use crate::{OperationContext, serialize_output};
 /// on: `TableName` on the two continuous-backups operations, and
 /// `SourceTableName` (or `SourceTableArn`) or `TargetTableName` on the
 /// restores.
-const TABLE_NAME_REQUIRED: &str =
+pub(crate) const TABLE_NAME_REQUIRED: &str =
     "The parameter 'TableName' is required but was not present in the request";
 
 /// The one message every point-in-time recovery refusal carries.
