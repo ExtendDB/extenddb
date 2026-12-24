@@ -18,9 +18,10 @@
 //! body (#1106), so [`EnumFaults`] refuses them first. The typed read also
 //! takes any JSON value for some members of the model, and it does not read
 //! others. With a value replaced, a member of the wrong JSON type would then
-//! no longer stop the read, so [`EnumFaults`] refuses it as the service does. The typed read also stops at a missing member or an
-//! enum value outside its set, where the service reads on and refuses a
-//! member of the wrong JSON type after it (measured 2026-12-19).
+//! no longer stop the read, so [`EnumFaults`] refuses it as the service
+//! does. The typed read also stops at a missing member or an enum value
+//! outside its set, where the service reads on and refuses a member of the
+//! wrong JSON type after it (measured 2026-12-19).
 
 use serde_json::Value;
 
@@ -386,18 +387,16 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
                 None
             }
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
-                .iter()
-                .find_map(|element| wrong_type(element, &[inner])),
+            // The entries in order, as the service reads them: it passes a
+            // null entry and answers the first fault it meets (measured
+            // 2026-12-24).
+            (&List(inner), Value::Array(list)) => list.iter().find_map(|entry| match entry {
+                Value::Null => None,
+                Value::Object(_) => wrong_type(entry, &[inner]),
+                Value::Array(_) => Some(DynamoDbError::SerializationException(String::new())),
+                _ => Some(crate::serialization_exception(name.clone())),
+            }),
             (&Structure(_), Value::Array(_)) => {
-                Some(DynamoDbError::SerializationException(String::new()))
-            }
-            (&List(_), Value::Array(list))
-                if list
-                    .iter()
-                    .find(|e| !e.is_object() && !e.is_null())
-                    .is_some_and(Value::is_array) =>
-            {
                 Some(DynamoDbError::SerializationException(String::new()))
             }
             (&Enum | &Flag, Value::Object(_)) => Some(DynamoDbError::SerializationException(
@@ -422,12 +421,14 @@ fn is_read_through(fault: &DynamoDbError) -> bool {
 
 /// The overrides of a `RestoreTableFromBackup` body.
 const RESTORE: &[(&str, Shape)] = &[
+    ("BackupArn", Text),
     ("BillingModeOverride", Enum),
     ("GlobalSecondaryIndexOverride", List(INDEX)),
     ("LocalSecondaryIndexOverride", LSI),
     ("OnDemandThroughputOverride", ON_DEMAND),
     ("ProvisionedThroughputOverride", PROVISIONED),
     ("SSESpecificationOverride", SSE),
+    ("TargetTableName", Text),
     ("VectorIndexOverride", List(VECTOR_INDEX)),
 ];
 

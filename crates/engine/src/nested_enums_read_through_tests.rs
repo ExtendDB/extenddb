@@ -44,7 +44,7 @@ fn gsi(projection: Value) -> Value {
 /// Each request and the message of its `SerializationException`.
 fn rows() -> Vec<((&'static str, Value), &'static str)> {
     let missing = "arn:aws:dynamodb:us-east-1:000000000000:table/missing";
-    vec![
+    let mut rows = vec![
         (create(json!({"Tags": [["k", "v"]]})), ""),
         (
             create(json!({"Tags": [{"Key": "a", "Value": "b"}, ["k", "v"]]})),
@@ -129,6 +129,138 @@ fn rows() -> Vec<((&'static str, Value), &'static str)> {
             ),
             "",
         ),
+    ];
+    rows.extend(more_rows());
+    rows
+}
+
+fn update(members: Value) -> (&'static str, Value) {
+    let mut body = json!({"TableName": "missing"});
+    for (member, value) in members.as_object().expect("members are an object") {
+        body[member] = value.clone();
+    }
+    ("UpdateTable", body)
+}
+
+fn lsi(projection: Value) -> Value {
+    json!({
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+        "LocalSecondaryIndexes": [{
+            "IndexName": "lsi",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
+            "Projection": projection,
+        }],
+    })
+}
+
+/// The forms inside index lists, the other structure members, a null entry
+/// ahead of the form, empty arrays, and the boolean members as objects.
+fn more_rows() -> Vec<((&'static str, Value), &'static str)> {
+    let entry = |members: Value| {
+        let mut entry = json!({
+            "IndexName": "gsi",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+        });
+        for (member, value) in members.as_object().expect("members are an object") {
+            entry[member] = value.clone();
+        }
+        entry
+    };
+    vec![
+        (create(lsi(json!(["ALL"]))), ""),
+        (create(json!({"LocalSecondaryIndexes": [["lsi"]]})), ""),
+        (
+            create(
+                json!({"GlobalSecondaryIndexes": [entry(json!({"ProvisionedThroughput": [1, 1]}))]}),
+            ),
+            "",
+        ),
+        (
+            create(
+                json!({"GlobalSecondaryIndexes": [entry(json!({"OnDemandThroughput": [1, 1]}))]}),
+            ),
+            "",
+        ),
+        (
+            create(
+                json!({"GlobalSecondaryIndexes": [null, entry(json!({"Projection": ["ALL"]}))]}),
+            ),
+            "",
+        ),
+        (
+            create(json!({"GlobalSecondaryIndexes": [
+                null,
+                entry(json!({"Projection": {"ProjectionType": {"ALL": null}}})),
+            ]})),
+            OBJECT,
+        ),
+        (
+            create(
+                json!({"KeySchema": [null, {"AttributeName": "pk", "KeyType": {"HASH": null}}]}),
+            ),
+            OBJECT,
+        ),
+        // The fault inside the first entry answers, ahead of an array entry.
+        (
+            create(json!({"GlobalSecondaryIndexes": [
+                entry(json!({"Projection": {"ProjectionType": {"ALL": null}}})),
+                ["x"],
+            ]})),
+            OBJECT,
+        ),
+        (create(json!({"ProvisionedThroughput": []})), ""),
+        (create(json!({"SSESpecification": []})), ""),
+        (create(json!({"Tags": [[]]})), ""),
+        (
+            create(json!({"SSESpecification": {"Enabled": {"x": null}}})),
+            OBJECT,
+        ),
+        (
+            create(json!({"StreamSpecification": {"StreamEnabled": {"x": null}}})),
+            OBJECT,
+        ),
+        (update(json!({"SSESpecification": [true]})), ""),
+        (update(json!({"OnDemandThroughput": [1, 1]})), ""),
+        (update(json!({"WarmThroughput": [1, 1]})), ""),
+        (update(json!({"ReplicaUpdates": [["r"]]})), ""),
+        (
+            update(
+                json!({"GlobalSecondaryIndexUpdates": [{"Create": entry(json!({"Projection": ["ALL"]}))}]}),
+            ),
+            "",
+        ),
+        (
+            update(json!({"GlobalSecondaryIndexUpdates": [{"Update": ["gsi"]}]})),
+            "",
+        ),
+        (
+            update(json!({"GlobalSecondaryIndexUpdates": [
+                null,
+                {"Update": {"IndexName": "gsi", "ProvisionedThroughput": [1, 1]}},
+            ]})),
+            "",
+        ),
+        (
+            (
+                "TagResource",
+                json!({
+                    "ResourceArn": "arn:aws:dynamodb:us-east-1:000000000000:table/missing",
+                    "Tags": [null, {"Key": "a", "Value": "b"}, ["k", "v"]],
+                }),
+            ),
+            "",
+        ),
     ]
 }
 
@@ -165,9 +297,13 @@ async fn the_first_member_of_the_wrong_type_answers() {
     };
     let array = || ("AttributeDefinitions", json!([["pk", "S"]]));
     let text = || ("KeySchema", json!("x"));
+    // A tag whose Key is a number ahead of a tag written as an array: the
+    // number answers, with the typed read's text (#1012).
+    let tags = json!([{"Key": 5, "Value": "v"}, ["k", "v"]]);
     for (body, no_message) in [
         (body(array(), text()), true),
         (body(text(), array()), false),
+        (body(("Tags", tags), ("Bogus", json!(null))), false),
     ] {
         let shown = body.to_string();
         match dispatch("CreateTable", body, &ctx, "")
@@ -264,6 +400,24 @@ async fn restore_overrides_read_through() {
             json!({"PAY_PER_REQUEST": null}),
             OBJECT,
         ),
+        ("LocalSecondaryIndexOverride", json!([["i"]]), ""),
+        (
+            "LocalSecondaryIndexOverride",
+            json!([{"IndexName": "i", "Projection": ["ALL"]}]),
+            "",
+        ),
+        ("VectorIndexOverride", json!([["v"]]), ""),
+        (
+            "GlobalSecondaryIndexOverride",
+            index(json!({"ProvisionedThroughput": [1, 1]})),
+            "",
+        ),
+        (
+            "GlobalSecondaryIndexOverride",
+            json!([null, {"IndexName": "gsi", "Projection": ["ALL"]}]),
+            "",
+        ),
+        ("ProvisionedThroughputOverride", json!([]), ""),
     ] {
         for (backup, target) in [("not-an-arn", "a*"), (arn, "ab"), (arn, "valid-name")] {
             let body = json!({"BackupArn": backup, "TargetTableName": target, member: value});
@@ -287,4 +441,26 @@ async fn restore_overrides_read_through() {
         "GlobalSecondaryIndexOverride": index(json!({})),
     });
     assert!(crate::check_read_through_members("RestoreTableFromBackup", &plain).is_ok());
+    // A TargetTableName of the wrong JSON type ahead of an object override
+    // answers first; the override first answers for the object.
+    let mut first = serde_json::Map::new();
+    first.insert("TargetTableName".to_owned(), json!(5));
+    first.insert("BackupArn".to_owned(), json!(arn));
+    first.insert(
+        "BillingModeOverride".to_owned(),
+        json!({"PROVISIONED": null}),
+    );
+    assert!(
+        crate::check_read_through_members("RestoreTableFromBackup", &Value::Object(first)).is_ok()
+    );
+    let mut second = serde_json::Map::new();
+    second.insert(
+        "BillingModeOverride".to_owned(),
+        json!({"PROVISIONED": null}),
+    );
+    second.insert("TargetTableName".to_owned(), json!(5));
+    match crate::check_read_through_members("RestoreTableFromBackup", &Value::Object(second)) {
+        Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, OBJECT),
+        other => panic!("answered {other:?}"),
+    }
 }
