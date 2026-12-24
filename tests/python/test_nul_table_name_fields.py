@@ -29,6 +29,9 @@ from helpers import (
 
 NUL = "\u0000"
 BAD = f"t367{NUL}name"
+KEY = {"pk": {"S": "a"}}
+ITEM_SHORT = "Member must have length greater than or equal to 3"
+ITEM_LONG = "Member must have length less than or equal to 255"
 
 
 @pytest.fixture()
@@ -166,7 +169,8 @@ class TestTableNameFieldsBeyondTableName:
 
 class TestSeveralConstraintsAtOnce:
     """A name that fails the pattern and a length bound lists both clauses,
-    the length first, under `2 validation errors detected:`."""
+    the length first, under `2 validation errors detected:`, except in the
+    item operations of `test_item_operations`."""
 
     @pytest.mark.parametrize(
         ("name", "length_clause"),
@@ -233,6 +237,51 @@ class TestSeveralConstraintsAtOnce:
             for clause in (length_clause, MEMBER_PATTERN)
         )
         assert_validation(exc.value, f"2 validation errors detected: {first}; {second}")
+
+    # Issue #1129, measured on 2026-12-24 (us-east-1): with their Key or
+    # Item, even an empty one, these operations count characters, the five
+    # give the length clause alone and UpdateItem lists the pattern first.
+    @pytest.mark.parametrize("member", [pytest.param(KEY, id="key"), pytest.param({}, id="empty")])
+    @pytest.mark.parametrize(
+        ("call", "pattern_first"),
+        [
+            pytest.param(lambda c, t, k: c.get_item(TableName=t, Key=k), False, id="GetItem"),
+            pytest.param(lambda c, t, k: c.put_item(TableName=t, Item=k), False, id="PutItem"),
+            pytest.param(
+                lambda c, t, k: c.delete_item(TableName=t, Key=k), False, id="DeleteItem"
+            ),
+            pytest.param(lambda c, t, k: c.query(TableName=t), False, id="Query"),
+            pytest.param(lambda c, t, k: c.scan(TableName=t), False, id="Scan"),
+            pytest.param(
+                lambda c, t, k: c.update_item(TableName=t, Key=k), True, id="UpdateItem"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("name", "length_clause"),
+        [
+            pytest.param("\U0001f600a", ITEM_SHORT, id="emoji-a"),
+            pytest.param("a!", ITEM_SHORT, id="a-bang"),
+            pytest.param("\u00e9\u00e9", ITEM_SHORT, id="2-e-acute"),
+            pytest.param("a" * 255 + "\U0001f600", ITEM_LONG, id="255-a-emoji"),
+            pytest.param("\u00e9" * 256, ITEM_LONG, id="256-e-acute"),
+            pytest.param("\U0001f600" * 128, None, id="128-emoji"),
+        ],
+    )
+    def test_item_operations(self, raw_client, call, pattern_first, name, length_clause, member):
+        with pytest.raises(ClientError) as exc:
+            call(raw_client, name, member)
+        if length_clause is None:
+            assert_member_pattern(exc.value, "tableName", name)
+            return
+        length, pattern = (
+            f"Value '{name}' at 'tableName' failed to satisfy constraint: {clause}"
+            for clause in (length_clause, MEMBER_PATTERN)
+        )
+        if pattern_first:
+            assert_validation(exc.value, f"2 validation errors detected: {pattern}; {length}")
+        else:
+            assert_validation(exc.value, f"1 validation error detected: {length}")
 
 
 SHORT = "Member must have length greater than or equal to 3"
