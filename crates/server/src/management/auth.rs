@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use extenddb_storage::management_store::{AdminStore, OpError};
+use extenddb_storage::management_store::{OpError, PasswordHashStore};
 
 use crate::rate_limit::LoginRefusal;
 
@@ -23,7 +23,7 @@ const MAX_AUTH_HEADER_LEN: usize = 8 * 1024;
 const WWW_AUTHENTICATE_BASIC: &str = "Basic realm=\"extenddb\"";
 
 /// The 401 answered to a wrong password or an unknown principal.
-fn invalid_credentials() -> Response {
+pub(crate) fn invalid_credentials() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(axum::http::header::WWW_AUTHENTICATE, WWW_AUTHENTICATE_BASIC)],
@@ -88,6 +88,34 @@ pub async fn authenticate(
     rate_limiter: &dyn extenddb_storage::management_store::RateLimitStore,
     peer: SocketAddr,
 ) -> Result<CallerIdentity, Response> {
+    authenticate_verified(headers, store, rate_limiter, peer)
+        .await
+        .map(|(identity, _)| identity)
+}
+
+/// The credentials [`authenticate_verified`] accepted, kept so that a route
+/// that reads a body can check after the body that they still hold (see
+/// [`verify_again`]).
+pub(crate) struct Verified {
+    /// The principal as the `Authorization` header names it.
+    username: String,
+    password: String,
+    /// Where the hash was read: the admin of that name, or the IAM user.
+    user: Option<(String, String)>,
+    /// The stored hash the password was verified against.
+    hash: String,
+    peer: SocketAddr,
+}
+
+/// [`authenticate`], also returning the credentials it accepted and the
+/// stored hash it verified the password against.
+#[allow(clippy::result_large_err)] // axum Response as rejection is this module's idiom
+pub(crate) async fn authenticate_verified(
+    headers: &HeaderMap,
+    store: &dyn extenddb_storage::CatalogStore,
+    rate_limiter: &dyn extenddb_storage::management_store::RateLimitStore,
+    peer: SocketAddr,
+) -> Result<(CallerIdentity, Verified), Response> {
     let header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -153,11 +181,23 @@ pub async fn authenticate(
     let attempt = crate::rate_limit::begin_login(rate_limiter, username, peer)
         .await
         .map_err(refusal_response)?;
+    let verified = |user: Option<(String, String)>, hash: String| Verified {
+        username: username.to_owned(),
+        password: password.to_owned(),
+        user,
+        hash,
+        peer,
+    };
 
     // Try admin auth first. A storage error returns 500 without recording a
     // failure: no password was checked, so nothing counts against the caller.
     match try_admin_auth(username, password, store).await? {
-        AdminAuth::Authenticated(identity) => return Ok(identity),
+        AdminAuth::Authenticated(hash) => {
+            return Ok((
+                CallerIdentity::Admin(username.to_owned()),
+                verified(None, hash),
+            ));
+        }
         AdminAuth::WrongPassword => {
             attempt.record_failure(rate_limiter).await;
             return Err(invalid_credentials());
@@ -167,11 +207,71 @@ pub async fn authenticate(
 
     // Try IAM user auth: username format is `account_id/user_name`.
     match try_iam_user_auth(username, password, store).await? {
-        Some(identity) => Ok(identity),
+        Some((account_id, user_name, hash)) => Ok((
+            CallerIdentity::IamUser {
+                account_id: account_id.clone(),
+                user_name: user_name.clone(),
+            },
+            verified(Some((account_id, user_name)), hash),
+        )),
         None => {
             attempt.record_failure(rate_limiter).await;
             Err(invalid_credentials())
         }
+    }
+}
+
+/// Check, after the body of a request is read, that the credentials
+/// [`authenticate_verified`] accepted when the headers arrived still hold,
+/// as a check that ran after the body would find.
+///
+/// When the stored hash is the one the password was verified against, they
+/// hold, and nothing is checked or counted. When the principal is gone, or
+/// its hash changed, the request is a new login attempt: it is admitted or
+/// refused 429 by the failed-login limits, the password is checked against
+/// the new hash (one bcrypt check), and a wrong password or a principal that
+/// is gone is answered 401 and recorded as a failure, as [`authenticate`]
+/// records it. A password set to the same value passes.
+#[allow(clippy::result_large_err)] // axum Response as rejection is this module's idiom
+pub(crate) async fn verify_again(
+    verified: &Verified,
+    store: &dyn extenddb_storage::CatalogStore,
+) -> Result<(), Response> {
+    let read = match &verified.user {
+        None => store.get_admin_password_hash(&verified.username).await,
+        Some((account_id, user_name)) => store.get_user_password_hash(account_id, user_name).await,
+    };
+    let hash = read.map_err(|e| {
+        log_password_check_error(
+            "Management API: DB error during the check after the body",
+            &e,
+        );
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })?;
+    if hash.as_deref() == Some(verified.hash.as_str()) {
+        return Ok(());
+    }
+
+    let attempt = crate::rate_limit::begin_login(store, &verified.username, verified.peer)
+        .await
+        .map_err(refusal_response)?;
+    let valid = match hash {
+        Some(hash) => extenddb_storage::password::verify_password(verified.password.clone(), hash)
+            .await
+            .map_err(|e| {
+                log_password_check_error(
+                    "Management API: DB error during the check after the body",
+                    &e,
+                );
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            })?,
+        None => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        attempt.record_failure(store).await;
+        Err(invalid_credentials())
     }
 }
 
@@ -183,9 +283,23 @@ pub async fn authenticate_admin(
     rate_limiter: &dyn extenddb_storage::management_store::RateLimitStore,
     peer: SocketAddr,
 ) -> Result<String, Response> {
-    match authenticate(headers, store, rate_limiter, peer).await? {
-        CallerIdentity::Admin(name) => Ok(name),
-        CallerIdentity::IamUser { .. } => {
+    authenticate_admin_verified(headers, store, rate_limiter, peer)
+        .await
+        .map(|(name, _)| name)
+}
+
+/// [`authenticate_admin`], also returning what [`authenticate_verified`]
+/// returns.
+#[allow(clippy::result_large_err)] // axum Response as rejection is this module's idiom
+pub(crate) async fn authenticate_admin_verified(
+    headers: &HeaderMap,
+    store: &dyn extenddb_storage::CatalogStore,
+    rate_limiter: &dyn extenddb_storage::management_store::RateLimitStore,
+    peer: SocketAddr,
+) -> Result<(String, Verified), Response> {
+    match authenticate_verified(headers, store, rate_limiter, peer).await? {
+        (CallerIdentity::Admin(name), verified) => Ok((name, verified)),
+        (CallerIdentity::IamUser { .. }, _) => {
             Err((StatusCode::FORBIDDEN, "Admin access required").into_response())
         }
     }
@@ -193,76 +307,88 @@ pub async fn authenticate_admin(
 
 /// Outcome of checking a password against the admin store.
 enum AdminAuth {
-    Authenticated(CallerIdentity),
+    /// The password matches this stored hash.
+    Authenticated(String),
     /// The admin exists and the password is wrong; do not fall through to IAM.
     WrongPassword,
     /// No admin of that name; fall through to IAM user auth.
     NotFound,
 }
 
-/// Check `password` for admin `username`. `Err` is the 500 answered to a
-/// storage error, including a timed-out wait for a bcrypt slot.
+/// Check `password` for admin `username`, against the stored hash it reads.
+/// `Err` is the 500 answered to a storage error, including a timed-out wait
+/// for a bcrypt slot.
 #[allow(clippy::result_large_err)] // axum Response as rejection is this module's idiom
 async fn try_admin_auth(
     username: &str,
     password: &str,
-    store: &dyn AdminStore,
+    store: &dyn PasswordHashStore,
 ) -> Result<AdminAuth, Response> {
-    let result = store
-        .verify_admin_password(username, password)
+    let db_error = |e: OpError| {
+        log_password_check_error("Management API: DB error during auth", &e);
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    };
+    let Some(hash) = store
+        .get_admin_password_hash(username)
         .await
-        .map_err(|e| {
-            log_password_check_error("Management API: DB error during auth", &e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        })?;
-
-    Ok(match result {
-        Some(true) => AdminAuth::Authenticated(CallerIdentity::Admin(username.to_owned())),
-        Some(false) => AdminAuth::WrongPassword,
-        None => AdminAuth::NotFound,
+        .map_err(db_error)?
+    else {
+        return Ok(AdminAuth::NotFound);
+    };
+    let valid = extenddb_storage::password::verify_password(password.to_owned(), hash.clone())
+        .await
+        .map_err(db_error)?;
+    Ok(if valid {
+        AdminAuth::Authenticated(hash)
+    } else {
+        AdminAuth::WrongPassword
     })
 }
 
-/// Check `password` for IAM user `account_id/user_name`. `Ok(None)` is a
-/// wrong password, an unknown user or a name without `/`; `Err` is the 500
-/// answered to a storage error, including a timed-out wait for a bcrypt slot.
+/// Check `password` for IAM user `account_id/user_name`, against the stored
+/// hash it reads. `Ok(Some(..))` is the account, the user and the hash;
+/// `Ok(None)` is a wrong password, an unknown user, a user without a console
+/// password or a name without `/`; `Err` is the 500 answered to a storage
+/// error, including a timed-out wait for a bcrypt slot.
 ///
-/// A name without `/` names no IAM user. It is checked against a fixed hash,
-/// so that it runs one bcrypt check, as a login for an existing admin or IAM
-/// user does.
+/// Without a stored hash the password is checked against a fixed hash, so
+/// that the login runs one bcrypt check, as a login for an existing admin or
+/// IAM user does.
 #[allow(clippy::similar_names)]
 #[allow(clippy::result_large_err)] // axum Response as rejection is this module's idiom
 async fn try_iam_user_auth(
     username: &str,
     password: &str,
-    store: &dyn extenddb_storage::CatalogStore,
-) -> Result<Option<CallerIdentity>, Response> {
-    let user = username.split_once('/');
-    let checked = match user {
-        Some((acct_id, uname)) => {
-            store
-                .verify_iam_user_password(acct_id, uname, password)
-                .await
-        }
-        None => extenddb_storage::password::verify_stored_password(password.to_owned(), None).await,
-    };
-    let valid = checked.map_err(|e| {
+    store: &dyn PasswordHashStore,
+) -> Result<Option<(String, String, String)>, Response> {
+    let db_error = |e: OpError| {
         log_password_check_error("Management API: DB error during IAM user auth", &e);
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })?;
+    };
+    let user = username.split_once('/');
+    let hash = match user {
+        Some((acct_id, uname)) => store
+            .get_user_password_hash(acct_id, uname)
+            .await
+            .map_err(db_error)?,
+        None => None,
+    };
+    let valid =
+        extenddb_storage::password::verify_stored_password(password.to_owned(), hash.clone())
+            .await
+            .map_err(db_error)?;
 
-    Ok(match user {
-        Some((acct_id, uname)) if valid => Some(CallerIdentity::IamUser {
-            account_id: acct_id.to_owned(),
-            user_name: uname.to_owned(),
-        }),
+    Ok(match (user, hash) {
+        (Some((acct_id, uname)), Some(hash)) if valid => {
+            Some((acct_id.to_owned(), uname.to_owned(), hash))
+        }
         _ => None,
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use extenddb_storage::management_store::{AdminEntry, ManagementStore, OpResult};
+    use extenddb_storage::management_store::{AdminStore, ManagementStore, OpResult};
     use extenddb_storage::password::{VERIFY_OVERLOADED, count_verifications};
     use futures::future::BoxFuture;
 
@@ -472,32 +598,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// An admin store whose password check fails with `OpError::Internal`
+    /// A hash store whose admin hash read fails with `OpError::Internal`
     /// carrying `message`. Logins call nothing else on it.
     pub(crate) struct FailingAdmins {
         pub(crate) message: &'static str,
     }
 
-    impl AdminStore for FailingAdmins {
-        fn create_admin(&self, _: &str, _: &str) -> BoxFuture<'_, OpResult<()>> {
-            unreachable!("a login does not create admins")
-        }
-
-        fn list_admins(&self) -> BoxFuture<'_, OpResult<Vec<AdminEntry>>> {
-            unreachable!("a login does not list admins")
-        }
-
-        fn delete_admin(&self, _: &str) -> BoxFuture<'_, OpResult<()>> {
-            unreachable!("a login does not delete admins")
-        }
-
-        fn change_admin_password(&self, _: &str, _: &str) -> BoxFuture<'_, OpResult<()>> {
-            unreachable!("a login does not change passwords")
-        }
-
-        fn verify_admin_password(&self, _: &str, _: &str) -> BoxFuture<'_, OpResult<Option<bool>>> {
+    impl PasswordHashStore for FailingAdmins {
+        fn get_admin_password_hash(&self, _: &str) -> BoxFuture<'_, OpResult<Option<String>>> {
             let error = OpError::Internal(self.message.to_owned());
             Box::pin(async move { Err(error) })
+        }
+
+        fn get_user_password_hash(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> BoxFuture<'_, OpResult<Option<String>>> {
+            unreachable!("the admin step fails first")
         }
     }
 

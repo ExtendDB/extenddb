@@ -5505,14 +5505,128 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with no ShardIterator answers SerializationException",
-      "op": "GetRecords",
+      "name": "DescribeStream StreamArn: DescribeStream with no StreamArn answers Invalid StreamArn",
+      "op": "DescribeStream",
       "body": {},
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a Limit of 0 answers Invalid StreamArn",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": 0
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a string Limit answers SerializationException",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": "x"
+      },
       "error": "SerializationException",
       "checks": [
         {
           "path": "/Message",
-          "equals": "missing field `ShardIterator`"
+          "equals": "invalid type: string \"x\", expected i64"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a string Limit answers STRING_VALUE",
+      "op": "GetRecords",
+      "body": {
+        "Limit": "x"
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a true Limit answers TRUE_VALUE",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": true
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "TRUE_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside an out-of-range Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1e+20
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {},
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },
@@ -5531,16 +5645,16 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers SerializationException",
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers Missing ShardIterator",
       "op": "GetRecords",
       "body": {
         "ShardIterator": null
       },
-      "error": "SerializationException",
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Message",
-          "equals": "invalid type: null, expected a string"
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },
