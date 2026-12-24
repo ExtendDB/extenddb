@@ -7,13 +7,16 @@ Measured against the service in us-east-1 on 24 December 2026, each request
 sent twice with the same answer. A partition other than `aws`, then a region
 other than the server's, is answered ahead of the table segment, the account
 and the resource type. The control-plane operations answer `Invalid AWS
-partition in '<arn>'` or `Invalid AWS region in '<arn>'`; another account is
-answered first there with `Access is denied`. The item operations and the
+partition in '<arn>'` or `Invalid AWS region in '<arn>'`; an account that does
+not exist is answered first there with `Access is denied`. The item operations and the
 transaction members give `Invalid AWS partition` or `Invalid AWS region` in the
 frame at the member's location, and the batch operations the map-key list. On
 the item operations an empty region gets the `Valid ARN format is ...` frame
-ahead of a bad partition or vendor.
+ahead of a bad partition or vendor. An empty partition gets that frame on every
+operation, ahead of every other segment.
 """
+
+import json
 
 import pytest
 from botocore.exceptions import ClientError
@@ -50,7 +53,9 @@ def table(raw_client):
     wait_for_active(raw_client, name)
     arn = raw_client.describe_table(TableName=name)["Table"]["TableArn"]
     _, _, _, region, account, _ = arn.split(":", 5)
-    other = "eu-west-1" if region == "us-west-2" else "us-west-2"
+    # us-east-1 is the other region on any other server, so a check against a
+    # fixed us-east-1 instead of the server's region fails here.
+    other = "us-east-1" if region != "us-east-1" else "us-west-2"
     yield {"name": name, "region": region, "other": other, "account": account}
     try:
         raw_client.delete_table(TableName=name)
@@ -60,7 +65,8 @@ def table(raw_client):
 
 
 def _cases(t):
-    """(ARN, control-plane segment or None for the frame, item constraint)."""
+    """(ARN, control-plane segment or None for the frame at tableName, item
+    constraint)."""
     n, r, o, a = t["name"], t["region"], t["other"], t["account"]
     return [
         (f"arn:aws-cn:dynamodb:{r}:{a}:table/{n}", "AWS partition", "Invalid AWS partition"),
@@ -83,6 +89,18 @@ def _cases(t):
         (f"arn:aws:dynamodb::{a}:table/ab", "AWS region", FRAME),
         (f"arn:aws-cn:dynamodb::{a}:table/{n}", "AWS partition", FRAME),
         (f"arn:aws:s3::{a}:table/{n}", "vendor code", FRAME),
+        (f"arn:aws:dynamodb:us-ea\u0000st-1:{a}:table/{n}", "AWS region", "Invalid AWS region"),
+        (f"arn:aws:dynamodb:xx-nowhere-9:{a}:table/{n}", "AWS region", "Invalid AWS region"),
+        (f"arn:aws-cn:dynamodb::{a}:global-table/{n}", "AWS partition", FRAME),
+        (f"arn:aws-cn:s3:{r}:{a}:bucket/x", "AWS partition", "Invalid AWS partition"),
+        (f"arn:aws:s3:{r}:{a}:bucket/x", "vendor code", "Invalid vendor code"),
+        (f"arn:aws-cn:dynamodb:{r}:{a}:table/{n}/index/i1", None, FRAME),
+        (f"arn:aws:dynamodb:{o}:{a}:table/{n}/index/i1", None, FRAME),
+        (f"arn::dynamodb:{o}:{a}:table/{n}", None, FRAME),
+        (f"arn::dynamodb:{r}:{a}:table/{n}", None, FRAME),
+        (f"arn::dynamodb::{a}:table/{n}", None, FRAME),
+        (f"arn::dynamodb:{o}:{a}:table/ab", None, FRAME),
+        (f"arn::s3:{r}:{a}:table/{n}", None, FRAME),
     ]
 
 
@@ -103,16 +121,21 @@ def _at(arn, location, constraint):
 
 
 def test_control_plane_operations_name_the_segment(raw_client, table):
-    for arn, segment, _ in _cases(table):
-        want = f"1 validation error detected: Invalid {segment} in '{arn}'"
+    for arn, segment, constraint in _cases(table):
+        if segment:
+            want = f"1 validation error detected: Invalid {segment} in '{arn}'"
+        else:
+            want = _at(arn, "tableName", constraint)
         for call in [
             lambda: raw_client.describe_table(TableName=arn),
             lambda: raw_client.describe_time_to_live(TableName=arn),
             lambda: raw_client.describe_continuous_backups(TableName=arn),
             lambda: raw_client.update_table(TableName=arn, BillingMode="PAY_PER_REQUEST"),
             lambda: raw_client.list_backups(TableName=arn),
+            lambda: raw_client.create_backup(TableName=arn, BackupName="b794"),
+            lambda: raw_client.delete_table(TableName=arn),
         ]:
-            assert _message(call) == want
+            assert _message(call) == want, arn
 
 
 def test_item_operations_give_the_segment_at_table_name(raw_client, table):
@@ -152,8 +175,13 @@ def test_batch_keys_get_the_map_key_list(raw_client, table):
             lambda: raw_client.batch_write_item(
                 RequestItems={arn: [{"PutRequest": {"Item": {"pk": {"S": "p"}}}}]}),
         ]:
-            assert _message(call).endswith(f"at 'requestItems' failed to satisfy constraint: "
-                                           f"{MAP_KEYS_ARN}")
+            message = _message(call)
+            # The service writes the whole map in the value and ExtendDB the key.
+            assert message.startswith("1 validation error detected: Value '"), message
+            value = message.split(" at 'requestItems'")[0]
+            assert arn in value or json.dumps(arn)[1:-1] in value, message
+            assert message.endswith(
+                f"at 'requestItems' failed to satisfy constraint: {MAP_KEYS_ARN}"), message
 
 
 def test_another_account_is_answered_first_on_the_control_plane_only(raw_client, table):

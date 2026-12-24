@@ -563,3 +563,39 @@ def test_import_table_name_is_read_as_a_name(env, table):
         expected = f"arn:aws:dynamodb:{env['region']}:{env['caller']}:table/{value}"
         assert code == "AccessDeniedException", (policy, code, msg)
         assert msg.endswith(f"dynamodb:ImportTable on resource: {expected}"), (policy, msg)
+
+
+def test_table_name_arn_of_another_partition_or_region_in_a_known_account(env, table):
+    # Measured 2026-12-24, twice each (#794): in an account that exists, the
+    # control plane answers a partition, vendor or region fault before the
+    # account; in one that does not, it answers "Access is denied".
+    d = _principal(env, ALLOW_ALL)["dynamodb"]
+    region, name = env["region"], table["name"]
+    other = "us-east-1" if region != "us-east-1" else "us-west-2"
+    calls = [
+        lambda a: d.describe_table(TableName=a),
+        lambda a: d.describe_time_to_live(TableName=a),
+        lambda a: d.describe_continuous_backups(TableName=a),
+        lambda a: d.update_table(TableName=a, BillingMode="PAY_PER_REQUEST"),
+        lambda a: d.delete_table(TableName=a),
+        lambda a: d.update_time_to_live(
+            TableName=a, TimeToLiveSpecification={"Enabled": True, "AttributeName": "ttl"}),
+        lambda a: d.update_continuous_backups(
+            TableName=a,
+            PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": False}),
+        lambda a: d.create_backup(TableName=a, BackupName="b794"),
+        lambda a: d.list_backups(TableName=a),
+    ]
+    for segment, form in [
+        ("AWS region", f"arn:aws:dynamodb:{other}:{{}}:table/{name}"),
+        ("AWS region", f"arn:aws:dynamodb::{{}}:table/{name}"),
+        ("AWS partition", f"arn:aws-cn:dynamodb:{region}:{{}}:table/{name}"),
+        ("vendor code", f"arn:aws:s3:{region}:{{}}:table/{name}"),
+    ]:
+        known, unknown = form.format(env["known"]), form.format(env["unknown"])
+        for call in calls:
+            assert _error(lambda: call(known)) == (
+                "ValidationException",
+                f"1 validation error detected: Invalid {segment} in '{known}'",
+            ), known
+            assert _error(lambda: call(unknown)) == ACCESS_IS_DENIED, unknown

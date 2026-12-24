@@ -15,12 +15,12 @@
 //! | `TableName` | sentence at `'tableName'` |
 //! |---|---|
 //! | not a plain table ARN (too few fields, a resource without a `/`, an index, stream or backup suffix) | the `Valid ARN format is ...` frame |
-//! | an empty region, on the item operations | the frame, ahead of every row below (measured 2026-12-24) |
-//! | a partition other than `aws`, the empty one excepted | `Invalid AWS partition`, ahead of every row below (measured 2026-12-24) |
+//! | an empty partition, and on the item operations an empty region | the frame, ahead of every row below (measured 2026-12-24) |
+//! | a partition other than `aws` | `Invalid AWS partition`, ahead of every row below, another service with one `/` in its resource included (measured 2026-12-24) |
 //! | a `dynamodb` ARN whose resource has exactly one `/` and a type other than `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account); a region that is not the server's, an empty region or, on item operations, an empty account is answered first, in that order, as below |
 //! | the same with an empty region (`global-table/`), whatever the account | control plane: `Invalid AWS region in '<arn>'`; item operations: the frame (measured) |
 //! | the same with a region and an empty account | `Invalid subscriber ID` on the item operations (measured) |
-//! | the same with an empty partition, or a resource with two or more `/` | the frame |
+//! | the same with a resource with two or more `/` | the frame |
 //! | a plain table ARN of another service | `Invalid vendor code` (measured 2026-11-07) |
 //! | a region segment that is not the server's, compared as written | `Invalid AWS region` (measured 2026-12-24 with another region, `US-EAST-1` and U+0000) |
 //! | an empty region, on the control plane | `Invalid AWS region in '<arn>'` (measured 2026-12-24) |
@@ -30,8 +30,7 @@
 //! | an account segment that is not 12 ASCII digits, the empty one included | `Invalid subscriber ID` |
 //!
 //! The item operations count the table segment's length in UTF-8 bytes, the
-//! control-plane operations in UTF-16 code units (measured 2026-11-20). An
-//! empty table segment with an empty partition keeps the frame.
+//! control-plane operations in UTF-16 code units (measured 2026-11-20).
 //!
 //! In `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems`, a
 //! `RequestItems` key or a member's `TableName` in the caller's account whose
@@ -47,7 +46,9 @@
 //! `authz_resource::cross_account` gives that answer for an ARN `arn::parse`
 //! reads, so the gate passes those on. For any other shape the gate gives
 //! that layer's answer for an account that does not exist, `Access is denied`
-//! (derived for an account the catalog holds). This covers `DescribeTable`
+//! (derived for an account the catalog holds; for an account it holds,
+//! `cross_account` answers a partition, vendor or region fault first, through
+//! [`check_known_account_table_arn`]). This covers `DescribeTable`
 //! with `arn:aws:s3:::<name>`, whose empty account segment is not the
 //! caller's (AccessDeniedException, measured 2026-10-24). In the caller's
 //! account they answer the shape and the table segment as the item operations
@@ -155,18 +156,16 @@ pub(crate) fn table_arn_fault(arn: &str, control_plane: bool, region: &str) -> O
     let Some(f) = fields(arn) else {
         return Some(ArnFault::NotPlainTable);
     };
-    // On the item operations an empty region gets the frame ahead of every
-    // other segment, a bad partition or vendor included (measured
-    // 2026-12-24, #794).
-    if f.region.is_empty() && !control_plane {
+    // An empty partition, and on the item operations an empty region, get
+    // the frame ahead of every other segment (measured 2026-12-24, #794).
+    if f.partition.is_empty() || (f.region.is_empty() && !control_plane) {
         return Some(ArnFault::NotPlainTable);
     }
     let table = match parse(arn) {
         Some(res) if res.sub.is_none() => res.table,
-        // `parse` reads no empty table segment. With an empty partition it
-        // keeps the frame; an empty region is answered below (measured
-        // 2026-12-13).
-        None if f.resource == "table/" && !f.partition.is_empty() => String::new(),
+        // `parse` reads no empty table segment; an empty region is answered
+        // below (measured 2026-12-13).
+        None if f.resource == "table/" => String::new(),
         _ => return Some(foreign_type_fault(arn, region).unwrap_or(ArnFault::NotPlainTable)),
     };
     // The partition, then the vendor, then the region, each ahead of the
@@ -207,28 +206,28 @@ fn foreign_region(region: &str, own: &str) -> bool {
     !region.is_empty() && region != own
 }
 
-/// A `dynamodb` ARN whose resource type is not `table`. The resource has a
-/// type only when it has exactly one `/` (`backup/<name>`); more or fewer
-/// keep the frame, as does an empty partition (measured in the review of
-/// #1963). Before the type, the service checks the region characters, then an
-/// empty region (the frame), then an empty account (`Invalid subscriber ID`
-/// on the item operations; the control plane answers an account of another
-/// caller before it gets here). A resource type was measured with `backup/`,
-/// `import/`, `stream/`, `Table/` in the caller's account and `global-table/`
-/// with an empty region. An account of 11 or 13 digits, letters or U+0000 is
-/// not checked and gets `Invalid resource type`. A partition or a region other
-/// than the server's comes first (measured 2026-12-24, #794).
+/// An ARN whose resource type is not `table`, or of another service. The
+/// resource has a type only when it has exactly one `/` (`backup/<name>`);
+/// more or fewer keep the frame (measured in the review of #1963, and on
+/// 2026-12-24 for `s3` and `aws-cn`). Before the type, the service checks the
+/// partition, then the vendor, then a region other than the server's, then an
+/// empty region (the frame on the item operations), then an empty account
+/// (`Invalid subscriber ID` on the item operations; the control plane answers
+/// an account of another caller before it gets here). A resource type was
+/// measured with `backup/`, `import/`, `stream/`, `Table/` in the caller's
+/// account and `global-table/` with an empty region. An account of 11 or 13
+/// digits, letters or U+0000 is not checked and gets `Invalid resource type`.
 fn foreign_type_fault(arn: &str, region: &str) -> Option<ArnFault> {
     let f = fields(arn)?;
-    if f.service != "dynamodb" || f.partition.is_empty() {
-        return None;
-    }
     let (kind, name) = f.resource.split_once('/')?;
     if kind == "table" || name.contains('/') {
         return None;
     }
     if foreign_partition(f.partition) {
         return Some(ArnFault::Partition);
+    }
+    if f.service != "dynamodb" {
+        return Some(ArnFault::Vendor);
     }
     if foreign_region(f.region, region) {
         return Some(ArnFault::Region);
@@ -290,21 +289,43 @@ pub(crate) fn check_table_name_arn(
     {
         return Ok(());
     }
-    if control_plane {
-        let segment = match fault {
-            ArnFault::Partition => Some("AWS partition"),
-            ArnFault::Vendor => Some("vendor code"),
-            ArnFault::Region | ArnFault::RegionMissing => Some("AWS region"),
-            ArnFault::ResourceType => Some("resource type"),
-            _ => None,
-        };
-        if let Some(segment) = segment {
-            return Err(validation(format!(
-                "1 validation error detected: Invalid {segment} in '{arn}'"
-            )));
-        }
+    if control_plane && let Some(e) = segment_refusal(&fault, arn) {
+        return Err(e);
     }
     Err(one_error(arn, "tableName", arn_constraint(fault)))
+}
+
+/// The control plane's answer for a segment fault, with no location.
+fn segment_refusal(fault: &ArnFault, arn: &str) -> Option<DynamoDbError> {
+    let segment = match fault {
+        ArnFault::Partition => "AWS partition",
+        ArnFault::Vendor => "vendor code",
+        ArnFault::Region | ArnFault::RegionMissing => "AWS region",
+        ArnFault::ResourceType => "resource type",
+        _ => return None,
+    };
+    Some(validation(format!(
+        "1 validation error detected: Invalid {segment} in '{arn}'"
+    )))
+}
+
+/// A control-plane `TableName` ARN of another account that this deployment
+/// holds. The service answers a partition, vendor or region fault before the
+/// account there, with the control-plane text (measured 2026-12-24 for
+/// DescribeTable, DescribeTimeToLive, DescribeContinuousBackups, UpdateTable,
+/// DeleteTable, UpdateTimeToLive, UpdateContinuousBackups, CreateBackup and
+/// ListBackups, #794). In an account that does not exist it answers
+/// `Access is denied` first.
+pub(crate) fn check_known_account_table_arn(arn: &str, region: &str) -> Result<(), DynamoDbError> {
+    match table_arn_fault(arn, true, region) {
+        Some(
+            fault @ (ArnFault::Partition
+            | ArnFault::Vendor
+            | ArnFault::Region
+            | ArnFault::RegionMissing),
+        ) => Err(segment_refusal(&fault, arn).expect("a segment fault")),
+        _ => Ok(()),
+    }
 }
 
 /// True when the table segment of `f` is inside the pattern, the empty one
@@ -721,6 +742,47 @@ mod tests {
                 Some(FRAME),
             ),
             (table("t794"), None, None),
+            // An empty partition gets the frame ahead of every other segment.
+            (arn("", "us-west-2", ACCT, "table/t794"), None, Some(FRAME)),
+            (arn("", "us-east-1", ACCT, "table/t794"), None, Some(FRAME)),
+            (arn("", "", ACCT, "table/t794"), None, Some(FRAME)),
+            (arn("", "us-west-2", ACCT, "table/ab"), None, Some(FRAME)),
+            (arn("", "us-west-2", ACCT, "backup/t794"), None, Some(FRAME)),
+            (
+                format!("arn::s3:us-east-1:{ACCT}:table/t794"),
+                None,
+                Some(FRAME),
+            ),
+            // Another service with one `/` in its resource.
+            (
+                format!("arn:aws-cn:s3:us-east-1:{ACCT}:bucket/x"),
+                p,
+                Some("Invalid AWS partition"),
+            ),
+            (
+                format!("arn:aws:s3:us-east-1:{ACCT}:bucket/x"),
+                Some("vendor code"),
+                Some("Invalid vendor code"),
+            ),
+            (
+                format!("arn:aws:s3:us-west-2:{ACCT}:bucket/x"),
+                Some("vendor code"),
+                Some("Invalid vendor code"),
+            ),
+            (format!("arn:aws-cn:s3::{ACCT}:bucket/x"), p, Some(FRAME)),
+            // No `/` or more than one keeps the frame.
+            (
+                format!("arn:aws-cn:s3:us-east-1:{ACCT}:bucket"),
+                None,
+                Some(FRAME),
+            ),
+            (
+                format!("arn:aws-cn:s3:us-east-1:{ACCT}:a/b/c"),
+                None,
+                Some(FRAME),
+            ),
+            (cn("table"), None, Some(FRAME)),
+            (cn("backup/x/y"), None, Some(FRAME)),
         ];
         let get = "transactItems.1.member.get.tableName";
         for (arn, control, item) in rows {
@@ -749,9 +811,9 @@ mod tests {
         }
     }
 
-    /// Measured 2026-12-24 (#794): with another account, the control plane
-    /// answers the account first and the item operations the partition or
-    /// the region first.
+    /// Measured 2026-12-24 (#794): with an account that does not exist, the
+    /// control plane answers the account first and the item operations the
+    /// partition or the region first.
     #[test]
     fn another_account_beside_another_partition_or_region() {
         let rows = [
@@ -795,6 +857,76 @@ mod tests {
             assert_eq!(
                 message(arn_check("GetItem", arn)),
                 Some(at_table_name(arn, item)),
+                "{arn}"
+            );
+        }
+    }
+
+    /// The region is compared with the server's own, not with a fixed one.
+    #[test]
+    fn the_region_is_compared_with_the_server_region() {
+        let east = format!("arn:aws:dynamodb:us-east-1:{ACCT}:table/t794");
+        let west = format!("arn:aws:dynamodb:us-west-2:{ACCT}:table/t794");
+        let check = |op: &str, arn: &str| check_table_name_arn(op, arn, ACCT, "us-west-2");
+        assert_eq!(check("GetItem", &west).ok(), Some(()));
+        assert_eq!(check("DescribeTable", &west).ok(), Some(()));
+        assert_eq!(
+            message(check("GetItem", &east)),
+            Some(at_table_name(&east, "Invalid AWS region"))
+        );
+        assert_eq!(
+            message(check("DescribeTable", &east)),
+            Some(format!(
+                "1 validation error detected: Invalid AWS region in '{east}'"
+            ))
+        );
+        let get = "transactItems.1.member.get.tableName";
+        assert!(super::check_transact_member_arn(&east, get, "us-west-2").is_err());
+        assert!(super::check_transact_member_arn(&west, get, "us-west-2").is_ok());
+    }
+
+    /// Measured 2026-12-24 with an account that exists (#794): the control
+    /// plane answers a partition, vendor or region fault before the account.
+    /// A well-formed ARN, and one with an index suffix, are left to the
+    /// cross-account answer.
+    #[test]
+    fn a_known_account_gets_the_segment_answer_first() {
+        let k = "975306274793";
+        let rows = [
+            (
+                format!("arn:aws:dynamodb:us-west-2:{k}:table/t794"),
+                Some("AWS region"),
+            ),
+            (
+                format!("arn:aws:dynamodb:us-west-2:{k}:table/ab"),
+                Some("AWS region"),
+            ),
+            (
+                format!("arn:aws-cn:dynamodb:us-east-1:{k}:table/t794"),
+                Some("AWS partition"),
+            ),
+            (
+                format!("arn:aws:s3:us-east-1:{k}:table/t794"),
+                Some("vendor code"),
+            ),
+            (
+                format!("arn:aws:s3:us-west-2:{k}:table/t794"),
+                Some("vendor code"),
+            ),
+            (
+                format!("arn:aws:dynamodb::{k}:table/t794"),
+                Some("AWS region"),
+            ),
+            (format!("arn:aws:dynamodb:us-east-1:{k}:table/t794"), None),
+            (
+                format!("arn:aws:dynamodb:us-east-1:{k}:table/t794/index/i1"),
+                None,
+            ),
+        ];
+        for (arn, segment) in rows {
+            assert_eq!(
+                message(check_known_account_table_arn(&arn, "us-east-1")),
+                segment.map(|s| format!("1 validation error detected: Invalid {s} in '{arn}'")),
                 "{arn}"
             );
         }
