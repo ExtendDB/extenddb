@@ -172,6 +172,11 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // An absent or null list comes ahead of a bad stream ARN
+                // (measured 2026-12-24).
+                if arn_gate::check_stream_arn(arn).is_err() {
+                    crate::request_tags::refuse_null_tag_list(operation, input)?;
+                }
                 arn_gate::check_tag_resource_arn(arn, || {
                     crate::request_tags::validate_request_tags(operation, input)
                 })
@@ -1017,10 +1022,20 @@ mod tests {
                         .starts_with("Atleast one Tag")
                 );
             }
-            assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).unwrap(),
-                "Invalid StreamArn"
-            );
+            let tagged_stream = json!({
+                "ResourceArn": stream,
+                "Tags": [],
+                "TagKeys": [],
+            });
+            assert_eq!(message(op, tagged_stream).unwrap(), "Invalid StreamArn");
+            // An absent list comes ahead of the bad stream ARN (measured
+            // 2026-12-24).
+            let bare = message(op, json!({ "ResourceArn": stream })).unwrap();
+            if op == "ListTagsOfResource" {
+                assert_eq!(bare, "Invalid StreamArn");
+            } else {
+                assert!(bare.contains("Value null at 'tag"), "{op}: {bare}");
+            }
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
         }

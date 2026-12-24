@@ -179,8 +179,8 @@ pub fn validate_tag_keys(keys: &[String]) -> Result<(), DynamoDbError> {
 /// service answers an absent, null or empty list so, after the ARN shape and
 /// account checks and before the IAM decision, a bad table segment, the
 /// region and the table lookup. On a stream ARN it answers an empty list so
-/// after the IAM decision and the region check, and an absent or null list
-/// with [`null_tag_list`] (measured 2026-12-24).
+/// after the IAM decision and the table segment, label and region checks,
+/// and an absent or null list with [`null_tag_list`] (measured 2026-12-24).
 #[must_use]
 pub fn empty_tag_list(untag: bool) -> DynamoDbError {
     let what = if untag { "Tag Key" } else { "Tag" };
@@ -189,7 +189,7 @@ pub fn empty_tag_list(untag: bool) -> DynamoDbError {
 
 /// The refusal of a tag operation on a stream ARN whose `Tags` or `TagKeys` is
 /// absent or null. The service answers it after the IAM decision and ahead of
-/// the region check (measured 2026-12-24).
+/// the table segment, label and region checks (measured 2026-12-24).
 #[must_use]
 pub fn null_tag_list(untag: bool) -> DynamoDbError {
     let member = if untag { "tagKeys" } else { "tags" };
@@ -202,17 +202,23 @@ pub fn null_tag_list(untag: bool) -> DynamoDbError {
 /// empty array. Another JSON type is left to the request parse.
 #[must_use]
 pub fn tag_list_is_empty(input: &serde_json::Value, untag: bool) -> bool {
-    let member = if untag { "TagKeys" } else { "Tags" };
-    match input.get(member) {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::Array(list)) => list.is_empty(),
-        Some(_) => false,
-    }
+    tag_list_is_null(input, untag)
+        || matches!(tag_list(input, untag), Some(serde_json::Value::Array(list)) if list.is_empty())
+}
+
+/// Whether the `Tags` or `TagKeys` member of `input` is absent or null.
+#[must_use]
+pub fn tag_list_is_null(input: &serde_json::Value, untag: bool) -> bool {
+    matches!(tag_list(input, untag), None | Some(serde_json::Value::Null))
+}
+
+fn tag_list(input: &serde_json::Value, untag: bool) -> Option<&serde_json::Value> {
+    input.get(if untag { "TagKeys" } else { "Tags" })
 }
 
 #[cfg(test)]
 mod empty_list_tests {
-    use super::{empty_tag_list, null_tag_list, tag_list_is_empty};
+    use super::{empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null};
     use crate::error::DynamoDbError;
     use serde_json::json;
 
@@ -256,6 +262,12 @@ mod empty_list_tests {
             // Another JSON type is the parse's to refuse.
             assert!(!tag_list_is_empty(&json!({ member: {} }), untag));
             assert!(!tag_list_is_empty(&json!({ member: "k" }), untag));
+        }
+        for (untag, member) in [(false, "Tags"), (true, "TagKeys")] {
+            assert!(tag_list_is_null(&json!({}), untag));
+            assert!(tag_list_is_null(&json!({ member: null }), untag));
+            assert!(!tag_list_is_null(&json!({ member: [] }), untag));
+            assert!(!tag_list_is_null(&json!({ member: "k" }), untag));
         }
         // Each operation reads its own member.
         assert!(tag_list_is_empty(&json!({"TagKeys": ["k"]}), false));

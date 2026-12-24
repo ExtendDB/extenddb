@@ -29,7 +29,7 @@ pub use restorable_item::{
     SHOWN_VALUE_BYTES, validate_restorable_item,
 };
 pub use tag::{
-    empty_tag_list, null_tag_list, tag_list_is_empty, validate_folded_tag_prefix,
+    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_folded_tag_prefix,
     validate_tag_keys, validate_tags, validate_tags_member,
 };
 pub use vector_item::{

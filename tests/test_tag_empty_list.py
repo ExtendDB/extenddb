@@ -94,6 +94,8 @@ TABLE_ARNS = [
     ("other-region-table", lambda t: with_field(t["arn"], 3, t["other_region"])),
     ("bad-table-segment", lambda t: t["arn"].replace(t["name"], "a!b")),
     ("long-table-arn", lambda t: t["arn"] + "x" * 1300),
+    ("s3-service", lambda t: with_field(t["arn"], 2, "s3")),
+    ("aws-cn-partition", lambda t: with_field(t["arn"], 1, "aws-cn")),
 ]
 OPERATIONS = ["TagResource", "UntagResource"]
 FORMS = ["empty", "absent", "null"]
@@ -113,6 +115,11 @@ STREAM_ARNS = [
     ("stream", lambda t: t["stream"], "EMPTY", "NULL"),
     ("unknown-label", lambda t: f"{t['arn']}/stream/{LABEL}", "EMPTY", "NULL"),
     ("other-region-stream", lambda t: with_field(t["stream"], 3, t["other_region"]), "Invalid StreamArn", "NULL"),
+    ("absent-table-stream", lambda t: t["arn"].replace(t["name"], f"absent-{uuid.uuid4().hex[:8]}")
+     + f"/stream/{LABEL}", "EMPTY", "NULL"),
+    ("bad-table-segment-stream", lambda t: t["arn"].replace(t["name"], "a!b") + f"/stream/{LABEL}",
+     "Invalid StreamArn", "NULL"),
+    ("nul-label-stream", lambda t: t["stream"] + "\u0000", "Invalid StreamArn", "NULL"),
 ]
 
 
@@ -158,12 +165,28 @@ def test_a_deleting_table_reports_the_empty_list(dynamodb_client):
         TableName=name, BillingMode="PAY_PER_REQUEST",
         AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
         KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"},
     )
     wait_for_active(dynamodb_client, name)
-    arn = dynamodb_client.delete_table(TableName=name)["TableDescription"]["TableArn"]
+    desc = dynamodb_client.delete_table(TableName=name)["TableDescription"]
     for operation in OPERATIONS:
-        got = answer(dynamodb_client, operation, body(operation, arn, "empty"))
-        assert got == (400, "ValidationException", EMPTY[operation])
+        for form in FORMS:
+            got = answer(dynamodb_client, operation, body(operation, desc["TableArn"], form))
+            assert got == (400, "ValidationException", EMPTY[operation]), form
+            expected = EMPTY if form == "empty" else NULL
+            got = answer(dynamodb_client, operation, body(operation, desc["LatestStreamArn"], form))
+            assert got == (400, "ValidationException", expected[operation]), form
+
+
+# Another JSON type is left to the request parse (the message texts are
+# another issue).
+@pytest.mark.parametrize(("operation", "value"), [("TagResource", {}), ("UntagResource", "k")])
+@pytest.mark.parametrize("kind", ["arn", "stream"])
+def test_a_list_of_another_json_type_is_a_serialization_error(
+    dynamodb_client, table, operation, value, kind
+):
+    got = answer(dynamodb_client, operation, {"ResourceArn": table[kind], MEMBER[operation]: value})
+    assert got[:2] == (400, "SerializationException")
 
 
 # A caller with no policy: the service answers a table ARN's empty list before

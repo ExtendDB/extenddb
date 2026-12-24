@@ -20,7 +20,8 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::validation::{
-    empty_tag_list, tag_list_is_empty, validate_tag_keys, validate_tags_member,
+    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_tag_keys,
+    validate_tags_member,
 };
 use serde_json::Value;
 
@@ -116,15 +117,34 @@ pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<()
 ///
 /// `ValidationException` for a list that holds nothing.
 pub(crate) fn refuse_empty_tag_list(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
-    let untag = match operation {
-        "TagResource" => false,
-        "UntagResource" => true,
-        _ => return Ok(()),
-    };
-    if tag_list_is_empty(input, untag) {
-        return Err(empty_tag_list(untag));
+    match untag_of(operation) {
+        Some(untag) if tag_list_is_empty(input, untag) => Err(empty_tag_list(untag)),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Refuse a `TagResource` or `UntagResource` request whose `Tags` or
+/// `TagKeys` is absent or null, with
+/// [`extenddb_core::validation::null_tag_list`]. The caller runs it for a
+/// stream ARN that the gate refuses, which the service answers after it.
+///
+/// # Errors
+///
+/// `ValidationException` for an absent or null list.
+pub(crate) fn refuse_null_tag_list(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
+    match untag_of(operation) {
+        Some(untag) if tag_list_is_null(input, untag) => Err(null_tag_list(untag)),
+        _ => Ok(()),
+    }
+}
+
+/// `Some(false)` for `TagResource`, `Some(true)` for `UntagResource`.
+fn untag_of(operation: &str) -> Option<bool> {
+    match operation {
+        "TagResource" => Some(false),
+        "UntagResource" => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +381,24 @@ mod tests {
         assert!(refuse_empty_tag_list("TagResource", &json!({"Tags": [["k", "v"]]})).is_ok());
         assert!(refuse_empty_tag_list("UntagResource", &json!({"TagKeys": "k"})).is_ok());
         assert!(refuse_empty_tag_list("ListTagsOfResource", &json!({})).is_ok());
+    }
+
+    /// Only an absent or null list gets the null refusal; an empty one does not.
+    #[test]
+    fn a_null_tag_list_is_refused() {
+        for (op, member, field) in [
+            ("TagResource", "Tags", "'tags'"),
+            ("UntagResource", "TagKeys", "'tagKeys'"),
+        ] {
+            for body in [json!({}), json!({ member: null })] {
+                match refuse_null_tag_list(op, &body) {
+                    Err(DynamoDbError::ValidationException(m)) => assert!(m.contains(field), "{m}"),
+                    other => panic!("{op} {body}: {other:?}"),
+                }
+            }
+            assert!(refuse_null_tag_list(op, &json!({ member: [] })).is_ok());
+        }
+        assert!(refuse_null_tag_list("ListTagsOfResource", &json!({})).is_ok());
     }
 
     #[test]
