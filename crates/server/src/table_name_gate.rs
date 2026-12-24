@@ -576,9 +576,6 @@ fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
     let mut faults: Vec<(&str, String, &str)> = Vec::new();
     let mut refused = false;
     for &(i, name) in &names {
-        if name.is_empty() {
-            continue;
-        }
         let location = transact_name_location(i, "Get");
         if name.starts_with("arn:") {
             if let Some(clause) = arn_gate::transact_member_arn_clause(name) {
@@ -598,6 +595,9 @@ fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
     if !refused {
         return Ok(());
     }
+    // shortcut: the gate has no deployment limits, so a deployment maximum over
+    // 1024 still bounds here at 1024, as in `transact_member_bound`; revisit
+    // if the gate gets the limits.
     extenddb_core::validation::table_name_length::check_transact_get_member_bounds(
         names.iter().copied(),
         NAME_BOUNDS.1,

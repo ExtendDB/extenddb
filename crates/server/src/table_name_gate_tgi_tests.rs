@@ -122,6 +122,30 @@ fn empty_names_and_names_over_1024_come_alone_beside_a_pattern_fault() {
         message(&[&a1025, "bad name", ""]),
         detected(&[member(0, over), member(2, empty)])
     );
+    // A table ARN over 1024 characters takes the member bound, of the
+    // caller's account or another; one of 1024 keeps its ARN fault.
+    for account in ["123456789012", "111122223333"] {
+        let long = format!(
+            "arn:aws:dynamodb:us-east-1:{account}:table/{}",
+            "a".repeat(1100)
+        );
+        assert_eq!(message(&[&long]), detected(&[member(0, over)]));
+        assert_eq!(message(&["bad name", &long]), detected(&[member(1, over)]));
+        assert_eq!(message(&["ab", &long]), detected(&[member(1, over)]));
+        assert_eq!(
+            message(&[&long, ""]),
+            detected(&[member(0, over), member(1, empty)])
+        );
+    }
+    let at_bound = format!("{OWN}{}", "a".repeat(1024 - OWN.len()));
+    assert_eq!(
+        message(&[&at_bound]),
+        detected(&[at(
+            &at_bound,
+            1,
+            "Table name of ARN must have length less than or equal to 255"
+        )])
+    );
 }
 
 #[test]

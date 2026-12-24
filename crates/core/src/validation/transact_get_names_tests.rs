@@ -94,6 +94,14 @@ fn empty_names_and_names_over_1024_come_alone_and_ten_at_most() {
             member(2, OVER)
         ))
     );
+    let arn = format!(
+        "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+        "a".repeat(1100)
+    );
+    assert_eq!(
+        message(&["ab", &arn], &limits),
+        Some(format!("1 validation error detected: {}", member(1, OVER)))
+    );
     let empties = [""; 11];
     let parts: Vec<String> = (0..10).map(|i| member(i, EMPTY)).collect();
     assert_eq!(

@@ -319,11 +319,11 @@ pub fn check_transact_member_bound<'a>(
 }
 
 /// The `TransactGetItems` names outside the bounds of the `TableName` member,
-/// each `(Get index, name)` in request order: every empty one and every one over 1024 characters
-/// and over the deployment's maximum `max`, at
-/// `TransactItems.<n>.member.Get.TableName` with `n` counted from 0. The
-/// service lists them alone, ahead of every other name fault of the request,
-/// and lists the first 10 of them (measured 2026-12-24).
+/// each `(Get index, name)` in request order: every empty one and every one
+/// over 1024 characters and over the deployment's maximum `max`, a table ARN
+/// included, at `TransactItems.<n>.member.Get.TableName` with `n` counted
+/// from 0. The service lists them alone, ahead of every other name fault of
+/// the request, and lists the first 10 of them (measured 2026-12-24).
 ///
 /// # Errors
 ///
@@ -337,7 +337,7 @@ pub fn check_transact_get_member_bounds<'a>(
         .filter_map(|(i, name)| {
             let clause = if name.is_empty() {
                 MEMBER_TOO_SHORT
-            } else if over_member_bound(name, max) {
+            } else if name.chars().count() > MEMBER_MAX.max(max) {
                 MEMBER_TOO_LONG
             } else {
                 return None;

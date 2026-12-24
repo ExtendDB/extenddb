@@ -14,10 +14,12 @@ from 0, and only the first 10 of them. The name faults come ahead of the
 projection and key checks, and the count of Gets comes ahead of them all.
 """
 
+import os
+
 import pytest
 from botocore.exceptions import ClientError
 
-from helpers import assert_validation, unique_name, wait_for_active, wait_for_deleted
+from helpers import assert_validation
 
 PATTERN = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
 SHORT = "Member must have length greater than or equal to 3"
@@ -25,23 +27,11 @@ LONG = "Member must have length less than or equal to 255"
 ARN_SHORT = "Table name of ARN must have length greater than or equal to 3"
 ARN_PATTERN = "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
 KEY = {"pk": {"S": "a"}}
-
-
-@pytest.fixture(scope="module")
-def own(raw_client):
-    """The caller's table ARN prefix, `arn:...:table/`."""
-    name = unique_name("tgi1120")
-    raw_client.create_table(
-        TableName=name,
-        BillingMode="PAY_PER_REQUEST",
-        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
-    )
-    wait_for_active(raw_client, name)
-    arn = raw_client.describe_table(TableName=name)["Table"]["TableArn"]
-    yield arn[: -len(name)]
-    raw_client.delete_table(TableName=name)
-    wait_for_deleted(raw_client, name)
+OVER = "Member must have length less than or equal to 1024"
+EMPTY = "Member must have length greater than or equal to 1"
+# The ARN faults are validation and need no table: an ARN of another account
+# gets the same answers as one of the caller's account (measured 2026-12-24).
+OTHER = f"arn:aws:dynamodb:{os.environ.get('AWS_DEFAULT_REGION', 'us-east-1')}:111122223333:table/"
 
 
 def get(name, **extra):
@@ -98,13 +88,13 @@ def test_every_get_name_fault_is_listed(raw_client, names, parts):
     assert_validation(exc.value, detected(*parts))
 
 
-def test_arn_faults_are_listed_beside_the_name_faults(raw_client, own):
+def test_arn_faults_are_listed_beside_the_name_faults(raw_client):
     rows = [
-        (["bad name", own + "ab"], [at("bad name", 1, PATTERN), at(own + "ab", 2, ARN_SHORT)]),
-        ([own + "ab", "bad name"], [at(own + "ab", 1, ARN_SHORT), at("bad name", 2, PATTERN)]),
-        (["n" * 256, own + "a*"], [at("n" * 256, 1, LONG), at(own + "a*", 2, ARN_SHORT)]),
-        ([own + "a*", own + "b!cd"], [at(own + "a*", 1, ARN_SHORT), at(own + "b!cd", 2, ARN_PATTERN)]),
-        (["ab", own + "ab"], [at("ab", 1, SHORT), at(own + "ab", 2, ARN_SHORT)]),
+        (["bad name", OTHER + "ab"], [at("bad name", 1, PATTERN), at(OTHER + "ab", 2, ARN_SHORT)]),
+        ([OTHER + "ab", "bad name"], [at(OTHER + "ab", 1, ARN_SHORT), at("bad name", 2, PATTERN)]),
+        (["n" * 256, OTHER + "a*"], [at("n" * 256, 1, LONG), at(OTHER + "a*", 2, ARN_SHORT)]),
+        ([OTHER + "a*", OTHER + "b!cd"], [at(OTHER + "a*", 1, ARN_SHORT), at(OTHER + "b!cd", 2, ARN_PATTERN)]),
+        (["ab", OTHER + "ab"], [at("ab", 1, SHORT), at(OTHER + "ab", 2, ARN_SHORT)]),
     ]
     for names, parts in rows:
         exc = refused(raw_client, [get(n) for n in names])
@@ -125,6 +115,11 @@ def test_arn_faults_are_listed_beside_the_name_faults(raw_client, own):
             ],
         ),
         ([""] * 11, [member(i, "Member must have length greater than or equal to 1") for i in range(10)]),
+        # A table ARN over 1024 characters takes the member bound too.
+        ([OTHER + "a" * 1100], [member(0, OVER)]),
+        (["bad name", OTHER + "a" * 1100], [member(1, OVER)]),
+        (["ab", OTHER + "a" * 1100], [member(1, OVER)]),
+        ([OTHER + "a" * 1100, ""], [member(0, OVER), member(1, EMPTY)]),
     ],
 )
 def test_member_bounds_are_answered_alone(raw_client, names, parts):
