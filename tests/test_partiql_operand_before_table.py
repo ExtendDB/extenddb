@@ -216,8 +216,9 @@ def _type(op, ty):
 
 
 def test_transaction_refuses_the_earlier_member_first(dynamodb_client, table, missing_table):
-    # Measured 2026-12-18 on the service: each member is checked in full, its
-    # condition and update expression included, before the next one.
+    # The first four rows were measured 2026-12-18 on the service: each member
+    # is checked in full, its condition and update expression included, before
+    # the next one.
     arith = f"UPDATE \"{table}\" SET n = n + [1] WHERE pk = 'pq-arith'"
     cases = [
         # (members, index of the refused member, text)
@@ -241,8 +242,8 @@ def test_transaction_refuses_the_earlier_member_first(dynamodb_client, table, mi
             0,
             _type("+", "L"),
         ),
-        # The arithmetic of an earlier member still wins over a later member's
-        # arithmetic.
+        # Not a service measurement: the arithmetic of an earlier member wins
+        # over a later member's arithmetic, by the same rule.
         (
             [f"UPDATE \"{table}\" SET y = 'x' + a WHERE pk = 'q'", f"UPDATE \"{table}\" SET y = true + a WHERE pk = 'q'"],
             0,
@@ -254,4 +255,40 @@ def test_transaction_refuses_the_earlier_member_first(dynamodb_client, table, mi
         assert got == (
             "ValidationException",
             f"Validation failed in TransactStatements[{index}]: {text}",
+        ), statements
+
+
+def test_transaction_refuses_an_earlier_operand_ahead_of_later_refusals(
+    dynamodb_client, table, missing_table
+):
+    # Not measured on the service: these rows follow the rule measured
+    # 2026-12-18 (each member in full before the next) for the refusals a
+    # later member gets for its form, for a read and a write in one request,
+    # and for a missing table.
+    arith = f"UPDATE \"{table}\" SET n = n + [1] WHERE pk = 'pq-arith'"
+    read = f"SELECT * FROM \"{table}\" WHERE pk = 's'"
+    cases = [
+        # (members, index of the refused member)
+        ([arith, f"UPDATE \"{table}\" SET c = 1 WHERE pk = 'r' RETURNING ALL NEW *"], 0),
+        ([arith, f"DELETE FROM \"{table}\" WHERE pk = 'r' RETURNING ALL OLD *"], 0),
+        ([arith, f"SELECT * FROM \"{table}\".\"idx\" WHERE pk = 's'"], 0),
+        ([arith, f"SELECT * FROM \"{table}\" WHERE n = 1"], 0),
+        (
+            [
+                f"UPDATE \"{missing_table}\" SET n = n + [1] WHERE pk = 'x'",
+                f"UPDATE \"{table}\" SET c = 1 WHERE pk = 'r' RETURNING ALL NEW *",
+            ],
+            0,
+        ),
+        ([read, arith], 1),
+        ([arith, read], 0),
+        # A missing table of an earlier member cancels the request only after
+        # every member is checked.
+        ([f"UPDATE \"{missing_table}\" SET c = 1 WHERE pk = 'x'", arith], 1),
+    ]
+    for statements, index in cases:
+        got = _transaction_refusal(dynamodb_client, *statements)
+        assert got == (
+            "ValidationException",
+            f"Validation failed in TransactStatements[{index}]: {_type('+', 'L')}",
         ), statements

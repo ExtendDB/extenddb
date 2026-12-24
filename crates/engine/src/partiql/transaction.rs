@@ -107,6 +107,13 @@ pub(super) async fn run(
     // member of the other kind are refused for themselves).
     let mut reads = None;
     for (i, (req, stmt)) in parsed.iter().enumerate() {
+        // The members before this one are checked in full first, so an
+        // earlier member's operand refusal wins over this member's form
+        // refusals (RETURNING, a read of an index, a read without the full
+        // key). shortcut: rechecks the earlier members on every turn (4950
+        // operand checks for 100 members); make it incremental if they get
+        // costly.
+        check_operands(&parsed[..i])?;
         check_member(ctx, i, stmt, req).await?;
         if *reads.get_or_insert(stmt.is_read()) != stmt.is_read() {
             check_operands(&parsed[..=i])?;
@@ -172,8 +179,11 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
 /// position. The service checks each member in full before the next, so a
 /// member's arithmetic refusal comes ahead of every refusal of a later
 /// member and after the condition and update expression refusals of the
-/// earlier ones (measured 2026-12-18, see `run_write`). A request that does
-/// not reach `run_write` has no such earlier refusal to wait for.
+/// earlier ones (measured 2026-12-18, see `run_write`). A request refused
+/// before `run_write` (a read and a write mixed, a later member's form or
+/// parse refusal) does not reach the earlier members' condition and update
+/// expression refusals: it reports an earlier member's operand refusal, or
+/// else the later member's refusal.
 fn check_operands(members: &[(SingleRequest, Statement)]) -> Result<(), DynamoDbError> {
     members
         .iter()
