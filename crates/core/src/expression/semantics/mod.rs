@@ -150,6 +150,8 @@ mod update_rules;
 
 pub(crate) use condition_rules::check_call_operands;
 pub use condition_rules::validate_condition_semantics;
+pub(in crate::expression) use condition_rules::walk_condition_chunk;
 pub(crate) use refs::check_path_refs;
 pub(in crate::expression) use refs::check_value_defined;
 pub use update_rules::validate_update_semantics;
+pub(in crate::expression) use update_rules::walk_update_chunk;

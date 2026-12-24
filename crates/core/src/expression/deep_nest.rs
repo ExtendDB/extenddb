@@ -1,0 +1,309 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The answer to an expression whose function calls nest past
+//! `max_expression_depth`.
+//!
+//! Amazon `DynamoDB` applies no such limit: it reads the whole expression and
+//! answers its first fault, a syntax error first and then the semantic walk
+//! in written order (measured 2026-12-24 at 150, 151 and 300 nested calls:
+//! `SET a = ` 151 nested `list_append(a, ` answers the nested `list_append`,
+//! 151 nested `foo(` around an undefined `:u` answers `:u`, and a filter of
+//! 150 nested `foo(` around `size(a)` answers `foo`). The parsers recurse
+//! once per level, so they stop at the limit to keep the stack bounded.
+//!
+//! Here the parse cuts the expression into chunks instead. A call that
+//! crosses the limit ends its chunk: the parse stops, the call is parsed as
+//! a chunk of its own from depth 0, and the parse of the outer chunk starts
+//! again and takes the parsed call as a leaf, a call with no operands, which
+//! the parsers never produce. Each chunk nests at most `max_depth` levels, so
+//! no parse or walk recurses deeper than that. The semantic walk then visits
+//! the chunks in the order of one walk over the whole tree: the walk of a
+//! chunk records each leaf it passes, and the faults of the chunks behind the
+//! leaves it passed come before its own fault.
+//!
+//! shortcut: the outer chunk is parsed again for each call it cuts, so the
+//! work grows with the square of the calls cut at one level (56 ms for 400
+//! at the 4096 byte limit on a debug build); revisit if the size limits are
+//! raised far past their defaults.
+//!
+//! When no chunk has a fault, the expression keeps the nesting depth
+//! refusal, as its evaluation would recurse once per level. A parenthesis or
+//! a `NOT` that crosses the limit keeps the refusal too.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use super::ast::Expr;
+use super::kind::ExpressionKind;
+use super::parser;
+use super::resolver::ExpressionMaps;
+use super::semantics;
+use super::tokenizer::Token;
+use super::update_parser;
+use crate::error::DynamoDbError;
+
+/// The chunks a cutting parse has made, and the call it stopped at.
+#[derive(Default)]
+pub(super) struct Cuts {
+    /// The first token of each parsed chunk, to its end and its index.
+    known: HashMap<usize, (usize, usize)>,
+    /// The first token of the call the parse stopped at.
+    need: Option<usize>,
+    /// The chunks the parse took as leaves, in written order.
+    used: Vec<usize>,
+}
+
+impl Cuts {
+    /// The call at `*pos` crosses the limit. Take a parsed chunk as a leaf
+    /// and move `*pos` past it, or stop the parse with `err`.
+    pub(super) fn cross(
+        &mut self,
+        pos: &mut usize,
+        err: DynamoDbError,
+    ) -> Result<(), DynamoDbError> {
+        if let Some(&(end, chunk)) = self.known.get(pos) {
+            self.used.push(chunk);
+            *pos = end;
+            Ok(())
+        } else {
+            self.need = Some(*pos);
+            Err(err)
+        }
+    }
+}
+
+/// A chunk leaf as the parsers return it.
+pub(super) fn leaf(name: &str) -> Expr {
+    Expr::Function {
+        name: name.to_owned(),
+        args: Vec::new(),
+    }
+}
+
+thread_local! {
+    /// The context of each chunk leaf the current walk has passed, while
+    /// [`walk_recording`] runs.
+    static PASSED: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
+}
+
+/// Called by the semantic walks on a call with no operands, with the walk's
+/// context there. True when the call is a chunk leaf, which the walk takes
+/// as checked.
+pub(super) fn passed_leaf(context: bool) -> bool {
+    PASSED.with_borrow_mut(|passed| passed.as_mut().map(|p| p.push(context)).is_some())
+}
+
+/// Run `walk` and return its result with the contexts of the leaves it
+/// passed before it returned.
+fn walk_recording(
+    walk: impl FnOnce() -> Result<(), DynamoDbError>,
+) -> (Option<DynamoDbError>, Vec<bool>) {
+    PASSED.with_borrow_mut(|passed| *passed = Some(Vec::new()));
+    let result = walk();
+    let passed = PASSED.with_borrow_mut(Option::take).unwrap_or_default();
+    (result.err(), passed)
+}
+
+struct Chunk {
+    expr: Expr,
+    leaves: Vec<usize>,
+}
+
+/// A parse cut into chunks: the root, the chunks it takes as leaves, and
+/// every chunk.
+struct Chunked<R> {
+    root: R,
+    leaves: Vec<usize>,
+    chunks: Vec<Chunk>,
+}
+
+/// Parse every chunk: `parse_root` parses the whole expression and
+/// `parse_chunk` the call at a position, each cutting with the `Cuts` it is
+/// given. Returns the root, its leaves and the chunks, `Ok(None)` when the
+/// parse made no chunk, or the first syntax error in written order.
+fn parse_chunks<R>(
+    mut parse_root: impl FnMut(&mut Cuts) -> Result<R, DynamoDbError>,
+    mut parse_chunk: impl FnMut(&mut Cuts, &mut usize) -> Result<Expr, DynamoDbError>,
+) -> Result<Option<Chunked<R>>, DynamoDbError> {
+    let mut cuts = Cuts::default();
+    let mut chunks = Vec::new();
+    let mut pending: Vec<usize> = Vec::new();
+    loop {
+        cuts.need = None;
+        cuts.used.clear();
+        if let Some(&start) = pending.last() {
+            let mut pos = start;
+            let result = parse_chunk(&mut cuts, &mut pos);
+            if let Some(need) = cuts.need {
+                // With a limit of 0 a chunk's own call crosses it: answer
+                // the depth refusal instead of cutting there again.
+                if need == start {
+                    return Err(result.expect_err("a cut stops the parse"));
+                }
+                pending.push(need);
+                continue;
+            }
+            cuts.known.insert(start, (pos, chunks.len()));
+            chunks.push(Chunk {
+                expr: result?,
+                leaves: std::mem::take(&mut cuts.used),
+            });
+            pending.pop();
+        } else {
+            let result = parse_root(&mut cuts);
+            if let Some(need) = cuts.need {
+                pending.push(need);
+                continue;
+            }
+            if chunks.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(Chunked {
+                root: result?,
+                leaves: std::mem::take(&mut cuts.used),
+                chunks,
+            }));
+        }
+    }
+}
+
+/// The first fault of the walk over the whole tree: `walk_root` walks the
+/// root and `walk_chunk` a chunk with the context its leaf was passed in.
+fn first_fault(
+    root_leaves: &[usize],
+    chunks: &[Chunk],
+    walk_root: impl FnOnce() -> Result<(), DynamoDbError>,
+    walk_chunk: impl Fn(&Expr, bool) -> Result<(), DynamoDbError>,
+) -> Option<DynamoDbError> {
+    struct Frame<'a> {
+        fault: Option<DynamoDbError>,
+        passed: Vec<bool>,
+        leaves: &'a [usize],
+        next: usize,
+    }
+    let (fault, passed) = walk_recording(walk_root);
+    let mut stack = vec![Frame {
+        fault,
+        passed,
+        leaves: root_leaves,
+        next: 0,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        if frame.next < frame.passed.len() {
+            let chunk = &chunks[frame.leaves[frame.next]];
+            let context = frame.passed[frame.next];
+            frame.next += 1;
+            let (fault, passed) = walk_recording(|| walk_chunk(&chunk.expr, context));
+            stack.push(Frame {
+                fault,
+                passed,
+                leaves: &chunk.leaves,
+                next: 0,
+            });
+            continue;
+        }
+        let frame = stack.pop().expect("a frame");
+        if frame.fault.is_some() {
+            return frame.fault;
+        }
+    }
+    None
+}
+
+/// The answer to an `UpdateExpression` whose function calls nest past
+/// `max_depth`, `None` when no call crosses the limit. The first syntax
+/// error, then the first fault of `validate_update_semantics` over the whole
+/// tree, then the nesting depth refusal.
+#[must_use]
+pub fn update_past_depth(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    enforce_reserved: bool,
+) -> Option<DynamoDbError> {
+    let parsed = parse_chunks(
+        |cuts| update_parser::parse_sections_cutting(tokens, source, max_depth, cuts),
+        |cuts, pos| update_parser::parse_operand_cutting(tokens, source, pos, max_depth, cuts),
+    );
+    let Chunked {
+        root,
+        leaves,
+        chunks,
+    } = match parsed {
+        Ok(None) => return None,
+        Ok(Some(parsed)) => parsed,
+        Err(err) => return Some(err),
+    };
+    let fault = first_fault(
+        &leaves,
+        &chunks,
+        || semantics::validate_update_semantics(&root, list_index, maps, enforce_reserved),
+        |expr, nested| {
+            semantics::walk_update_chunk(expr, list_index, maps, enforce_reserved, nested)
+        },
+    );
+    Some(fault.unwrap_or_else(|| {
+        DynamoDbError::ValidationException(
+            "Invalid UpdateExpression: expression nesting depth exceeded".to_owned(),
+        )
+    }))
+}
+
+/// The answer to a `ConditionExpression` or `FilterExpression` whose
+/// function operands nest past `max_depth`, `None` when no call crosses the
+/// limit. The first syntax error, then the first fault of
+/// `validate_condition_semantics` over the whole tree, then the nesting
+/// depth refusal. Syntax errors carry the `ConditionExpression` prefix, as
+/// the parser words them.
+#[must_use]
+pub fn condition_past_depth(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    kind: ExpressionKind,
+    function_operands: bool,
+) -> Option<DynamoDbError> {
+    let parsed = parse_chunks(
+        |cuts| parser::parse_condition_cutting(tokens, source, max_depth, cuts),
+        |cuts, pos| parser::parse_operand_call_cutting(tokens, source, pos, max_depth, cuts),
+    );
+    let Chunked {
+        root,
+        leaves,
+        chunks,
+    } = match parsed {
+        Ok(None) => return None,
+        Ok(Some(parsed)) => parsed,
+        Err(err) => return Some(err),
+    };
+    let fault = first_fault(
+        &leaves,
+        &chunks,
+        || {
+            semantics::validate_condition_semantics(
+                &root,
+                list_index,
+                maps,
+                kind,
+                function_operands,
+            )
+        },
+        |expr, function_operands| {
+            semantics::walk_condition_chunk(expr, list_index, maps, kind, function_operands)
+        },
+    );
+    Some(fault.unwrap_or_else(|| {
+        DynamoDbError::ValidationException(
+            "Invalid ConditionExpression: expression nesting depth exceeded".to_owned(),
+        )
+    }))
+}
+
+#[cfg(test)]
+#[path = "deep_nest_tests.rs"]
+mod tests;
