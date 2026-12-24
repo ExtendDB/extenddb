@@ -15,8 +15,13 @@
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
 //!
-//! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! An empty name gets the clause of the `TableName` member's lower bound,
+//! 1, at the member as the request names it (see below). In
+//! `TransactWriteItems`, `BatchGetItem` and `BatchWriteItem` it comes ahead of
+//! every other fault of the request's names, its enum members and its
+//! projections, and is listed with the names over 1024 characters (measured
+//! 2026-12-24). The other operations leave it to the code after these checks,
+//! except `GetItem` and `PutItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -191,6 +196,43 @@ fn over_member_bound(name: &str, max: usize) -> bool {
     !name.starts_with("arn:") && name.chars().count() > MEMBER_MAX.max(max)
 }
 
+/// The clause of the `TableName` member's bounds that `name` fails: the
+/// lower bound for an empty name, the upper for one over
+/// [`over_member_bound`].
+fn member_bound_clause(name: &str, max: usize) -> Option<&'static str> {
+    if name.is_empty() {
+        Some(MEMBER_TOO_SHORT)
+    } else if over_member_bound(name, max) {
+        Some(MEMBER_TOO_LONG)
+    } else {
+        None
+    }
+}
+
+/// The `RequestItems` keys outside the `TableName` member's bounds, when one
+/// of them is empty: one `Value at 'RequestItems.<key>'` clause for each, the
+/// keys sorted, in `BatchGetItem` and `BatchWriteItem` alike (measured
+/// 2026-12-24, where the service listed an empty key and a key over 1024
+/// characters in either order). With no empty key it passes, and
+/// [`validate_request_items_keys`] answers.
+///
+/// # Errors
+///
+/// `ValidationException` listing each such key.
+pub fn check_request_items_member_bound<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+    max: usize,
+) -> Result<(), DynamoDbError> {
+    let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
+    if !keys.iter().any(|k| k.is_empty()) {
+        return Ok(());
+    }
+    keys.sort_unstable();
+    Err(member_error(keys.iter().filter_map(|k| {
+        Some((format!("RequestItems.{k}"), member_bound_clause(k, max)?))
+    })))
+}
+
 /// The service's message for members outside the `TableName` member's
 /// bounds: one `Value at '<location>'` clause for each, with no value quoted.
 fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> DynamoDbError {
@@ -231,7 +273,8 @@ pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(),
 /// `Value '...'`, this renders the key alone, as the server's table name gate
 /// does for a key outside the pattern. A table ARN whose table name has a bad
 /// length gets the sentence with [`MAP_KEYS_ARN`] (see the module comment).
-/// An empty key is left to the code after this.
+/// An empty key gets the answer of [`check_request_items_member_bound`]
+/// first.
 ///
 /// # Errors
 ///
@@ -245,11 +288,9 @@ pub fn validate_request_items_keys<'a>(
     keys: impl IntoIterator<Item = &'a String>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let mut keys: Vec<&str> = keys
-        .into_iter()
-        .map(String::as_str)
-        .filter(|k| !k.is_empty())
-        .collect();
+    let keys: Vec<&String> = keys.into_iter().collect();
+    check_request_items_member_bound(keys.iter().copied(), limits.max_table_name_length)?;
+    let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
     keys.sort_unstable();
     let over: Vec<&str> = keys
         .iter()
@@ -289,9 +330,9 @@ pub fn validate_request_items_keys<'a>(
     Ok(())
 }
 
-/// The `TransactItems` names over 1024 characters and over the deployment's
-/// maximum `max`, each `(action index, member, name)` with the member as the
-/// request writes it (`Put`), in the order given, at
+/// The `TransactItems` names that are empty or over 1024 characters and over
+/// the deployment's maximum `max`, each `(action index, member, name)` with
+/// the member as the request writes it (`Put`), in the order given, at
 /// `TransactItems.<n>.member.<Op>.TableName`. The service lists them alone,
 /// ahead of every other name fault of the request (see the module comment).
 ///
@@ -304,12 +345,11 @@ pub fn check_transact_member_bound<'a>(
 ) -> Result<(), DynamoDbError> {
     let over: Vec<(String, &str)> = names
         .into_iter()
-        .filter(|(_, _, name)| over_member_bound(name, max))
-        .map(|(i, member, _)| {
-            (
+        .filter_map(|(i, member, name)| {
+            Some((
                 format!("TransactItems.{i}.member.{member}.TableName"),
-                MEMBER_TOO_LONG,
-            )
+                member_bound_clause(name, max)?,
+            ))
         })
         .collect();
     if over.is_empty() {
@@ -330,8 +370,8 @@ const NO_OPERATION: &str =
 /// place of the list (measured 2026-12-07), or else every action's fault of
 /// the deployment's bounds in one message, in action order (measured
 /// 2026-11-18). A table ARN takes the fault of its table name's length (see
-/// the module comment) in the same message. An empty name is left to the
-/// code after this.
+/// the module comment) in the same message. An empty name is listed with
+/// the names over 1024 characters.
 ///
 /// # Errors
 ///
@@ -355,7 +395,7 @@ pub fn validate_transact_write_names(
         ];
         no_operation |= members.iter().all(|(_, name)| name.is_none());
         for (member, name) in members {
-            if let Some(name) = name.filter(|n| !n.is_empty()) {
+            if let Some(name) = name {
                 names.push((i, member, name));
             }
         }
