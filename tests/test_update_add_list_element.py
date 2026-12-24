@@ -191,3 +191,8 @@ def test_a_fraction_and_a_name_placeholder_are_applied(dynamodb_client, table):
     )
     stored = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True)["Item"]
     assert stored["a"] == lst(n("6"))
+
+
+def test_an_append_and_a_set_of_another_attribute_both_apply(dynamodb_client, table):
+    item = _run(dynamodb_client, table, "ord-set-b", {"a": lst()}, "ADD a[0] :v SET b = :v", ONE)
+    assert (item["a"], item["b"]) == (lst(n("1")), n("1"))

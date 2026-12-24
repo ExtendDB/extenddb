@@ -321,3 +321,13 @@ fn sets_append_in_index_order() {
     .unwrap();
     assert_eq!(item["a"], AttributeValue::L(vec![ns("2"), ns("1")]));
 }
+
+/// Measured on live DynamoDB 2026-12-23, twice: an append and a SET of another
+/// attribute in one expression both apply.
+#[test]
+fn an_append_and_a_set_of_another_attribute_both_apply() {
+    let item = BTreeMap::from([("a".to_owned(), nl(&[]))]);
+    let item = run("ADD a[0] :one SET b = :one", item, &[("one", "1")]);
+    assert_eq!(item["a"], nl(&["1"]));
+    assert_eq!(item["b"], n("1"));
+}
