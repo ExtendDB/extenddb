@@ -100,6 +100,13 @@ async fn a_batch_where_nothing_applied_answers_after_trying_every_request() {
             status,
             "{first:?}, {second:?} gave {err:?}"
         );
+        let (class, message) = if status == 500 {
+            ("InternalServerError", "Internal server error")
+        } else {
+            ("ServiceUnavailable", "Service is temporarily unavailable")
+        };
+        assert_eq!(err.error_type(), class, "{first:?}, {second:?}");
+        assert_eq!(err.message(), message, "{first:?}, {second:?}");
         assert_eq!(data.writes(), ["t/a", "t/b"], "{first:?}, {second:?}");
     }
 }

@@ -288,8 +288,8 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
     whole because the contended request happened to come first is the failure
     this covers. A put that has spent its retry budget answers 503
     ServiceUnavailable on the PutItem arm, and a batch of which no
-    request could be applied answers 500 InternalServerError, as the service does; the SDKs retry both, and the batch arm retries
-    it here.
+    request could be applied answers 500 InternalServerError, as the service
+    does; the SDKs retry both, and the batch arm retries it here.
     """
     prefix = f"batch-{uuid.uuid4().hex[:8]}-"
     raced = {"pk": {"S": f"{prefix}raced"}}

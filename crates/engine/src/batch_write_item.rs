@@ -298,8 +298,10 @@ async fn write_batch(
     // InternalServerError as the service does (measured again 2026-12-23: 4
     // shapes, 150 batches each, two runs). A batch with a transient or
     // connection deferral answers 503 ServiceUnavailable, the answer for a
-    // storage fault that no request of the batch got past. Each failed request spends its own retry
-    // budget first, so a batch of 25 contended requests can spend 25 budgets
+    // storage fault that no request of the batch got past. MongoDB reports a
+    // write that lost its conflicts as `Transient`, so a batch of which every
+    // request sits on a contended item answers 503 there. Each failed request
+    // spends its own retry budget first, so a batch of 25 contended requests can spend 25 budgets
     // before it answers. On MongoDB the requests also share one contention
     // deadline, measured from the start of the batch (the request clock scope
     // `batch_write_item` opens), and no transaction retry starts once
@@ -308,9 +310,9 @@ async fn write_batch(
     // ThrottlingReasons: the API reference documents
     // ProvisionedThroughputExceededException or ThrottlingException for a
     // batch that cannot process any item because of throttling (measured
-    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A batch with
-    // nothing applied in which a request was deferred for another reason
-    // answers 503.
+    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A throttle
+    // beside a conflict, with nothing applied, answers 500 (not measured on
+    // the service).
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
