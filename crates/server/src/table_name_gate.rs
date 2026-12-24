@@ -67,7 +67,7 @@
 //!   storage, which binds only the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
-//!   map inside `Value '...'`, as compact JSON (`quote_request_items`). The
+//!   map inside `Value '...'`, as compact JSON (`request_items_quote`). The
 //!   first offending key the parsed map yields decides the sentence, which is
 //!   the first in request order: this crate turns on `serde_json`'s
 //!   `preserve_order` feature. A key that is an ARN takes the ARN constraint
@@ -132,6 +132,7 @@ use serde_json::Value;
 use crate::arn_gate::{self, PATTERN, in_pattern};
 use crate::authz_resource::cross_account;
 use crate::authz_resource::sub_resource_name::is_denied_name;
+use crate::request_items_quote;
 
 const LIST_STREAMS_NAME: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
@@ -484,58 +485,23 @@ fn check_request_items_keys(
                 Some(_) => true,
             };
             if refused {
-                let value = quote_request_items(operation, map);
-                return Err(one_error(&value, "requestItems", arn_gate::MAP_KEYS_ARN));
+                return Err(request_items_quote::refusal(
+                    operation,
+                    input,
+                    map,
+                    arn_gate::MAP_KEYS_ARN,
+                ));
             }
         } else if !in_pattern(key) {
-            let value = quote_request_items(operation, map);
-            return Err(one_error(&value, "requestItems", MAP_KEYS_NAME));
+            return Err(request_items_quote::refusal(
+                operation,
+                input,
+                map,
+                MAP_KEYS_NAME,
+            ));
         }
     }
     Ok(())
-}
-
-/// The whole `RequestItems` value as the service quotes it in a map-key
-/// refusal: compact JSON, each entry holding only the members its operation
-/// reads, in name order, with null members left out (measured 2026-12-24,
-/// two sends per row). Keys keep the request's order, and so do the
-/// attributes of an item; the service varied both from one send to the next.
-/// shortcut: the members inside a `PutRequest` or `DeleteRequest` and any
-/// attribute value are quoted as sent, which the service was not measured
-/// to change.
-fn quote_request_items(operation: &str, map: &serde_json::Map<String, Value>) -> String {
-    const GET: [&str; 5] = [
-        "AttributesToGet",
-        "ConsistentRead",
-        "ExpressionAttributeNames",
-        "Keys",
-        "ProjectionExpression",
-    ];
-    const WRITE: [&str; 2] = ["DeleteRequest", "PutRequest"];
-    let (known, writes) = if operation == "BatchGetItem" {
-        (&GET[..], false)
-    } else {
-        (&WRITE[..], true)
-    };
-    let entry = |value: &Value| match value {
-        Value::Object(members) => Value::Object(
-            known
-                .iter()
-                .filter_map(|name| Some(((*name).to_owned(), members.get(*name)?.clone())))
-                .filter(|(_, member)| !member.is_null())
-                .collect(),
-        ),
-        other => other.clone(),
-    };
-    let quoted = map.iter().map(|(table, value)| {
-        let value = match value {
-            Value::Array(requests) if writes => Value::Array(requests.iter().map(entry).collect()),
-            other if !writes => entry(other),
-            other => other.clone(),
-        };
-        (table.clone(), value)
-    });
-    Value::Object(quoted.collect()).to_string()
 }
 
 /// A `TransactItems` member whose sub-operation names a table outside the
@@ -1475,39 +1441,11 @@ mod tests {
         }
     }
 
-    /// Measured 2026-12-24, two sends per row, in us-east-1: the service
-    /// quotes the whole value as compact JSON, each entry with its known
-    /// members in name order and without nulls, and a member it does not know
-    /// left out.
-    #[test]
-    fn the_whole_request_items_value_is_quoted_as_the_service_does() {
-        let quoted = |op: &str, items: Value| {
-            let m = message(op, json!({ "RequestItems": items })).expect("refused");
-            let from = "Value '".len() + "1 validation error detected: ".len();
-            m[from..m.find("' at 'requestItems'").unwrap()].to_owned()
-        };
-        let get = json!({ "bad name": {
-            "ProjectionExpression": "pk", "Foo": 1, "AttributesToGet": null,
-            "ConsistentRead": true, "ExpressionAttributeNames": { "#a": "pk" },
-            "Keys": [{ "pk": { "S": "q\"\\/\u{1}é" } }],
-        }});
-        assert_eq!(
-            quoted("BatchGetItem", get),
-            r##"{"bad name":{"ConsistentRead":true,"ExpressionAttributeNames":{"#a":"pk"},"Keys":[{"pk":{"S":"q\"\\/\u0001é"}}],"ProjectionExpression":"pk"}}"##
-        );
-        let write = json!({ "bad name": [
-            { "PutRequest": { "Item": { "pk": { "S": "a" } } }, "Foo": 1, "DeleteRequest": null },
-            { "PutRequest": { "Item": { "pk": { "S": "a" } } }, "DeleteRequest": { "Key": { "pk": { "S": "b" } } } },
-        ]});
-        assert_eq!(
-            quoted("BatchWriteItem", write),
-            r#"{"bad name":[{"PutRequest":{"Item":{"pk":{"S":"a"}}}},{"DeleteRequest":{"Key":{"pk":{"S":"b"}}},"PutRequest":{"Item":{"pk":{"S":"a"}}}}]}"#
-        );
-    }
-
     #[test]
     fn batch_request_items_keys_are_refused_at_request_items() {
         for op in ["BatchWriteItem", "BatchGetItem"] {
+            // The service quoted the two keys in either order (measured 2026-12-24);
+            // the request's order is ExtendDB's choice.
             let m = message(op, json!({ "RequestItems": { "ok": {}, NUL: {} } })).expect("refused");
             let whole = json!({ "ok": {}, NUL: {} }).to_string();
             assert_eq!(m, one(&whole, "requestItems", MAP_KEYS_NAME));

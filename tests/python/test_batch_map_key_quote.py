@@ -12,7 +12,10 @@ backslash with a backslash, `/`, `<`, `&` and non-ASCII characters as sent).
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from botocore import xform_name
 from botocore.exceptions import ClientError
 
 MAP_KEYS = (
@@ -20,6 +23,23 @@ MAP_KEYS = (
     "Member must have length greater than or equal to 3, "
     "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
 )
+
+
+def _sent(client, operation: str, body: dict):
+    """`operation` with `body` sent as written: botocore cannot serialize an
+    unknown member or an unpadded blob, so the JSON is put in place before the
+    request is signed."""
+    payload = json.dumps(body).encode()
+
+    def swap(params, **_kwargs):
+        params["body"] = payload
+
+    event = f"before-call.dynamodb.{operation}"
+    client.meta.events.register(event, swap, unique_id="map-key-quote")
+    try:
+        return getattr(client, xform_name(operation))(RequestItems={})
+    finally:
+        client.meta.events.unregister(event, unique_id="map-key-quote")
 
 
 def _message(call) -> str:
@@ -83,3 +103,73 @@ def test_batch_write_item_quotes_the_whole_request_items(raw_client):
         '{"bad name":[{"PutRequest":{"Item":{"pk":{"S":"a"}}}},'
         '{"DeleteRequest":{"Key":{"pk":{"S":"b"}}},"PutRequest":{"Item":{"pk":{"S":"a"}}}}]}'
     )
+
+
+def test_batch_get_item_keeps_attributes_to_get_in_request_order(raw_client):
+    entry = {"AttributesToGet": ["b", "a"], "Keys": [{"pk": {"S": "a"}}]}
+    message = _message(lambda: raw_client.batch_get_item(RequestItems={"bad name": entry}))
+    assert message == _quoted('{"bad name":{"AttributesToGet":["b","a"],"Keys":[{"pk":{"S":"a"}}]}}')
+
+
+def test_batch_write_item_drops_unknown_and_null_members_inside_a_request(raw_client):
+    item = {"pk": {"S": "a"}}
+    body = {
+        "RequestItems": {
+            "bad name": [
+                {"PutRequest": {"Item": item, "Foo": 1}},
+                {"DeleteRequest": {"Key": item, "Foo": 1, "Bar": None}, "Foo": None},
+            ]
+        }
+    }
+    message = _message(lambda: _sent(raw_client, "BatchWriteItem", body))
+    assert message == _quoted(
+        '{"bad name":[{"PutRequest":{"Item":{"pk":{"S":"a"}}}},'
+        '{"DeleteRequest":{"Key":{"pk":{"S":"a"}}}}]}'
+    )
+
+
+def test_a_binary_value_is_quoted_with_its_padding(raw_client):
+    body = {"RequestItems": {"bad name": {"Keys": [{"pk": {"B": "AAE"}}]}}}
+    message = _message(lambda: _sent(raw_client, "BatchGetItem", body))
+    assert message == _quoted('{"bad name":{"Keys":[{"pk":{"B":"AAE="}}]}}')
+
+
+_CAPACITY = (
+    "Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
+)
+_METRICS = "Member must satisfy enum value set: [SIZE, NONE]"
+
+
+def _enum(value, location, clause):
+    return f"Value '{value}' at '{location}' failed to satisfy constraint: {clause}"
+
+
+def test_enum_faults_are_listed_after_the_key_fault(raw_client):
+    get = {"bad name": {"Keys": [{"pk": {"S": "a"}}]}}
+    body = {"RequestItems": get, "ReturnConsumedCapacity": "BOGUS"}
+    message = _message(lambda: _sent(raw_client, "BatchGetItem", body))
+    assert message == (
+        "2 validation errors detected: "
+        + _quoted('{"bad name":{"Keys":[{"pk":{"S":"a"}}]}}').split(": ", 1)[1]
+        + "; "
+        + _enum("BOGUS", "returnConsumedCapacity", _CAPACITY)
+    )
+    write = {"bad name": [{"PutRequest": {"Item": {"pk": {"S": "a"}}}}]}
+    body = {
+        "RequestItems": write,
+        "ReturnItemCollectionMetrics": "BOGUS2",
+        "ReturnConsumedCapacity": "BOGUS",
+    }
+    message = _message(lambda: _sent(raw_client, "BatchWriteItem", body))
+    assert message == (
+        "3 validation errors detected: "
+        + _quoted('{"bad name":[{"PutRequest":{"Item":{"pk":{"S":"a"}}}}]}').split(": ", 1)[1]
+        + "; "
+        + _enum("BOGUS", "returnConsumedCapacity", _CAPACITY)
+        + "; "
+        + _enum("BOGUS2", "returnItemCollectionMetrics", _METRICS)
+    )
+    body = {"RequestItems": get, "ReturnConsumedCapacity": "TOTAL"}
+    body["ReturnItemCollectionMetrics"] = "BOGUS"
+    message = _message(lambda: _sent(raw_client, "BatchGetItem", body))
+    assert message.startswith("1 validation error detected: ")
