@@ -333,7 +333,24 @@ pub(crate) async fn authorize_request(
     // still evaluated against IAM and denied in a dev-mode build while single
     // item operations passed. Any future operation-specific branch must be added
     // below this point, or it will reintroduce that defect.
+    // A new table name the service reads as a sub-resource path (a table ARN
+    // included) is denied to every caller, before the IAM decision, for
+    // ImportTable (#797). RestoreTableFromBackup is denied after its backup ARN
+    // is authorized, here in developer mode and at the end below.
+    let denied_name = |op: &str| {
+        authz_resource::sub_resource_name::deny(
+            op,
+            input,
+            &authz_resource::cross_account::principal_arn(identity),
+            &state.region,
+            account_id,
+        )
+    };
+    if operation == "ImportTable" {
+        denied_name(operation)?;
+    }
     if state.dev_mode {
+        denied_name(operation)?;
         return Ok(authorized_key_info);
     }
 
@@ -571,7 +588,14 @@ pub(crate) async fn authorize_request(
         // the request-level params; a Deny on any required resource fails the
         // request. The pairs are checked in the order `authz_targets` returns
         // them, and the first denied pair is the one the denial names.
-        for target in &targets {
+        // A restore target the service denies to every caller is not
+        // evaluated: only the backup ARN, the first target, is (#797).
+        let evaluated = if authz_resource::sub_resource_name::is_denied_name(operation, input) {
+            &targets[..1]
+        } else {
+            &targets[..]
+        };
+        for target in evaluated {
             authorization::check_authorization(
                 state.authz_cache.as_ref(),
                 identity,
@@ -583,6 +607,7 @@ pub(crate) async fn authorize_request(
         }
     }
 
+    denied_name(operation)?;
     Ok(authorized_key_info)
 }
 
