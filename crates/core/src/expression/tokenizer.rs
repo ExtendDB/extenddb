@@ -136,6 +136,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty name reference '#'",
                     ));
@@ -153,6 +154,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty value placeholder ':'",
                     ));
@@ -184,6 +186,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, None)?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(validation_err(&format!(
                     "Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -299,6 +302,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \"#\", near: \"#\""
                     )));
@@ -316,6 +320,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \":\", near: \":\""
                     )));
@@ -346,6 +351,7 @@ pub fn tokenize_for(
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, Some(kind))?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(DynamoDbError::ValidationException(format!(
                     "Invalid {kind}: Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -381,6 +387,29 @@ pub fn tokenize_for(
 /// caller gives an empty expression its own message first.
 fn end_of_expression_error(input: &str) -> String {
     syntax_error("<EOF>", input)
+}
+
+/// Amazon `DynamoDB` reports redundant parentheses written before a character
+/// the tokenizer refuses (or a bare `#` or `:`) ahead of that character. On
+/// `UpdateExpression`, `ConditionExpression`, `FilterExpression` and
+/// `KeyConditionExpression`, `SET a = ((:v)) $` answers the parentheses and
+/// `SET a = $ ((:v))` and `SET a = ((:v) $)` answer the `$` (measured
+/// 2026-12-24 in us-east-1, each request twice). A `ProjectionExpression`
+/// takes no parentheses, so its refusal is left as it is. With no `kind` the
+/// caller adds the prefix.
+fn parens_ahead(
+    tokens: &[Token],
+    kind: Option<super::ExpressionKind>,
+) -> Result<(), DynamoDbError> {
+    if kind == Some(super::ExpressionKind::Projection) {
+        return Ok(());
+    }
+    super::parser_common::check_redundant_parens(tokens).map_err(|body| {
+        validation_err(&match kind {
+            Some(kind) => format!("Invalid {kind}: {body}"),
+            None => body,
+        })
+    })
 }
 
 fn push_token(

@@ -401,3 +401,57 @@ fn unknown_character_reports_the_character_and_the_service_window() {
         );
     }
 }
+
+#[test]
+fn redundant_parentheses_before_a_refused_character_are_reported_first() {
+    // Measured 2026-12-24 in us-east-1, each request twice: the parentheses
+    // when they close before the character, the character when it comes first
+    // or sits inside the group.
+    use super::super::ExpressionKind::{Condition, Filter, KeyCondition, Projection, Update};
+    const PARENS: &str = "The expression has redundant parentheses;";
+    for expr in [
+        "SET a = ((:v)) $",
+        "SET a = ((:v))$",
+        "SET a = ((:v)) é",
+        "SET a = ((:v)) #",
+        "SET a = ((:v)) :",
+        "SET a = ((:v)) _x",
+        "SET a = ( (:v) ) $",
+    ] {
+        let err = message(tokenize_for(expr, 4096, Update));
+        assert_eq!(err, format!("Invalid UpdateExpression: {PARENS}"), "{expr}");
+        // The condition grammar tokenizes with no label; its caller adds it.
+        let err = message(tokenize(&expr["SET a = ".len()..]));
+        assert_eq!(err, PARENS, "{expr}");
+    }
+    for kind in [Condition, Filter, KeyCondition] {
+        let err = message(tokenize_for("((pk = :v)) $", 4096, kind));
+        assert_eq!(err, format!("Invalid {kind}: {PARENS}"));
+    }
+    for (expr, near) in [
+        ("SET a = $ ((:v))", "= $ ("),
+        ("SET a = ((:v) $)", ") $)"),
+        ("SET a = (:v) $", ") $"),
+    ] {
+        let err = message(tokenize_for(expr, 4096, Update));
+        assert_eq!(
+            err,
+            format!("Invalid UpdateExpression: Syntax error; token: \"$\", near: \"{near}\""),
+            "{expr}"
+        );
+    }
+    // A ProjectionExpression takes no parentheses; its refusal stays the
+    // character's.
+    let err = message(tokenize_for("((a)) $", 4096, Projection));
+    assert_eq!(
+        err,
+        "Invalid ProjectionExpression: Syntax error; token: \"$\", near: \") $\""
+    );
+}
+
+fn message(result: Result<Vec<Token>, DynamoDbError>) -> String {
+    match result {
+        Err(DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
