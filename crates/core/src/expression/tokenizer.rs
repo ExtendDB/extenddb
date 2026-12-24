@@ -394,22 +394,25 @@ fn end_of_expression_error(input: &str) -> String {
 /// `UpdateExpression`, `ConditionExpression`, `FilterExpression` and
 /// `KeyConditionExpression`, `SET a = ((:v)) $` answers the parentheses and
 /// `SET a = $ ((:v))` and `SET a = ((:v) $)` answer the `$` (measured
-/// 2026-12-24 in us-east-1, each request twice). A `ProjectionExpression`
-/// takes no parentheses, so its refusal is left as it is. With no `kind` the
-/// caller adds the prefix.
+/// 2026-12-24 in us-east-1, each request twice). The rule for which groups
+/// count is on [`super::parser_common::prefix_has_redundant_parens`]. A
+/// `ProjectionExpression` is left as it is. With no `kind` the tokens are a
+/// condition's and the caller adds the prefix.
 fn parens_ahead(
     tokens: &[Token],
     kind: Option<super::ExpressionKind>,
 ) -> Result<(), DynamoDbError> {
-    if kind == Some(super::ExpressionKind::Projection) {
+    use super::ExpressionKind::{Projection, Update};
+    if kind == Some(Projection)
+        || !super::parser_common::prefix_has_redundant_parens(tokens, kind == Some(Update))
+    {
         return Ok(());
     }
-    super::parser_common::check_redundant_parens(tokens).map_err(|body| {
-        validation_err(&match kind {
-            Some(kind) => format!("Invalid {kind}: {body}"),
-            None => body,
-        })
-    })
+    let body = "The expression has redundant parentheses;";
+    Err(validation_err(&match kind {
+        Some(kind) => format!("Invalid {kind}: {body}"),
+        None => body.to_owned(),
+    }))
 }
 
 fn push_token(

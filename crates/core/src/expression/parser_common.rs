@@ -163,6 +163,92 @@ pub fn check_redundant_parens(tokens: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether Amazon `DynamoDB` reports redundant parentheses in `tokens`, the
+/// tokens read before a character the tokenizer refuses. The service answers
+/// the parentheses only once its grammar has settled what the group is;
+/// otherwise it answers the refused character. Measured 2026-12-24 in
+/// us-east-1, 377 request shapes, each twice:
+///
+/// - The `(` of a function call or an `IN` list does not double the next
+///   `(`: `attribute_exists((a)) $` and `a IN ((:v)) $` answer the `$`.
+/// - A group inside an unclosed function call is not settled:
+///   `list_append(((b)), :v $` answers the `$`.
+/// - In an `UpdateExpression`, a run of `(` that opens the value after `=`
+///   and is still open, with only `)` after the group, is not settled:
+///   `SET a = (((:v)) $` answers the `$`, `SET a = :w + (((:v)) $` the
+///   parentheses.
+/// - In a condition, a run of `(` at the start of a condition (first, or
+///   after `AND`, `OR` or `NOT`) that holds no comparison or logic keyword
+///   is not settled when the run is still open or holds no function call:
+///   `((a)) $` and `(((size(a))) $` answer the `$`, `((size(a))) $` and
+///   `((a = :v)) $` the parentheses.
+///
+/// shortcut: fitted to the measured shapes, not a copy of the service's
+/// parser; revisit when a new measured shape disagrees.
+pub fn prefix_has_redundant_parens(tokens: &[Token], update: bool) -> bool {
+    let opens_list = |i: usize| i > 0 && matches!(tokens[i - 1], Token::Ident(_) | Token::In);
+    let opens_call = |i: usize| i > 0 && matches!(tokens[i - 1], Token::Ident(_));
+    // (index of the '(', whether it doubles the '(' before it)
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    // (index of the inner ')', index of its doubled '(')
+    let mut groups = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::LParen => {
+                let doubled = i > 0 && tokens[i - 1] == Token::LParen && !opens_list(i - 1);
+                stack.push((i, doubled));
+            }
+            Token::RParen => {
+                if let Some((open, true)) = stack.pop()
+                    && tokens.get(i + 1) == Some(&Token::RParen)
+                {
+                    groups.push((i, open));
+                }
+            }
+            _ => {}
+        }
+    }
+    let still_open = |k: usize| stack.iter().any(|&(open, _)| open == k);
+    groups.into_iter().any(|(close, open)| {
+        if stack.iter().any(|&(o, _)| o < open && opens_call(o)) {
+            return false;
+        }
+        let mut start = open;
+        while start > 0 && tokens[start - 1] == Token::LParen && !opens_list(start - 1) {
+            start -= 1;
+        }
+        let unsettled = if update {
+            let only_closing = tokens[close + 1..].iter().all(|t| *t == Token::RParen);
+            still_open(start) && start > 0 && tokens[start - 1] == Token::Eq && only_closing
+        } else {
+            let body = &tokens[start..];
+            let at_condition =
+                start == 0 || matches!(tokens[start - 1], Token::And | Token::Or | Token::Not);
+            let decided = body.iter().any(|t| {
+                matches!(
+                    t,
+                    Token::Eq
+                        | Token::Ne
+                        | Token::Lt
+                        | Token::Le
+                        | Token::Gt
+                        | Token::Ge
+                        | Token::And
+                        | Token::Or
+                        | Token::Not
+                        | Token::Between
+                        | Token::In
+                )
+            });
+            let has_call = body
+                .windows(2)
+                .any(|w| matches!(w[0], Token::Ident(_)) && w[1] == Token::LParen);
+            at_condition && !decided && (still_open(start) || !has_call)
+        };
+        !unsettled
+    })
+}
+
 fn validation_err(msg: &str) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("Invalid expression: {msg}"))
 }
