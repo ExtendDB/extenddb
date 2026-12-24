@@ -191,6 +191,7 @@ TYPE_FAULTS_AFTER_TAGS = [
     ("table-class-number", {"TableClass": 5}),
     ("warm-throughput-string", {"WarmThroughput": "x"}),
     ("gsi-string", {"GlobalSecondaryIndexes": "x"}),
+    ("sse-enabled-number", {"SSESpecification": {"Enabled": 5}}),
     ("key-name-number", {"KeySchema": [{"AttributeName": 5, "KeyType": "HASH"}]}),
 ]
 

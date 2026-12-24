@@ -79,6 +79,16 @@ pub async fn handle_create_table(
         {
             return Err(DynamoDbError::SerializationException(msg));
         }
+        // That read passes an `SSESpecification` `Enabled` that is neither a
+        // boolean nor a string (#1547), which the service refuses as a type
+        // fault; the first read's error answers it, as without this check.
+        if body
+            .pointer("/SSESpecification/Enabled")
+            .is_some_and(|enabled| !enabled.is_boolean() && !enabled.is_null())
+            && let Err(e) = &parsed
+        {
+            return Err(e.clone());
+        }
     }
 
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
