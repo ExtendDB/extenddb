@@ -157,7 +157,7 @@ async fn refuse_while_deleting(
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
-/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`) |
+/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`), unless the write changes no tag: the handlers read the tags and serve it (#1457, measured on 2026-11-20 and 2026-12-24) |
 /// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
 /// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
 ///
@@ -334,7 +334,20 @@ pub async fn handle_tag_resource(
     };
     validate_folded_tag_prefix(&input.tags)?;
     if let Some(refusal) = deleting {
-        return Err(refusal);
+        // The service serves a tag write that changes no tag on a DELETING table.
+        let held = ctx
+            .storage
+            .list_tags(&input.resource_arn)
+            .await
+            .map_err(sanitize_storage_error)?;
+        let changes = input
+            .tags
+            .iter()
+            .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
+        if changes {
+            return Err(refusal);
+        }
+        return Ok(Value::Object(serde_json::Map::new()));
     }
 
     ctx.storage
@@ -377,7 +390,30 @@ pub async fn handle_untag_resource(
 
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tag_keys(&input.tag_keys)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
+    match validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse)
+        .await
+    {
+        Ok(()) => {}
+        // The DELETING refusal is the only ResourceInUseException this check
+        // returns; a new in-use refusal there needs its own arm.
+        Err(refusal @ DynamoDbError::ResourceInUseException(_)) => {
+            // The service serves an untag that removes no tag on a DELETING table.
+            let held = ctx
+                .storage
+                .list_tags(&input.resource_arn)
+                .await
+                .map_err(sanitize_storage_error)?;
+            if input
+                .tag_keys
+                .iter()
+                .any(|k| held.iter().any(|h| &h.key == k))
+            {
+                return Err(refusal);
+            }
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
+        Err(other) => return Err(other),
+    }
 
     ctx.storage
         .untag_resource(&input.resource_arn, &input.tag_keys)
@@ -534,3 +570,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "tagging_deleting_tests.rs"]
+mod deleting_tests;

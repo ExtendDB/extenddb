@@ -226,6 +226,44 @@ class TestDeletingWindowControlPlane:
                 _delete_table_after_tag_write(dynamodb_client, name)
         wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
+    def test_tag_writes_that_change_no_tag_are_served(self, dynamodb_client, is_extenddb):
+        """In the first seconds of the window the service answers 200 to an UntagResource of a key
+        the table does not carry (8 of 8 calls) and to a TagResource of a pair it holds (2 of 2),
+        and ResourceInUseException to a call that changes a tag (measured in us-east-1 on
+        2026-11-20 and again on 2026-12-24, each row on four tables, including the mixed rows
+        and the key case rows). The served rows go first and the table is its own, so a run
+        against the service meets them inside the window."""
+        name = unique_name("del-window")
+        lock = _open_window(dynamodb_client, is_extenddb, name)
+        deleted = False
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            _delete_table_after_tag_write(dynamodb_client, name)
+            deleted = True
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent"])
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["K1"])
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            for tags in (
+                [{"Key": "k1", "Value": "other"}],
+                [{"Key": "k1", "Value": "V1"}],
+                [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
+            ):
+                with pytest.raises(ClientError) as exc:
+                    dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags)
+                _assert_in_use(exc.value, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent", "k1"])
+            _assert_in_use(exc.value, name)
+            listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
+            assert listed == [{"Key": "k1", "Value": "v1"}]
+        finally:
+            if lock is not None:
+                lock.release()
+            if not deleted:
+                _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
 
 class TestDeletingWindowDataPlane:
     def test_data_plane_is_served_until_the_table_is_gone(self, dynamodb_client, is_extenddb):
