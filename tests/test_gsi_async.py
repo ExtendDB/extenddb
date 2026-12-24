@@ -101,8 +101,9 @@ class TestGsiAsyncPropagation:
         """GSI updates appear after a delay, not immediately.
 
         Writes items to the base table and measures the time until
-        each item appears in the GSI. With the default propagation
-        delay (10ms), items should appear within a few hundred ms.
+        each item appears in the GSI. Whatever the propagation delay
+        (0 by default on PostgreSQL and SQLite), items should appear
+        within a few hundred ms.
         """
         table_name = gsi_table
         delays = []
