@@ -1,0 +1,5 @@
+### Query reports the first key condition fault in written order
+
+**What changed** (#1007). `Query` reports the first fault of its `KeyConditionExpression` in written order, as Amazon DynamoDB does (measured 2026-12-24). The faults in that order are a bare reserved word, an undefined `#name` or `:value`, a list index out of range and an operand of the wrong type. A syntax error still comes first, and an `OR`, a `NOT`, an `IN`, the operator count and the key condition rules come after these faults. For example, `pk = :nope AND name = :s` now gets `Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :nope`, `pk = :p OR #u = :s` gets the undefined `#u` text, and `name = :p =` gets the syntax error. Before this change, ExtendDB sent the reserved word text for every key condition with a reserved word, and the `OR`, `NOT` or `IN` text ahead of an undefined `#name` or `:value`.
+
+**Who is affected.** Clients and tests that expect the earlier texts from `Query`. No catalog migration or configuration change is required.

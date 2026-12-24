@@ -249,6 +249,7 @@ pub fn parse_condition_checked(
         maps,
         kind,
         limits.condition_function_operands,
+        false,
     )?;
     Ok(parsed)
 }
@@ -413,9 +414,6 @@ pub fn parse_key_condition_expr(
         ExpressionKind::KeyCondition,
     )
     .and_then(|tokens| {
-        if limits.enforce_reserved_keywords {
-            validate_no_reserved_words(&tokens)?;
-        }
         // The service reads a key condition with the condition grammar first.
         // A syntax error in that grammar comes before the operator count and
         // the key condition rules (measured 2026-11-19: `pk = :p OR` answers
@@ -423,21 +421,18 @@ pub fn parse_key_condition_expr(
         // :p sk = :s` token "sk", near ":p sk ="). The count comes next: `pk =
         // :v OR` + 150 terms answers the count, not the operator refusal, and
         // 151 AND-joined equalities answer the count ahead of the
-        // one-condition-per-key check (measured 2026-10-25). A key condition
-        // over the cap that also holds an undefined placeholder or an operand
-        // of the wrong type answers that fault instead (measured 2026-11-20:
-        // `#x = :p AND` 150 terms answers the undefined `#x`). The semantic
-        // pass of a condition makes that check, so its function name and
-        // operand count faults, and a list index above 2147483647, come first
-        // too (not measured on a key condition). An IN list of more than 100
-        // operands gets the same pass, which refuses it with its count ahead
-        // of the key condition rules (measured 2026-12-15: `pk IN` with 101
-        // operands answers the count, with 100 the operator refusal). So does
-        // a clause that is a `size` call or starts with one (measured
-        // 2026-12-19: `pk = :a AND size(:n) = :b` with an N `:n` answers the
-        // operand type of `size`). When the condition checks find no fault,
-        // DynamoDB reads the key condition from its outermost operator
-        // inward, left operand first. When it meets a `size` call first, it
+        // one-condition-per-key check (measured 2026-10-25). The semantic
+        // pass of a condition runs on every key condition that parses, and a
+        // bare reserved word is one of its faults: it answers the first fault
+        // in written order ahead of the count and the key condition rules
+        // (measured 2026-11-20: `#x = :p AND` 150 terms answers the undefined
+        // `#x`; 2026-12-15: `pk IN` with 101 operands answers the count;
+        // 2026-12-24: `pk = :nope AND name = :s` answers `:nope`, `pk = :p OR
+        // #u = :s` the undefined `#u`, `size(:n) = :b AND name = :c` with an
+        // N `:n` the operand type of `size`, `pk = :a AND sk[2147483648] =
+        // :nope` the list index, and `name = :p =` the syntax error). When
+        // the condition checks find no fault, DynamoDB reads the key
+        // condition from its outermost operator inward, left operand first. When it meets a `size` call first, it
         // refuses the request as a nested operation. When it meets an OR, a
         // NOT, an IN or an `attribute_exists`, `attribute_not_exists` or
         // `attribute_type` call first, it refuses it as an invalid operator
@@ -454,44 +449,26 @@ pub fn parse_key_condition_expr(
                     ExpressionKind::KeyCondition,
                     limits.max_expression_operators,
                 );
-                if count.is_err() || needs_condition_checks(&condition) {
-                    validate_condition_semantics(
-                        &condition,
-                        list_index_out_of_range(&tokens),
-                        maps,
-                        ExpressionKind::KeyCondition,
-                        limits.condition_function_operands,
-                    )?;
-                    count?;
-                }
+                validate_condition_semantics(
+                    &condition,
+                    list_index_out_of_range(&tokens),
+                    maps,
+                    ExpressionKind::KeyCondition,
+                    limits.condition_function_operands,
+                    limits.enforce_reserved_keywords,
+                )?;
+                count?;
             }
             Err(ConditionFault::Syntax(err)) => return Err(err),
-            Err(ConditionFault::Other(_)) => {}
+            Err(ConditionFault::Other(_)) => {
+                if limits.enforce_reserved_keywords {
+                    validate_no_reserved_words(&tokens)?;
+                }
+            }
         }
         parse_key_condition_with_maps(&tokens, expr, maps)
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
-}
-
-/// Whether a key condition under the operator cap gets the semantic pass of a
-/// condition: `condition` holds an IN list of more than
-/// [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS) operands,
-/// or a clause that is a `size` call or has one as its first operand. A
-/// `size` call in the value position of a clause is left to the key
-/// condition parser (#1887).
-fn needs_condition_checks(condition: &Expr) -> bool {
-    let is_size = |expr: &Expr| matches!(expr, Expr::Function { name, .. } if name == "size");
-    match condition {
-        Expr::And(left, right) | Expr::Or(left, right) => {
-            needs_condition_checks(left) || needs_condition_checks(right)
-        }
-        Expr::Not(inner) => needs_condition_checks(inner),
-        Expr::In { operand, list } => {
-            list.len() > extenddb_core::expression::MAX_IN_OPERANDS || is_size(operand)
-        }
-        Expr::Compare { left: first, .. } | Expr::Between { operand: first, .. } => is_size(first),
-        clause => is_size(clause),
-    }
 }
 
 /// Prefix an expression error with the expression type, matching `DynamoDB`'s format.

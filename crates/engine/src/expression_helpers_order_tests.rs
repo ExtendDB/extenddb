@@ -206,6 +206,30 @@ fn key_condition_placeholder_fault_beats_the_count() {
     );
 }
 
+/// A reserved word in a key condition is a fault of the ordered walk, and the
+/// `enforce_reserved_keywords` limit switches it off. Measured 2026-12-24
+/// (us-east-1) on Query, each request twice.
+#[test]
+fn key_condition_reserved_word_is_reported_in_written_order() {
+    let mut limits = LimitsConfig::default();
+    let maps = key_maps();
+    let err_of =
+        |expr: &str, limits: &LimitsConfig| match parse_key_condition_expr(expr, &maps, limits) {
+            Err(DynamoDbError::ValidationException(msg)) => msg,
+            other => panic!("{expr}: got {other:?}"),
+        };
+    let nope = "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :nope";
+    let reserved = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: name";
+    let size = "Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N";
+    assert_eq!(err_of("pk = :nope AND name = :s", &limits), nope);
+    assert_eq!(err_of("pk = :p OR sk = :nope", &limits), nope);
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), reserved);
+    assert_eq!(err_of("pk = :p OR name = :s", &limits), reserved);
+    assert_eq!(err_of("size(:n) = :s AND name = :s", &limits), size);
+    limits.enforce_reserved_keywords = false;
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), nope);
+}
+
 #[test]
 fn key_condition_syntax_errors_come_before_the_key_rules() {
     // Measured 2026-11-19 (us-east-1) on Query, probe cases in the first
