@@ -18,6 +18,8 @@ use crate::partiql::test_context::{block_on, context};
 
 const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 const AT_MOST_1024: &str = "Member must have length less than or equal to 1024";
+const ENUM_FAULT: &str = "1 validation error detected: Value 'BAD' at 'returnConsumedCapacity' \
+    failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
 
 fn clauses(faults: &[(&str, &str)]) -> String {
     let parts: Vec<String> = faults
@@ -119,6 +121,36 @@ fn rows() -> Vec<(&'static str, Value, String)> {
             "BatchGetItem",
             json!({ "RequestItems": many_long }),
             clauses(&capped),
+        ),
+        // Ahead of a name outside the pattern, which the engine has no check
+        // of its own for.
+        (
+            "TransactWriteItems",
+            twi(json!([put(""), put("bad name!")])),
+            clauses(&[put0]),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "": keys(), "bad name!": keys() } }),
+            clauses(&[empty]),
+        ),
+        (
+            "BatchWriteItem",
+            json!({ "RequestItems": { "": write(), "bad name!": write() } }),
+            clauses(&[empty]),
+        ),
+        // Behind an enum value outside its set, which the engine refuses
+        // while it reads the body. The server's table name gate answers the
+        // empty name first, as the service does.
+        (
+            "TransactWriteItems",
+            json!({ "TransactItems": [put("")], "ReturnConsumedCapacity": "BAD" }),
+            ENUM_FAULT.to_owned(),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "": keys() }, "ReturnConsumedCapacity": "BAD" }),
+            ENUM_FAULT.to_owned(),
         ),
         // Ahead of a projection fault, which the engine checks before the
         // names of a bad length.
