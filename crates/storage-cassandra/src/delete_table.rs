@@ -117,6 +117,14 @@ impl CassandraEngine {
                         .map_err(|e| StorageError::Internal(format!("Parse table_arn: {e}")))?;
                     return Err(StorageError::DeletionProtected(table_arn));
                 }
+                // Inside the window of an UpdateTable change (measured
+                // 2026-12-24).
+                if let Some(change) = self.window_change(table_row).await? {
+                    return Err(extenddb_storage::util::refuse_delete_in_window(
+                        &input.table_name,
+                        &change,
+                    ));
+                }
 
                 // A restore target is owned by its copy until the copy
                 // activates it (or the reconciler removes it). Deleting it mid-copy

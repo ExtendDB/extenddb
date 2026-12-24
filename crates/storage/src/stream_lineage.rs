@@ -131,19 +131,26 @@ pub fn disabled_stream_to_close<'a>(
 /// own on an enable, and on a disable `{StreamEnabled: false}` carrying the
 /// closed stream's view type, so a legacy stream (whose view type lives only
 /// here) still reports it once disabled. Responses omit a disabled
-/// specification (`TableDescription::prepare_for_response`).
+/// specification (`TableDescription::prepare_for_response`). `changed_at` is
+/// the epoch seconds of the change, which dates the `UPDATING` window it
+/// opens (#1091).
 #[must_use]
 pub fn stored_specification(
     change: StreamChange,
     current: Option<&StreamSpecification>,
     requested: &StreamSpecification,
-) -> StreamSpecification {
-    match change {
+    changed_at: f64,
+) -> crate::util::StoredStreamSpecification {
+    let specification = match change {
         StreamChange::Enable(_) => requested.clone(),
         StreamChange::Disable => StreamSpecification {
             stream_enabled: false,
             stream_view_type: current.and_then(|c| c.stream_view_type),
         },
+    };
+    crate::util::StoredStreamSpecification {
+        specification,
+        changed_at,
     }
 }
 

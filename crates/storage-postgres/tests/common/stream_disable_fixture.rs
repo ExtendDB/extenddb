@@ -264,13 +264,17 @@ pub fn table_input(name: &str, stream: bool) -> CreateTableInput {
     }
 }
 
-/// Finish the control-plane transition the worker would run.
+/// Finish the control-plane transition the worker would run, and the
+/// `UPDATING` window of a change.
 pub async fn activate(s: &Scratch, name: &str) {
-    sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = $1")
-        .bind(name)
-        .execute(&s.db)
-        .await
-        .expect("activate");
+    sqlx::query(
+        "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+         WHERE table_name = $1",
+    )
+    .bind(name)
+    .execute(&s.db)
+    .await
+    .expect("activate");
 }
 
 pub async fn set_stream(

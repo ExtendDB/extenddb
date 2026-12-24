@@ -69,6 +69,13 @@ impl SqliteEngine {
         if row.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(row.table_arn.clone()));
         }
+        // Inside the window of an UpdateTable change (measured 2026-12-24).
+        if let Some(change) = Self::window_change(&mut tx, &row.table_id).await? {
+            return Err(extenddb_storage::util::refuse_delete_in_window(
+                &input.table_name,
+                &change,
+            ));
+        }
 
         // A restore target (CREATING with no scheduled transition) is being
         // filled by RestoreTableFromBackup. The service refuses to delete a

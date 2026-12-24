@@ -37,6 +37,7 @@ mod stream_engine;
 mod stream_lifecycle;
 mod table_engine;
 mod ttl_worker;
+mod update_window;
 mod warm_throughput;
 mod worker_store;
 mod write_conflict;
