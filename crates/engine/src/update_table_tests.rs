@@ -134,6 +134,10 @@ fn a_stream_change_refuses_its_companions() {
         ),
         Some(protection)
     );
+    assert_eq!(
+        missing(serde_json::json!({"VectorIndexUpdates": [{"Delete": {"IndexName": "v"}}]})),
+        Some(index)
+    );
 }
 
 #[test]

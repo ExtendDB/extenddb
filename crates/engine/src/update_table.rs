@@ -213,7 +213,10 @@ pub async fn handle_update_table(
     // the order of the stream state refusals against the index, WarmThroughput
     // and DeletionProtection sentences (measured against the IOPS sentence and
     // a bare index Update only); and OnDemandThroughput beside a stream change,
-    // which stays accepted.
+    // which stays accepted here although the service refuses it (#2719).
+    // For a table that does not exist the same sentences answer ahead of the
+    // missing table, except that a BillingMode without ProvisionedThroughput
+    // is no companion (measured 2026-12-24).
     if input.stream_specification.is_some() && input.table_class.is_some() {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
@@ -497,6 +500,11 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// present the IOPS sentence is answered (measured); the order of the
 /// `WarmThroughput` and deletion-protection sentences against the others is
 /// not measured.
+///
+/// With `table_exists` false, a `BillingMode` without `ProvisionedThroughput`
+/// is not a companion: the service answers `ResourceNotFoundException` for it
+/// (measured 2026-12-24). On an existing table any `BillingMode` counts,
+/// which differs from the service for a mode the table already has (#2722).
 fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
