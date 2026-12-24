@@ -22,7 +22,9 @@
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
 //!   characters, or UTF-16 code units in the operations of `UTF16_LENGTH`,
 //!   the message lists both clauses, the length first, joined by
-//!   `; ` under `2 validation errors detected:` (measured at `tableName`;
+//!   `; ` under `2 validation errors detected:`. GetItem, PutItem,
+//!   DeleteItem, Query and Scan give the length clause alone, and UpdateItem
+//!   lists the pattern clause first (measured 2026-12-24). (Measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
 //!   Locations: `tableName` for `TableName`,
@@ -384,6 +386,24 @@ fn check_name(
     if in_pattern(name) && !(name.is_empty() && operation == "DescribeTable") {
         return Ok(());
     }
+    // The item operations answer a bad length without the pattern clause,
+    // and UpdateItem lists the pattern clause first (measured 2026-11-18,
+    // 2026-12-10, 2026-12-19 and 2026-12-24).
+    if let Some(length) = length_clause(name, NAME_BOUNDS) {
+        match operation {
+            "GetItem" | "PutItem" | "DeleteItem" | "Query" | "Scan" => {
+                return Err(one_error(name, location, length));
+            }
+            "UpdateItem" => {
+                let pattern = pattern_clause();
+                return Err(DynamoDbError::ValidationException(validation_errors(&[
+                    (name, location, &pattern),
+                    (name, location, length),
+                ])));
+            }
+            _ => {}
+        }
+    }
     let utf16 = UTF16_LENGTH.contains(&operation);
     Err(bare_names_error(&[(name, location.to_owned())], utf16))
 }
@@ -664,6 +684,48 @@ mod tests {
             m.contains("Member must have length less than or equal to 255; "),
             "{m}"
         );
+    }
+
+    #[test]
+    fn item_operations_answer_a_bad_length_alone_and_update_item_the_pattern_first() {
+        const SHORT: &str = "Member must have length greater than or equal to 3";
+        const LONG: &str = "Member must have length less than or equal to 255";
+        let long = format!("{}\u{1F600}", "a".repeat(255));
+        let names = [
+            ("\u{1F600}a", SHORT),
+            ("a!", SHORT),
+            ("\u{e9}\u{e9}", SHORT),
+            (long.as_str(), LONG),
+        ];
+        for (name, length) in names {
+            for op in ["GetItem", "PutItem", "DeleteItem", "Query", "Scan"] {
+                let m = message(op, json!({ "TableName": name })).expect("refused");
+                assert_eq!(m, one(name, "tableName", length), "{op} {name:?}");
+            }
+            let m = message("UpdateItem", json!({ "TableName": name })).expect("refused");
+            assert_eq!(
+                m,
+                format!(
+                    "2 validation errors detected: Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {PAT}; Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {length}"
+                ),
+                "{name:?}"
+            );
+        }
+        // 128 characters: the pattern clause alone everywhere.
+        let emoji = "\u{1F600}".repeat(128);
+        for op in [
+            "GetItem",
+            "PutItem",
+            "DeleteItem",
+            "UpdateItem",
+            "Query",
+            "Scan",
+        ] {
+            let m = message(op, json!({ "TableName": emoji })).expect("refused");
+            assert_eq!(m, one(&emoji, "tableName", PAT), "{op}");
+        }
     }
 
     #[test]
