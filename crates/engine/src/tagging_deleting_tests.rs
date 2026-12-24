@@ -3,11 +3,11 @@
 
 //! `TagResource` and `UntagResource` on a `DELETING` table that change no tag,
 //! against the SQLite backend in process. On Amazon DynamoDB (us-east-1,
-//! 2026-11-20, in the first seconds of the window, reporter's measurement in
-//! #1457) an `UntagResource` of a key the table does not carry and a
-//! `TagResource` of a pair it holds answer 200, and a tag or untag that changes
-//! a tag answers `ResourceInUseException`. The mixed rows and the key case rows
-//! are derived and not yet measured on the service.
+//! 2026-11-20 and 2026-12-24, in the first seconds of the window) an
+//! `UntagResource` of a key the table does not carry and a `TagResource` of a
+//! pair it holds answer 200, and a tag or untag that changes a tag answers
+//! `ResourceInUseException`. The mixed rows and the key case rows were measured
+//! on 2026-12-24.
 
 use std::sync::Arc;
 

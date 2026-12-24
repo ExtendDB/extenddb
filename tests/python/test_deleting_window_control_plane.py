@@ -229,10 +229,10 @@ class TestDeletingWindowControlPlane:
     def test_tag_writes_that_change_no_tag_are_served(self, dynamodb_client, is_extenddb):
         """In the first seconds of the window the service answers 200 to an UntagResource of a key
         the table does not carry (8 of 8 calls) and to a TagResource of a pair it holds (2 of 2),
-        and ResourceInUseException to a call that changes a tag (reporter's measurement in
-        issue 1457, us-east-1, 2026-11-20). The mixed rows and the key case rows are derived and
-        not yet measured on the service. The served rows go first and the table is its own, so
-        a run against the service meets them inside the window."""
+        and ResourceInUseException to a call that changes a tag (measured in us-east-1 on
+        2026-11-20 and again on 2026-12-24, each row on four tables, including the mixed rows
+        and the key case rows). The served rows go first and the table is its own, so a run
+        against the service meets them inside the window."""
         name = unique_name("del-window")
         lock = _open_window(dynamodb_client, is_extenddb, name)
         deleted = False
