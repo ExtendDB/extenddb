@@ -39,7 +39,7 @@ use extenddb_core::partiql::parser::{
     MAX_STATEMENT_LENGTH, PARAMETER_COUNT_MISMATCH, parse_for_execute_statement, too_many_operators,
 };
 use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
-use extenddb_core::partiql::{Statement, table_name_refusal};
+use extenddb_core::partiql::{Statement, statement_refusal, table_name_refusal};
 use extenddb_core::types::AttributeValue;
 
 use crate::{DispatchResult, OperationContext};
@@ -505,8 +505,8 @@ pub(crate) fn bare_expression_error(err: DynamoDbError) -> DynamoDbError {
             let bare = PREFIXES
                 .iter()
                 .find_map(|prefix| message.strip_prefix(prefix))
-                .map(str::to_owned);
-            DynamoDbError::ValidationException(bare.unwrap_or(message))
+                .unwrap_or(&message);
+            DynamoDbError::ValidationException(statement_refusal(bare))
         }
         other => other,
     }
@@ -606,6 +606,34 @@ mod tests {
                 enum_refusal.to_owned()
             ))),
             enum_refusal
+        );
+    }
+
+    #[test]
+    fn the_attribute_type_refusal_lists_the_types_as_a_statement_does() {
+        let err = DynamoDbError::ValidationException(
+            "Invalid FilterExpression: Invalid attribute type name found; type: X, valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"
+                .to_owned(),
+        );
+        assert_eq!(
+            message(bare_expression_error(err)),
+            "Invalid attribute type name found; type: X, valid types: \
+             {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+        );
+    }
+
+    #[test]
+    fn the_attribute_type_refusal_echoes_the_type_name_as_sent() {
+        let err = DynamoDbError::ValidationException(
+            "Invalid FilterExpression: Invalid attribute type name found; type: valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"
+                .to_owned(),
+        );
+        assert_eq!(
+            message(bare_expression_error(err)),
+            "Invalid attribute type name found; type: valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
         );
     }
 
