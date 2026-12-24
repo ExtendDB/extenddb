@@ -29,9 +29,10 @@ use serde_json::Value;
 /// when the operation does not populate that key, which leaves it absent in
 /// policy evaluation.
 ///
-/// A repeated tag key takes the LAST value here. The engine refuses such a
-/// request after authorization with `ValidationException` and stores nothing,
-/// so the value read here never reaches storage.
+/// A repeated tag key takes the LAST value here. Such a request is refused
+/// with `ValidationException` before storage: by the ARN gate before
+/// authorization when the table segment is outside the name pattern, else by
+/// the engine after authorization. The value read here never reaches storage.
 ///
 /// `Tags` is read as the engine reads it, as a `Vec<Tag>`. serde accepts a tag
 /// as an object (`{"Key": "k", "Value": "v"}`) and as a two-element array

@@ -327,7 +327,9 @@ class TestTagRequestConditions:
 
     def test_request_tag_duplicate_key_reads_its_last_value(self):
         # Authorization reads the last value and runs before the tag checks,
-        # which refuse the repeat; the service refuses it first (#2801).
+        # which refuse the repeat. The service refuses the repeat first, so
+        # the fix for #2801 changes this answer to the repeat's
+        # ValidationException.
         client, _ = self._restricted(_deny({"StringEquals": {"aws:RequestTag/env": "prod"}}))
         self._assert_denied(
             client.tag_resource,

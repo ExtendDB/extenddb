@@ -71,7 +71,7 @@ def account_id(mgmt) -> str:
 
 
 class TestRepeatedTagKey:
-    """A repeated tag key is refused before authorization reads it."""
+    """A repeated tag key that no Deny matches is refused, and nothing is stored."""
 
     @pytest.fixture(autouse=True)
     def setup(self, auth_env, mgmt, account_id, region):

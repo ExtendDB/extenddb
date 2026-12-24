@@ -25,7 +25,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
-from test_tag_validation import assert_create_table_refused, assert_validation
+from test_tag_validation import assert_create_table_refused, assert_error, assert_validation
 
 
 def tags(*pairs: tuple[str, str]) -> list[dict]:
@@ -44,10 +44,12 @@ BAD_KEY = "The Tag Key provided is invalid, Key: k!"
 PREFIX = "Tag Key cannot be prefixed with aws:, Key: aws:x"
 DUP = tags(("d", "1"), ("d", "2"))
 LONG_S = "aw\u017f:x"
+KEPT = {"keep": "1"}
 REPEAT_IN_51 = tags(*[(f"k{i}", f"v{i}") for i in range(50)]) + tags(("k0", "v0"))
 
 TAG_ROWS = [
     ("one-key", DUP, tag_dup("d")),
+    ("stored-key", tags(("keep", "2"), ("keep", "3")), tag_dup("keep")),
     ("two-keys", tags(("owner", "p"), ("env", "a"), ("owner", "s"), ("env", "b")), tag_dup("owner")),
     ("apart", tags(("env", "a"), ("owner", "p"), ("env", "b")), tag_dup("env")),
     ("same-value", tags(("env", "prod"), ("env", "prod")), tag_dup("env")),
@@ -67,6 +69,7 @@ TAG_ROWS = [
 
 UNTAG_ROWS = [
     ("one-key", ["d", "d"], untag_dup("d")),
+    ("stored-key", ["keep", "keep"], untag_dup("keep")),
     ("two-keys", ["a", "b", "a", "b"], untag_dup("a")),
     ("second-first", ["b", "a", "a", "b"], untag_dup("a")),
     ("then-bad-key", ["d", "d", "k!"], untag_dup("d")),
@@ -101,9 +104,20 @@ CREATE_TAG_ROWS = [
 
 @pytest.fixture(scope="module")
 def dup_table(dynamodb_client):
-    with scoped_table(dynamodb_client, TableName=f"oracle-1238-wire-{uuid.uuid4().hex[:8]}") as name:
-        arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
-        yield {"name": name, "arn": arn}
+    """A table with a stream and the one tag KEPT, which every refused
+    request must leave as it is. The service applies a tag after TagResource
+    returns, so the fixture polls until it is listed."""
+    name = f"oracle-1238-wire-{uuid.uuid4().hex[:8]}"
+    stream = {"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"}
+    with scoped_table(dynamodb_client, TableName=name, StreamSpecification=stream) as name:
+        table = dynamodb_client.describe_table(TableName=name)["Table"]
+        arn = table["TableArn"]
+        dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags(*KEPT.items()))
+        deadline = time.monotonic() + 60
+        while stored(dynamodb_client, arn) != KEPT and time.monotonic() < deadline:
+            time.sleep(1)
+        assert stored(dynamodb_client, arn) == KEPT
+        yield {"name": name, "arn": arn, "stream": table["LatestStreamArn"]}
 
 
 def stored(client, arn: str) -> dict[str, str]:
@@ -114,13 +128,14 @@ def stored(client, arn: str) -> dict[str, str]:
 def test_tag_resource_refuses_a_repeated_key(dynamodb_client_no_validation, dup_table, tag_list, expected):
     client = dynamodb_client_no_validation
     assert_validation(lambda: client.tag_resource(ResourceArn=dup_table["arn"], Tags=tag_list), expected)
-    assert stored(client, dup_table["arn"]) == {}
+    assert stored(client, dup_table["arn"]) == KEPT
 
 
 @pytest.mark.parametrize(("keys", "expected"), [r[1:] for r in UNTAG_ROWS], ids=[r[0] for r in UNTAG_ROWS])
 def test_untag_resource_refuses_a_repeated_key(dynamodb_client_no_validation, dup_table, keys, expected):
     client = dynamodb_client_no_validation
     assert_validation(lambda: client.untag_resource(ResourceArn=dup_table["arn"], TagKeys=keys), expected)
+    assert stored(client, dup_table["arn"]) == KEPT
 
 
 def arn_with_field(arn: str, index: int, value: str) -> str:
@@ -129,19 +144,44 @@ def arn_with_field(arn: str, index: int, value: str) -> str:
     return ":".join(fields)
 
 
-@pytest.mark.parametrize(
-    "build",
-    [
-        lambda arn: arn.rsplit("/", 1)[0] + "/oracle-1238-absent",
-        lambda arn: arn_with_field(arn, 3, "us-west-2" if arn.split(":")[3] != "us-west-2" else "us-east-1"),
-    ],
-    ids=["absent-table", "other-region"],
-)
-def test_the_repeat_comes_before_the_table_and_region(dynamodb_client_no_validation, dup_table, build):
+# The server's ARN gate checks the tags of a table segment outside the name
+# pattern before it answers that segment, and the stream rows go through the
+# stream lookup.
+REPEAT_FIRST_ARNS = [
+    ("absent-table", lambda t: t["arn"].rsplit("/", 1)[0] + "/oracle-1238-absent"),
+    ("other-region", lambda t: arn_with_field(t["arn"], 3, "us-west-2" if t["arn"].split(":")[3] != "us-west-2" else "us-east-1")),
+    ("short-table-segment", lambda t: t["arn"].rsplit("/", 1)[0] + "/ab"),
+    ("bad-character-table-segment", lambda t: t["arn"].rsplit("/", 1)[0] + "/a!b"),
+    ("latest-stream", lambda t: t["stream"]),
+    ("absent-stream", lambda t: t["arn"] + "/stream/2020-01-01T00:00:00.000"),
+]
+
+
+@pytest.mark.parametrize("build", [r[1] for r in REPEAT_FIRST_ARNS], ids=[r[0] for r in REPEAT_FIRST_ARNS])
+def test_the_repeat_comes_before_these_arn_checks(dynamodb_client_no_validation, dup_table, build):
     client = dynamodb_client_no_validation
-    arn = build(dup_table["arn"])
+    arn = build(dup_table)
     assert_validation(lambda: client.tag_resource(ResourceArn=arn, Tags=DUP), tag_dup("d"))
     assert_validation(lambda: client.untag_resource(ResourceArn=arn, TagKeys=["d", "d"]), untag_dup("d"))
+
+
+@pytest.mark.parametrize(
+    ("build", "code", "message"),
+    [
+        (lambda arn: arn_with_field(arn, 4, "111122223333"), "AccessDeniedException", lambda arn: "Access is denied"),
+        (
+            lambda arn: arn.replace(":table/", ":tablex/"),
+            "ValidationException",
+            lambda arn: f"One or more parameter values were invalid: Provided Arn is not a DynamoDB resource arn: {arn}",
+        ),
+    ],
+    ids=["other-account", "not-a-table-arn"],
+)
+def test_these_arn_checks_come_before_the_repeat(dynamodb_client_no_validation, dup_table, build, code, message):
+    client = dynamodb_client_no_validation
+    arn = build(dup_table["arn"])
+    assert_error(lambda: client.tag_resource(ResourceArn=arn, Tags=DUP), code, message(arn))
+    assert_error(lambda: client.untag_resource(ResourceArn=arn, TagKeys=["d", "d"]), code, message(arn))
 
 
 def test_keys_that_differ_in_case_or_space_are_distinct(dynamodb_client_no_validation):
