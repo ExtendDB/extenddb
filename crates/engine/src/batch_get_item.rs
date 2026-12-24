@@ -44,29 +44,29 @@ const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
 /// Item bytes one table of a `BatchGetItem` reads, before the projection,
 /// before its remaining keys go to `UnprocessedKeys`. A table of 20 keys or
 /// fewer is read whole, as before this cut existed. For more keys, the count
-/// the service returns for 389 KB items is 17 of 40 (strong sends 16 or 17,
-/// at 1555.0 to 1655.0) and 12 to 15 of 20 (2026-12-16 and 2026-12-23, two to
-/// four sends each).
+/// the service returns for 389 KB items of the names b0.. is 13 or 14 of 21,
+/// 15 of 24, 14 to 16 of 30 and 16 or 17 of 40 (strong, 2026-12-16 to
+/// 2026-12-23, two to four sends each); this budget reads 14, 14, 15 and 17.
 ///
 /// shortcut: below 21 keys the service cuts a table too, but the count is not
-/// a function of the key count. Nine keys of 389 KB come back 7, 8 or 9
-/// depending on the key names (b20..b28 7, y20..y28 8, y0..y8 9), 12 keys of
-/// the names y0.. come back 10 and 16 keys 12, and 20 keys came back 13 and
-/// 15 on two sends of one request. No single rule fits every key set, so
-/// these tables are read whole and the cut of the b0..bN names (7 of 8, 8 of
-/// 10, 10 of 12, 11 of 16) is a known difference. The row for 21 or more
-/// keys is a line through 12 to 15 of 20 and 16 or 17 of 40 and was not
-/// measured between. Items of 200 KB or 100 KB, keys under one partition key
-/// and lists of 100 keys are cut later here than on the service (for 100
-/// keys of 409,000 bytes the service returned 17, this budget allows 32).
-/// Revisit if a measurement finds the rule.
+/// a function of the key count. From 11 to 20 keys every key set measured
+/// was cut (12 keys of the names y0.. came back 10, 16 keys 12, 20 keys 13
+/// and 15, and 20 keys of the names b0.. 12), so such a table returns more
+/// items here on every key set. From 7 to 10 keys only some names are cut:
+/// y0..y9 come back whole, b0..bN come back 7 of 8 and 8 of 10, and nine keys
+/// come back 7, 8 or 9 by name (b20..b28 7, y20..y28 8, y0..y8 9). No single
+/// rule fits every key set, so these tables are read whole. Items of 200 KB
+/// or 100 KB, keys under one partition key and lists of 100 keys are cut later
+/// here than on the service (for 100 keys of 409,000 bytes the service
+/// returned 17, this budget allows 26). Revisit if a measurement finds the
+/// rule.
 fn table_bytes_budget(keys: usize) -> usize {
     const UNIT: usize = 389_000;
     if keys <= 20 {
         return usize::MAX;
     }
     // Between the item count read before the last one and the count read.
-    (11 + (keys - 16) / 4) * UNIT - UNIT / 2
+    (14 + (keys - 21) / 6) * UNIT - UNIT / 2
 }
 
 /// Each table's compiled projection, if any, and the roots of its paths.
@@ -415,8 +415,9 @@ pub(crate) async fn batch_get_item(
     // No key of any table could be read: the call fails with the first
     // throttle error (API Reference; measured 2026-11-24, 24 of 24
     // all-throttled batches answered 400, and 2026-12-05, 30 of 30 with one
-    // table). "First" is the request map's iteration order, so with tables of
-    // different billing modes either error class can come out. The service
+    // table). "First" is the first throttled key of the loop above, which
+    // reads key 0 of each table in name order, then key 1, and so on; with
+    // tables of different billing modes either error class can come out. The service
     // answered such a batch once (2026-12-05) with the provisioned class and
     // one reason per table.
     if let Some(e) = first_throttle

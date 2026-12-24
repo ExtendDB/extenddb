@@ -7,10 +7,13 @@ Measured on DynamoDB (us-east-1, 2026-12-16 to 2026-12-23, two to four sends
 each, items of 389 KB read strongly consistent). A table of 7 to 10 keys named
 y0..y9 comes back whole. The count a table returns depends on the key names, so
 ExtendDB reads a table of 20 keys or fewer whole and cuts a table of 21 keys or
-more: 40 keys return 16 or 17. 12 tables of one key, 4 tables of 3 keys and 16
-tables of 3 keys with ProjectionExpression `pk` come back whole; 16 tables of 3
-keys without the projection return 16 in all. A key left over by a table's own
-cut is charged a minimum read, and a table whose keys are all left over appears
+more: 21 keys return 13 or 14, 30 keys 14 to 16 and 40 keys 16 or 17. Each table
+is cut by its own key count: beside 10 keys named y0..y9, 30 keys named b0..b29
+with ProjectionExpression `pk` return 12 or 13 and the 10 come back whole. 12
+tables of one key, 4 tables of 3 keys and 16 tables of 3 keys with
+ProjectionExpression `pk` come back whole; 16 tables of 3 keys without the
+projection return 16 in all. Most keys left over by a table's own cut are
+charged a minimum read, and a table whose keys are all left over appears
 in neither Responses nor ConsumedCapacity. The keys left over come back in
 UnprocessedKeys under their table, with the table's request fields, and
 sending them again until none is left returns each key once.
@@ -110,7 +113,7 @@ def test_large_items_beyond_the_limit_return_part(large_table, dynamodb_client, 
     resp = dynamodb_client.batch_get_item(RequestItems={large_table: ka})
     got = resp["Responses"][large_table]
     left = resp["UnprocessedKeys"][large_table]
-    assert 15 <= len(got) <= 17
+    assert 16 <= len(got) <= 17
     assert len(got) + len(left["Keys"]) == 40
     assert left.get("ConsistentRead") == consistent
     assert all(len(item["pad"]["S"]) == LARGE for item in got)
@@ -129,10 +132,37 @@ def test_the_keys_left_by_a_large_table_are_charged(
     got = len(resp["Responses"][large_table])
     left = len(resp["UnprocessedKeys"][large_table]["Keys"])
     units = resp["ConsumedCapacity"][0]["CapacityUnits"]
-    # Each key left over costs a minimum read (1.0 strong, 0.5 eventual); the
-    # service charged 1651.0 and 1655.0 for 17 read and 23 left, strongly.
+    # Each key left over costs up to a minimum read (1.0 strong, 0.5 eventual).
+    # The service charged 1652.0 and 1655.0 for 17 read and 23 left strongly,
+    # 823.5 for 17 and 23 and 777.0 for 16 and 24 eventually: 15 to 23 of 23.
     minimum = 1.0 if consistent else 0.5
-    assert per_item * got + minimum * left / 2 <= units <= per_item * got + minimum * left
+    assert per_item * got + minimum * left * 3 / 5 <= units <= per_item * got + minimum * left
+
+
+@pytest.mark.parametrize("keys, low, high", [(21, 13, 14), (30, 14, 16)])
+def test_a_table_just_over_the_cut_returns_part(large_table, dynamodb_client, keys, low, high):
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={large_table: {"Keys": _keys("b", keys), "ConsistentRead": True}}
+    )
+    got = resp["Responses"][large_table]
+    left = resp["UnprocessedKeys"][large_table]["Keys"]
+    assert low <= len(got) <= high
+    assert len(got) + len(left) == keys
+
+
+def test_each_table_is_cut_by_its_own_key_count(large_table, whole_table, dynamodb_client):
+    read = {"ConsistentRead": True, "ProjectionExpression": "pk"}
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={
+            whole_table: {"Keys": _keys("y", 10), **read},
+            large_table: {"Keys": _keys("b", 30), **read},
+        }
+    )
+    assert len(resp["Responses"][whole_table]) == 10
+    assert whole_table not in resp["UnprocessedKeys"]
+    # The service returned 12 and 13 of the 30; one table of 30 keys returns 15 here.
+    assert 12 <= len(resp["Responses"][large_table]) <= 15
+    assert len(resp["UnprocessedKeys"][large_table]["Keys"]) >= 15
 
 
 def test_sending_unprocessed_keys_again_returns_each_key_once(large_table, dynamodb_client):
