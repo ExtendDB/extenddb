@@ -13,7 +13,9 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
+use self::expected_nesting::{
+    bare_nesting_text, expected_nesting_is_bare, older_form, older_form_expected,
+};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -793,6 +795,7 @@ async fn serve_request(
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
     let bare_nesting = expected_nesting_is_bare(older, &input);
+    let older_expected = older_form_expected(older, &input);
 
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
@@ -836,6 +839,10 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if let Some(expected) = &older_expected {
+        dispatch_result = dispatch_result
+            .map_err(|err| extenddb_engine::older_form_expected_fault(expected, err));
     }
     if bare_nesting {
         dispatch_result = dispatch_result.map_err(bare_nesting_text);

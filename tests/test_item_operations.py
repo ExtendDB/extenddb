@@ -752,18 +752,6 @@ class TestNestingDepth:
         "ValidationException",
         LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault and an unknown `ComparisonOperator`
-    # with its own text (#1077). A third member of a row's answer holds the
-    # words of the fault that this text holds too. The test checks them
-    # through `pytest.fail`, which the mark does not expect, so the mark
-    # covers the wording alone.
-    OWN_TEXT = pytest.mark.xfail(
-        not _is_real_dynamodb(),
-        reason="ExtendDB answers an Exists fault and an unknown operator with its own text (#1077)",
-        raises=AssertionError,
-        strict=True,
-    )
-
     EXPECTED_NUMBER = (
         "ValidationException",
         "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
@@ -877,7 +865,6 @@ class TestNestingDepth:
                 "Exists and ComparisonOperator cannot be used together for Attribute: a",
                 "Exists and ComparisonOperator cannot be used together",
             ),
-            marks=OWN_TEXT,
             id="exists-operator-bad-number",
         ),
         pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
@@ -947,7 +934,6 @@ class TestNestingDepth:
                 "Value cannot be used when Exists is false for Attribute: z",
                 "Value cannot be used when Exists is",
             ),
-            marks=OWN_TEXT,
             id="deep-then-exists-false-with-value",
         ),
         # An unknown operator in `a` beside a value of 32 levels in a later
@@ -957,17 +943,50 @@ class TestNestingDepth:
         pytest.param(
             {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_map(32)}},
             EXPECTED_OPERATOR,
-            marks=OWN_TEXT,
             id="unknown-operator-then-maps-32",
         ),
         pytest.param(
             {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_list(32)}},
             EXPECTED_OPERATOR,
-            marks=OWN_TEXT,
             id="unknown-operator-then-lists-32",
         ),
         # The request body holds 128 JSON levels or more.
         pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
+        # There each entry's fields and then the depth of its values come
+        # ahead of the next entry, in name order, and the field texts lose
+        # the prefix (us-east-1, 2026-12-24, each request twice).
+        pytest.param(
+            {"a": {"Value": _deep_map(62)}, "z": {"Exists": True}},
+            EXPECTED_NESTED_BARE,
+            id="value-maps-62-then-exists-true",
+        ),
+        pytest.param({"a": {"Value": _deep_map(62)}, "z": {}}, EXPECTED_NESTED_BARE, id="value-maps-62-then-empty"),
+        pytest.param(
+            {"a": {"Value": _deep_map(62)}, "z": {"Exists": False, "Value": {"S": "1"}}},
+            EXPECTED_NESTED_BARE,
+            id="value-maps-62-then-exists-false-with-value",
+        ),
+        pytest.param(
+            {"a": {"Exists": True}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is true for Attribute: a"),
+            id="exists-true-then-value-maps-62",
+        ),
+        pytest.param({"a": {}, "z": {"Value": _deep_map(62)}}, ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: a"), id="empty-then-value-maps-62"),
+        pytest.param(
+            {"a": {"Exists": False, "Value": {"S": "x"}}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value cannot be used when Exists is false for Attribute: a"),
+            id="exists-false-with-value-then-value-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Exists and ComparisonOperator cannot be used together for Attribute: a"),
+            id="exists-operator-then-value-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Exists": False, "Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value cannot be used when Exists is false for Attribute: a"),
+            id="exists-false-with-value-maps-62",
+        ),
         pytest.param({"a": {"Value": _deep_list(62)}}, EXPECTED_NESTED_BARE, id="value-lists-62"),
         pytest.param({"a": {"Value": _deep_map(63)}}, EXPECTED_NESTED_BARE, id="value-maps-63"),
         pytest.param({"a": {"Value": _deep_map(100)}}, EXPECTED_NESTED_BARE, id="value-maps-100"),
