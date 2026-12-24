@@ -665,7 +665,8 @@ fn the_put_item_item_reports_a_malformed_number_before_a_value_nested_too_deep()
     // The order `validate_put_item` checks them in, and so what PutItem
     // answered before this check. The service follows the request body,
     // which `Item` does not keep: a malformed `n` ahead of a 33-level `d`
-    // answered the number on both sends (measured 2026-10-27).
+    // answered the number on both sends (measured 2026-10-27), and either
+    // answer across two sends on 2026-12-24.
     let item = put(json!({
         "TableName": "t",
         "Item": {"pk": {"S": "a"}, "n": {"N": "abc"}, "d": deep(33)},

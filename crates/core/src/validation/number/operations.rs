@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Number checks for the keys, items and expression attribute values that the
-//! `PutItem` item check and the `UpdateItem` value checks do not cover, with
+//! `UpdateItem` value checks do not cover, with
 //! the text each operation answers.
 //!
 //! Every operation here reads a number as [`validate_and_normalize_number`]

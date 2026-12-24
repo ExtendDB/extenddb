@@ -9,13 +9,17 @@ use crate::test_base::*;
 use std::collections::HashMap;
 
 async fn put_with_raw_number(table: &str, raw_n: &str) -> Result<(), String> {
+    put_value(table, aws_sdk_dynamodb::types::AttributeValue::N(raw_n.to_string())).await
+}
+
+async fn put_value(
+    table: &str,
+    value: aws_sdk_dynamodb::types::AttributeValue,
+) -> Result<(), String> {
     let c = client();
     let mut item: HashMap<String, _> = HashMap::new();
     item.insert(HASH_KEY_S.into(), s(&format!("num_{}", ts())));
-    item.insert(
-        "amount".into(),
-        aws_sdk_dynamodb::types::AttributeValue::N(raw_n.to_string()),
-    );
+    item.insert("amount".into(), value);
     c.put_item()
         .table_name(table)
         .set_item(Some(item))
@@ -31,7 +35,7 @@ fn refusal(message: &str) -> String {
     format!("ValidationException:1 validation error detected: {message}")
 }
 
-const NUMERIC: &str = "The parameter cannot be converted to a numeric value";
+const NOT_NUMERIC: &str = "The parameter cannot be converted to a numeric value";
 
 #[tokio::test]
 async fn put_item_rejects_number_with_leading_whitespace() {
@@ -39,7 +43,7 @@ async fn put_item_rejects_number_with_leading_whitespace() {
     let err = put_with_raw_number(&t.simple_key_string, " 5")
         .await
         .expect_err("leading-whitespace number must be rejected");
-    assert_eq!(err, refusal(&format!("{NUMERIC}:  5")));
+    assert_eq!(err, refusal(&format!("{NOT_NUMERIC}:  5")));
 }
 
 #[tokio::test]
@@ -48,7 +52,7 @@ async fn put_item_rejects_number_with_trailing_whitespace() {
     let err = put_with_raw_number(&t.simple_key_string, "5 ")
         .await
         .expect_err("trailing-whitespace number must be rejected");
-    assert_eq!(err, refusal(&format!("{NUMERIC}: 5 ")));
+    assert_eq!(err, refusal(&format!("{NOT_NUMERIC}: 5 ")));
 }
 
 #[tokio::test]
@@ -57,7 +61,7 @@ async fn put_item_rejects_bare_dot_number() {
     let err = put_with_raw_number(&t.simple_key_string, ".")
         .await
         .expect_err("bare-dot number must be rejected");
-    assert_eq!(err, refusal(&format!("{NUMERIC}: .")));
+    assert_eq!(err, refusal(&format!("{NOT_NUMERIC}: .")));
 }
 
 #[tokio::test]
@@ -67,7 +71,22 @@ async fn put_item_empty_number_keeps_the_colon() {
     let err = put_with_raw_number(&t.simple_key_string, "")
         .await
         .expect_err("an empty number must be rejected");
-    assert_eq!(err, refusal(&format!("{NUMERIC}: ")));
+    assert_eq!(err, refusal(&format!("{NOT_NUMERIC}: ")));
+}
+
+#[tokio::test]
+async fn put_item_refuses_a_malformed_number_inside_a_set_list_or_map() {
+    // Measured 2026-12-24, twice each: NS [""], L [N bob], M {a: N 1E126}.
+    use aws_sdk_dynamodb::types::AttributeValue as V;
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let err = put_value(table, V::Ns(vec![String::new()])).await;
+    assert_eq!(err.unwrap_err(), refusal(&format!("{NOT_NUMERIC}: ")));
+    let err = put_value(table, V::L(vec![V::N("bob".into())])).await;
+    assert_eq!(err.unwrap_err(), refusal(&format!("{NOT_NUMERIC}: bob")));
+    let map = HashMap::from([("a".to_string(), V::N("1E126".into()))]);
+    let err = put_value(table, V::M(map)).await;
+    assert_eq!(err.unwrap_err(), refusal(OVERFLOW_MESSAGE));
 }
 
 #[tokio::test]
@@ -105,7 +124,7 @@ async fn put_item_exponent_outside_i64_is_malformed() {
     let err = put_with_raw_number(&t.simple_key_string, n)
         .await
         .expect_err("exponent outside i64 must be rejected");
-    assert_eq!(err, refusal(&format!("{NUMERIC}: {n}")));
+    assert_eq!(err, refusal(&format!("{NOT_NUMERIC}: {n}")));
 }
 
 #[tokio::test]

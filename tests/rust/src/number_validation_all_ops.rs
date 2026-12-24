@@ -41,7 +41,7 @@ const OVERFLOW: &str =
 /// A number whose magnitude is over the supported range.
 const OVER_RANGE: &str = "1E126";
 /// The prefix `PutItem`, `UpdateItem` and `DeleteItem` put on a message.
-const PREFIX: &str = "1 validation error detected: ";
+pub(crate) const PREFIX: &str = "1 validation error detected: ";
 const CONDITION: &str = "attribute_not_exists(amount) OR amount = :v";
 
 pub(crate) fn n_raw(value: &str) -> AttributeValue {
