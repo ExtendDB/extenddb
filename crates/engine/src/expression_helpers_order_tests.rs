@@ -226,6 +226,10 @@ fn key_condition_reserved_word_is_reported_in_written_order() {
     assert_eq!(err_of("name = :s AND pk = :nope", &limits), reserved);
     assert_eq!(err_of("pk = :p OR name = :s", &limits), reserved);
     assert_eq!(err_of("size(:n) = :s AND name = :s", &limits), size);
+    assert_eq!(
+        err_of("((pk = :p)) AND name = :s", &limits),
+        "Invalid KeyConditionExpression: The expression has redundant parentheses;"
+    );
     limits.enforce_reserved_keywords = false;
     assert_eq!(err_of("name = :s AND pk = :nope", &limits), nope);
 }

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
-    UpdateAction, check_expression_size, check_expression_size_with,
+    UpdateAction, check_expression_size, check_expression_size_with, check_redundant_parens,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
     parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
     parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
@@ -397,10 +397,8 @@ pub fn parse_projection_expr(
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors, for the faults above, and for a fault of the
-/// semantic pass in a key condition over the operator cap, with an IN list
-/// of more than [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS)
-/// operands, or with a clause that is a `size` call or starts with one. A
-/// fault in the key condition's shape is the `Err` inside `Ok`, as
+/// semantic pass of a condition, which runs on every key condition that the
+/// condition grammar parses. A fault in the key condition's shape is the `Err` inside `Ok`, as
 /// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
@@ -432,8 +430,9 @@ pub fn parse_key_condition_expr(
         // N `:n` the operand type of `size`, `pk = :a AND sk[2147483648] =
         // :nope` the list index, and `name = :p =` the syntax error). When
         // the condition checks find no fault, DynamoDB reads the key
-        // condition from its outermost operator inward, left operand first. When it meets a `size` call first, it
-        // refuses the request as a nested operation. When it meets an OR, a
+        // condition from its outermost operator inward, left operand first.
+        // When it meets a `size` call first, it refuses the request as a
+        // nested operation. When it meets an OR, a
         // NOT, an IN or an `attribute_exists`, `attribute_not_exists` or
         // `attribute_type` call first, it refuses it as an invalid operator
         // (measured 2026-12-19). The key condition parser gives the nested
@@ -460,8 +459,11 @@ pub fn parse_key_condition_expr(
                 count?;
             }
             Err(ConditionFault::Syntax(err)) => return Err(err),
+            // The redundant parentheses refusal comes ahead of a reserved
+            // word (measured 2026-12-24: `((pk = :p)) AND name = :s`), and
+            // the key condition parser makes it first.
             Err(ConditionFault::Other(_)) => {
-                if limits.enforce_reserved_keywords {
+                if limits.enforce_reserved_keywords && check_redundant_parens(&tokens).is_ok() {
                     validate_no_reserved_words(&tokens)?;
                 }
             }

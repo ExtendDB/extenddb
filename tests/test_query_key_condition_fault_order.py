@@ -3,9 +3,10 @@
 
 """A KeyConditionExpression gets the first fault in written order.
 
-Amazon DynamoDB reports a syntax error first. Then it walks the key condition
-in written order and reports the first bare reserved word, undefined `#name`,
-undefined `:value`, list index out of range or operand of the wrong type. An
+Amazon DynamoDB reports a syntax error or redundant parentheses first. Then it
+walks the key condition in written order and reports the first bare reserved
+word, undefined `#name`, undefined `:value`, list index out of range or operand
+of the wrong type. An
 `OR`, a `NOT`, an `IN`, the operator count and the key condition rules come
 after that walk. Each row was sent to Amazon DynamoDB in us-east-1 twice on
 2026-12-24, on a table with pk (S) HASH and sk (S) RANGE, and got the same
@@ -29,8 +30,19 @@ BEGINS_WITH_N = (
     K + "Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
 )
 INDEX = K + "List index is not within the allowable range; index: [2147483648]"
+OPERAND = K + "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+NOT_THIS_WAY = K + "The function is not allowed to be used this way in an expression; function: attribute_exists"
+REDUNDANT = K + "The expression has redundant parentheses;"
 SYNTAX_EQ = K + 'Syntax error; token: "=", near: ":p ="'
-VALUES = {":p": {"S": "a"}, ":s": {"S": "b"}, ":c": {"S": "c"}, ":b": {"S": "b"}, ":n": {"N": "1"}}
+VALUES = {
+    ":p": {"S": "a"},
+    ":s": {"S": "b"},
+    ":c": {"S": "c"},
+    ":b": {"S": "b"},
+    ":n": {"N": "1"},
+    ":t": {"BOOL": True},
+    ":l": {"L": []},
+}
 
 ROWS = [
     ("pk = :p OR sk = :nope", NOPE),
@@ -61,6 +73,21 @@ ROWS = [
     ("pk = :p AND attribute_exists(name)", RESERVED),
     ("name IN (" + ", ".join([":p"] * 101) + ")", RESERVED),
     ("name = :p =", SYNTAX_EQ),
+    ("pk = :p AND sk.#u.name = :s", NAME_U),
+    ("pk = :p AND sk < :t", OPERAND.format("<", "BOOL")),
+    ("pk = :p OR sk < :t", OPERAND.format("<", "BOOL")),
+    ("NOT sk < :t", OPERAND.format("<", "BOOL")),
+    ("sk < :t AND pk = :nope", OPERAND.format("<", "BOOL")),
+    ("pk = :p AND sk BETWEEN :t AND :s", OPERAND.format("BETWEEN", "BOOL")),
+    ("pk = :p AND sk > :l", OPERAND.format(">", "L")),
+    ("pk = :p AND begins_with(sk, attribute_exists(sk))", NOT_THIS_WAY),
+    ("((pk = :p)) AND name = :s", REDUNDANT),
+    ("((pk = :nope)) AND name = :s", REDUNDANT),
+    ("name = :s AND ((sk = :s))", REDUNDANT),
+    ("((name = :s))", REDUNDANT),
+    ("name = :s AND pk = :p AND (((sk = :s)))", REDUNDANT),
+    ("pk = :p AND sk < :t AND ((name = :s))", REDUNDANT),
+    ("NOT " * 151 + "name = :p", RESERVED),
 ]
 
 
