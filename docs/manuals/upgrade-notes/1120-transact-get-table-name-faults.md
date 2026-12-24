@@ -1,0 +1,5 @@
+### TransactGetItems lists every table name fault in one refusal
+
+**What changed** (#1120). `TransactGetItems` refuses bad table names as Amazon DynamoDB does (measured 2026-12-24). When a Get names a table outside the name pattern, or names a table ARN that is refused, one `ValidationException` lists the fault of every Get in request order. A name outside the pattern gets the pattern clause and then its length clause. A name of a bad length alone is refused before the projection and key checks. An empty name, and a name or table ARN over 1024 characters, are listed alone in the form `Value at 'TransactItems.<n>.member.Get.TableName'`, with `n` counted from 0, and only the first 10 of them. Before this change, ExtendDB listed only the first name outside the pattern, put the length clause first, and looked up a name of a bad length, an empty name or a name over 1024 characters, which gave `ResourceNotFoundException`.
+
+**Who is affected.** Clients and tests that expect the earlier `TransactGetItems` texts. No catalog migration or configuration change is required.
