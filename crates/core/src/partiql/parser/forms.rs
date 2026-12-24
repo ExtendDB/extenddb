@@ -313,14 +313,17 @@ impl Parser {
             return None;
         };
         // The service refuses the call before it meets a bag in its arguments
-        // (measured 2026-12-10: `'v': size(<<>>)`), also when a refusal of the
-        // arguments follows the bag (`size(<<>>, <<'a','a'>>)`, #886 review).
-        // Only a syntax error in the arguments comes first.
+        // (measured 2026-12-10: `'v': size(<<>>)`, and `size(<<>>, <<'a','a'>>)`
+        // and `size(<<>>, <<1,'a'>>)` in the #886 review). So when the arguments
+        // note a first value (an empty bag) and then fail with anything but a
+        // syntax error, the call is reported. Arguments without a bag keep their
+        // own error (`size(<<'a','a'>>)` is unmeasured: main's text stays).
         let before = self.first_value_state();
         let args = self.call_args();
+        let bag_in_args = self.first_value_state().0 != before.0;
         self.restore_first_value(before);
         if let Err(e) = args
-            && e.is_syntax()
+            && (e.is_syntax() || !bag_in_args)
         {
             return Some(e);
         }

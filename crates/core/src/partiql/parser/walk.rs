@@ -380,8 +380,6 @@ impl Parser {
             && (found.values.is_none() || found.values_is_sign)
         {
             found.value_first = Some(refusal);
-            // A number rule written after it is no longer first.
-            found.value_rule_number = true;
         }
     }
 

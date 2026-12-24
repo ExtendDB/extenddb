@@ -123,3 +123,51 @@ fn an_insert_call_is_refused_when_a_refusal_follows_an_empty_bag_in_its_argument
         );
     }
 }
+
+#[test]
+fn an_insert_call_whose_arguments_hold_no_bag_keeps_the_refusal_of_its_arguments() {
+    // Unmeasured on the service: these keep the text main gave.
+    for args in ["<<'a','a'>>", "<<1,'a'>>", "<<'a','a'>>, -0.0"] {
+        let sql = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'i', 'v': size({args})}}");
+        let message = first_refusal(&sql);
+        assert!(
+            !message.starts_with("Unsupported data type: size"),
+            "{sql}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_bag_and_a_number_rule_in_a_set_clause_come_in_written_order() {
+    let key = "WHERE pk = 'h' AND sk = 's'";
+    // A number that breaks the item number rule, written first, is the engine's.
+    let rule_first = first_refusal(&format!(
+        "UPDATE \"tbl\" SET b = 1E+200, a = <<>>, c = size(m) {key}"
+    ));
+    assert_ne!(rule_first, EMPTY_BAG, "{rule_first}");
+    // A bag written first is reported, whatever follows it.
+    for tail in [
+        "b = 1E+200, c = -0.0",
+        "b = 1E+200, c = size(m)",
+        "b = 1E+200, c = -d",
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET a = <<>>, {tail} {key}");
+        assert_eq!(first_refusal(&sql), EMPTY_BAG, "{sql}");
+    }
+}
+
+#[test]
+fn a_number_rule_written_before_an_empty_bag_in_an_insert_keeps_the_later_refusals() {
+    // The head's answers, not measured on the service: the engine reports the
+    // number that breaks the rule, so the bag written after it is not first.
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'x': 1E+200, 'y': <<>>, 'z': [?]}";
+    assert_eq!(
+        first_refusal(sql),
+        "Unsupported data type: Parameter under key root[0] at 1:67:1"
+    );
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'x': 1E+200, 'y': <<>>, 'z': <<'a','a'>>}";
+    assert!(first_refusal(sql).contains("contains duplicates"), "{sql}");
+    // Written the other way round, the bag is first.
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'y': <<>>, 'x': 1E+200, 'z': [?]}";
+    assert_eq!(first_refusal(sql), EMPTY_BAG);
+}

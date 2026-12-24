@@ -9,9 +9,12 @@ before a path, a negative zero decimal, an IS test, a map literal with a key
 twice, a ``?`` inside a literal and the refusals of a bag or a call written
 after it, whichever order they are written in for a sign. In a WHERE
 condition it reports an empty bag written before a number that breaks an
-item number rule, an arithmetic operator or an unknown function. Every
-expected value was measured on the service (2026-11-06, us-east-1).
-The repeated-number-set rows are also sent through BatchExecuteStatement and
+item number rule, an arithmetic operator or an unknown function. The
+expected values were measured on the service (2026-11-06, us-east-1); the
+repeated number sets, the call as an INSERT value and the bad RETURNING
+clauses came from reviews of 2026-12-10 and 2026-12-22. Rows whose comment
+says "head answers" or "not measured" are the head's own answers. The
+repeated-number-set rows are also sent through BatchExecuteStatement and
 ExecuteTransaction, which answer the same (reviewed 2026-12-10).
 
 EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the tests run
@@ -185,9 +188,17 @@ RETURNING_ELEMENT = (
     "Statement wasn't well formed, can't be processed: Expected "
     "( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."
 )
+# The head's answers, not measured on the service: an UPDATE `RETURNING ALL`
+# after a bag, and a DELETE `RETURNING MODIFIED ALL OLD *` after a bag.
+RETURNING_HEAD_CASES = [
+    ("UPDATE", "SET a = <<>> {k} RETURNING ALL"),
+    ("DELETE FROM", "{k} AND w = <<>> RETURNING MODIFIED ALL OLD *"),
+]
 RETURNING_CASES = [
     ("UPDATE", "SET a = <<>> {k} RETURNING BOGUS"),
     ("UPDATE", "SET a = <<>> {k} RETURNING ALL NEWX *"),
+    ("UPDATE", "SET a = <<>> {k} RETURNING MODIFIED"),
+    ("UPDATE", "SET a = <<>> {k} RETURNING MODIFIED ALL NEW *"),
     ("UPDATE", "SET a = size(m) {k} RETURNING BOGUS"),
     ("UPDATE", "SET a = <<1, 1.0>> {k} RETURNING BOGUS"),
     ("UPDATE", "SET a = -b {k} AND w = <<>> RETURNING BOGUS"),
@@ -204,6 +215,53 @@ def test_a_bad_returning_clause_is_a_syntax_error_ahead_of_the_first_value_refus
     # A batch member reports the text in its own Error.
     batch = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
     assert batch["Responses"][0]["Error"]["Message"] == RETURNING_ELEMENT
+
+
+@pytest.mark.parametrize("verb, body", RETURNING_HEAD_CASES)
+def test_a_bad_returning_clause_after_a_bag_head_answers(
+    dynamodb_client, ctable, verb, body
+):
+    statement = f'{verb} "{ctable}" ' + body.format(k=KEY)
+    _refused(dynamodb_client, statement, None, RETURNING_ELEMENT)
+
+
+def test_returning_modified_all_new_is_refused_and_writes_nothing(
+    dynamodb_client, ctable
+):
+    # Before #886 this statement ran and wrote y. The refusal without a bag is
+    # the head's answer; the service's was measured with a bag written first.
+    statement = f'UPDATE "{ctable}" SET y = 1 {KEY} RETURNING MODIFIED ALL NEW *'
+    _refused(dynamodb_client, statement, None, RETURNING_ELEMENT)
+    item = dynamodb_client.get_item(
+        TableName=ctable, Key={"pk": {"S": "h"}, "sk": {"S": "s"}}
+    )["Item"]
+    assert "y" not in item
+
+
+def test_a_bad_returning_clause_through_execute_transaction_head_answers(
+    dynamodb_client, ctable
+):
+    # Not measured on the service: the head prefixes the member's index.
+    statement = f'UPDATE "{ctable}" SET a = <<>> {KEY} RETURNING BOGUS'
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"].endswith(RETURNING_ELEMENT)
+
+
+@pytest.mark.parametrize("args", ["<<'a','a'>>", "<<1,'a'>>"])
+def test_an_insert_call_without_a_bag_keeps_the_refusal_of_its_arguments(
+    dynamodb_client, ctable, args
+):
+    # Not measured on the service: only the head and main are known, and the
+    # answer is not the call's.
+    statement = (
+        f"INSERT INTO \"{ctable}\" VALUE {{'pk': 'i', 'sk': 's', 'v': size({args})}}"
+    )
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_statement(Statement=statement)
+    assert not e.value.response["Error"]["Message"].startswith(
+        "Unsupported data type: size"
+    )
 
 
 @pytest.mark.parametrize(
