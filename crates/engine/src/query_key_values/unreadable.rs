@@ -133,13 +133,15 @@ const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 ///
 /// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity`, an invalid
 ///    `ConditionalOperator` and a `Limit` below 1, reported together in that
-///    order, with the `Limit` text naming the value: `2 validation errors
+///    order (a value outside 32 bits is named saturated, as `Value
+///    '2147483647'`), with the `Limit` text naming the value: `2 validation errors
 ///    detected: Value 'bad' at 'returnConsumedCapacity' failed to satisfy
 ///    constraint: ...; Value '0' at 'limit' failed to satisfy constraint:
 ///    Member must have value greater than or equal to 1`. The set of the
 ///    `ConditionalOperator` clause is `[OR, AND]` here. On `Scan` a
-///    `TotalSegments` out of range comes ahead of the `ConditionalOperator`
-///    and a `Segment` out of range after it (measured 2026-12-24 on both,
+///    `TotalSegments` out of range comes after `Select` and ahead of
+///    `ReturnConsumedCapacity`, and a `Segment` out of range comes after the
+///    `ConditionalOperator` (measured 2026-12-24 on both,
 ///    each request twice);
 /// 2. the expression and non-expression parameter mix, which
 ///    `validate_parameter_mix` checks with the operation's members;
@@ -200,7 +202,11 @@ pub(crate) fn unreadable_value_checks(
     scan: bool,
 ) -> Result<(), DynamoDbError> {
     let range = |field: &str, api_name: &str, low: i64, high: i64| {
-        let value = body.get(field).and_then(Value::as_i64)?;
+        // The service reads a number as a 32-bit integer and saturates one outside it.
+        let value = body
+            .get(field)
+            .and_then(Value::as_i64)?
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
         let bound = if value < low {
             format!("greater than or equal to {low}")
         } else if value > high {
@@ -218,13 +224,13 @@ pub(crate) fn unreadable_value_checks(
         |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
     let violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
+        segments("TotalSegments", "totalSegments", 1, 1_000_000),
         enum_violation(
             body,
             "ReturnConsumedCapacity",
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
-        segments("TotalSegments", "totalSegments", 1, 1_000_000),
         enum_violation(
             body,
             "ConditionalOperator",

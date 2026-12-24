@@ -402,14 +402,69 @@ fn an_invalid_conditional_operator_is_counted_beside_a_value_the_service_cannot_
             "{extra}"
         );
     }
-    // A null value and a null name take the same path.
-    let body = body_with(
-        json!({":p": {"S": "x"}, ":z": null}),
-        json!({"ConditionalOperator": "XOR"}),
-    );
+    // A null value and a null name take the same path (measured 2026-12-24,
+    // each request twice).
+    for body in [
+        body_with(
+            json!({":p": {"S": "x"}, ":z": null}),
+            json!({"ConditionalOperator": "XOR"}),
+        ),
+        body_with(
+            json!({":p": {"S": "x"}}),
+            json!({"ConditionalOperator": "XOR", "ExpressionAttributeNames": {"#a": null}}),
+        ),
+    ] {
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(one_error(OPERATOR_BAD)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_limit_outside_32_bits_is_named_saturated_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice.
+    let values = json!({":p": {"S": "x"}, ":z": {"X": "1"}});
+    for (limit, expected) in [
+        (
+            json!(-3_000_000_000_i64),
+            format!(
+                "2 validation errors detected: {OPERATOR_BAD}; Value '-2147483648' at 'limit' \
+                 failed to satisfy constraint: Member must have value greater than or equal to 1"
+            ),
+        ),
+        (json!(2_147_483_648_i64), one_error(OPERATOR_BAD)),
+    ] {
+        let body = body_with(
+            values.clone(),
+            json!({"ConditionalOperator": "XOR", "Limit": limit}),
+        );
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{limit}"
+        );
+    }
+}
+
+#[test]
+fn the_legacy_parameters_beside_a_value_the_service_cannot_read_count_the_operator() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice (the
+    // parity round's L02): `KeyConditions` with an invalid operator and a
+    // `Limit` of 0.
+    let body = json!({
+        "TableName": "t",
+        "KeyConditions": {"pk": {"AttributeValueList": [{"S": "x"}], "ComparisonOperator": "EQ"}},
+        "ConditionalOperator": "XOR",
+        "Limit": 0,
+        "ExpressionAttributeValues": {":z": {"X": "1"}},
+    });
     assert_eq!(
         message(validate_query_request_body(&body)),
-        Some(one_error(OPERATOR_BAD))
+        Some(format!(
+            "2 validation errors detected: {OPERATOR_BAD}; {LIMIT_ZERO}"
+        ))
     );
 }
 

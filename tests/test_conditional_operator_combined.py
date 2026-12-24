@@ -6,8 +6,9 @@ cannot read as one type.
 
 DynamoDB answers one counted ValidationException. It names an invalid Select,
 ReturnConsumedCapacity, ConditionalOperator (set `[OR, AND]`) and Limit, in that
-order, and on Scan a TotalSegments out of range ahead of the operator and a
-Segment out of range after it. Measured in us-east-1 on 2026-12-24 on a table
+order, and on Scan a TotalSegments out of range after Select and ahead of
+ReturnConsumedCapacity, and a Segment out of range after the operator. A value
+outside 32 bits is named saturated. Measured in us-east-1 on 2026-12-24 on a table
 name that no table carries, each request twice.
 
 Dual-target against Amazon DynamoDB and extenddb.
@@ -35,6 +36,10 @@ RCC = (
 TOTAL = (
     "Value '0' at 'totalSegments' failed to satisfy constraint: "
     "Member must have value greater than or equal to 1"
+)
+SELECT = (
+    "Value 'bad' at 'select' failed to satisfy constraint: Member must satisfy enum "
+    "value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, ALL_PROJECTED_ATTRIBUTES]"
 )
 SEGMENT = (
     "Value '-1' at 'segment' failed to satisfy constraint: "
@@ -103,6 +108,84 @@ ROWS = [
             "Limit": 0,
         },
         _counted(RCC, OPERATOR, SEGMENT, LIMIT),
+    ),
+    (
+        "scan-rcc-total-segments",
+        "Scan",
+        SCAN,
+        {"ReturnConsumedCapacity": "bad", "TotalSegments": 0},
+        _counted(TOTAL, RCC),
+    ),
+    (
+        "scan-six-faults",
+        "Scan",
+        SCAN,
+        {
+            "Select": "bad",
+            "ReturnConsumedCapacity": "bad",
+            "TotalSegments": 0,
+            "ConditionalOperator": "XOR",
+            "Segment": -1,
+            "Limit": 0,
+        },
+        _counted(SELECT, TOTAL, RCC, OPERATOR, SEGMENT, LIMIT),
+    ),
+    (
+        "scan-segment-upper-bound",
+        "Scan",
+        SCAN,
+        {"Segment": 1000000, "TotalSegments": 2},
+        _counted(
+            "Value '1000000' at 'segment' failed to satisfy constraint: "
+            "Member must have value less than or equal to 999999"
+        ),
+    ),
+    (
+        "scan-segment-saturated",
+        "Scan",
+        SCAN,
+        {"Segment": 2147483648, "TotalSegments": 2},
+        _counted(
+            "Value '2147483647' at 'segment' failed to satisfy constraint: "
+            "Member must have value less than or equal to 999999"
+        ),
+    ),
+    (
+        "query-limit-saturated",
+        "Query",
+        QUERY,
+        {"ConditionalOperator": "XOR", "Limit": -3000000000},
+        _counted(
+            OPERATOR,
+            "Value '-2147483648' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+    ),
+    (
+        "query-legacy-key-conditions",
+        "Query",
+        {
+            "TableName": TABLE,
+            "KeyConditions": {
+                "pk": {"AttributeValueList": [{"S": "x"}], "ComparisonOperator": "EQ"}
+            },
+            "ExpressionAttributeValues": {":z": {"X": "1"}},
+        },
+        {"ConditionalOperator": "XOR", "Limit": 0},
+        _counted(OPERATOR, LIMIT),
+    ),
+    (
+        "scan-legacy-scan-filter",
+        "Scan",
+        {
+            "TableName": TABLE,
+            "ScanFilter": {
+                "a": {"AttributeValueList": [{"S": "x"}], "ComparisonOperator": "EQ"}
+            },
+            "ExpressionAttributeValues": {":z": {"X": "1"}},
+        },
+        {"ConditionalOperator": "XOR", "TotalSegments": 0, "Segment": -1},
+        _counted(TOTAL, OPERATOR, SEGMENT),
     ),
 ]
 
