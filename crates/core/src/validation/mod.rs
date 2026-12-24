@@ -2960,14 +2960,6 @@ pub fn validate_transact_update_item_size(
     Ok(())
 }
 
-/// Validate all number values in an item are within `DynamoDB` limits.
-pub fn validate_item_numbers(item: &Item) -> Result<(), DynamoDbError> {
-    for value in item.values() {
-        validate_attribute_number(value)?;
-    }
-    Ok(())
-}
-
 fn validate_lsi_requires_range_key(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     let has_lsi = input
         .local_secondary_indexes
