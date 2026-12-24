@@ -5,12 +5,14 @@
 
 PutItem, UpdateItem and DeleteItem send a NULL of false, an empty set and a
 set with duplicates after ``1 validation error detected: `` wherever the
-value sits, unless the request also holds an empty value, a value with two
-type descriptors or a null SS member. Beside such a value an
-ExpressionAttributeValues fault is named with its key on every operation,
-and a fault other than an empty value is named first. An empty name in
-ExpressionAttributeNames gets the prefix on the three writes unless a name
-is null.
+value sits, and an empty ExpressionAttributeNames name too. They send both
+bare, in a later pass, when a member of the operation holds a value the
+service cannot read as one type (an empty value, a JSON null, a null
+payload, two descriptors, another member beside one, a null set member) or
+a name is null. In that pass an ExpressionAttributeValues fault is named
+with its key, ahead of an empty name, and the key named is the first one
+with a fault in the order the service visits the map, whatever the kind of
+fault. The reads, the batches and the transactions keep the bare texts.
 
 Measured on Amazon DynamoDB in us-east-1 on 2026-12-24, each body sent twice
 with the same answer. Dual-target.
@@ -31,6 +33,8 @@ SS_EMPTY = "One or more parameter values were invalid: An string set  may not be
 NS_EMPTY = "One or more parameter values were invalid: An number set  may not be empty"
 BS_EMPTY = "One or more parameter values were invalid: Binary sets should not be empty"
 EMPTY = "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
+NUMBER = "The parameter cannot be converted to a numeric value: abc"
+NULL_VALUE = "The supplied Item contains a null AttributeValue"
 EMPTY_NAME = "ExpressionAttributeNames contains invalid value: Empty attribute name for key #c"
 PREFIX = "1 validation error detected: "
 NF = {"NULL": False}
@@ -137,6 +141,25 @@ def test_the_value_refusal_stays_bare(dynamodb_client_no_validation, table, op, 
         ({":v": {"SS": ["a", None]}},
          keyed("One or more parameter values were invalid: "
                "An string set may not have a null string as a member", ":v")),
+        ({":a": {"SS": []}, ":b": {}}, keyed(EMPTY, ":b")),
+        ({":a": {"SS": []}, ":c": {}}, keyed(EMPTY, ":c")),
+        ({":c": {"SS": []}, ":a": {}}, keyed(SS_EMPTY, ":c")),
+        ({":a": NF, ":c": {}}, keyed(EMPTY, ":c")),
+        ({":c": NF, ":b": {}}, keyed(EMPTY, ":b")),
+        ({":y": {"SS": []}, ":x": {}}, keyed(EMPTY, ":x")),
+        ({":a": {"N": "abc"}, ":c": {}}, keyed(EMPTY, ":c")),
+        ({":v": {"M": {"c": NF, "a": {}}}}, keyed(EMPTY, ":v")),
+        ({":v": {"M": {"a": NF, "c": {}}}}, keyed(NULL, ":v")),
+        ({":b": {"S": None}}, keyed(EMPTY, ":b")),
+        ({":b": {"S": None}, ":a": NF}, keyed(EMPTY, ":b")),
+        ({":a": {}, ":b": {"NS": ["abc"]}}, keyed(NUMBER, ":b")),
+        ({":a": {}, ":v": {"L": [{"N": "abc"}]}}, keyed(NUMBER, ":v")),
+        ({":b": NF, ":a": {"BS": [None]}}, keyed(NULL, ":b")),
+        ({":a": {"NS": [None]}},
+         keyed("One or more parameter values were invalid: Numeric sets may not contain null", ":a")),
+        ({":a": {"BS": [None]}},
+         keyed("One or more parameter values were invalid: "
+               "Binary sets may not contain null or empty values", ":a")),
     ],
 )
 def test_beside_an_unreadable_value_the_fault_is_named_with_its_key(
@@ -162,7 +185,7 @@ def test_beside_an_unreadable_value_the_fault_is_named_with_its_key(
     ],
 )
 def test_an_empty_name(dynamodb_client_no_validation, table, op, names, expected):
-    used = [key for key in names]
+    used = list(names)
     if op == "GetItem":
         body = {"Key": K, "ProjectionExpression": ", ".join(used)}
     elif op in ("UpdateItem", "TransactWriteItems"):
@@ -172,3 +195,77 @@ def test_an_empty_name(dynamodb_client_no_validation, table, op, names, expected
         body = {"Item" if op == "PutItem" else "Key": K, "ConditionExpression": cond}
     body["ExpressionAttributeNames"] = names
     assert send(dynamodb_client_no_validation, table, op, body) == expected
+
+
+@pytest.mark.parametrize(
+    "op,body",
+    [
+        ("PutItem", {"Item": {**K, "a": NF}, "Key": {"pk": {}}}),
+        ("PutItem", {"Item": {**K, "a": NF}, "AttributeUpdates": {"c": {"Action": "PUT", "Value": {}}}}),
+        ("DeleteItem", {"Key": {"pk": NF}, "Item": {"b": {}}}),
+        ("UpdateItem", {"Key": {"pk": NF}, "Item": {"b": {}}}),
+        ("PutItem", {"Item": {**K, "a": NF}, "Expected": {"e": {"Value": None}}}),
+        ("UpdateItem", {"Key": {"pk": NF}, "AttributeUpdates": {"c": {"Action": "PUT", "Value": None}}}),
+        ("DeleteItem", {"Key": {"pk": NF}, "Expected": {"e": {"Value": None}}}),
+    ],
+)
+def test_only_the_members_of_the_operation_take_the_prefix_off(
+    dynamodb_client_no_validation, table, op, body
+):
+    assert send(dynamodb_client_no_validation, table, op, body) == PREFIX + NULL
+
+
+def names_and_values(op, names, values):
+    used = list(names)[0]
+    if op == "UpdateItem":
+        return {"Key": K, "UpdateExpression": f"SET {used} = :v",
+                "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}
+    return {"Item" if op == "PutItem" else "Key": K,
+            "ConditionExpression": f"attribute_exists({used}) AND pk <> :v",
+            "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}
+
+
+@pytest.mark.parametrize("op", ["UpdateItem", "PutItem", "DeleteItem"])
+@pytest.mark.parametrize(
+    "names,values,expected",
+    [
+        ({"#c": ""}, {":v": {}}, keyed(EMPTY, ":v")),
+        ({"#c": ""}, {":v": None}, keyed(NULL_VALUE, ":v")),
+        ({"#c": ""}, {":v": {"S": None}}, keyed(EMPTY, ":v")),
+        ({"#c": "", "#d": None}, {":v": NF}, keyed(NULL, ":v")),
+        ({"#c": ""}, {":v": {"S": "x", "Q": 1}}, EMPTY_NAME),
+    ],
+)
+def test_in_the_later_pass_a_value_fault_comes_ahead_of_an_empty_name(
+    dynamodb_client_no_validation, table, op, names, values, expected
+):
+    body = names_and_values(op, names, values)
+    assert send(dynamodb_client_no_validation, table, op, body) == expected
+
+
+@pytest.mark.parametrize(
+    "op,body",
+    [
+        ("PutItem", {"Item": {**K, "z": NF}, "ConditionExpression": "attribute_exists(#c)",
+                     "ExpressionAttributeNames": {"#c": "", "#d": None}}),
+        ("UpdateItem", {"Key": {"pk": NF}, "UpdateExpression": "SET #c = pk",
+                        "ExpressionAttributeNames": {"#c": "", "#d": None}}),
+        ("DeleteItem", {"Key": {"pk": NF}, "ConditionExpression": "attribute_exists(#c)",
+                        "ExpressionAttributeNames": {"#d": None, "#c": ""}}),
+    ],
+)
+def test_a_null_name_takes_the_value_prefix_off(dynamodb_client_no_validation, table, op, body):
+    assert send(dynamodb_client_no_validation, table, op, body) == NULL
+
+
+@pytest.mark.parametrize(
+    "fault,text",
+    [(NF, NULL), ({"SS": []}, SS_EMPTY), ({"NS": []}, NS_EMPTY), ({"BS": []}, BS_EMPTY),
+     ({"SS": ["a", None]},
+      "One or more parameter values were invalid: An string set may not have a null string as a member")],
+)
+def test_an_item_fault_written_after_an_empty_value_is_named(
+    dynamodb_client_no_validation, table, fault, text
+):
+    body = {"Item": {**K, "b": {}, "a": fault}}
+    assert send(dynamodb_client_no_validation, table, "PutItem", body) == text

@@ -76,7 +76,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = crate::read_single_item_write(body)?;
+    let input: UpdateItemInput = crate::read_single_item_write(body, &["Key", "AttributeUpdates"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the

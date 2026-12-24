@@ -10,8 +10,23 @@ const NULL: &str = "One or more parameter values were invalid: Null attribute va
 const EMPTY_NAME: &str =
     "ExpressionAttributeNames contains invalid value: Empty attribute name for key #c";
 
+const PUT: &[&str] = &["Item"];
+const UPDATE: &[&str] = &["Key", "AttributeUpdates"];
+const DELETE: &[&str] = &["Key"];
+
 fn answer(body: &Value, text: &str) -> String {
-    match WriteReadPrefix::of(body).apply(DynamoDbError::ValidationException(text.to_owned())) {
+    let items = if body.get("Item").is_some() {
+        PUT
+    } else {
+        UPDATE
+    };
+    answer_for(body, items, text)
+}
+
+fn answer_for(body: &Value, items: &[&str], text: &str) -> String {
+    match WriteReadPrefix::of(body, items)
+        .apply(DynamoDbError::ValidationException(text.to_owned()))
+    {
         DynamoDbError::ValidationException(msg) => msg,
         other => panic!("{other:?}"),
     }
@@ -85,4 +100,115 @@ fn an_empty_name_gets_the_prefix_unless_a_name_is_null() {
         let body = json!({"ExpressionAttributeNames": names});
         assert_eq!(answer(&body, EMPTY_NAME), EMPTY_NAME);
     }
+}
+
+fn keyed(text: &str, key: &str) -> String {
+    format!("ExpressionAttributeValues contains invalid value: {text} for key {key}")
+}
+
+/// A member the operation does not define is not read, and a JSON null as an
+/// `Expected` or `AttributeUpdates` `Value` does not count (us-east-1,
+/// 2026-12-24, each sent twice).
+#[test]
+fn only_the_members_of_the_operation_count() {
+    let nf = json!({"NULL": false});
+    for (body, items) in [
+        (json!({"Item": {"a": nf}, "Key": {"pk": {}}}), PUT),
+        (
+            json!({"Item": {"a": nf}, "AttributeUpdates": {"c": {"Action": "PUT", "Value": {}}}}),
+            PUT,
+        ),
+        (json!({"Key": {"pk": nf}, "Item": {"b": {}}}), DELETE),
+        (json!({"Key": {"pk": nf}, "Item": {"b": {}}}), UPDATE),
+        (
+            json!({"Item": {"i": nf}, "Expected": {"e": {"Value": null}}}),
+            PUT,
+        ),
+        (
+            json!({"Key": {"pk": nf}, "Expected": {"e": {"Value": null}}}),
+            UPDATE,
+        ),
+        (
+            json!({"Key": {"pk": nf}, "AttributeUpdates": {"c": {"Action": "PUT", "Value": null}}}),
+            UPDATE,
+        ),
+        (
+            json!({"Key": {"pk": nf}, "Expected": {"e": {"Value": null}}}),
+            DELETE,
+        ),
+    ] {
+        assert_eq!(answer_for(&body, items, NULL), prefixed(NULL), "{body}");
+    }
+    let body = json!({"Key": {"pk": nf}, "Expected": {"e": {"ComparisonOperator": "EQ", "AttributeValueList": [null]}}});
+    assert_eq!(answer_for(&body, UPDATE, NULL), NULL);
+}
+
+/// In the later pass neither prefix is sent, and a keyed value fault comes
+/// ahead of an empty name (us-east-1, 2026-12-24, each sent twice).
+#[test]
+fn the_later_pass_sends_both_refusals_bare_and_keys_the_value_first() {
+    let nf = json!({"NULL": false});
+    let names = json!({"#c": "", "#d": null});
+    let body = json!({"Item": {"a": nf}, "ExpressionAttributeNames": names});
+    assert_eq!(answer_for(&body, PUT, NULL), NULL);
+    // The item is read ahead of the names, whatever the body order.
+    assert_eq!(answer_for(&body, PUT, EMPTY_NAME), NULL);
+    let body = json!({
+        "Item": {"pk": {"S": "k"}, "i": {}},
+        "ExpressionAttributeNames": {"#c": ""},
+        "ExpressionAttributeValues": {":v": nf},
+    });
+    let empty =
+        "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
+    assert_eq!(answer_for(&body, PUT, EMPTY_NAME), empty);
+    // Item attributes in the order the service visits them (#2784).
+    let body = json!({"Item": {"pk": {"S": "k"}, "b": {}, "a": nf}});
+    assert_eq!(answer_for(&body, PUT, empty), NULL);
+    let body =
+        json!({"Item": {"pk": {"S": "k"}, "z": null}, "ExpressionAttributeNames": {"#c": ""}});
+    assert_eq!(
+        answer_for(&body, PUT, EMPTY_NAME),
+        "The supplied Item contains a null AttributeValue: z is null"
+    );
+    let body = json!({"Key": {"pk": nf}, "ExpressionAttributeNames": names});
+    assert_eq!(answer_for(&body, UPDATE, NULL), NULL);
+    let body = json!({
+        "ExpressionAttributeNames": {"#c": ""},
+        "ExpressionAttributeValues": {":a": {"S": "x", "Q": 1}},
+    });
+    assert_eq!(answer_for(&body, UPDATE, EMPTY_NAME), EMPTY_NAME);
+    for (value, text) in [
+        (
+            json!({}),
+            "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes",
+        ),
+        (
+            json!({"S": null}),
+            "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes",
+        ),
+        (
+            json!(null),
+            "The supplied Item contains a null AttributeValue",
+        ),
+        (
+            json!({"M": {"e": {}}}),
+            "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes",
+        ),
+    ] {
+        let body = json!({
+            "ExpressionAttributeNames": {"#c": ""},
+            "ExpressionAttributeValues": {":v": value},
+        });
+        assert_eq!(
+            answer_for(&body, DELETE, EMPTY_NAME),
+            keyed(text, ":v"),
+            "{body}"
+        );
+    }
+    let body = json!({
+        "ExpressionAttributeNames": {"#c": "", "#d": null},
+        "ExpressionAttributeValues": {":v": nf},
+    });
+    assert_eq!(answer_for(&body, UPDATE, EMPTY_NAME), keyed(NULL, ":v"));
+    assert_eq!(answer_for(&body, UPDATE, NULL), keyed(NULL, ":v"));
 }

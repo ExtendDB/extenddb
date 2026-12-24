@@ -394,6 +394,7 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
 /// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
+    items: &[&str],
 ) -> Result<T, DynamoDbError> {
     use serde::Deserialize as _;
     let operator_fault = body
@@ -406,7 +407,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(serde_json::Value::Object(entries)) => Some(entries.len()),
         Some(_) => None,
     };
-    let prefix = write_read_prefix::WriteReadPrefix::of(&body);
+    let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
     read_body(body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))

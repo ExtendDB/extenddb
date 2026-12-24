@@ -11,24 +11,21 @@
 //! `1 validation error detected: ` ahead of it. With one, no write adds the
 //! prefix, and an `ExpressionAttributeValues` fault goes out as
 //! `ExpressionAttributeValues contains invalid value: <text> for key <key>`
-//! on every operation. There an empty value is named only when no other value
-//! has another fault, and a value with several descriptors only when no value
-//! has a payload fault: `{":a": {}, ":b": {"NULL": false}}` names `:b` in
-//! either order.
+//! on every operation. The service names the first value with a fault in
+//! the order it visits the map ([`hash_map_order`]), whatever the kind of
+//! fault: `{":a": {}, ":b": {"NULL": false}}` names `:b`, and
+//! `{":a": {"NULL": false}, ":c": {}}` names `:c`. It visits the members of
+//! an `M` in the same way and the elements of an `L` in order.
 
 use serde::Deserialize as _;
 use serde_json::Value;
 
+use crate::map_order::hash_map_order;
 use crate::serde_helpers::{KNOWN_DESCRIPTORS, typed_members};
 use crate::types::{AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE};
 
-/// The rank of a fault: the lowest rank in a map or an `M` is named.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank {
-    Payload,
-    Several,
-    Empty,
-}
+/// The service's text for a JSON null where a value belongs.
+pub const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 
 /// Whether `value` holds, at any depth, a part the service reads in a later
 /// pass: a JSON null, no type descriptor or more than one, another member
@@ -60,7 +57,7 @@ pub fn holds_unreadable_value(value: &Value) -> bool {
 
 /// The refusal of an `ExpressionAttributeValues` map that holds an unreadable
 /// value (see [`holds_unreadable_value`]), with the members in the order the
-/// service checks them. `None` when the map holds none.
+/// service visits them. `None` when the map holds none.
 #[must_use]
 pub fn keyed_values_refusal(members: &[(String, Value)]) -> Option<String> {
     if !members
@@ -69,56 +66,67 @@ pub fn keyed_values_refusal(members: &[(String, Value)]) -> Option<String> {
     {
         return None;
     }
-    let (_, key, text) = members
-        .iter()
-        .filter_map(|(key, value)| fault(value).map(|(rank, text)| (rank, key, text)))
-        .min_by_key(|(rank, _, _)| *rank)?;
-    Some(format!(
-        "ExpressionAttributeValues contains invalid value: {text} for key {key}"
-    ))
+    first_keyed_fault(members)
 }
 
-/// The members of a value that holds one `M` or one `L` and nothing else.
-fn nested(value: &Value) -> Option<Vec<&Value>> {
+/// The first fault of `members`, given in the order the service visits them,
+/// in the keyed form. `None` when no member has a fault.
+#[must_use]
+pub fn first_keyed_fault(members: &[(String, Value)]) -> Option<String> {
+    members.iter().find_map(|(key, value)| {
+        fault(value).map(|text| {
+            format!("ExpressionAttributeValues contains invalid value: {text} for key {key}")
+        })
+    })
+}
+
+/// The fault the service names for one value in its later pass: the first
+/// fault of an `M` member in the order the service visits them, or of an `L`
+/// element in order. A value with no type descriptor, a null payload
+/// included, is an empty value. A value with several descriptors names a
+/// fault in one of its payloads first (measured 2026-12-24:
+/// `{"NULL": false, "S": "x"}` names the `NULL`).
+#[must_use]
+pub fn fault(value: &Value) -> Option<String> {
     let Value::Object(members) = value else {
-        return None;
+        return value.is_null().then(|| NULL_VALUE.to_owned());
     };
     let mut typed = typed_members(members);
     match (typed.next(), typed.next()) {
-        (Some(("M", Value::Object(entries))), None) => Some(entries.values().collect()),
-        (Some(("L", Value::Array(items))), None) => Some(items.iter().collect()),
-        _ => None,
+        (None, _) => Some(EMPTY_ATTRIBUTE_VALUE.to_owned()),
+        (Some(("M", Value::Object(entries))), None) => hash_map_order(entries)
+            .into_iter()
+            .find_map(|(name, member)| match member {
+                Value::Null => Some(format!("{NULL_VALUE}: {name} is null")),
+                member => fault(member),
+            }),
+        (Some(("L", Value::Array(items))), None) => items.iter().find_map(fault),
+        (Some(("NS", Value::Array(items))), None) if items.iter().any(Value::is_null) => Some(
+            "One or more parameter values were invalid: Numeric sets may not contain null"
+                .to_owned(),
+        ),
+        (Some(("BS", Value::Array(items))), None) if items.iter().any(Value::is_null) => Some(
+            "One or more parameter values were invalid: Binary sets may not contain null or \
+             empty values"
+                .to_owned(),
+        ),
+        // With several descriptors, a fault in a payload comes first.
+        (Some(_), Some(_)) => typed_members(members)
+            .find_map(|(tag, payload)| fault(&serde_json::json!({ tag: payload })))
+            .or_else(|| Some(MULTI_ATTRIBUTE_VALUE.to_owned())),
+        // A member that is not a descriptor, and a null payload, are not read.
+        _ => match AttributeValue::deserialize(Value::Object(
+            typed_members(members)
+                .map(|(tag, payload)| (tag.to_owned(), payload.clone()))
+                .collect(),
+        )) {
+            Err(e) => Some(e.to_string()),
+            // The model keeps a malformed number as written; it is refused later.
+            Ok(AttributeValue::N(n)) => number_fault(&n),
+            Ok(AttributeValue::NS(set)) => set.iter().find_map(|n| number_fault(n)),
+            Ok(_) => None,
+        },
     }
-}
-
-/// The fault the service names for one value: in an `M` the lowest rank,
-/// in an `L` the first element with a fault.
-fn fault(value: &Value) -> Option<(Rank, String)> {
-    if value.is_null() {
-        // A JSON null is not a value with a fault (see `serde_helpers`).
-        return None;
-    }
-    if let Some(members) = nested(value) {
-        let faults = members.into_iter().filter_map(fault);
-        return if matches!(value.get("L"), Some(Value::Array(_))) {
-            faults.into_iter().next()
-        } else {
-            faults.min_by_key(|(rank, _)| *rank)
-        };
-    }
-    let text = match AttributeValue::deserialize(value) {
-        Err(e) => e.to_string(),
-        // The model keeps a malformed number as written; it is refused later.
-        Ok(AttributeValue::N(n)) => number_fault(&n)?,
-        Ok(AttributeValue::NS(set)) => set.iter().find_map(|n| number_fault(n))?,
-        Ok(_) => return None,
-    };
-    let rank = match text.as_str() {
-        EMPTY_ATTRIBUTE_VALUE => Rank::Empty,
-        MULTI_ATTRIBUTE_VALUE => Rank::Several,
-        _ => Rank::Payload,
-    };
-    Some((rank, text))
 }
 
 /// The refusal of a malformed number.
