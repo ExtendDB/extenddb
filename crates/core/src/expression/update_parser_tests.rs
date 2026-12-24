@@ -273,6 +273,114 @@ fn add_and_delete_values_answer_the_syntax_error() {
 }
 
 #[test]
+fn a_group_in_a_function_operand_holds_one_operand() {
+    // Measured 2026-12-24 (us-east-1), twice each, probe rows first.
+    let rows = [
+        ("R1", "SET a = if_not_exists(a, (:n + :n))", "+", ":n + :n"),
+        ("R2", "SET a = if_not_exists(a, (:n - :n))", "-", ":n - :n"),
+        ("R3", "SET a = list_append(a, (:l + :l))", "+", ":l + :l"),
+        ("R4", "SET a = list_append((:l + :l), a)", "+", ":l + :l"),
+        (
+            "R10",
+            "SET a = if_not_exists(a, (:n + :n)), b = :n",
+            "+",
+            ":n + :n",
+        ),
+        ("R11", "SET a = foo(a, (:n + :n))", "+", ":n + :n"),
+        ("R12", "SET a = if_not_exists(a, (b + :n))", "+", "b + :n"),
+        ("R13", "SET a = if_not_exists(a, (#b + :n))", "+", "#b + :n"),
+        ("R15", "SET a = if_not_exists(a, (:n +))", "+", ":n +)"),
+        (
+            "R16",
+            "SET a = if_not_exists(a, (if_not_exists(b, (:n + :n))))",
+            "+",
+            ":n + :n",
+        ),
+        ("R17", "SET a = if_not_exists(a, (:n + :n", "+", ":n + :n"),
+        (
+            "R20",
+            "SET a = :n + if_not_exists(a, (:n + :n))",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R21",
+            "SET a = if_not_exists(a, (:n + :n + :n))",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R22",
+            "SET a = if_not_exists(a, (:n + :undef))",
+            "+",
+            ":n + :undef",
+        ),
+        (
+            "R23",
+            "SET a = if_not_exists(a, (:n + :n)) REMOVE c",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R24",
+            "SET a = if_not_exists(a, ( :n  +  :n ))",
+            "+",
+            ":n  +  :n",
+        ),
+        ("R27", "SET a = if_not_exists(a, (:n - b))", "-", ":n - b"),
+        (
+            "R28",
+            "SET a = list_append(if_not_exists(b, (:l + :l)), :l)",
+            "+",
+            ":l + :l",
+        ),
+        ("Z4", "SET a = if_not_exists(a, (:n :n))", ":n", ":n :n)"),
+        (
+            "U6",
+            "SET a = if_not_exists(a, (b.c[0] + :n))",
+            "+",
+            "] + :n",
+        ),
+        ("E2", "SET a = if_not_exists(a, ((:n) + :n))", "+", ") + :n"),
+        (
+            "E3",
+            "SET a = list_append(a, ((:l + :l) + :l))",
+            "+",
+            ":l + :l",
+        ),
+        (
+            "U11",
+            "SET b = :n, a = list_append((:l - :l), :l)",
+            "-",
+            ":l - :l",
+        ),
+        ("Z5", "SET a = if_not_exists(a, (:n", "<EOF>", ":n"),
+    ];
+    for (case, src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{case}");
+    }
+    for src in [
+        "SET a = if_not_exists(a, (:n))",
+        "SET a = if_not_exists(a, (if_not_exists(b, :n)))",
+        "SET a = (:n + :n)",
+        "SET a = list_append(a, (:l))",
+        "SET a = if_not_exists((a), :n)",
+        "SET a = if_not_exists(a, (:n)) + :n",
+        "SET a = list_append(a, (if_not_exists(b, :l)))",
+    ] {
+        assert!(parse(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn a_translated_update_keeps_a_sum_in_a_function_operand_group() {
+    let src = "SET #a = if_not_exists(#q, ((#a + :v) + :v))";
+    let tokens = tokenize(src).unwrap();
+    assert!(parse_translated_update(&tokens, src, DEFAULT_MAX_DEPTH).is_ok());
+    assert_eq!(upd_msg(src), syntax("+", "#a + :v"));
+}
+
+#[test]
 fn other_update_texts_are_unchanged() {
     assert_eq!(
         upd_msg("SET #v #w = :v"),
