@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    StreamChangeStamp, WindowChange, refuse_delete_in_window, refuse_update_in_window,
-    window_change,
+    StreamChangeStamp, WindowChange, WindowStamps, refuse_delete_in_window,
+    refuse_update_in_window, window_change,
 };
 use crate::error::StorageError;
 use crate::util::StoredCapacity;
@@ -42,46 +42,116 @@ fn stream(enabled: bool, changed_at: Option<f64>) -> Option<StreamChangeStamp> {
     })
 }
 
+/// The window that ends at `UNTIL` after a delay `d` opened at `UNTIL - d`.
 #[test]
-fn the_latest_change_in_the_window_opened_it() {
-    let at = |s: i64| Some(format!("[{s}]"));
+fn the_change_made_when_the_window_opened_names_it() {
+    const UNTIL: f64 = 1_798_000_005.7;
     #[allow(clippy::cast_possible_truncation)]
-    let now = NOW as i64;
+    let second = |d: f64| ((UNTIL - d).floor() as i64).to_string();
     let class = WindowChange::Class(Some(SIA.to_owned()));
     let enable = WindowChange::Stream {
         label: LABEL.to_owned(),
         enabled: true,
     };
-    let disable = WindowChange::Stream {
-        label: LABEL.to_owned(),
-        enabled: false,
-    };
-    for (updates, spec, want) in [
-        (None, None, WindowChange::Capacity),
-        (at(now - 1), None, class.clone()),
-        (at(now - 9), None, WindowChange::Capacity),
-        (None, stream(true, Some(NOW - 1.0)), enable.clone()),
-        (None, stream(false, Some(NOW - 1.0)), disable),
-        (None, stream(true, Some(NOW - 6.0)), WindowChange::Capacity),
-        // Stored before #1091: no ChangedAt.
-        (None, stream(true, None), WindowChange::Capacity),
-        (at(now - 9), stream(true, Some(NOW - 1.0)), enable),
-        (at(now - 1), stream(true, Some(NOW - 3.0)), class.clone()),
+    let capacity = Some(super::CapacityStamp {
+        window_until: Some(UNTIL),
+    });
+    let old_capacity = Some(super::CapacityStamp {
+        window_until: Some(UNTIL - 10.0),
+    });
+    // The class changes, the stream stamp, the capacity stamp, the delay and
+    // the change.
+    let rows: Vec<(
+        Option<String>,
+        Option<StreamChangeStamp>,
+        _,
+        f64,
+        WindowChange,
+    )> = vec![
+        (None, None, None, 5.0, WindowChange::Capacity),
         (
-            at(now - 3),
-            stream(true, Some(NOW - 1.0)),
+            Some(format!("[{}]", second(5.0))),
+            None,
+            None,
+            5.0,
+            class.clone(),
+        ),
+        // The class change of an earlier window.
+        (
+            Some(format!("[{}]", second(5.0).parse::<i64>().unwrap() - 2)),
+            None,
+            None,
+            5.0,
+            WindowChange::Capacity,
+        ),
+        (
+            None,
+            stream(true, Some(UNTIL - 5.0)),
+            None,
+            5.0,
+            enable.clone(),
+        ),
+        (
+            None,
+            stream(false, Some(UNTIL - 5.0)),
+            None,
+            5.0,
             WindowChange::Stream {
                 label: LABEL.to_owned(),
-                enabled: true,
+                enabled: false,
             },
         ),
-    ] {
-        let got = window_change(updates.as_deref(), Some(SIA), spec, Some(LABEL), NOW, 5.0)
-            .expect("a change");
-        assert_eq!(got, want, "{updates:?} {spec:?}");
+        // A stream change of an earlier window, or stored before #1091.
+        (
+            None,
+            stream(true, Some(UNTIL - 6.0)),
+            None,
+            5.0,
+            WindowChange::Capacity,
+        ),
+        (None, stream(true, None), None, 5.0, WindowChange::Capacity),
+        // At the default delay: a class change, then 0.3 s later a stream
+        // enable that opened this window.
+        (
+            Some(format!("[{}]", second(0.55))),
+            stream(true, Some(UNTIL - 0.25)),
+            None,
+            0.25,
+            enable,
+        ),
+        // A class change, then 0.4 s later a capacity change that opened it.
+        (
+            Some(format!("[{}]", second(0.65))),
+            None,
+            capacity,
+            0.25,
+            WindowChange::Capacity,
+        ),
+        (
+            Some(format!("[{}]", second(0.25))),
+            None,
+            old_capacity,
+            0.25,
+            class,
+        ),
+    ];
+    for (updates, spec, cap, delay, want) in rows {
+        let stamps = WindowStamps {
+            class_updates: updates.as_deref(),
+            class: Some(SIA),
+            stream: spec,
+            label: Some(LABEL),
+            capacity: cap,
+        };
+        let got = window_change(stamps, UNTIL, delay).expect("a change");
+        assert_eq!(got, want, "{updates:?} {spec:?} {cap:?} {delay}");
     }
+    let bad = WindowStamps {
+        class_updates: Some("{"),
+        ..WindowStamps::default()
+    };
     assert!(matches!(
-        window_change(Some("{"), None, None, None, NOW, 5.0),
+        window_change(bad, UNTIL, 5.0),
         Err(StorageError::Internal(_))
     ));
 }
@@ -193,6 +263,13 @@ fn each_pair_gets_the_service_text() {
                 "A stream status change is currently in progress. Table: t Stream: {LABEL} Operation: DISABLE"
             ),
         ),
+        (
+            &disable,
+            &gsi,
+            format!(
+                "Can't create or delete an index when stream status is being updated. Table: t Stream: {LABEL} Operation: DISABLE"
+            ),
+        ),
     ];
     for (change, members, want) in rows {
         let got = text(refuse_update_in_window(
@@ -205,13 +282,16 @@ fn each_pair_gets_the_service_text() {
     for change in [&WindowChange::Capacity, &class, &enable] {
         let dp = input(json!({"DeletionProtectionEnabled": false}));
         assert_eq!(text(refuse_update_in_window(&dp, &stored(), change)), None);
-        // Units equal to the stored ones change no capacity.
+        // Units equal to the stored ones get the text of any other units
+        // (measured 2026-12-24: PT 6/6 then 6/6, and then 5/5).
         let same = input(
             json!({"ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
         );
+        let other = refuse_update_in_window(&input(pt.clone()), &stored(), change);
+        assert!(other.is_some());
         assert_eq!(
             text(refuse_update_in_window(&same, &stored(), change)),
-            None
+            text(other)
         );
     }
     let in_update = format!("{prefix}Table: t is in the process of being updated.");

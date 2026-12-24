@@ -201,3 +201,88 @@ async fn a_switch_to_on_demand_refuses_units_with_the_window_text() {
     );
     s.cleanup().await;
 }
+
+/// The pairs the SQLite store tests cover beside the ones above, on
+/// PostgreSQL (measured 2026-12-24).
+#[tokio::test]
+async fn units_index_and_protection_in_each_window() {
+    if skip("units_index_and_protection_in_each_window") {
+        return;
+    }
+    const T: &str = "t_update_window_pairs";
+    let units = |n: i64| json!({"ProvisionedThroughput": {"ReadCapacityUnits": n, "WriteCapacityUnits": n}});
+    let gsi = json!({
+        "AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": "gix",
+            "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }}]
+    });
+
+    let s = table(T, false).await;
+    update(&s, T, &json!({"DeletionProtectionEnabled": true}))
+        .await
+        .expect("protect");
+    update(&s, T, &provisioned(5)).await.expect("the switch");
+    for n in [6, 5] {
+        assert_eq!(
+            refused(update(&s, T, &units(n)).await),
+            format!("Table IOPS are currently being updated. Table: {T}")
+        );
+    }
+    assert_eq!(
+        refused(update(&s, T, &gsi).await),
+        format!("Can't create or delete indexes while table IOPS are being updated. Table: {T}")
+    );
+    assert_eq!(
+        refused(delete(&s, T).await),
+        format!("Table: {T} is in the process of being updated.")
+    );
+    s.cleanup().await;
+
+    let s = table(T, false).await;
+    update(&s, T, &provisioned(5)).await.expect("the switch");
+    sqlx::query("UPDATE tables SET status_transition_at = NULL WHERE table_name = $1")
+        .bind(T)
+        .execute(&s.db)
+        .await
+        .expect("close the window");
+    update(&s, T, &json!({"TableClass": CLASS}))
+        .await
+        .expect("served after the window");
+    assert_eq!(
+        refused(update(&s, T, &units(6)).await),
+        format!(
+            "Can't change table IOPS when a table class update is in progress. Table: {T} \
+             TableClassUpdateInProgress: {CLASS}"
+        )
+    );
+    assert_eq!(
+        refused(update(&s, T, &gsi).await),
+        format!(
+            "Can't create or delete an index when a table class update is in progress. \
+             Table: {T} TableClassUpdateInProgress: {CLASS}"
+        )
+    );
+    s.cleanup().await;
+
+    let s = table(T, false).await;
+    update(&s, T, &provisioned(5)).await.expect("the switch");
+    sqlx::query("UPDATE tables SET status_transition_at = NULL WHERE table_name = $1")
+        .bind(T)
+        .execute(&s.db)
+        .await
+        .expect("close the window");
+    update(&s, T, &enable()).await.expect("the enable");
+    let enabled = label(&s, T).await;
+    assert_eq!(
+        refused(update(&s, T, &units(6)).await),
+        format!(
+            "Can't change table IOPS when stream status is being updated. Table: {T} \
+             Stream: {enabled} Operation: ENABLE"
+        )
+    );
+    s.cleanup().await;
+}

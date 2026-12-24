@@ -610,15 +610,27 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     for (status, input, want) in [
         (TableStatus::Creating, creating("new"), in_use),
         (TableStatus::Deleting, creating("new"), being_deleted),
-        (TableStatus::Updating, raising, iops),
-        (TableStatus::Updating, creating("new"), index_in_use),
-        (TableStatus::Updating, raising_and_creating, iops),
-        (TableStatus::Updating, on_demand_and_creating, iops),
+        // The store answers the window with the text that names its change.
+        (TableStatus::Updating, raising.clone(), None),
+        (TableStatus::Updating, creating("new"), None),
+        (TableStatus::Updating, creating("g"), None),
         (TableStatus::Active, creating("g"), taken),
         (TableStatus::Active, creating("l"), taken),
         (TableStatus::Active, creating("new"), None),
     ] {
         let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();
+        let got = got.as_ref().map(|e| (e.error_type(), e.message()));
+        assert_eq!(got, want, "{status:?} {input:?}");
+    }
+    // Over a maximum the window keeps the throughput texts.
+    for (status, input, want) in [
+        (TableStatus::Updating, raising.clone(), iops),
+        (TableStatus::Updating, creating("new"), index_in_use),
+        (TableStatus::Updating, raising_and_creating, iops),
+        (TableStatus::Updating, on_demand_and_creating, iops),
+        (TableStatus::Active, raising, None),
+    ] {
+        let got = refuse_over_the_maxima_in_window(&input, &existing(status));
         let got = got.as_ref().map(|e| (e.error_type(), e.message()));
         assert_eq!(got, want, "{status:?} {input:?}");
     }

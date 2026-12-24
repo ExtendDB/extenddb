@@ -4,7 +4,9 @@
 //! The change that opened a table's `UPDATING` window.
 
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{StreamChangeStamp, WindowChange, window_change};
+use extenddb_storage::util::{
+    CapacityStamp, StreamChangeStamp, WindowChange, WindowStamps, window_change,
+};
 
 use crate::PostgresEngine;
 
@@ -25,16 +27,18 @@ impl PostgresEngine {
             Option<String>,
             Option<serde_json::Value>,
             Option<String>,
+            Option<serde_json::Value>,
         )> = sqlx::query_as(
-            "SELECT EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class, table_class_updates, \
-             stream_specification, stream_label FROM tables \
+            "SELECT EXTRACT(EPOCH FROM status_transition_at)::FLOAT8, table_class, \
+             table_class_updates, stream_specification, stream_label, provisioned_throughput \
+             FROM tables \
              WHERE table_id = $1 AND table_status = 'ACTIVE' AND status_transition_at > NOW()",
         )
         .bind(table_id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(internal)?;
-        let Some((now, class, class_updates, spec, label)) = row else {
+        let Some((until, class, class_updates, spec, label, capacity)) = row else {
             return Ok(None);
         };
         let delay = Self::control_plane_delay_secs(conn).await?;
@@ -42,14 +46,17 @@ impl PostgresEngine {
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| StorageError::Internal(format!("stream_specification: {e}")))?;
-        window_change(
-            class_updates.as_deref(),
-            class.as_deref(),
+        let capacity: Option<CapacityStamp> = capacity
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| StorageError::Internal(format!("provisioned_throughput: {e}")))?;
+        let stamps = WindowStamps {
+            class_updates: class_updates.as_deref(),
+            class: class.as_deref(),
             stream,
-            label.as_deref(),
-            now,
-            delay,
-        )
-        .map(Some)
+            label: label.as_deref(),
+            capacity,
+        };
+        window_change(stamps, until, delay).map(Some)
     }
 }

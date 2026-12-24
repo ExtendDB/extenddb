@@ -119,16 +119,17 @@ impl PostgresEngine {
             return Err(extenddb_storage::util::delete_table_index_build_in_flight());
         }
 
-        // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
-        if row.deletion_protection_enabled {
-            return Err(StorageError::DeletionProtected(row.table_arn.clone()));
-        }
-        // Inside the window of an UpdateTable change (measured 2026-12-24).
+        // Inside the window of an UpdateTable change, ahead of deletion
+        // protection (measured 2026-12-24).
         if let Some(change) = Self::window_change(&mut tx, &row.table_id).await? {
             return Err(extenddb_storage::util::refuse_delete_in_window(
                 &input.table_name,
                 &change,
             ));
+        }
+        // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
+        if row.deletion_protection_enabled {
+            return Err(StorageError::DeletionProtected(row.table_arn.clone()));
         }
 
         // A restore target (CREATING with no scheduled transition) is being

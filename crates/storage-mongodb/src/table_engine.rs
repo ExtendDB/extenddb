@@ -716,11 +716,8 @@ impl MongoEngine {
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
-        // Check deletion protection
-        if desc.deletion_protection_enabled {
-            return Err(StorageError::DeletionProtected(input.table_name.clone()));
-        }
-        // Inside the window of an UpdateTable change (measured 2026-12-24).
+        // Inside the window of an UpdateTable change ahead of deletion
+        // protection (measured 2026-12-24).
         let table_filter =
             doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } };
         let table_doc = self
@@ -736,6 +733,10 @@ impl MongoEngine {
                 &input.table_name,
                 &change,
             ));
+        }
+        // Check deletion protection
+        if desc.deletion_protection_enabled {
+            return Err(StorageError::DeletionProtected(input.table_name.clone()));
         }
 
         // Restore targets have no ordinary timed CREATING transition: the

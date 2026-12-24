@@ -5,7 +5,9 @@
 
 use cdrs_tokio::types::{IntoRustByName, rows::Row};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{StreamChangeStamp, WindowChange, window_change};
+use extenddb_storage::util::{
+    CapacityStamp, StreamChangeStamp, WindowChange, WindowStamps, window_change,
+};
 
 use crate::CassandraEngine;
 
@@ -21,22 +23,34 @@ impl CassandraEngine {
             .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
         let status: Option<String> = row.get_by_name("table_status").ok().flatten();
         let now_millis = chrono::Utc::now().timestamp_millis();
-        if status.as_deref() != Some("ACTIVE") || at.is_none_or(|at| at <= now_millis) {
+        let Some(until) = at.filter(|at| status.as_deref() == Some("ACTIVE") && *at > now_millis)
+        else {
             return Ok(None);
-        }
+        };
         let column = |name: &str| -> Option<String> { row.get_by_name(name).ok().flatten() };
         let stream: Option<StreamChangeStamp> = column("stream_specification")
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| StorageError::Internal(format!("stream_specification: {e}")))?;
-        #[allow(clippy::cast_precision_loss)]
-        window_change(
-            column("table_class_updates").as_deref(),
-            column("table_class").as_deref(),
+        let capacity: Option<CapacityStamp> = column("provisioned_throughput")
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StorageError::Internal(format!("provisioned_throughput: {e}")))?;
+        let class_updates = column("table_class_updates");
+        let class = column("table_class");
+        let label = column("stream_label");
+        let stamps = WindowStamps {
+            class_updates: class_updates.as_deref(),
+            class: class.as_deref(),
             stream,
-            column("stream_label").as_deref(),
-            now_millis as f64 / 1000.0,
+            label: label.as_deref(),
+            capacity,
+        };
+        window_change(
+            stamps,
+            crate::cassandra_util::millis_to_seconds_f64(until),
             self.control_plane_delay_secs().await,
         )
         .map(Some)

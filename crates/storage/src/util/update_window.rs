@@ -50,48 +50,92 @@ pub struct StoredStreamSpecification {
     pub changed_at: f64,
 }
 
-/// The change that opened the window of a table, at `now` (epoch seconds, on
-/// the clock that wrote the stored times) with a window of `delay` seconds:
-/// the latest of the last class change in `class_updates` (the stored
-/// `table_class_updates`) and the stream change of `stream` no older than the
-/// window, else a capacity change. `stored_class` and `label` are the
-/// table's class and stream label.
+/// The member of a stored `provisioned_throughput` record that dates the
+/// window its capacity change opened.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct CapacityStamp {
+    #[serde(rename = "WindowUntil", default)]
+    pub window_until: Option<f64>,
+}
+
+/// What a table row stores about the changes that open a window.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowStamps<'a> {
+    /// The stored `table_class_updates`: whole epoch seconds.
+    pub class_updates: Option<&'a str>,
+    /// The table's class (`None` is `STANDARD`).
+    pub class: Option<&'a str>,
+    /// The stored stream specification's stamp.
+    pub stream: Option<StreamChangeStamp>,
+    /// The table's stream label.
+    pub label: Option<&'a str>,
+    /// The stored `provisioned_throughput` record's stamp.
+    pub capacity: Option<CapacityStamp>,
+}
+
+/// Slack for one stored instant read back (seconds): the throughput record
+/// and `status_transition_at` hold the same value, to the millisecond.
+const SAME_VALUE: f64 = 0.002;
+
+/// Slack for two readings of one clock in one request (seconds), well under
+/// the smallest delay the tests run with (0.05 s).
+const SAME_INSTANT: f64 = 0.02;
+
+/// The change that opened the window that ends at `until` (epoch seconds, the
+/// stored `status_transition_at`) and lasts `delay` seconds, the configured
+/// `control_plane_delay_seconds`. The window opened at `until - delay`. A
+/// capacity change that set units stores `until` itself, and a stream change
+/// stores the instant it was made, so both are matched to the instant. A
+/// class change is stored in whole seconds, so it matches a window that
+/// opened in its second. Anything else is a capacity change (a `BillingMode`
+/// switch alone stores no time).
+///
+/// shortcut: with a delay under one second, a `BillingMode` switch alone made
+/// in the second of an earlier class change reads as the class change; a
+/// change of `control_plane_delay_seconds` inside a window misdates it. Both
+/// need a stored cause per table, which needs a catalog migration.
 ///
 /// # Errors
 ///
 /// `Internal` when `class_updates` is not a JSON array of epoch seconds.
 pub fn window_change(
-    class_updates: Option<&str>,
-    stored_class: Option<&str>,
-    stream: Option<StreamChangeStamp>,
-    label: Option<&str>,
-    now: f64,
+    stamps: WindowStamps<'_>,
+    until: f64,
     delay: f64,
 ) -> Result<WindowChange, StorageError> {
-    let class_at: Option<i64> = class_updates
+    let opened = until - delay;
+    if stamps
+        .capacity
+        .and_then(|c| c.window_until)
+        .is_some_and(|at| (at - until).abs() <= SAME_VALUE)
+    {
+        return Ok(WindowChange::Capacity);
+    }
+    if let (Some(stream), Some(label)) = (stamps.stream, stamps.label)
+        && stream
+            .changed_at
+            .is_some_and(|at| (at - opened).abs() <= SAME_INSTANT)
+    {
+        return Ok(WindowChange::Stream {
+            label: label.to_owned(),
+            enabled: stream.enabled,
+        });
+    }
+    let class_at: Option<i64> = stamps
+        .class_updates
         .map(serde_json::from_str::<Vec<i64>>)
         .transpose()
         .map_err(|e| StorageError::Internal(format!("table_class_updates: {e}")))?
         .and_then(|updates| updates.last().copied());
-    // Class changes are stored in whole seconds, as `table_class_updates`
-    // compares them.
     #[allow(clippy::cast_precision_loss)]
-    let class_at = class_at
-        .map(|at| at as f64)
-        .filter(|at| now - at <= delay.ceil());
-    let stream_at = stream
-        .and_then(|s| s.changed_at.map(|at| (at, s.enabled)))
-        .filter(|(at, _)| now - at <= delay);
-    Ok(match (class_at, stream_at, label) {
-        (Some(class_at), Some((stream_at, _)), _) if class_at >= stream_at.floor() => {
-            WindowChange::Class(stored_class.map(str::to_owned))
-        }
-        (_, Some((_, enabled)), Some(label)) => WindowChange::Stream {
-            label: label.to_owned(),
-            enabled,
-        },
-        (Some(_), _, _) => WindowChange::Class(stored_class.map(str::to_owned)),
-        _ => WindowChange::Capacity,
+    let in_its_second = class_at.is_some_and(|at| {
+        let at = at as f64;
+        at - SAME_INSTANT <= opened && opened < at + 1.0 + SAME_INSTANT
+    });
+    Ok(if in_its_second {
+        WindowChange::Class(stamps.class.map(str::to_owned))
+    } else {
+        WindowChange::Capacity
     })
 }
 
@@ -113,7 +157,9 @@ pub fn refuse_update_in_window(
         .iter()
         .flatten()
         .any(|u| u.create.is_some() || u.delete.is_some());
-    let asked = if changes_capacity(input, stored) {
+    // A `ProvisionedThroughput` is refused whatever its units, the stored
+    // ones and the ones before the change included (measured 2026-12-24).
+    let asked = if input.provisioned_throughput.is_some() || changes_capacity(input, stored) {
         Asked::Capacity
     } else if input.table_class.is_some() {
         Asked::Class

@@ -201,3 +201,63 @@ async fn after_the_window_the_request_is_served() {
         .await
         .expect("served");
 }
+
+/// The window comes ahead of deletion protection, and a GSI Create and
+/// units equal to the stored ones are refused in it (measured 2026-12-24).
+#[tokio::test]
+async fn a_protected_table_an_index_and_equal_units_in_the_window() {
+    let engine = engine(false).await;
+    update(&engine, &json!({"DeletionProtectionEnabled": true}))
+        .await
+        .expect("protect");
+    update(&engine, &pt(6)).await.expect("the first change");
+    assert_eq!(
+        refused(delete(&engine).await),
+        "Table: t is in the process of being updated."
+    );
+    let gsi = json!({
+        "AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": "gix",
+            "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }}]
+    });
+    assert_eq!(
+        refused(update(&engine, &gsi).await),
+        "Can't create or delete indexes while table IOPS are being updated. Table: t"
+    );
+    for units in [6, 5] {
+        assert_eq!(
+            refused(update(&engine, &pt(units)).await),
+            "Table IOPS are currently being updated. Table: t"
+        );
+    }
+}
+
+/// A units change that opens a window in the second of an earlier class
+/// change is named as the units change: the throughput record dates its
+/// window to the instant, where the class change is in whole seconds.
+#[tokio::test]
+async fn a_units_change_in_the_second_of_a_class_change_names_itself() {
+    let engine = engine(false).await;
+    update(&engine, &pt(6)).await.expect("the units change");
+    let at: String = sqlx::query_scalar("SELECT status_transition_at FROM tables")
+        .fetch_one(&engine.pool)
+        .await
+        .expect("the window");
+    let until = crate::table_helpers::parse_transition_at(Some(&at))
+        .expect("a time")
+        .expect("a window");
+    let second = (until - time::Duration::seconds(30)).unix_timestamp();
+    sqlx::query("UPDATE tables SET table_class_updates = ?")
+        .bind(format!("[{second}]"))
+        .execute(&engine.pool)
+        .await
+        .expect("a class change in that second");
+    assert_eq!(
+        refused(update(&engine, &json!({"TableClass": CLASS})).await),
+        "Can't update table class while table IOPS are being updated. Table: t"
+    );
+}

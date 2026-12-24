@@ -48,8 +48,8 @@ pub use shard_stream::shard_in_stream;
 pub use table_class::{class_change_in_window, table_class_updates};
 pub use throughput::{TableThroughputRecord, table_throughput_description};
 pub use update_window::{
-    StoredStreamSpecification, StreamChangeStamp, WindowChange, refuse_delete_in_window,
-    refuse_update_in_window, window_change,
+    CapacityStamp, StoredStreamSpecification, StreamChangeStamp, WindowChange, WindowStamps,
+    refuse_delete_in_window, refuse_update_in_window, window_change,
 };
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,

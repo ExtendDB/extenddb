@@ -5,7 +5,9 @@
 
 use bson::Document;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{StreamChangeStamp, WindowChange, window_change};
+use extenddb_storage::util::{
+    CapacityStamp, StreamChangeStamp, WindowChange, WindowStamps, window_change,
+};
 
 use crate::MongoEngine;
 
@@ -17,27 +19,34 @@ impl MongoEngine {
         table: &Document,
     ) -> Result<Option<WindowChange>, StorageError> {
         let now = bson::DateTime::now();
-        let in_window = table.get_str("table_status").ok() == Some("ACTIVE")
-            && table
-                .get_datetime("status_transition_at")
-                .is_ok_and(|at| *at > now);
-        if !in_window {
+        let until = table
+            .get_datetime("status_transition_at")
+            .ok()
+            .copied()
+            .filter(|at| table.get_str("table_status").ok() == Some("ACTIVE") && *at > now);
+        let Some(until) = until else {
             return Ok(None);
-        }
-        let stream: Option<StreamChangeStamp> = match table.get("stream_specification") {
-            None | Some(bson::Bson::Null) => None,
-            Some(spec) => Some(
-                bson::from_bson(spec.clone())
-                    .map_err(|e| StorageError::Internal(format!("stream_specification: {e}")))?,
-            ),
         };
-        #[allow(clippy::cast_precision_loss)]
-        window_change(
-            table.get_str("table_class_updates").ok(),
-            table.get_str("table_class").ok(),
+        let stamp = |field: &str| -> Option<bson::Bson> {
+            table.get(field).filter(|b| b.as_null().is_none()).cloned()
+        };
+        let stream: Option<StreamChangeStamp> = stamp("stream_specification")
+            .map(bson::from_bson)
+            .transpose()
+            .map_err(|e| StorageError::Internal(format!("stream_specification: {e}")))?;
+        // Read leniently: the description reads the same value on its own.
+        let capacity: Option<CapacityStamp> =
+            stamp("provisioned_throughput").and_then(|b| bson::from_bson(b).ok());
+        let stamps = WindowStamps {
+            class_updates: table.get_str("table_class_updates").ok(),
+            class: table.get_str("table_class").ok(),
             stream,
-            table.get_str("stream_label").ok(),
-            now.timestamp_millis() as f64 / 1000.0,
+            label: table.get_str("stream_label").ok(),
+            capacity,
+        };
+        window_change(
+            stamps,
+            crate::backup_catalog::datetime_epoch_secs(until),
             self.control_plane_delay_seconds().await,
         )
         .map(Some)

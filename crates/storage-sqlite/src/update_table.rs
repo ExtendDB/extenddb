@@ -1707,10 +1707,13 @@ mod reconciler_tests {
             .create_table_impl(account, input, false)
             .await
             .expect("create table");
-        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = 't'")
-            .execute(&engine.pool)
-            .await
-            .expect("activate the table");
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+             WHERE table_name = 't'",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("activate the table");
         let stale = engine.table_key_info(account, "t").await.expect("key info");
 
         let update: extenddb_core::types::UpdateTableInput = serde_json::from_value(json!({
@@ -1804,10 +1807,13 @@ mod reconciler_tests {
             .create_table_impl(account, input, false)
             .await
             .expect("create table");
-        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = 't'")
-            .execute(&engine.pool)
-            .await
-            .expect("activate the table");
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+             WHERE table_name = 't'",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("activate the table");
         let (table_id,): (String,) =
             sqlx::query_as("SELECT table_id FROM tables WHERE table_name = 't'")
                 .fetch_one(&engine.pool)
