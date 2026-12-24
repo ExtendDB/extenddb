@@ -805,7 +805,8 @@
 # [backup.store]
 # Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB
 # (CreateBackup answers CREATING and a job of the server uploads; Cassandra
-# writes in-catalog backups with or without a store), and where restores and
+# and Couchbase write in-catalog backups with or without a store, and Couchbase
+# ignores this section), and where restores and
 # deletes of store-backed backups read. The section's keys, defaults and the
 # refusals of a bad value are the backup store crate's
 # (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a

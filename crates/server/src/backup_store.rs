@@ -328,6 +328,16 @@ pub async fn configure_described<C: BackupCatalog + ?Sized>(
     let runtime = BackupRuntime::new(backup.max_concurrent_jobs)
         .with_legacy_create_only(in_catalog_only.is_some())
         .with_job_settings(job_settings(backup));
+    if backend == "couchbase" {
+        // This backend keeps its backups in the catalog and has no backup
+        // catalog to check a store's identity against, so a configured store
+        // would only report itself unhealthy.
+        tracing::info!(
+            "backup store: not used on Couchbase; CreateBackup writes in-catalog backups \
+             whatever [backup.store] says"
+        );
+        return Ok(StoreSetup::without_store(runtime, NotConfigured::Absent));
+    }
     let resolved = backup
         .resolve_store(database_file)
         .map_err(|e| anyhow::anyhow!("[backup] configuration: {e}"))?;
@@ -1854,6 +1864,40 @@ mod tests {
         );
         assert!(unusable.contains("names catalog other"), "{unusable}");
         assert!(unusable.contains("no rows for it"), "{unusable}");
+    }
+
+    /// Couchbase keeps backups in the catalog with or without a `[backup.store]`
+    /// (it has no backup catalog to check a store's identity against), so a
+    /// configured filesystem store is not opened: the runtime has no store, and
+    /// `/health` and CreateBackup see none.
+    #[tokio::test]
+    async fn couchbase_ignores_a_configured_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let backup = BackupConfig {
+            store: Some(extenddb_backup_store::BackupStoreConfig {
+                kind: BackupStoreKind::Filesystem,
+                filesystem: Some(extenddb_backup_store::FilesystemStoreConfig { path: root }),
+                s3: None,
+            }),
+            ..BackupConfig::default()
+        };
+        let setup = configure_described(
+            &backup,
+            None,
+            "couchbase",
+            &StubCatalog::default(),
+            Caller::Server,
+        )
+        .await
+        .unwrap();
+        assert!(setup.runtime.configured_store().is_none());
+        assert!(setup.not_configured.is_some());
     }
 
     /// The banner quotes a root that is empty or begins or ends with
