@@ -630,7 +630,7 @@ async fn drop_on_data_database(
         Err(e) if crate::data::lock_wait_failed(&e) => {
             tracing::info!(
                 table_id,
-                "DeleteTable: a session holds the table's storage ({e}); leaving it DELETING \
+                "DeleteTable: the table's storage is held or changed by another session ({e}); leaving it DELETING \
                  for the control plane to drop"
             );
             data_tx
@@ -730,7 +730,7 @@ async fn remove_table_and_storage(
         Err(e) if crate::data::lock_wait_failed(&e) => {
             tracing::info!(
                 table_id,
-                "DeleteTable: a session holds the table's storage ({e}); leaving it DELETING \
+                "DeleteTable: the table's storage is held or changed by another session ({e}); leaving it DELETING \
                  for the control plane to drop"
             );
             sqlx::query("ROLLBACK TO SAVEPOINT delete_table_storage")

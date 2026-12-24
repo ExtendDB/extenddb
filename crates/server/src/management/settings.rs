@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
 use super::ops_settings;
 
 // Redaction patterns and the mask live in one place, `extenddb_config`, so the
@@ -103,13 +103,24 @@ pub async fn set_setting(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(key): Path<String>,
-    Json(body): Json<SetSettingRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(r) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return r;
-    }
+        Ok((_, verified)) => verified,
+        Err(r) => return r,
+    };
+    let body: SetSettingRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     match ops_settings::set_setting(&*state.catalog_store, &key, &body.value).await {
         Ok(()) => Json(SettingEntry {
