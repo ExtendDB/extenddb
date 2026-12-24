@@ -262,6 +262,11 @@ pub(crate) async fn authorize_request(
         && !arn.is_empty()
     {
         authz_resource::validate_tag_resource_arn_shape(arn)?;
+        // An empty tag list on a table ARN is refused before the IAM decision,
+        // and on a stream ARN by the engine after it (measured 2026-12-24).
+        if extenddb_core::arn::parse(arn).is_some_and(|r| r.sub.is_none()) {
+            crate::request_tags::refuse_empty_tag_list(operation, input)?;
+        }
     }
 
     // A Query's and a Scan's request-time checks run before the IAM decision,

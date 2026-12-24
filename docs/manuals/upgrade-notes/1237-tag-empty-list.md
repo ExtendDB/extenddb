@@ -1,0 +1,5 @@
+### TagResource and UntagResource refuse a request with no tags
+
+**What changed** (#1237). `TagResource` with `Tags` empty, absent or null, and `UntagResource` with `TagKeys` empty, absent or null, now get `ValidationException`, as Amazon DynamoDB does (measured 2026-12-24). The text is `Atleast one Tag needs to be provided as Input.` on `TagResource` and `Atleast one Tag Key needs to be provided as Input.` on `UntagResource`, with `Atleast` as one word. On a table ARN the refusal comes before the IAM decision, the region check and the table lookup. On a stream ARN it comes after the IAM decision, and an absent or null list gets `1 validation error detected: Value null at 'tags' failed to satisfy constraint: Member must not be null` (`'tagKeys'` on `UntagResource`). Before this change, an empty list got HTTP 200 and changed nothing, and an absent or null list got `SerializationException`.
+
+**Who is affected.** Clients that send an empty tag list and expect HTTP 200. No catalog migration or configuration change is required.
