@@ -56,6 +56,11 @@ pub(super) fn check_request(
     {
         fields.remove("Select");
     }
+    // An invalid ConditionalOperator waits for its usage check below; see
+    // `conditional_operator`.
+    let has_cond_op = crate::query_key_values::present(&body, "ConditionalOperator");
+    let conditional_operator_check =
+        crate::conditional_operator::take_invalid_conditional_operator(&mut body);
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
     let input: QueryInput = match crate::read_body(body) {
@@ -65,8 +70,6 @@ pub(super) fn check_request(
             return Err(crate::deserialize_error(err));
         }
     };
-
-    let has_cond_op = input.conditional_operator.is_some();
 
     // Values over the size limit come first, ahead of an empty
     // FilterExpression or KeyConditionExpression (measured 2026-12-15).
@@ -114,6 +117,7 @@ pub(super) fn check_request(
         has_cond_op,
         input.query_filter.as_ref().map_or(0, HashMap::len),
     )?;
+    conditional_operator_check?;
 
     // Request-stage expression checks, before the table is looked up, in the
     // order the service applies them (measured 2026-10-14): the

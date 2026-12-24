@@ -25,7 +25,8 @@
 //!    value, nothing reads it, or the request carries no expression at all; a
 //!    Unicode decimal digit counts as the digit it stands for;
 //! 6. an empty set and a set with a duplicate member (see `validate_sets`);
-//! 7. the `Select` enum. Both enums invalid answers the
+//! 7. the `Select` enum, unless the body has a `ConditionalOperator`, whose
+//!    usage and value `handle_scan` checks first. Both enums invalid answers the
 //!    `ReturnConsumedCapacity` error alone. Beside an empty
 //!    `FilterExpression` this check is left out: the handler refuses the
 //!    empty filter ahead of `Select` (see `defer_select_to_empty_filter`).
@@ -118,9 +119,18 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
 
     // An empty FilterExpression is reported ahead of `Select`, after the
     // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
-    if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
+    // So are the usage and value checks of a ConditionalOperator; see
+    // `take_select_waiting_for_conditional_operator`.
+    if crate::expression_helpers::empty::select_waits_for_empty_filter(body)
+        || present(body, "ConditionalOperator")
+    {
         return Ok(());
     }
+    validate_select(body)
+}
+
+/// The `Select` enum check.
+fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -129,6 +139,27 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             clause: crate::EnumClause::Named("select"),
         }],
     )
+}
+
+/// With a `ConditionalOperator` in `body`, the `Select` enum check, which
+/// `handle_scan` reports after the operator's usage and value checks
+/// (measured 2026-12-24, us-east-1, each request twice: `XOR` or `AND` with
+/// no `ScanFilter` or one entry, beside `"Select": "BOGUS"`, answers the usage
+/// text, and `XOR` with two entries the `XOR` text). An invalid `Select` is
+/// taken out of `body`, so the body still deserializes.
+pub(crate) fn take_select_waiting_for_conditional_operator(
+    body: &mut Value,
+) -> Result<(), DynamoDbError> {
+    if !present(body, "ConditionalOperator") {
+        return Ok(());
+    }
+    let check = validate_select(body);
+    if check.is_err()
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove("Select");
+    }
+    check
 }
 
 /// The length of the table name of a table ARN in `TableName`. The service

@@ -49,12 +49,18 @@ pub async fn handle_scan(
     // Request-time checks on the raw body, in the service's order; see `scan_request`.
     crate::scan_request::validate_scan_request_body(&body)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
+    // With a ConditionalOperator, its usage and value checks below come ahead
+    // of the Select enum, which `scan_request` leaves to this handler; see
+    // `conditional_operator`.
+    let has_cond_op = crate::query_key_values::present(&body, "ConditionalOperator");
+    let select_check = crate::scan_request::take_select_waiting_for_conditional_operator(&mut body);
+    let conditional_operator_check =
+        crate::conditional_operator::take_invalid_conditional_operator(&mut body);
     let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // The Filter and Projection expressions and the Segment pairing checks
     // come before the existence check; index resolution, the Select checks
     // that need the index and the key checks stay after it.
-    let has_cond_op = input.conditional_operator.is_some();
 
     // Values over the size limit come next, ahead of an empty
     // FilterExpression (measured 2026-12-15).
@@ -95,6 +101,8 @@ pub async fn handle_scan(
         has_cond_op,
         input.scan_filter.as_ref().map_or(0, HashMap::len),
     )?;
+    conditional_operator_check?;
+    select_check?;
 
     // Parse FilterExpression or desugar legacy ScanFilter. The expression
     // form runs the service's ordered semantic walk (references, functions,
