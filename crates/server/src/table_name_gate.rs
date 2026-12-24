@@ -185,14 +185,14 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
-                arn_gate::check_tag_resource_arn(arn, || {
-                    crate::request_tags::validate_request_tags(operation, input)
-                })
+                crate::request_tags::check_tag_resource_arn(operation, input, arn, account_id)
             })
         }
-        "DescribeStream" | "GetShardIterator" => {
-            with_str(input, "StreamArn", arn_gate::check_stream_arn)
-        }
+        "DescribeStream" | "GetShardIterator" => with_str(
+            input,
+            "StreamArn",
+            extenddb_core::validation::check_stream_arn,
+        ),
         "DescribeBackup" | "DeleteBackup" => {
             string_member(input, "BackupArn")?;
             with_str(input, "BackupArn", arn_gate::check_backup_arn)
@@ -283,9 +283,9 @@ pub(crate) fn check_table_name_chars(
             // left to the engine.
             with_str(input, "ExclusiveStartStreamArn", |arn| {
                 if extenddb_engine::list_streams_start_arn_in_bounds(arn) {
-                    return arn_gate::check_stream_arn(arn);
+                    return extenddb_core::validation::check_stream_arn(arn);
                 }
-                match arn_gate::check_stream_arn(arn) {
+                match extenddb_core::validation::check_stream_arn(arn) {
                     Ok(()) => Ok(()),
                     Err(_) => Err(extenddb_engine::list_streams_member_error(
                         input.get("Limit").and_then(Value::as_i64),
@@ -1012,14 +1012,25 @@ mod tests {
             .unwrap(),
             "Invalid Backup ARN"
         );
+        // A stream ARN in the caller's account with a bad table segment is
+        // answered after the IAM decision, and here in another account.
+        // DynamoDB answers `Access is denied` for the other account's ARN
+        // (#1243); a fix for #1243 flips the `Invalid StreamArn` below on
+        // purpose.
+        let other = stream.replace(":123456789012:", ":111122223333:");
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
             assert_eq!(
                 message(op, json!({ "ResourceArn": ARN })).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
+            assert!(
+                message(op, json!({ "ResourceArn": stream })).is_none(),
+                "{op}"
+            );
             assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).unwrap(),
-                "Invalid StreamArn"
+                message(op, json!({ "ResourceArn": other })).as_deref(),
+                Some("Invalid StreamArn"),
+                "{op}"
             );
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());

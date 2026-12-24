@@ -70,6 +70,7 @@
 
 use extenddb_core::arn::{ArnFields, SubResource, fields, parse};
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::validation::check_stream_arn;
 pub(crate) use extenddb_core::validation::table_name_length::MAP_KEYS_ARN;
 use extenddb_core::validation::table_name_length::arn_length_clause;
 
@@ -333,26 +334,6 @@ pub(crate) fn check_table_arn_field(operation: &str, arn: &str) -> Result<(), Dy
     ))
 }
 
-/// A stream ARN whose table segment fails the pattern or whose label carries
-/// U+0000: `Invalid StreamArn` (measured for `DescribeStream`,
-/// `GetShardIterator` and `TagResource`, and on 2026-11-06 for the
-/// `ListStreams` `ExclusiveStartStreamArn`, with and without `TableName`).
-/// For the `ListStreams` `ExclusiveStartStreamArn`, `table_name_gate` calls
-/// this for every non-empty value. Outside 37 to 1024 characters, a refusal
-/// from here becomes the length sentence, with the `limit` sentence first
-/// when `Limit` is below 1 (measured 2026-11-21 and 2026-12-12).
-pub(crate) fn check_stream_arn(arn: &str) -> Result<(), DynamoDbError> {
-    match parse(arn) {
-        Some(res)
-            if matches!(&res.sub, Some(SubResource::Stream(label))
-                if !in_pattern(&res.table) || label.contains('\u{0}')) =>
-        {
-            Err(validation("Invalid StreamArn".to_owned()))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// A backup ARN whose table segment fails the pattern, or that starts with
 /// whitespace: `Invalid Backup ARN` (measured for `DescribeBackup`,
 /// `DeleteBackup` and `RestoreTableFromBackup`, and on 21 Nov 2026 with
@@ -374,7 +355,8 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
 /// `Invalid TableArn: Invalid ResourceArn provided as input <arn>` (measured
 /// for `TagResource`; `UntagResource` and `ListTagsOfResource` the same), a
 /// stream ARN with a bad table segment or U+0000 in the label is
-/// `Invalid StreamArn`. An index or backup ARN keeps the shape check's verdict.
+/// `Invalid StreamArn` ([`check_stream_arn`]). An index or backup ARN keeps
+/// the shape check's verdict.
 /// `check_tags` checks the request's tag keys and values, which the service
 /// reports before a bad table segment and after a bad stream ARN (measured
 /// 2026-11-20 for `TagResource` and `UntagResource`).
