@@ -297,13 +297,15 @@ async fn the_first_member_of_the_wrong_type_answers() {
     };
     let array = || ("AttributeDefinitions", json!([["pk", "S"]]));
     let text = || ("KeySchema", json!("x"));
-    // A tag whose Key is a number ahead of a tag written as an array: the
-    // number answers, with the typed read's text (#1012).
-    let tags = json!([{"Key": 5, "Value": "v"}, ["k", "v"]]);
+    // A tag whose Key or Value is a number ahead of a tag written as an
+    // array: the number answers, with the typed read's text (#1012).
+    let key = json!([{"Key": 5, "Value": "v"}, ["k", "v"]]);
+    let value = json!([{"Key": "k", "Value": 5}, ["k", "v"]]);
     for (body, no_message) in [
         (body(array(), text()), true),
         (body(text(), array()), false),
-        (body(("Tags", tags), ("Bogus", json!(null))), false),
+        (body(("Tags", key), ("Bogus", json!(null))), false),
+        (body(("Tags", value), ("Bogus", json!(null))), false),
     ] {
         let shown = body.to_string();
         match dispatch("CreateTable", body, &ctx, "")
