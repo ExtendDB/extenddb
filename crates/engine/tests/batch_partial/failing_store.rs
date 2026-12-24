@@ -94,6 +94,16 @@ impl FailingStore {
         self
     }
 
+    /// Items whose `v` attribute holds `bytes` characters.
+    pub fn with_sized_items(mut self, pks: &[String], bytes: usize) -> Self {
+        for pk in pks {
+            let mut it = key(pk);
+            it.insert("v".to_owned(), AttributeValue::S("x".repeat(bytes)));
+            self.items.insert(pk.clone(), it);
+        }
+        self
+    }
+
     pub fn failing_on(mut self, pks: &[&str]) -> Self {
         for pk in pks {
             self.failing
