@@ -116,7 +116,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 |-------|---------------|--------|------------------------------------------|
 | ListTables: max per page | 100 | Enforced | `LimitsConfig::list_tables_max_per_page` |
 | DescribeTable: request rate | No specific limit | N/A | ExtendDB does not rate-limit             |
-| TagResource: max tags per resource | 50 | Not enforced | No tag count validation                  |
+| TagResource: max tags per resource | 50 | Enforced | `validate_tag_count` in `crates/core/src/validation/tag.rs`; TagResource counts the stored keys and the new keys, CreateTable its `Tags` |
 | Tag key length | 1 to 128 UTF-16 code units | Enforced | `validate_tags` in `crates/core/src/validation/tag.rs` |
 | Tag value length | 0 to 256 UTF-16 code units | Enforced | `validate_tags` in `crates/core/src/validation/tag.rs` |
 
@@ -192,7 +192,6 @@ The following unenforced limits are tracked in the repository's [technical debt 
 3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
 4. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
 5. **Transaction request size** (4 MB): requires aggregate request size tracking
-6. **Tag count per resource** (50): requires count validation in TagResource
 
 ---
 
