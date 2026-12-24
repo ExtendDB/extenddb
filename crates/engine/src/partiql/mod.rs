@@ -624,6 +624,20 @@ mod tests {
     }
 
     #[test]
+    fn the_attribute_type_refusal_echoes_the_type_name_as_sent() {
+        let err = DynamoDbError::ValidationException(
+            "Invalid FilterExpression: Invalid attribute type name found; type: valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"
+                .to_owned(),
+        );
+        assert_eq!(
+            message(bare_expression_error(err)),
+            "Invalid attribute type name found; type: valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+        );
+    }
+
+    #[test]
     fn other_errors_pass_through_unchanged() {
         let plain = DynamoDbError::ValidationException(
             "One or more parameter values were invalid: Missing the key pk in the item".to_owned(),

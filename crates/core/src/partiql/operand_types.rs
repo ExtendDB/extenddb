@@ -503,6 +503,27 @@ mod tests {
     }
 
     #[test]
+    fn a_type_name_that_holds_the_expression_list_is_echoed_as_sent() {
+        let Statement::Select(select) = parse(
+            "SELECT * FROM \"t\" WHERE attribute_type(a, 'valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}')",
+        )
+        .unwrap() else {
+            panic!("a SELECT");
+        };
+        let Some(WhereExpr::AttributeType(first, other)) = select.where_clause else {
+            panic!("an attribute_type predicate");
+        };
+        assert_eq!(
+            statement_call_fault("attribute_type", &[&first, &other], &[], true).as_deref(),
+            Some(
+                "Invalid attribute type name found; type: valid types: \
+                 {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+            )
+        );
+    }
+
+    #[test]
     fn the_left_operand_is_reported_first() {
         let params = [AttributeValue::Null, AttributeValue::Bool(true)];
         let err = check("SELECT * FROM \"t\" WHERE ? < ?", &params).unwrap_err();
