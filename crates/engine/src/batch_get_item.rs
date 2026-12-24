@@ -26,6 +26,49 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
+/// Bytes of returned items (after the projection) a `BatchGetItem` reads
+/// before it leaves the remaining keys of every table in `UnprocessedKeys`.
+///
+/// A read that starts below this total completes, so an answer can pass it by
+/// one item.
+///
+/// shortcut: measured on 389 KB items only (2026-12-16, two to four sends
+/// each). 16 tables of one, 12 tables of one and 4 tables of 3 keys came back
+/// whole, 16 tables of 3 keys with ProjectionExpression `pk` came back whole
+/// (48 of 48), and without the projection 16 of 48 came back, as 16 of 36 did
+/// for 12 tables of 3 keys (1536.0 for 16 read). 20 tables of one key left 4
+/// tables over. Other item sizes are not measured. Revisit if a measurement
+/// finds the rule.
+const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
+
+/// Item bytes one table of a `BatchGetItem` reads, before the projection,
+/// before its remaining keys go to `UnprocessedKeys`. A table of 20 keys or
+/// fewer is read whole, as before this cut existed. For more keys, the count
+/// the service returns for 389 KB items of the names b0.. is 13 or 14 of 21,
+/// 15 of 24, 14 to 16 of 30 and 16 or 17 of 40 (strong, 2026-12-16 to
+/// 2026-12-23, two to four sends each); this budget reads 14, 14, 15 and 17.
+///
+/// shortcut: below 21 keys the service cuts a table too, but the count is not
+/// a function of the key count. From 11 to 20 keys every key set measured
+/// was cut (12 keys of the names y0.. came back 10, 16 keys 12, 20 keys 13
+/// and 15, and 20 keys of the names b0.. 12), so such a table returns more
+/// items here on every key set. From 7 to 10 keys only some names are cut:
+/// y0..y9 come back whole, b0..bN come back 7 of 8 and 8 of 10, and nine keys
+/// come back 7, 8 or 9 by name (b20..b28 7, y20..y28 8, y0..y8 9). No single
+/// rule fits every key set, so these tables are read whole. Items of 200 KB
+/// or 100 KB, keys under one partition key and lists of 100 keys are cut later
+/// here than on the service (for 100 keys of 409,000 bytes the service
+/// returned 17, this budget allows 26). Revisit if a measurement finds the
+/// rule.
+fn table_bytes_budget(keys: usize) -> usize {
+    const UNIT: usize = 389_000;
+    if keys <= 20 {
+        return usize::MAX;
+    }
+    // Between the item count read before the last one and the count read.
+    (14 + (keys - 21) / 6) * UNIT - UNIT / 2
+}
+
 /// Each table's compiled projection, if any, and the roots of its paths.
 type TableProjections = HashMap<String, (Option<Projection>, Vec<String>)>;
 
@@ -162,8 +205,8 @@ pub(crate) fn check_request(
     // the duplicate, as before this check.
     let mut table_names: Vec<&String> = input.request_items.keys().collect();
     table_names.sort();
-    for table_name in table_names {
-        let keys = &input.request_items[table_name].keys;
+    for table_name in &table_names {
+        let keys = &input.request_items[*table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
 
@@ -180,8 +223,12 @@ pub(crate) fn check_request(
 /// Handle a `BatchGetItem` request.
 ///
 /// Reads items from one or more tables by primary key. Each table's keys are
-/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
-/// max 16 MB response size.
+/// fetched individually via `get_item`, one key of each table in turn. Once a
+/// table's reads reach [`table_bytes_budget`], or the items returned reach
+/// [`RESPONSE_BYTES_BUDGET`], the keys not yet read go to `UnprocessedKeys`
+/// under their table, with the table's request fields. A key left over by the
+/// table's budget is charged one minimum read.
+/// `DynamoDB` limit: max 100 keys total.
 ///
 /// # Errors
 ///
@@ -216,8 +263,10 @@ pub(crate) async fn batch_get_item(
     let mut unprocessed_keys: HashMap<String, KeysAndAttributes> = HashMap::new();
     let mut first_throttle: Option<DynamoDbError> = None;
     let mut throttled_keys: usize = 0;
+    let mut throttled_per_table: BTreeMap<&String, usize> = BTreeMap::new();
     let mut total_rcu: f64 = 0.0;
     let mut total_pre_proj_bytes: usize = 0;
+    let mut total_returned_bytes: usize = 0;
     let mut returned_count: u64 = 0;
     // Keyed by table name so ConsumedCapacity lists the tables in a stable
     // order. The service's order is not stable: twelve calls over three
@@ -238,30 +287,87 @@ pub(crate) async fn batch_get_item(
         key_infos.push(key_info);
     }
 
+    // Check every table and key before the first read.
     for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
-        let (projection, roots) = &table_projections[table_name];
-        let projection = projection.as_ref();
+        let (_, roots) = &table_projections[table_name];
         // A projection path into a key attribute comes ahead of the key
         // checks (measured 2026-12-12).
         refuse_read_path_into_key(roots, key_info, false)?;
-        // Each table carries its own ConsistentRead; one derivation serves both
-        // the read that reaches storage and the capacity it is charged.
-        let strongly_consistent = ka.consistent_read == Some(true);
-        let read_opts = ReadOptions::new(strongly_consistent);
-
-        let mut table_items: Vec<Item> = Vec::new();
-        let mut table_unprocessed: Vec<Item> = Vec::new();
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
+        }
+    }
 
-            let item = match ctx.storage.get_item(key_info, key, read_opts).await {
+    // Tables in name order, so a request that leaves a table over leaves the
+    // same one each time.
+    let mut tables: Vec<_> = input.request_items.iter().zip(&key_infos).collect();
+    tables.sort_by_key(|((table_name, _), _)| *table_name);
+    let mut table_bytes: HashMap<&String, usize> = HashMap::new();
+    let longest = input.request_items.values().map(|ka| ka.keys.len()).max();
+    for index in 0..longest.unwrap_or(0) {
+        for &((table_name, ka), key_info) in &tables {
+            let Some(key) = ka.keys.get(index) else {
+                continue;
+            };
+            // Each table carries its own ConsistentRead; one derivation serves both
+            // the read that reaches storage and the capacity it is charged.
+            let strongly_consistent = ka.consistent_read == Some(true);
+            // The first key is always read, so a call makes progress.
+            let table_cut = table_bytes.get(table_name).copied().unwrap_or(0)
+                >= table_bytes_budget(ka.keys.len());
+            // shortcut: a request of one table is cut by its own budget alone, as
+            // 40 keys came back 17 on the service; the total cuts 16. Requests
+            // of several tables with long key lists (4 tables of 10 keys, 17
+            // measured) are not covered. Revisit if a measurement finds the rule.
+            let total_cut = total_returned_bytes >= RESPONSE_BYTES_BUDGET
+                && (input.request_items.len() > 1 || table_cut);
+            if table_cut || total_cut {
+                unprocessed_keys
+                    .entry(table_name.clone())
+                    .or_insert_with(|| KeysAndAttributes {
+                        keys: Vec::new(),
+                        consistent_read: ka.consistent_read,
+                        projection_expression: ka.projection_expression.clone(),
+                        expression_attribute_names: ka.expression_attribute_names.clone(),
+                        attributes_to_get: ka.attributes_to_get.clone(),
+                    })
+                    .keys
+                    .push(key.clone());
+                // Measured 2026-12-16: a key left by the table's own budget
+                // costs one minimum read (strong 673.0 for 7 read and 1 left,
+                // 962.0 for 10 and 2; eventual 385.0 for 8 and 2), while a key
+                // left by the request total costs nothing (16 tables of 3 keys:
+                // 1536.0 for 16 read).
+                if table_cut {
+                    let left_rcu = capacity_helpers::read_capacity_units(0, strongly_consistent);
+                    total_rcu += left_rcu;
+                    *per_table_rcu.entry(table_name.clone()).or_default() += left_rcu;
+                }
+                continue;
+            }
+            let item = match ctx
+                .storage
+                .get_item(key_info, key, ReadOptions::new(strongly_consistent))
+                .await
+            {
                 Ok(item) => item,
                 // A throttled key is not an error for the batch: it is reported
                 // back unprocessed and the loop continues. Every other storage
                 // error still fails the request.
                 Err(StorageError::Service(e)) if e.is_throttle() => {
-                    table_unprocessed.push(key.clone());
+                    unprocessed_keys
+                        .entry(table_name.clone())
+                        .or_insert_with(|| KeysAndAttributes {
+                            keys: Vec::new(),
+                            consistent_read: ka.consistent_read,
+                            projection_expression: ka.projection_expression.clone(),
+                            expression_attribute_names: ka.expression_attribute_names.clone(),
+                            attributes_to_get: ka.attributes_to_get.clone(),
+                        })
+                        .keys
+                        .push(key.clone());
+                    *throttled_per_table.entry(&key_info.table_name).or_default() += 1;
                     throttled_keys += 1;
                     if first_throttle.is_none() {
                         first_throttle = Some(e);
@@ -279,53 +385,39 @@ pub(crate) async fn batch_get_item(
             let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
             total_rcu += item_rcu;
             *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
+            // A table appears in Responses once a key of it was read, as the
+            // service lists it (measured 2026-12-15: a table with every key
+            // left over is absent, a table of absent keys holds []).
+            let table_items = responses.entry(table_name.clone()).or_default();
             let Some(item) = item else {
                 continue;
             };
+            *table_bytes.entry(table_name).or_default() += size;
             total_pre_proj_bytes += size;
             returned_count += 1;
-            let item = if let Some(projection) = projection {
-                projection.apply(&item)
-            } else {
-                item
+            let item = match &table_projections[table_name].0 {
+                Some(projection) => projection.apply(&item),
+                None => item,
             };
+            // The request total counts the item as returned, the table's
+            // budget counts it as read (measured 2026-12-16: 48 of 48 with
+            // ProjectionExpression `pk` over 16 tables, 16 or 17 of 40 in one).
+            total_returned_bytes += item_size_bytes(&item);
             table_items.push(item);
         }
-        // A table whose every key was throttled is left out of `Responses`
-        // and, having no served read, of `ConsumedCapacity` (measured
-        // 2026-12-05: 30 of 30 answers beside a served table).
-        let served = table_unprocessed.len() < ka.keys.len();
-        if !table_unprocessed.is_empty() {
-            *throttled_tables
-                .entry(key_info.table_name.clone())
-                .or_default() += read_throttle_events(table_unprocessed.len());
-            // The request's KeysAndAttributes with Keys reduced to the
-            // unprocessed ones, in request order (the service's order is not
-            // measured: its served and unprocessed lists came back in neither
-            // request nor sorted order); the other fields are echoed as sent
-            // (ConsistentRead and ProjectionExpression measured,
-            // ExpressionAttributeNames and AttributesToGet documented).
-            unprocessed_keys.insert(
-                table_name.clone(),
-                KeysAndAttributes {
-                    keys: table_unprocessed,
-                    consistent_read: ka.consistent_read,
-                    projection_expression: ka.projection_expression.clone(),
-                    expression_attribute_names: ka.expression_attribute_names.clone(),
-                    attributes_to_get: ka.attributes_to_get.clone(),
-                },
-            );
-        }
-        if served {
-            responses.insert(table_name.clone(), table_items);
-        }
+    }
+
+    // Each table's throttled keys count as one range (`read_throttle_events`).
+    for (table_name, keys) in throttled_per_table {
+        *throttled_tables.entry(table_name.clone()).or_default() += read_throttle_events(keys);
     }
 
     // No key of any table could be read: the call fails with the first
     // throttle error (API Reference; measured 2026-11-24, 24 of 24
     // all-throttled batches answered 400, and 2026-12-05, 30 of 30 with one
-    // table). "First" is the request map's iteration order, so with tables of
-    // different billing modes either error class can come out. The service
+    // table). "First" is the first throttled key of the loop above, which
+    // reads key 0 of each table in name order, then key 1, and so on; with
+    // tables of different billing modes either error class can come out. The service
     // answered such a batch once (2026-12-05) with the provisioned class and
     // one reason per table.
     if let Some(e) = first_throttle
