@@ -217,6 +217,20 @@ class TestDeletingWindowControlPlane:
             with pytest.raises(ClientError) as exc:
                 dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["k1"])
             _assert_in_use(exc.value, name)
+            # A write that changes no tag is served (issue 1457; the service
+            # served 8 of 8 untags of an absent key and 2 of 2 tags of a held pair).
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent"])
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            for tags in (
+                [{"Key": "k1", "Value": "other"}],
+                [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
+            ):
+                with pytest.raises(ClientError) as exc:
+                    dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags)
+                _assert_in_use(exc.value, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent", "k1"])
+            _assert_in_use(exc.value, name)
             listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
             assert listed == [{"Key": "k1", "Value": "v1"}]
         finally:
