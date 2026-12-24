@@ -11652,11 +11652,18 @@ fn plan_update(
 /// - CreateBackup: see [`refuse_backup_while_creating`]; it answers `TableNotFound`,
 ///   not this error, because the pinned upstream (7b828b0) maps `TableNotActive` in
 ///   its backup layer to a 500 (live pass I, #386).
-/// - UpdateTable: `update_table.rs` maps `TableNotActive` to
-///   ResourceInUseException "Table <name> is not in ACTIVE state".
+/// - UpdateTable: a CreateTable's table answers `TableBeingCreated` (the engine's
+///   ResourceInUseException "Table is being created: <name>"); a restore target
+///   answers `TableNotActive` ("Table <name> is not in ACTIVE state").
 fn refuse_while_creating(d: &TableDescription) -> Result<(), StorageError> {
     if d.table_status == TableStatus::Creating {
-        return Err(StorageError::TableNotActive(d.table_name.clone()));
+        // A table CreateTable is creating is "being created"; a restore target
+        // mid-copy keeps "is not in ACTIVE state" (the shared rule).
+        return extenddb_storage::util::refuse_unless_active(
+            "CREATING",
+            d.restore_summary.is_some(),
+            &d.table_name,
+        );
     }
     Ok(())
 }
@@ -11706,7 +11713,7 @@ fn plan_update_gated(
     // CREATING table is a ValidationException, a valid one is refused.
     refuse_while_creating(current)?;
     if crate::update_window::creating_open(raw, now) {
-        return Err(StorageError::TableNotActive(current.table_name.clone()));
+        return Err(StorageError::TableBeingCreated(current.table_name.clone()));
     }
     // Decided on `raw`, the row the catalog write replaces with its CAS, so of
     // capacity changes sent together one applies (CB-33).
@@ -13513,9 +13520,47 @@ mod table_lifecycle_tests {
         )
         .err()
         .expect("refused");
+        // Lee's #2552: a table CreateTable is creating answers "Table is being
+        // created", a restore target mid-copy "is not in ACTIVE state".
+        assert!(matches!(err, StorageError::TableBeingCreated(n) if n == "t"));
+        let mut restoring = d.clone();
+        restoring.restore_summary = Some(serde_json::from_value(json!({
+            "SourceBackupArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s/backup/b",
+            "SourceTableArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s",
+            "RestoreDateTime": 1.0, "RestoreInProgress": true
+        })).unwrap());
+        let raw = serde_json::to_value(&restoring).unwrap();
+        let err = plan_update_gated(
+            &raw,
+            &restoring,
+            &update(json!({"BillingMode": "PAY_PER_REQUEST"})),
+            1_000_000.0,
+            true,
+        )
+        .err()
+        .expect("refused");
         assert!(matches!(err, StorageError::TableNotActive(n) if n == "t"));
         d.table_status = TableStatus::Active;
         assert!(refuse_while_creating(&d).is_ok());
+    }
+
+    /// The CREATING window of a table CreateTable stored ACTIVE refuses an
+    /// UpdateTable with "Table is being created" too.
+    #[test]
+    fn update_table_inside_the_creating_window_says_the_table_is_being_created() {
+        let d = table();
+        let mut raw = serde_json::to_value(&d).unwrap();
+        raw[crate::update_window::CREATING_KEY] = json!(1_000_001.0);
+        let err = plan_update_gated(
+            &raw,
+            &d,
+            &update(json!({"BillingMode": "PAY_PER_REQUEST"})),
+            1_000_000.0,
+            true,
+        )
+        .err()
+        .expect("refused");
+        assert!(matches!(err, StorageError::TableBeingCreated(n) if n == "t"));
     }
 
     /// BK-K3 order: a malformed UpdateTable on a CREATING table is a validation
@@ -13545,10 +13590,10 @@ mod table_lifecycle_tests {
             refuse_backup_while_creating(&d),
             Err(StorageError::TableNotFound(n)) if n == "t"
         ));
-        // UpdateTable's guard stays TableNotActive (-> ResourceInUseException).
+        // UpdateTable's guard: "Table is being created" for a CreateTable's table.
         assert!(matches!(
             refuse_while_creating(&d),
-            Err(StorageError::TableNotActive(_))
+            Err(StorageError::TableBeingCreated(_))
         ));
         d.table_status = TableStatus::Active;
         assert!(refuse_backup_while_creating(&d).is_ok());
