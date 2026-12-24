@@ -146,19 +146,86 @@ pub fn validate_folded_tag_prefix(tags: &[Tag]) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+/// A tag as a request body carries it, where `Key` or `Value` may be absent or
+/// null. `Tag` requires both.
+#[derive(serde::Deserialize)]
+struct RequestTag {
+    #[serde(rename = "Key")]
+    key: Option<String>,
+    #[serde(rename = "Value")]
+    value: Option<String>,
+}
+
+/// Validate a key that may be absent or null. The service refuses an absent
+/// or null key or value as an invalid one named `null`, in the place of the
+/// key or value in the request order, on `TagResource`, `UntagResource` and
+/// `CreateTable` (measured 2026-12-24).
+fn validate_read_tag_key(key: Option<&str>) -> Result<(), DynamoDbError> {
+    key.map_or_else(
+        || {
+            Err(DynamoDbError::ValidationException(
+                "The Tag Key provided is invalid, Key: null".to_owned(),
+            ))
+        },
+        validate_tag_key,
+    )
+}
+
 /// Validate the `Tags` member of a raw `TagResource` or `CreateTable` request
-/// body. A member that does not parse as a tag list is left to the request's
-/// deserialization, which reports it.
+/// body. A tag with an absent or null `Key` or `Value` is refused here,
+/// before the typed read that would refuse it as unreadable. A member that is
+/// not a list, or holds a tag of the wrong JSON type anywhere, is left to the
+/// request's deserialization, which reports it. A null tag is left to it too,
+/// and the tags after it are not checked; the tags before it are, as the
+/// service refuses `[{"Key": "k"}, null]` for the `Value` (measured
+/// 2026-12-24).
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` for the first key or value that is invalid.
 pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
     use serde::Deserialize;
-    match input.get("Tags").map(Vec::<Tag>::deserialize) {
-        Some(Ok(tags)) => validate_tags(&tags),
-        _ => Ok(()),
+    let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries.iter().filter(|entry| !entry.is_null()) {
+        match RequestTag::deserialize(entry) {
+            Ok(tag) => tags.push(tag),
+            Err(_) => return Ok(()),
+        }
     }
+    let before_null = entries.iter().take_while(|entry| !entry.is_null()).count();
+    for tag in tags.into_iter().take(before_null) {
+        validate_read_tag_key(tag.key.as_deref())?;
+        tag.value.as_deref().map_or_else(
+            || {
+                Err(DynamoDbError::ValidationException(
+                    "The Tag Value provided is invalid, Value: null".to_owned(),
+                ))
+            },
+            validate_tag_value,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validate the `TagKeys` member of a raw `UntagResource` request body, where
+/// a key may be null. A member that does not parse as a list of strings and
+/// nulls is left to the request's deserialization.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for the first key that is invalid.
+pub fn validate_tag_keys_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
+    use serde::Deserialize;
+    let Some(Ok(keys)) = input.get("TagKeys").map(Vec::<Option<String>>::deserialize) else {
+        return Ok(());
+    };
+    for key in keys {
+        validate_read_tag_key(key.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Validate the tag keys of an `UntagResource` request. The service applies the
@@ -175,271 +242,4 @@ pub fn validate_tag_keys(keys: &[String]) -> Result<(), DynamoDbError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        validate_folded_tag_prefix, validate_tag_key, validate_tag_keys, validate_tag_value,
-        validate_tags, validate_tags_member,
-    };
-    use crate::error::DynamoDbError;
-    use crate::types::Tag;
-
-    fn message(err: DynamoDbError) -> String {
-        match err {
-            DynamoDbError::ValidationException(m) => m,
-            other => panic!("expected ValidationException, got {other:?}"),
-        }
-    }
-
-    fn tag(key: &str, value: &str) -> Tag {
-        Tag {
-            key: key.to_owned(),
-            value: value.to_owned(),
-        }
-    }
-
-    #[test]
-    fn accepts_the_characters_the_service_accepts() {
-        for key in [
-            "env",
-            "Abc123 _.:/=+-@",
-            "k\u{e9}y",
-            "k\u{df}y",
-            "k\u{4e2d}y",
-            "k\u{434}y",
-            "k\u{1c5}y",
-            "k\u{2b0}y",
-            "k\u{a0}y",
-            "k\u{2028}y",
-            "k\u{2029}y",
-            "k\u{663}y",
-            "k\u{2167}y",
-            "k\u{b2}y",
-            " lead",
-            "trail ",
-            " ",
-            "aws",
-            "xaws:foo",
-            "k\u{8be}y",
-            "k\u{10e80}y",
-            "k\u{30000}y",
-            &"k".repeat(128),
-            &"\u{e9}".repeat(128),
-            &"\u{20000}".repeat(64),
-            &format!("{}\u{20000}", "a".repeat(126)),
-        ] {
-            assert!(validate_tag_key(key).is_ok(), "key {key:?}");
-        }
-        for value in [
-            "",
-            "Abc123 _.:/=+-@",
-            "v\u{e9}x",
-            "v\u{1c5}x",
-            "v\u{2b0}x",
-            "v\u{b2}x",
-            "v\u{2029}x",
-            "aws:foo",
-            &"v".repeat(256),
-            &"\u{e9}".repeat(256),
-            &"\u{20000}".repeat(128),
-        ] {
-            assert!(validate_tag_value(value).is_ok(), "value {value:?}");
-        }
-    }
-
-    #[test]
-    fn rejects_the_characters_the_service_rejects() {
-        for bad in [
-            '!',
-            '#',
-            '$',
-            '%',
-            '&',
-            '*',
-            '(',
-            ',',
-            ';',
-            '<',
-            '\'',
-            '"',
-            '\\',
-            '`',
-            '~',
-            '^',
-            '|',
-            '{',
-            '[',
-            '?',
-            '\t',
-            '\n',
-            '\u{1f600}',
-            '\u{301}',
-            '\u{93e}',
-            '\u{200b}',
-            // Letters and digits assigned after Unicode 13.0.
-            '\u{870}',
-            '\u{16ac0}',
-            '\u{1e290}',
-            '\u{31350}',
-            '\u{2ebf0}',
-            '\u{1c89}',
-            '\u{323b0}',
-        ] {
-            let key = format!("k{bad}y");
-            assert_eq!(
-                message(validate_tag_key(&key).unwrap_err()),
-                format!("The Tag Key provided is invalid, Key: {key}"),
-                "key {key:?}"
-            );
-            let value = format!("v{bad}x");
-            assert_eq!(
-                message(validate_tag_value(&value).unwrap_err()),
-                format!("The Tag Value provided is invalid, Value: {value}"),
-                "value {value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_an_empty_key_and_an_over_length_key_or_value() {
-        assert_eq!(
-            message(validate_tag_key("").unwrap_err()),
-            "The Tag Key provided is invalid, Key: "
-        );
-        // The limits count UTF-16 code units: U+20000 is two of them, `é` one.
-        for long_key in [
-            "k".repeat(129),
-            "\u{e9}".repeat(129),
-            "\u{20000}".repeat(65),
-            format!("{}\u{20000}", "a".repeat(127)),
-        ] {
-            assert_eq!(
-                message(validate_tag_key(&long_key).unwrap_err()),
-                format!("The Tag Key provided is invalid, Key: {long_key}")
-            );
-        }
-        for long_value in [
-            "v".repeat(257),
-            "\u{e9}".repeat(257),
-            "\u{20000}".repeat(129),
-        ] {
-            assert_eq!(
-                message(validate_tag_value(&long_value).unwrap_err()),
-                format!("The Tag Value provided is invalid, Value: {long_value}")
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_the_reserved_prefix_in_any_case() {
-        for key in ["aws:foo", "AWS:foo", "Aws:foo", "aws:"] {
-            assert_eq!(
-                message(validate_tag_key(key).unwrap_err()),
-                format!("Tag Key cannot be prefixed with aws:, Key: {key}"),
-                "key {key:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn checks_characters_before_the_reserved_prefix() {
-        assert_eq!(
-            message(validate_tag_key("aws:k!").unwrap_err()),
-            "The Tag Key provided is invalid, Key: aws:k!"
-        );
-        let long = format!("aws:{}", "k".repeat(130));
-        assert_eq!(
-            message(validate_tag_key(&long).unwrap_err()),
-            format!("The Tag Key provided is invalid, Key: {long}")
-        );
-    }
-
-    #[test]
-    fn a_character_that_spans_byte_4_does_not_split_the_prefix_check() {
-        // In the last three keys byte 4 falls inside a character, so slicing
-        // the key at byte 4 would panic.
-        for key in [
-            "\u{4e2d}aws:",
-            "\u{e9}aw",
-            "ab\u{4e2d}",
-            "\u{e9}\u{4e2d}",
-            "abc\u{e9}",
-        ] {
-            assert!(validate_tag_key(key).is_ok(), "key {key:?}");
-        }
-    }
-
-    #[test]
-    fn a_long_s_in_the_reserved_prefix_is_refused_by_the_later_check() {
-        for key in ["aw\u{17f}:foo", "AW\u{17f}:foo", "Aw\u{17f}:"] {
-            assert!(validate_tag_key(key).is_ok(), "key {key:?}");
-            assert_eq!(
-                message(validate_folded_tag_prefix(&[tag("ok", "v"), tag(key, "v")]).unwrap_err()),
-                "One or more parameter values were invalid",
-                "key {key:?}"
-            );
-        }
-        for key in [
-            "aw\u{17f}",
-            "aw\u{17f}x:",
-            "xaw\u{17f}:",
-            "a\u{17f}w:",
-            "ok",
-        ] {
-            assert!(
-                validate_folded_tag_prefix(&[tag(key, "aw\u{17f}:foo")]).is_ok(),
-                "key {key:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn checks_the_key_before_the_value_and_tags_in_order() {
-        assert_eq!(
-            message(validate_tags(&[tag("k!", "v!")]).unwrap_err()),
-            "The Tag Key provided is invalid, Key: k!"
-        );
-        assert_eq!(
-            message(validate_tags(&[tag("ok1", "v!"), tag("k!", "ok2")]).unwrap_err()),
-            "The Tag Value provided is invalid, Value: v!"
-        );
-        assert_eq!(
-            message(validate_tags(&[tag("zk!", "v"), tag("ak#", "v")]).unwrap_err()),
-            "The Tag Key provided is invalid, Key: zk!"
-        );
-    }
-
-    #[test]
-    fn untag_keys_follow_the_same_key_rules() {
-        assert!(validate_tag_keys(&["env".to_owned(), "team".to_owned()]).is_ok());
-        assert_eq!(
-            message(validate_tag_keys(&["ok".to_owned(), "k!".to_owned()]).unwrap_err()),
-            "The Tag Key provided is invalid, Key: k!"
-        );
-        assert_eq!(
-            message(validate_tag_keys(&["aws:foo".to_owned()]).unwrap_err()),
-            "Tag Key cannot be prefixed with aws:, Key: aws:foo"
-        );
-    }
-
-    #[test]
-    fn an_empty_tag_list_passes() {
-        // The service refuses an empty Tags list with its own message; that
-        // check is not part of this validator.
-        assert!(validate_tags(&[]).is_ok());
-        assert!(validate_tag_keys(&[]).is_ok());
-    }
-
-    #[test]
-    fn the_tags_member_is_checked_only_when_it_parses_as_a_tag_list() {
-        let bad = serde_json::json!({"Tags": [{"Key": "k!", "Value": "v"}]});
-        assert_eq!(
-            message(validate_tags_member(&bad).expect_err("k!")),
-            "The Tag Key provided is invalid, Key: k!"
-        );
-        let good = serde_json::json!({"Tags": [{"Key": "k", "Value": "v"}]});
-        assert!(validate_tags_member(&good).is_ok());
-        // A member that is not a tag list is left to the request's deserialization.
-        assert!(validate_tags_member(&serde_json::json!({"Tags": "x"})).is_ok());
-        assert!(validate_tags_member(&serde_json::json!({})).is_ok());
-    }
-}
+mod tests;

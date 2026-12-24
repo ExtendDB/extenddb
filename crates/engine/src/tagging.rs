@@ -8,7 +8,11 @@ use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
     UntagResourceInput,
 };
-use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_core::validation::{
+    validate_folded_tag_prefix, validate_tag_keys, validate_tag_keys_member, validate_tags,
+    validate_tags_member,
+};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -295,6 +299,32 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
     }
 }
 
+/// The answer to a `TagResource` or `UntagResource` body that does not read as
+/// its typed input. The service refuses an absent or null tag key or value as
+/// an invalid one, after the ARN checks that come before the tag checks
+/// (measured 2026-12-24), so `tags_check` answers it here. An empty ARN gets
+/// the shape check's `ARNs must start with 'arn:'` sentence, which the
+/// service gives (#1825 tracks the other path's text). Any other failure, a
+/// member of the wrong JSON type included, keeps the read's error.
+fn unread_tags_refusal(
+    body: &Value,
+    tags_check: fn(&Value) -> Result<(), DynamoDbError>,
+    ctx: &OperationContext,
+    e: serde_json::Error,
+) -> DynamoDbError {
+    match (
+        body.get("ResourceArn").and_then(Value::as_str),
+        tags_check(body),
+    ) {
+        (Some(arn), Err(refusal)) => {
+            validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)
+                .err()
+                .unwrap_or(refusal)
+        }
+        _ => crate::deserialize_error(e),
+    }
+}
+
 /// Handle `TagResource` — add or overwrite tags on a resource.
 ///
 /// # Errors
@@ -309,7 +339,10 @@ pub async fn handle_tag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input = match TagResourceInput::deserialize(&body) {
+        Ok(input) => input,
+        Err(e) => return Err(unread_tags_refusal(&body, validate_tags_member, ctx, e)),
+    };
 
     if input.resource_arn.is_empty() {
         return Err(DynamoDbError::ValidationException(
@@ -366,8 +399,10 @@ pub async fn handle_untag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    let input: UntagResourceInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input = match UntagResourceInput::deserialize(&body) {
+        Ok(input) => input,
+        Err(e) => return Err(unread_tags_refusal(&body, validate_tag_keys_member, ctx, e)),
+    };
 
     if input.resource_arn.is_empty() {
         return Err(DynamoDbError::ValidationException(
