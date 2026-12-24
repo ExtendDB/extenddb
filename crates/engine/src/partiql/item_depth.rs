@@ -154,7 +154,6 @@ async fn evaluate_without_writing(
         &parts.condition,
         &maps,
         &ctx.limits,
-        true,
         ExpressionKind::Condition,
     )?;
     let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits)?;
@@ -372,7 +371,7 @@ impl MemberTarget {
         };
         let maps = build_expression_maps(Some(&self.names), Some(&self.values));
         let condition =
-            parse_condition_checked(text, &maps, &ctx.limits, true, ExpressionKind::Condition)?;
+            parse_condition_checked(text, &maps, &ctx.limits, ExpressionKind::Condition)?;
         match stored_item_if_condition_holds(
             ctx,
             &self.key_info,

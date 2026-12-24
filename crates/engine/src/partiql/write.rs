@@ -122,7 +122,7 @@ pub(super) fn check_expressions(
     let values: HashMap<String, AttributeValue> = from_wire(values)?;
     let maps = build_expression_maps(Some(&names), Some(&values));
     if let Some(condition) = condition {
-        parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
+        parse_condition_checked(condition, &maps, limits, ExpressionKind::Condition)?;
     }
     if let Some(update) = update {
         parse_update_expr_checked(update, &maps, limits)?;

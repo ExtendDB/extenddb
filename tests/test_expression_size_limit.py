@@ -6,18 +6,12 @@
 Amazon DynamoDB caps each expression string at 4096 bytes, measured on the
 raw expression text (before #name / :value substitution). Over the limit it
 returns ``Invalid <Param>: Expression size has exceeded the maximum allowed
-size;``.
-
-A captured quirk: the `` expression size: <N>`` suffix (N = raw byte length)
-depends on the operation, not only on the expression. A Scan FilterExpression
-and a ConditionExpression inside TransactWriteItems carry it; a Query
-FilterExpression, a ConditionExpression on PutItem, UpdateItem, or DeleteItem,
-ProjectionExpression, UpdateExpression, and KeyConditionExpression do not.
+size;``, with no byte length after it, on every expression and operation.
 PutItem, UpdateItem, and DeleteItem also wrap the message in
 ``1 validation error detected: ``.
 
 Messages captured directly from Amazon DynamoDB (us-east-1, re-measured
-2026-10-14). Dual-target against Amazon DynamoDB and extenddb.
+2026-12-24). Dual-target against Amazon DynamoDB and extenddb.
 """
 
 from __future__ import annotations
@@ -368,21 +362,21 @@ class TestExpressionSizeLimit:
         )
         assert resp.get("Item", {}) == {}
 
-    def test_filter_over_limit_has_size_suffix(self, dynamodb_client, hash_table):
+    @pytest.mark.parametrize("operation", ["scan", "query"])
+    def test_filter_over_limit_no_suffix(self, dynamodb_client, hash_table, operation):
         path = _name_of_len(MAX + 1)
         expr = f"{path} = :v"
+        kwargs = {"KeyConditionExpression": "pk = :v"} if operation == "query" else {}
         with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.scan(
+            getattr(dynamodb_client, operation)(
                 TableName=hash_table,
                 FilterExpression=expr,
                 ExpressionAttributeValues={":v": {"S": "x"}},
+                **kwargs,
             )
         err = exc_info.value.response["Error"]
         assert err["Code"] == "ValidationException"
-        # Filter appends the raw byte length.
-        assert err["Message"] == (
-            f"Invalid FilterExpression: {PREFIX} expression size: {len(expr)}"
-        )
+        assert err["Message"] == f"Invalid FilterExpression: {PREFIX}"
 
     def test_put_condition_over_limit_no_suffix_with_prefix(self, dynamodb_client, hash_table):
         path = _name_of_len(MAX + 1)
@@ -399,26 +393,24 @@ class TestExpressionSizeLimit:
             f"1 validation error detected: Invalid ConditionExpression: {PREFIX}"
         )
 
-    def test_transact_condition_over_limit_has_size_suffix(self, dynamodb_client, hash_table):
-        path = _name_of_len(MAX + 1)
-        expr = f"attribute_not_exists({path})"
+    @pytest.mark.parametrize("action", ["Put", "Update", "Delete", "ConditionCheck"])
+    def test_transact_condition_over_limit_no_suffix(self, dynamodb_client, hash_table, action):
+        member = {
+            "TableName": hash_table,
+            "ConditionExpression": f"attribute_not_exists({_name_of_len(MAX + 1)})",
+        }
+        if action == "Put":
+            member["Item"] = {"pk": {"S": "k1"}}
+        else:
+            member["Key"] = {"pk": {"S": "k1"}}
+        if action == "Update":
+            member["UpdateExpression"] = "SET b = :v"
+            member["ExpressionAttributeValues"] = {":v": {"S": "x"}}
         with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.transact_write_items(
-                TransactItems=[
-                    {
-                        "ConditionCheck": {
-                            "TableName": hash_table,
-                            "Key": {"pk": {"S": "k1"}},
-                            "ConditionExpression": expr,
-                        }
-                    }
-                ]
-            )
+            dynamodb_client.transact_write_items(TransactItems=[{action: member}])
         err = exc_info.value.response["Error"]
         assert err["Code"] == "ValidationException"
-        assert err["Message"] == (
-            f"Invalid ConditionExpression: {PREFIX} expression size: {len(expr)}"
-        )
+        assert err["Message"] == f"Invalid ConditionExpression: {PREFIX}"
 
     def test_key_condition_over_limit_no_suffix(self, dynamodb_client, hash_table):
         path = _name_of_len(MAX + 1)

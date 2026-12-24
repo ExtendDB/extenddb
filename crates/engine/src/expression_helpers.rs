@@ -8,12 +8,11 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
-    UpdateAction, check_expression_size, check_expression_size_with,
-    check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
-    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
-    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
-    validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
-    validate_update_semantics,
+    UpdateAction, check_expression_size, check_resolved_expression_size, list_index_out_of_range,
+    parse_condition_classified, parse_condition_from, parse_key_condition_with_maps,
+    parse_projection_from, parse_update_from, parse_update_sections_reserved, tokenize_for,
+    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
+    validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -119,10 +118,9 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-/// Tokenize, reserved-word check, and parse a required `ConditionExpression`,
-/// with the size-error length suffix decided by the caller (see
-/// `check_expression_size_with`). Also returns the first list index of the
-/// expression above 2147483647, which the semantic pass refuses.
+/// Tokenize, reserved-word check, and parse a required `ConditionExpression`.
+/// Also returns the first list index of the expression above 2147483647,
+/// which the semantic pass refuses.
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
@@ -130,12 +128,11 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors.
-pub fn parse_condition_expr_with(
+pub fn parse_condition_expr(
     expr: &str,
     limits: &LimitsConfig,
-    include_length: bool,
 ) -> Result<(Expr, Option<String>), DynamoDbError> {
-    check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
+    check_expression_size(expr, ExpressionKind::Condition, limits)?;
     tokenize_expression(expr, limits)
         .and_then(|tokens| {
             let parsed = parse_condition_from(&tokens, expr, limits.max_expression_depth)?;
@@ -227,8 +224,7 @@ pub fn parse_update_expr_checked(
 /// types, and functions in the wrong position. See
 /// `extenddb_core::expression::validate_condition_semantics`.
 ///
-/// `kind` labels the messages; `include_length` decides the size-error suffix
-/// (see [`check_expression_size_with`]).
+/// `kind` labels the messages.
 ///
 /// # Errors
 ///
@@ -237,12 +233,11 @@ pub fn parse_condition_checked(
     expr: &str,
     maps: &ExpressionMaps,
     limits: &LimitsConfig,
-    include_length: bool,
     kind: ExpressionKind,
 ) -> Result<Expr, DynamoDbError> {
     empty::refuse_empty_expression(Some(expr), kind)?;
-    let (parsed, list_index) = parse_condition_expr_with(expr, limits, include_length)
-        .map_err(|e| prefix_expression_error(e, kind))?;
+    let (parsed, list_index) =
+        parse_condition_expr(expr, limits).map_err(|e| prefix_expression_error(e, kind))?;
     validate_condition_semantics(
         &parsed,
         list_index.as_deref(),
@@ -260,10 +255,9 @@ pub fn parse_condition_checked(
 pub fn parse_optional_filter(
     expr: Option<&str>,
     limits: &LimitsConfig,
-    include_length: bool,
 ) -> Result<Option<Expr>, DynamoDbError> {
     match expr {
-        Some(s) => parse_condition_expr_with(s, limits, include_length)
+        Some(s) => parse_condition_expr(s, limits)
             .map(|(parsed, _)| Some(parsed))
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter)),
         None => Ok(None),
@@ -319,8 +313,6 @@ pub fn resolve_condition(
     }
 
     let maps = build_expression_maps(names, values);
-    // The single-item write APIs report an over-size condition without the
-    // length suffix; transactions keep it (see `check_expression_size_with`).
     // The whole condition, syntax and semantics, is checked here before the
     // caller looks at any other expression, as the service does. The operator
     // count follows the semantic pass, before the unused placeholder check and
@@ -330,7 +322,7 @@ pub fn resolve_condition(
     // (measured 2026-12-15).
     let condition = match condition_expression {
         Some(s) => {
-            let expr = parse_condition_checked(s, &maps, limits, false, ExpressionKind::Condition)?;
+            let expr = parse_condition_checked(s, &maps, limits, ExpressionKind::Condition)?;
             validate_operator_count(
                 &expr,
                 ExpressionKind::Condition,
@@ -534,7 +526,7 @@ mod tests {
             "((a = :v AND b = :v2))",
             "((NOT (a = :v)))",
         ] {
-            let err = parse_condition_expr_with(expr, &limits, true).unwrap_err();
+            let err = parse_condition_expr(expr, &limits).unwrap_err();
             assert!(
                 matches!(&err, DynamoDbError::ValidationException(msg) if msg == CONDITION_REDUNDANT),
                 "expr {expr}: got {err:?}"
@@ -552,7 +544,7 @@ mod tests {
             "(NOT (a = :v))",
         ] {
             assert!(
-                parse_condition_expr_with(expr, &limits, true).is_ok(),
+                parse_condition_expr(expr, &limits).is_ok(),
                 "expr {expr} should parse"
             );
         }
@@ -561,7 +553,7 @@ mod tests {
     #[test]
     fn filter_redundant_parens_rejected_with_filter_label() {
         let limits = LimitsConfig::default();
-        let err = parse_optional_filter(Some("((a = :v))"), &limits, true).unwrap_err();
+        let err = parse_optional_filter(Some("((a = :v))"), &limits).unwrap_err();
         assert!(
             matches!(&err, DynamoDbError::ValidationException(msg)
                 if msg == "Invalid FilterExpression: The expression has redundant parentheses;"),
@@ -572,7 +564,7 @@ mod tests {
     #[test]
     fn filter_parser_errors_carry_filter_label() {
         let limits = LimitsConfig::default();
-        let err = parse_optional_filter(Some("a"), &limits, true).unwrap_err();
+        let err = parse_optional_filter(Some("a"), &limits).unwrap_err();
         assert!(
             matches!(&err, DynamoDbError::ValidationException(msg)
                 if msg.starts_with("Invalid FilterExpression:")),
@@ -590,7 +582,7 @@ mod tests {
         use ExpressionKind::{Condition, Filter};
         let limits = LimitsConfig::default();
         let counted = "1 validation error detected: ";
-        let filter = parse_optional_filter(Some("attribute_exists(_x)"), &limits, false).map(drop);
+        let filter = parse_optional_filter(Some("attribute_exists(_x)"), &limits).map(drop);
         let put = Some("attribute_not_exists(_x)");
         let condition = resolve_condition(put, None, None, None, None, &limits)
             .map(drop)
@@ -610,34 +602,26 @@ mod tests {
     }
 
     #[test]
-    fn filter_over_size_limit_keeps_size_suffix_through_relabel() {
-        // Filter relabels through Condition; the size suffix must survive.
+    fn filter_and_condition_over_size_limit_omit_size_suffix() {
+        // The service sends no ` expression size: N` on any kind or
+        // operation (measured 2026-12-24).
         let limits = LimitsConfig::default();
-        let path = "a".to_owned() + &"z".repeat(limits.max_expression_length_bytes);
-        let expr = format!("{path} = :v");
-        let err = parse_optional_filter(Some(&expr), &limits, true).unwrap_err();
-        assert!(
-            matches!(&err, DynamoDbError::ValidationException(msg)
-                if *msg == format!(
-                    "Invalid FilterExpression: Expression size has exceeded the \
-                     maximum allowed size; expression size: {}", expr.len())),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn condition_over_size_limit_keeps_size_suffix() {
-        let limits = LimitsConfig::default();
+        let maps = build_expression_maps(None, None);
         let path = "a".to_owned() + &"z".repeat(limits.max_expression_length_bytes);
         let expr = format!("attribute_not_exists({path})");
-        let err = parse_condition_expr_with(&expr, &limits, true).unwrap_err();
-        assert!(
-            matches!(&err, DynamoDbError::ValidationException(msg)
-                if *msg == format!(
-                    "Invalid ConditionExpression: Expression size has exceeded the \
-                     maximum allowed size; expression size: {}", expr.len())),
-            "got {err:?}"
-        );
+        let text = |kind: &str| {
+            format!("Invalid {kind}: Expression size has exceeded the maximum allowed size;")
+        };
+        let message = |err: DynamoDbError| match err {
+            DynamoDbError::ValidationException(msg) => msg,
+            other => format!("{other:?}"),
+        };
+        let err = parse_optional_filter(Some(&expr), &limits).unwrap_err();
+        assert_eq!(message(err), text("FilterExpression"));
+        for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
+            let err = parse_condition_checked(&expr, &maps, &limits, kind).unwrap_err();
+            assert_eq!(message(err), text(kind.as_str()));
+        }
     }
 
     #[test]
@@ -733,11 +717,11 @@ mod tests {
             syntax("KeyConditionExpression")
         );
         for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
-            let err = parse_condition_checked(" ", &maps, &limits, false, kind).unwrap_err();
+            let err = parse_condition_checked(" ", &maps, &limits, kind).unwrap_err();
             assert_eq!(message(err), syntax(kind.as_str()));
         }
-        let err = parse_condition_checked("", &maps, &limits, false, ExpressionKind::Condition)
-            .unwrap_err();
+        let err =
+            parse_condition_checked("", &maps, &limits, ExpressionKind::Condition).unwrap_err();
         assert_eq!(
             message(err),
             "Invalid ConditionExpression: The expression can not be empty;"
@@ -762,9 +746,8 @@ mod tests {
             let expected = format!(
                 "Invalid ConditionExpression: Syntax error; token: \"<EOF>\", near: \"{input}\""
             );
-            let err =
-                parse_condition_checked(input, &maps, &limits, false, ExpressionKind::Condition)
-                    .unwrap_err();
+            let err = parse_condition_checked(input, &maps, &limits, ExpressionKind::Condition)
+                .unwrap_err();
             assert_eq!(message(err), expected);
             let err = parse_projection_expr(input, &limits).unwrap_err();
             assert_eq!(
@@ -855,7 +838,7 @@ mod tests {
         let expr = format!("{}qty{} > :v", "size(".repeat(50_000), ")".repeat(50_000));
         let condition = expr.clone();
         let err = on_small_stack("deep condition", move || {
-            parse_condition_expr_with(&condition, &raised(), true).map(drop)
+            parse_condition_expr(&condition, &raised()).map(drop)
         })
         .unwrap_err();
         assert!(
@@ -864,7 +847,7 @@ mod tests {
             "got {err:?}"
         );
         let err = on_small_stack("deep filter", move || {
-            parse_optional_filter(Some(&expr), &raised(), true).map(drop)
+            parse_optional_filter(Some(&expr), &raised()).map(drop)
         })
         .unwrap_err();
         assert!(

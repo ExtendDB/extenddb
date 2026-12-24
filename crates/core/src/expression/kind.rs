@@ -40,17 +40,6 @@ impl ExpressionKind {
             Self::SearchCondition => "SearchConditionExpression",
         }
     }
-
-    /// Whether the size-limit error appends `; expression size: N`. Amazon
-    /// `DynamoDB` appends it for `Filter` and `Condition` only.
-    ///
-    /// `Condition` MUST stay in this set: `Filter` size errors are built as
-    /// `Condition` then relabelled by `prefix_expression_error`, inheriting the
-    /// suffix.
-    #[must_use]
-    pub fn size_error_includes_length(self) -> bool {
-        matches!(self, Self::Filter | Self::Condition)
-    }
 }
 
 impl fmt::Display for ExpressionKind {
@@ -61,7 +50,8 @@ impl fmt::Display for ExpressionKind {
 
 /// Reject an expression over the byte-size limit, measured on the raw text
 /// before `#name` / `:value` substitution (Amazon `DynamoDB`: 4096). The error
-/// carries the per-parameter prefix and, for Filter/Condition, the byte length.
+/// carries the per-parameter prefix and no byte length, on every kind and
+/// operation (measured 2026-12-24).
 ///
 /// # Errors
 ///
@@ -71,45 +61,17 @@ pub fn check_expression_size(
     kind: ExpressionKind,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    check_expression_size_with(expr, kind, limits, kind.size_error_includes_length())
-}
-
-/// `check_expression_size` with the length suffix decided by the caller.
-///
-/// Amazon DynamoDB appends ` expression size: N` for a `ConditionExpression`
-/// inside a transaction and for a Scan `FilterExpression`, and omits it for a
-/// `ConditionExpression` on PutItem, UpdateItem, or DeleteItem and for a Query
-/// `FilterExpression` (measured 2026-10-14). The suffix is therefore a property
-/// of the operation, not of the expression kind alone.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` when the expression is over
-/// the configured byte limit.
-pub fn check_expression_size_with(
-    expr: &str,
-    kind: ExpressionKind,
-    limits: &LimitsConfig,
-    include_length: bool,
-) -> Result<(), DynamoDbError> {
     if expr.len() > limits.max_expression_length_bytes {
-        return Err(expression_size_exceeded(
-            kind,
-            include_length.then_some(expr.len()),
-        ));
+        return Err(expression_size_exceeded(kind));
     }
     Ok(())
 }
 
-/// The over-size refusal of an expression, with ` expression size: N` when
-/// `length` is given.
-fn expression_size_exceeded(kind: ExpressionKind, length: Option<usize>) -> DynamoDbError {
-    let mut msg = format!("Invalid {kind}: Expression size has exceeded the maximum allowed size;");
-    if let Some(length) = length {
-        use std::fmt::Write as _;
-        let _ = write!(msg, " expression size: {length}");
-    }
-    DynamoDbError::ValidationException(msg)
+/// The over-size refusal of an expression.
+fn expression_size_exceeded(kind: ExpressionKind) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "Invalid {kind}: Expression size has exceeded the maximum allowed size;"
+    ))
 }
 
 /// Reject a request's `ExpressionAttributeValues` over
@@ -168,7 +130,7 @@ pub fn check_resolved_expression_size(
             _ => 0,
         };
         if size > limits.max_resolved_expression_bytes {
-            return Err(expression_size_exceeded(kind, None));
+            return Err(expression_size_exceeded(kind));
         }
     }
     Ok(())
