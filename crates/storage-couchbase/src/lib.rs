@@ -71,6 +71,7 @@ mod capabilities;
 pub mod catalog;
 pub mod cli;
 pub mod config;
+mod creating;
 pub mod credentials;
 pub mod engine;
 mod item_count;

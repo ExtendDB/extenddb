@@ -97,6 +97,8 @@ pub struct CouchbaseEngine {
     /// after the other and cannot both pass a budget with room for only one
     /// (see [`CouchbaseEngine::index_budget_check`]).
     create_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The tables a CreateTable of this process is creating (see [`crate::creating`]).
+    creating: crate::creating::CreatingTables,
     /// `tid -> single-item writes in flight on this server`, counted from before
     /// its catalog-view read in `fresh_key_info` (the guard is taken first, so
     /// the GSI fence sees a write whose key info is still being resolved) to its end. The
@@ -409,6 +411,7 @@ impl CouchbaseEngine {
             txn_leases_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             item_counts: std::sync::Arc::new(item_count_cache_from_env()),
             create_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            creating: crate::creating::CreatingTables::default(),
             inflight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             region: std::sync::Arc::from(DEFAULT_REGION),
         }
@@ -609,7 +612,7 @@ fn slot_fields(index_id: &str) -> Vec<String> {
     out
 }
 
-fn now_epoch_secs() -> f64 {
+pub(crate) fn now_epoch_secs() -> f64 {
     crate::clock::unix_secs()
 }
 
@@ -7150,40 +7153,7 @@ impl CouchbaseEngine {
         // the committed row.
         self.ensure_table_name_free(account_id, &input.table_name)
             .await?;
-        // A name freed moments ago: wait until no instance can still hold a
-        // catalog view of the deleted table, so a write acknowledged after this
-        // table is ACTIVE never lands in the dead incarnation (CB-01). Before the
-        // create lock, so other creates are not held behind the sleep.
-        self.wait_out_name_reuse(account_id, &input.table_name)
-            .await;
-
         let table_id = fresh_table_id();
-        // One create at a time per server: the keyspace and index budgets
-        // below are counted under this lock, so two concurrent creates
-        // cannot both pass a budget with room for only one.
-        let _create = self.create_lock.lock().await;
-        // Re-check now the lock is held: a create that queued behind another
-        // for the same name fails here, before any DDL (R1C-13).
-        self.ensure_table_name_free(account_id, &input.table_name)
-            .await?;
-        let n_indexes = input.global_secondary_indexes.iter().flatten().count()
-            + input.local_secondary_indexes.iter().flatten().count();
-        self.index_budget_check(n_indexes, "CreateTable").await?;
-        // Where this table's items will live — chosen and provisioned per the
-        // isolation-ladder policy (EXTENDDB_TABLE_ISOLATION); `shared` by
-        // default, with a dedicated collection/scope for Tier 2/3. Recorded on
-        // the catalog doc below as XScope/XCollection when non-shared. A
-        // tier-2/3 create that would cross Couchbase's cluster-wide keyspace
-        // limit is refused with LimitExceeded, never silently placed shared.
-        let placement = self
-            .choose_and_provision_placement(&table_id, account_id)
-            .await?;
-        // Until the catalog row exists, what this call creates in Couchbase
-        // (that collection, the indexes below) belongs to a table id nothing
-        // references: any failure drops it again — see [`CreateRollback`].
-        let mut rollback =
-            CreateRollback::arm(self, account_id, &input.table_name, &table_id, &placement);
-
         let table_arn = table_arn(&self.region, account_id, &input.table_name);
         // DynamoDB's stream label is the enablement time as a UTC timestamp with
         // milliseconds, like `2026-12-10T11:50:36.639`; the shared formatter gives
@@ -7300,6 +7270,50 @@ impl CouchbaseEngine {
             ..desc
         };
 
+        // From here until this call ends, other requests meet the table as CREATING
+        // (a second CreateTable of the name, DescribeTable, UpdateTable): its row is
+        // written only after the index DDL. A restore target has its own CREATING row.
+        let _creating = if restore.is_none() {
+            Some(self.creating.register(
+                &table_key(account_id, &input.table_name),
+                &shape_billing_for_response(desc.clone()),
+            )?)
+        } else {
+            None
+        };
+        // A name freed moments ago: wait until no instance can still hold a
+        // catalog view of the deleted table, so a write acknowledged after this
+        // table is ACTIVE never lands in the dead incarnation (CB-01). Before the
+        // create lock, so other creates are not held behind the sleep.
+        self.wait_out_name_reuse(account_id, &input.table_name)
+            .await;
+
+        // One create at a time per server: the keyspace and index budgets
+        // below are counted under this lock, so two concurrent creates
+        // cannot both pass a budget with room for only one.
+        let _create = self.create_lock.lock().await;
+        // Re-check now the lock is held: a create that queued behind another
+        // for the same name fails here, before any DDL (R1C-13).
+        self.ensure_table_name_free(account_id, &input.table_name)
+            .await?;
+        let n_indexes = input.global_secondary_indexes.iter().flatten().count()
+            + input.local_secondary_indexes.iter().flatten().count();
+        self.index_budget_check(n_indexes, "CreateTable").await?;
+        // Where this table's items will live — chosen and provisioned per the
+        // isolation-ladder policy (EXTENDDB_TABLE_ISOLATION); `shared` by
+        // default, with a dedicated collection/scope for Tier 2/3. Recorded on
+        // the catalog doc below as XScope/XCollection when non-shared. A
+        // tier-2/3 create that would cross Couchbase's cluster-wide keyspace
+        // limit is refused with LimitExceeded, never silently placed shared.
+        let placement = self
+            .choose_and_provision_placement(&table_id, account_id)
+            .await?;
+        // Until the catalog row exists, what this call creates in Couchbase
+        // (that collection, the indexes below) belongs to a table id nothing
+        // references: any failure drops it again — see [`CreateRollback`].
+        let mut rollback =
+            CreateRollback::arm(self, account_id, &input.table_name, &table_id, &placement);
+
         let mut doc = serde_json::to_value(&desc)
             .map_err(|e| StorageError::Internal(format!("cannot serialise table: {e}")))?;
         crate::warm_throughput::store(&mut doc, &desc);
@@ -7369,6 +7383,15 @@ impl CouchbaseEngine {
                 serde_json::json!(now_epoch_secs() + warm_delay),
             );
         }
+        // The table's creation time is when it becomes visible, not when its index
+        // DDL began: a CreateTable of the name sent right after this one answers is
+        // "being created" for the next 2 s, however long the DDL took.
+        let visible_at = creation_stamp(now_epoch_secs());
+        if restore.is_none()
+            && let Some(obj) = doc.as_object_mut()
+        {
+            obj.insert("CreationDateTime".into(), serde_json::json!(visible_at));
+        }
 
         // DynamoDB requires ResourceInUseException on a duplicate name, so
         // this must be an insert rather than an upsert.
@@ -7418,6 +7441,9 @@ impl CouchbaseEngine {
         }
 
         let mut desc = desc;
+        if restore.is_none() {
+            desc.creation_date_time = visible_at;
+        }
         if creating_window {
             crate::update_window::report_creating(&mut desc);
         }
@@ -8763,9 +8789,17 @@ impl TableEngine for CouchbaseEngine {
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_string();
         Box::pin(async move {
-            let (mut desc, transition_at, switched, row) = self
-                .load_table_window(&account_id, &input.table_name)
-                .await?;
+            let (mut desc, transition_at, switched, row) =
+                match self.load_table_window(&account_id, &input.table_name).await {
+                    // A table this server is creating has no row yet (its index DDL runs).
+                    Err(StorageError::TableNotFound(name)) => {
+                        return self
+                            .creating
+                            .describe(&table_key(&account_id, &input.table_name))
+                            .ok_or(StorageError::TableNotFound(name));
+                    }
+                    other => other?,
+                };
             let now = now_epoch_secs();
             desc.table_status =
                 crate::update_window::reported_status(desc.table_status, transition_at, now);
@@ -8941,11 +8975,22 @@ impl TableEngine for CouchbaseEngine {
         let account_id = account_id.to_string();
         Box::pin(async move {
             let key = table_key(&account_id, &input.table_name);
-            let (mut raw, mut cas) = this
+            let Some((mut raw, mut cas)) = this
                 .conn
                 .kv_get_cas(crate::conn::CATALOG_SCOPE, "tables", &key)
                 .await?
-                .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+            else {
+                // No row yet: either no such table, or this server is running its
+                // CreateTable's index DDL. A malformed request is still a validation
+                // error, as it is for any other CREATING table.
+                return match this.creating.describe(&key) {
+                    Some(creating) => {
+                        plan_table_update(&creating, &input, now_epoch_secs())?;
+                        Err(StorageError::TableBeingCreated(input.table_name.clone()))
+                    }
+                    None => Err(StorageError::TableNotFound(input.table_name.clone())),
+                };
+            };
             let before = table_desc_from_doc(&raw)?;
             let before_gens = gsi_generations(&raw);
             // Names this call's GSI build (C6); stable over the re-plans below.
@@ -13524,11 +13569,14 @@ mod table_lifecycle_tests {
         // created", a restore target mid-copy "is not in ACTIVE state".
         assert!(matches!(err, StorageError::TableBeingCreated(n) if n == "t"));
         let mut restoring = d.clone();
-        restoring.restore_summary = Some(serde_json::from_value(json!({
-            "SourceBackupArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s/backup/b",
-            "SourceTableArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s",
-            "RestoreDateTime": 1.0, "RestoreInProgress": true
-        })).unwrap());
+        restoring.restore_summary = Some(
+            serde_json::from_value(json!({
+                "SourceBackupArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s/backup/b",
+                "SourceTableArn": "arn:aws:dynamodb:eu-west-1:123456789012:table/s",
+                "RestoreDateTime": 1.0, "RestoreInProgress": true
+            }))
+            .unwrap(),
+        );
         let raw = serde_json::to_value(&restoring).unwrap();
         let err = plan_update_gated(
             &raw,
