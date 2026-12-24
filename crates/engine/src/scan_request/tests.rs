@@ -674,3 +674,58 @@ fn unicode_decimal_digits_pass_the_number_check() {
         );
     }
 }
+
+/// Measured 2026-12-24 on DynamoDB in us-east-1, each request twice, beside
+/// `:z = {"X": "1"}`: one counted message with Select, ReturnConsumedCapacity,
+/// TotalSegments, ConditionalOperator, Segment and Limit in that order. The
+/// ranges are not checked first, and the texts name the value.
+#[test]
+fn beside_a_value_the_service_cannot_read_the_ranges_and_the_operator_are_counted() {
+    let operator = "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member \
+                    must satisfy enum value set: [OR, AND]";
+    let limit = "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+                 greater than or equal to 1";
+    let rcc = "Value 'bad' at 'returnConsumedCapacity' failed to satisfy constraint: Member \
+               must satisfy enum value set: [INDEXES, TOTAL, NONE]";
+    let total = "Value '0' at 'totalSegments' failed to satisfy constraint: Member must have \
+                 value greater than or equal to 1";
+    let segment = "Value '-1' at 'segment' failed to satisfy constraint: Member must have \
+                   value greater than or equal to 0";
+    let base = json!({"TableName": "t", "FilterExpression": "a = :z",
+                      "ExpressionAttributeValues": {":z": {"X": "1"}}});
+    for (members, expected) in [
+        (
+            json!({"ConditionalOperator": "XOR"}),
+            format!("1 validation error detected: {operator}"),
+        ),
+        (
+            json!({"Limit": 0}),
+            format!("1 validation error detected: {limit}"),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "Limit": 0}),
+            format!("2 validation errors detected: {operator}; {limit}"),
+        ),
+        (
+            json!({"TotalSegments": 0, "ConditionalOperator": "XOR"}),
+            format!("2 validation errors detected: {total}; {operator}"),
+        ),
+        (
+            json!({"Segment": -1, "TotalSegments": 2, "ConditionalOperator": "XOR", "Limit": 0,
+                   "ReturnConsumedCapacity": "bad"}),
+            format!("4 validation errors detected: {rcc}; {operator}; {segment}; {limit}"),
+        ),
+        (
+            json!({"TotalSegments": 1_000_001}),
+            "1 validation error detected: Value '1000001' at 'totalSegments' failed to \
+             satisfy constraint: Member must have value less than or equal to 1000000"
+                .to_owned(),
+        ),
+    ] {
+        let mut body = base.clone();
+        for (field, value) in members.as_object().unwrap() {
+            body[field] = value.clone();
+        }
+        assert_eq!(check(&body), Some(expected), "{members}");
+    }
+}

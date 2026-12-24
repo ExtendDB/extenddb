@@ -123,16 +123,24 @@ fn null_value() -> Value {
     Value::Object(Map::from_iter([("NULL".to_owned(), Value::Bool(true))]))
 }
 
+/// The members of `ConditionalOperator`, in the order the service lists them
+/// here (`[AND, OR]` when the clause comes alone).
+const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
+
 /// The checks for a request whose `ExpressionAttributeValues` holds a value
 /// the service cannot read as one type. Measured 2026-11-11, the service then
 /// answers in this order:
 ///
-/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity` and a `Limit`
-///    below 1, reported together in that order, with the `Limit` text naming
-///    the value: `2 validation errors detected: Value 'bad' at
-///    'returnConsumedCapacity' failed to satisfy constraint: ...; Value '0' at
-///    'limit' failed to satisfy constraint: Member must have value greater
-///    than or equal to 1`;
+/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity`, an invalid
+///    `ConditionalOperator` and a `Limit` below 1, reported together in that
+///    order, with the `Limit` text naming the value: `2 validation errors
+///    detected: Value 'bad' at 'returnConsumedCapacity' failed to satisfy
+///    constraint: ...; Value '0' at 'limit' failed to satisfy constraint:
+///    Member must have value greater than or equal to 1`. The set of the
+///    `ConditionalOperator` clause is `[OR, AND]` here. On `Scan` a
+///    `TotalSegments` out of range comes ahead of the `ConditionalOperator`
+///    and a `Segment` out of range after it (measured 2026-12-24 on both,
+///    each request twice);
 /// 2. the expression and non-expression parameter mix, which
 ///    `validate_parameter_mix` checks with the operation's members;
 /// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
@@ -178,7 +186,8 @@ fn null_value() -> Value {
 /// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
 /// name `:b`, where this order names `:z`.
 ///
-/// The `Scan` request-time checks call this too, after their range checks.
+/// The `Scan` request-time checks call this too, ahead of their range checks,
+/// which it makes itself (see `scan`).
 /// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
 /// `ReturnConsumedCapacity` beside `{}` answer both clauses in one message,
 /// and a null, `{"L": [null]}` or `{"S": null}` beside an invalid `Select`
@@ -188,7 +197,25 @@ pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
     validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
+    scan: bool,
 ) -> Result<(), DynamoDbError> {
+    let range = |field: &str, api_name: &str, low: i64, high: i64| {
+        let value = body.get(field).and_then(Value::as_i64)?;
+        let bound = if value < low {
+            format!("greater than or equal to {low}")
+        } else if value > high {
+            format!("less than or equal to {high}")
+        } else {
+            return None;
+        };
+        Some(format!(
+            "Value '{value}' at '{api_name}' failed to satisfy constraint: Member must have \
+             value {bound}"
+        ))
+    };
+    // `Segment` and `TotalSegments` belong to `Scan` only; `Query` ignores them.
+    let segments =
+        |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
     let mut violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
         enum_violation(
@@ -197,18 +224,19 @@ pub(crate) fn unreadable_value_checks(
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
+        segments("TotalSegments", "totalSegments", 1, 1_000_000),
+        enum_violation(
+            body,
+            "ConditionalOperator",
+            "conditionalOperator",
+            CONDITIONAL_OPERATOR,
+        ),
+        segments("Segment", "segment", 0, 999_999),
+        range("Limit", "limit", 1, i64::MAX),
     ]
     .into_iter()
     .flatten()
     .collect();
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        violations.push(format!(
-            "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
-             greater than or equal to 1"
-        ));
-    }
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(

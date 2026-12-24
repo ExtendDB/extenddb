@@ -350,6 +350,68 @@ fn beside_a_value_the_service_cannot_read_the_enums_and_limit_are_reported_toget
     );
 }
 
+const OPERATOR_BAD: &str = "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: \
+    Member must satisfy enum value set: [OR, AND]";
+
+#[test]
+fn an_invalid_conditional_operator_is_counted_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice, beside
+    // `:z = {"X": "1"}`: the clause comes after ReturnConsumedCapacity and
+    // ahead of Limit, with the set as [OR, AND], ahead of the parameter mix.
+    let values = json!({":p": {"S": "x"}, ":z": {"X": "1"}});
+    for (extra, expected) in [
+        (
+            json!({"ConditionalOperator": "XOR"}),
+            one_error(OPERATOR_BAD),
+        ),
+        (
+            json!({"ConditionalOperator": "and"}),
+            one_error(&OPERATOR_BAD.replace("XOR", "and")),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "Limit": 0}),
+            format!("2 validation errors detected: {OPERATOR_BAD}; {LIMIT_ZERO}"),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "ReturnConsumedCapacity": "bad", "Limit": 0}),
+            format!("3 validation errors detected: {RCC_BAD}; {OPERATOR_BAD}; {LIMIT_ZERO}"),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "Select": "bad", "ReturnConsumedCapacity": "bad",
+                   "Limit": 0}),
+            format!(
+                "4 validation errors detected: {SELECT_BAD}; {RCC_BAD}; {OPERATOR_BAD}; \
+                 {LIMIT_ZERO}"
+            ),
+        ),
+        // A valid operator is not a fault: the mix answers, as before.
+        (
+            json!({"ConditionalOperator": "AND"}),
+            MIX_OPERATOR.to_owned(),
+        ),
+    ] {
+        let body = body_with(values.clone(), extra.clone());
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{extra}"
+        );
+    }
+    // A null value and a null name take the same path.
+    let body = body_with(
+        json!({":p": {"S": "x"}, ":z": null}),
+        json!({"ConditionalOperator": "XOR"}),
+    );
+    assert_eq!(
+        message(validate_query_request_body(&body)),
+        Some(one_error(OPERATOR_BAD))
+    );
+}
+
+const MIX_OPERATOR: &str = "Can not use both expression and non-expression parameters in the \
+    same request: Non-expression parameters: {ConditionalOperator} Expression parameters: \
+    {KeyConditionExpression}";
+
 #[test]
 fn a_shape_fault_is_still_reported_ahead_of_a_value_the_service_cannot_read() {
     for extra in [
