@@ -65,6 +65,21 @@ pub async fn handle_create_table(
         }
         parsed => parsed,
     };
+    // A tag without `Key` or `Value` stops the read before a member of the
+    // wrong JSON type written after it, which the service answers first
+    // (measured 2026-12-24). A read without `Tags` finds that member.
+    if parsed.is_err() && validate_tags_member(&body).is_err() {
+        let mut rest = body.clone();
+        if let Some(members) = rest.as_object_mut() {
+            members.remove("Tags");
+        }
+        if let Err(DynamoDbError::SerializationException(msg)) =
+            CreateTableInput::deserialize(&rest).map_err(input_error)
+            && is_type_fault(&msg)
+        {
+            return Err(DynamoDbError::SerializationException(msg));
+        }
+    }
 
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
@@ -465,68 +480,7 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
 }
 
 #[cfg(test)]
-mod input_error_tests {
-    use serde::Deserialize;
-    use serde_json::{Value, json};
-
-    use extenddb_core::error::DynamoDbError;
-    use extenddb_core::types::CreateTableInput;
-
-    use super::{input_error, is_type_fault};
-
-    fn error_of(body: &Value) -> DynamoDbError {
-        input_error(CreateTableInput::deserialize(body).expect_err("the body must not parse"))
-    }
-
-    fn with(member: &str, value: Value) -> Value {
-        let mut body = json!({
-            "TableName": "t",
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-        });
-        body[member] = value;
-        body
-    }
-
-    /// A member of the wrong JSON type, at the top level or nested, is the one
-    /// failure reported before the TableName and Tags checks. A null member, a
-    /// missing member and an enum value outside its set wait behind them.
-    #[test]
-    fn only_a_member_of_the_wrong_type_is_a_type_fault() {
-        for (body, fault) in [
-            (with("Tags", json!("x")), true),
-            (with("KeySchema", json!("x")), true),
-            (
-                with(
-                    "KeySchema",
-                    json!([{"AttributeName": 5, "KeyType": "HASH"}]),
-                ),
-                true,
-            ),
-            (with("KeySchema", Value::Null), false),
-            (with("BillingMode", json!("FOO")), false),
-            (json!({"TableName": "t", "AttributeDefinitions": []}), false),
-        ] {
-            match error_of(&body) {
-                DynamoDbError::SerializationException(msg) => {
-                    assert_eq!(is_type_fault(&msg), fault, "{body}: {msg}");
-                }
-                other => panic!("{body}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_missing_table_name_has_the_service_sentence() {
-        match error_of(&json!({"KeySchema": [], "AttributeDefinitions": []})) {
-            DynamoDbError::ValidationException(msg) => assert_eq!(
-                msg,
-                "The parameter 'TableName' is required but was not present in the request"
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-}
+mod input_error_tests;
 
 #[cfg(test)]
 mod storage_error_mapping_tests {

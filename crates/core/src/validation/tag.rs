@@ -173,19 +173,30 @@ fn validate_read_tag_key(key: Option<&str>) -> Result<(), DynamoDbError> {
 
 /// Validate the `Tags` member of a raw `TagResource` or `CreateTable` request
 /// body. A tag with an absent or null `Key` or `Value` is refused here,
-/// before the typed read that would refuse it as unreadable. A member that
-/// does not parse as a tag list (a null tag, a member of the wrong JSON type)
-/// is left to the request's deserialization, which reports it.
+/// before the typed read that would refuse it as unreadable. A member that is
+/// not a list, or holds a tag of the wrong JSON type anywhere, is left to the
+/// request's deserialization, which reports it. A null tag is left to it too,
+/// and the tags after it are not checked; the tags before it are, as the
+/// service refuses `[{"Key": "k"}, null]` for the `Value` (measured
+/// 2026-12-24).
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` for the first key or value that is invalid.
 pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
     use serde::Deserialize;
-    let Some(Ok(tags)) = input.get("Tags").map(Vec::<RequestTag>::deserialize) else {
+    let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
         return Ok(());
     };
-    for tag in tags {
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries.iter().filter(|entry| !entry.is_null()) {
+        match RequestTag::deserialize(entry) {
+            Ok(tag) => tags.push(tag),
+            Err(_) => return Ok(()),
+        }
+    }
+    let before_null = entries.iter().take_while(|entry| !entry.is_null()).count();
+    for tag in tags.into_iter().take(before_null) {
         validate_read_tag_key(tag.key.as_deref())?;
         tag.value.as_deref().map_or_else(
             || {
@@ -538,6 +549,11 @@ mod tests {
                 value_null,
             ),
             (json!([{"Key": "aw\u{17f}:x"}]), value_null),
+            (json!([{"Key": "k"}, null]), value_null),
+            (
+                json!([{"Key": "ok", "Value": "v"}, {"Value": "v"}, null]),
+                key_null,
+            ),
         ] {
             assert_eq!(
                 message(validate_tags_member(&json!({"Tags": tags})).expect_err("refused")),
@@ -547,10 +563,12 @@ mod tests {
         }
         // The text `null` is a valid key and value.
         assert!(validate_tags_member(&json!({"Tags": [{"Key": "null", "Value": "null"}]})).is_ok());
-        // A null tag and a member of the wrong JSON type beside a missing one
-        // are left to the request's deserialization.
+        // A tag of the wrong JSON type anywhere, and a null tag before the
+        // missing member, are left to the request's deserialization.
         for tags in [
             json!([null]),
+            json!([null, {"Key": "k"}]),
+            json!([{"Key": "k"}, null, {"Key": 5, "Value": "v"}]),
             json!([{"Key": "k"}, {"Key": 5, "Value": "v"}]),
             json!([{"Value": 5}]),
             json!([["k"]]),

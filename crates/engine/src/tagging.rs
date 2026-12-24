@@ -302,8 +302,10 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 /// The answer to a `TagResource` or `UntagResource` body that does not read as
 /// its typed input. The service refuses an absent or null tag key or value as
 /// an invalid one, after the ARN checks that come before the tag checks
-/// (measured 2026-12-24), so `tags_check` answers it here. Any other failure,
-/// a member of the wrong JSON type included, keeps the read's error.
+/// (measured 2026-12-24), so `tags_check` answers it here. An empty ARN gets
+/// the shape check's `ARNs must start with 'arn:'` sentence, which the
+/// service gives (#1825 tracks the other path's text). Any other failure, a
+/// member of the wrong JSON type included, keeps the read's error.
 fn unread_tags_refusal(
     body: &Value,
     tags_check: fn(&Value) -> Result<(), DynamoDbError>,
@@ -314,9 +316,6 @@ fn unread_tags_refusal(
         body.get("ResourceArn").and_then(Value::as_str),
         tags_check(body),
     ) {
-        (Some(""), Err(_)) => {
-            DynamoDbError::ValidationException("ResourceArn must not be empty".to_owned())
-        }
         (Some(arn), Err(refusal)) => {
             validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)
                 .err()

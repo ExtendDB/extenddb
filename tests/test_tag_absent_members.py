@@ -9,7 +9,9 @@ in the place of that key or value: tags in request order, the key of a tag
 before its value, after the ARN account check and before a table segment
 outside the pattern and the table lookup on TagResource and UntagResource, and
 after a missing or bad TableName and before the rest of the
-request on CreateTable. Every expected response in this file was measured
+request on CreateTable. A member of the wrong JSON type anywhere in the body
+is answered first, with SerializationException, and so is a null tag written
+before the absent member. Every expected response in this file was measured
 against DynamoDB in us-east-1 on 2026-12-24, each request twice.
 
 The bodies are sent as written, since a client library leaves out a null
@@ -71,6 +73,7 @@ TAG_CASES = [
     ("repeated-key-no-value", [{"Key": "a", "Value": "v"}, {"Key": "a"}], VALUE_NULL),
     ("long-s-prefix-no-value", [{"Key": "aw\u017f:x"}], VALUE_NULL),
     ("51-tags-last-no-value", [{"Key": f"m{i}", "Value": "v"} for i in range(50)] + [{"Key": "m50"}], VALUE_NULL),
+    ("no-value-then-null-tag", [{"Key": "k"}, None], VALUE_NULL),
 ]
 
 
@@ -79,6 +82,32 @@ class TestTagResource:
     def test_refused_in_its_place(self, dynamodb_client, tag_table, tags, expected):
         got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": tag_table, "Tags": tags}))
         assert got == validation(expected)
+        assert dynamodb_client.list_tags_of_resource(ResourceArn=tag_table)["Tags"] == []
+
+    @pytest.mark.parametrize(
+        "operation,members",
+        [
+            ("TagResource", {"Tags": [{"Value": "v"}]}),
+            ("TagResource", {"Tags": [{"Key": "k", "Value": None}]}),
+            ("UntagResource", {"TagKeys": [None]}),
+        ],
+        ids=["no-key", "null-value", "null-untag-key"],
+    )
+    def test_after_an_empty_arn(self, dynamodb_client, operation, members):
+        got = refusal(*client_post(dynamodb_client, operation, {"ResourceArn": "", **members}))
+        assert got == validation("One or more parameter values were invalid: ARNs must start with 'arn:': ")
+
+    @pytest.mark.parametrize(
+        "operation,members",
+        [
+            ("TagResource", {"Tags": [{"Key": "k"}, {"Key": 5, "Value": "v"}]}),
+            ("UntagResource", {"TagKeys": [None, 7]}),
+        ],
+        ids=["tag-key-number", "untag-key-number"],
+    )
+    def test_after_a_member_of_the_wrong_type(self, dynamodb_client, tag_table, operation, members):
+        status, answer = client_post(dynamodb_client, operation, {"ResourceArn": tag_table, **members})
+        assert refusal(status, answer)[:2] == (400, "SerializationException"), answer
 
     def test_before_the_table_lookup(self, dynamodb_client, tag_table):
         absent = tag_table.replace(":table/", f":table/absent-{uuid.uuid4().hex[:8]}-")
@@ -106,9 +135,6 @@ class TestTagResource:
         bad = tag_table.rsplit("/", 1)[0] + "/bad name!"
         got = refusal(*client_post(dynamodb_client, operation, {"ResourceArn": bad, **members}))
         assert got == validation(expected)
-
-    def test_no_tag_is_written(self, dynamodb_client, tag_table):
-        assert dynamodb_client.list_tags_of_resource(ResourceArn=tag_table)["Tags"] == []
 
 
 UNTAG_CASES = [
@@ -147,21 +173,53 @@ CREATE_CASES = [
      "Member must have length greater than or equal to 3"),
     ("after-a-missing-table-name", {"Tags": NO_VALUE, "TableName": None},
      "The parameter 'TableName' is required but was not present in the request"),
+    ("no-value-then-null-tag", {"Tags": [{"Key": "k"}, None]}, VALUE_NULL),
 ]
 
 
 @pytest.mark.parametrize("members,expected", [c[1:] for c in CREATE_CASES], ids=[c[0] for c in CREATE_CASES])
 def test_create_table(dynamodb_client, members, expected):
+    assert create_table_refusal(dynamodb_client, {"TableName": "", **DEFINITION, **members}) == validation(expected)
+
+
+# A member of the wrong JSON type written after the tags is answered first,
+# with SerializationException; its text differs from the service's (#1012).
+TYPE_FAULTS_AFTER_TAGS = [
+    ("key-schema-string", {"KeySchema": "x"}),
+    ("billing-mode-number", {"BillingMode": 5}),
+    ("attribute-definitions-number", {"AttributeDefinitions": 7}),
+    ("table-class-number", {"TableClass": 5}),
+    ("warm-throughput-string", {"WarmThroughput": "x"}),
+    ("gsi-string", {"GlobalSecondaryIndexes": "x"}),
+    ("key-name-number", {"KeySchema": [{"AttributeName": 5, "KeyType": "HASH"}]}),
+]
+
+
+@pytest.mark.parametrize("tags", [NO_VALUE, [{"Value": "v"}]], ids=["no-value", "no-key"])
+@pytest.mark.parametrize("fault", [c[1] for c in TYPE_FAULTS_AFTER_TAGS], ids=[c[0] for c in TYPE_FAULTS_AFTER_TAGS])
+def test_create_table_after_a_member_of_the_wrong_type(dynamodb_client, tags, fault):
+    got = create_table_refusal(dynamodb_client, {"TableName": "", "Tags": tags, **DEFINITION, **fault})
+    assert got[:2] == (400, "SerializationException"), got
+
+
+def test_create_table_without_a_name_after_a_member_of_the_wrong_type(dynamodb_client):
+    got = create_table_refusal(dynamodb_client, {"TableName": None, "Tags": NO_VALUE, **DEFINITION, "KeySchema": "x"})
+    assert got[:2] == (400, "SerializationException"), got
+
+
+def create_table_refusal(client, body: dict) -> tuple[int, str, str]:
+    """The answer to a CreateTable of ``body`` in its member order. An empty
+    TableName takes a new name and None leaves a member out. The test fails
+    if the request leaves a table, and a table it leaves is deleted."""
     name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
-    body = {"TableName": name, **DEFINITION, **members}
-    body = {k: v for k, v in body.items() if v is not None}
+    body = {k: (name if k == "TableName" and v == "" else v) for k, v in body.items() if v is not None}
     try:
-        got = refusal(*client_post(dynamodb_client, "CreateTable", body))
-        assert got == validation(expected)
-        status, answer = client_post(dynamodb_client, "DescribeTable", {"TableName": name})
+        got = refusal(*client_post(client, "CreateTable", body))
+        status, answer = client_post(client, "DescribeTable", {"TableName": name})
         assert refusal(status, answer)[1] == "ResourceNotFoundException", answer
+        return got
     finally:
-        status, _ = client_post(dynamodb_client, "DescribeTable", {"TableName": name})
+        status, _ = client_post(client, "DescribeTable", {"TableName": name})
         if status == 200:
-            wait_for_active(dynamodb_client, name)
-            dynamodb_client.delete_table(TableName=name)
+            wait_for_active(client, name)
+            client.delete_table(TableName=name)
