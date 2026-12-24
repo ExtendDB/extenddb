@@ -22,6 +22,11 @@
 //! chunk records each leaf it passes, and the faults of the chunks behind the
 //! leaves it passed come before its own fault.
 //!
+//! shortcut: the outer chunk is parsed again for each call it cuts, so the
+//! work grows with the square of the calls cut at one level (56 ms for 400
+//! at the 4096 byte limit on a debug build); revisit if the size limits are
+//! raised far past their defaults.
+//!
 //! When no chunk has a fault, the expression keeps the nesting depth
 //! refusal, as its evaluation would recurse once per level. A parenthesis or
 //! a `NOT` that crosses the limit keeps the refusal too.
@@ -131,6 +136,11 @@ fn parse_chunks<R>(
             let mut pos = start;
             let result = parse_chunk(&mut cuts, &mut pos);
             if let Some(need) = cuts.need {
+                // With a limit of 0 a chunk's own call crosses it: answer
+                // the depth refusal instead of cutting there again.
+                if need == start {
+                    return Err(result.expect_err("a cut stops the parse"));
+                }
                 pending.push(need);
                 continue;
             }

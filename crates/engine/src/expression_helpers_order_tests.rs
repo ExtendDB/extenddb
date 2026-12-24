@@ -420,3 +420,40 @@ fn filter_calls_past_the_limit_answer_the_first_fault() {
         }
     }
 }
+
+/// A ConditionExpression names its own kind past the limit (measured
+/// 2026-12-24, PutItem, UpdateItem and DeleteItem, twice each). With
+/// function operands, as for a PartiQL statement, a chain of `contains`
+/// around a condition function has no fault and keeps the depth refusal.
+#[test]
+fn condition_calls_past_the_limit_name_the_condition() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let size_chain = format!("{}a{} > :n", "size(".repeat(151), ")".repeat(151));
+    let contains_chain = format!(
+        "contains(a, {}attribute_exists(b){})",
+        "contains(a, ".repeat(151),
+        ")".repeat(151)
+    );
+    let function_operands = LimitsConfig {
+        condition_function_operands: true,
+        ..LimitsConfig::default()
+    };
+    for (expr, limits, expected) in [
+        (
+            size_chain,
+            LimitsConfig::default(),
+            "Invalid ConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N",
+        ),
+        (
+            contains_chain,
+            function_operands,
+            "Invalid ConditionExpression: expression nesting depth exceeded",
+        ),
+    ] {
+        match parse_condition_checked(&expr, &maps, &limits, false, ExpressionKind::Condition) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
+    }
+}

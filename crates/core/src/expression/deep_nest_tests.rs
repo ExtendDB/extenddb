@@ -206,3 +206,131 @@ fn far_past_the_limit_the_chunks_keep_the_stack_bounded() {
         (UPDATE_UNDEFINED_U.to_owned(), FILTER_UNDEFINED_U.to_owned())
     );
 }
+
+fn condition(expr: &str, max_depth: usize, function_operands: bool) -> Option<DynamoDbError> {
+    let tokens = tokenize_with_limit(expr, usize::MAX).expect("tokens");
+    condition_past_depth(
+        &tokens,
+        expr,
+        max_depth,
+        None,
+        &maps(),
+        ExpressionKind::Condition,
+        function_operands,
+    )
+}
+
+/// Measured 2026-12-24 with PutItem, UpdateItem and DeleteItem conditions,
+/// two sends each: the condition names its own kind.
+#[test]
+fn condition_calls_past_the_limit_name_the_condition() {
+    let rows = [
+        (
+            nest("size(", 151, "a") + " > :n",
+            "Invalid ConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N",
+        ),
+        (
+            nest("foo(", 151, ":u") + " = :n",
+            "Invalid ConditionExpression: An expression attribute value used in expression is not defined; attribute value: :u",
+        ),
+        (
+            nest("foo(", 151, "size(a)") + " = :n",
+            "Invalid ConditionExpression: Invalid function name; function: foo",
+        ),
+    ];
+    for (expr, expected) in rows {
+        assert_eq!(message(condition(&expr, LIMIT, false)), expected, "{expr}");
+    }
+}
+
+/// Two deep operands, and faults behind, beside or inside chunks that hold
+/// chunks of their own (measured 2026-12-24, Scan and UpdateItem, twice).
+#[test]
+fn faults_keep_written_order_across_chunks() {
+    let filters = [
+        (
+            format!(
+                "{} > :n AND {} > :n",
+                nest("foo(", 151, "a"),
+                nest("size(", 151, "a")
+            ),
+            FILTER_NO_FOO,
+        ),
+        (
+            format!(
+                "{} > :n AND {} > :n",
+                nest("size(", 151, "a"),
+                nest("foo(", 151, "a")
+            ),
+            FILTER_SIZE_OF_N,
+        ),
+        (nest("size(", 320, "a") + " > :n", FILTER_SIZE_OF_N),
+        (
+            nest("size(", 200, &nest("foo(", 120, "a")) + " > :n",
+            FILTER_NO_FOO,
+        ),
+        (
+            nest("size(", 160, &nest("size(", 160, "a")) + " > :n AND foo(a) = :n",
+            FILTER_SIZE_OF_N,
+        ),
+    ];
+    for (expr, expected) in filters {
+        assert_eq!(message(filter(&expr)), expected, "{expr}");
+    }
+    let deep = nest("if_not_exists(a, ", 151, ":v");
+    let updates = [
+        (
+            format!("SET a = list_append({deep}, :u)"),
+            UPDATE_UNDEFINED_U,
+        ),
+        (
+            format!("SET a = list_append({deep}, foo(:v))"),
+            "Invalid UpdateExpression: Invalid function name; function: foo",
+        ),
+    ];
+    for (expr, expected) in updates {
+        assert_eq!(message(update(&expr)), expected, "{expr}");
+    }
+}
+
+/// A condition with no fault in its chunks keeps the depth refusal. A NOT
+/// chain is not cut, so it keeps the refusal of the parser (#2724).
+#[test]
+fn a_condition_with_no_fault_keeps_the_depth_refusal() {
+    let too_deep = "Invalid ConditionExpression: expression nesting depth exceeded";
+    // With function operands (the PartiQL translation), a call other than
+    // `size` may be an operand, so a chain of `contains` has no fault. Its
+    // chunk is walked as an operand that may be such a call.
+    let contains = format!(
+        "contains(a, {})",
+        nest("contains(a, ", 151, "attribute_exists(b)")
+    );
+    assert_eq!(message(condition(&contains, LIMIT, true)), too_deep);
+    assert_eq!(
+        message(condition(&contains, LIMIT, false)),
+        "Invalid ConditionExpression: The function is not allowed to be used this way in an expression; function: attribute_exists"
+    );
+    assert!(condition(&("NOT ".repeat(151) + "a = :n"), LIMIT, false).is_none());
+}
+
+/// With `max_expression_depth = 0` every call crosses the limit, the call a
+/// chunk starts with too: the answer is the depth refusal, as on main.
+#[test]
+fn a_limit_of_zero_answers_the_depth_refusal() {
+    let answers = within_10_s("max_expression_depth 0", || {
+        let update_expr = "SET a = if_not_exists(a, :v)";
+        let tokens = tokenize_with_limit(update_expr, usize::MAX).expect("tokens");
+        let update = update_past_depth(&tokens, update_expr, 0, None, &maps(), true);
+        (
+            message(update),
+            message(condition("size(a) = :n", 0, false)),
+        )
+    });
+    assert_eq!(
+        answers,
+        (
+            UPDATE_TOO_DEEP.to_owned(),
+            "Invalid ConditionExpression: expression nesting depth exceeded".to_owned()
+        )
+    );
+}

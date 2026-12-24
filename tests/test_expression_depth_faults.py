@@ -96,6 +96,8 @@ UPDATES = [
         "Attribute name is a reserved keyword; reserved keyword: OUT",
     ),
     ("SET b = " + list_appends(151) + " REMOVE out", LIST, NESTED_LIST_APPEND),
+    ("SET a = list_append(" + if_not_exists(151) + ", :u)", LIST, UNDEFINED_U),
+    ("SET a = list_append(" + if_not_exists(151) + ", foo(:v))", LIST, NO_FOO),
 ]
 
 
@@ -129,6 +131,11 @@ FILTERS = [
     ("foo(a) = :n AND " + nest("size(", 151, "a") + " > :n", NO_FOO),
     (nest("size(", 151, "a") + " > :n AND b = :u", SIZE_OF_N),
     (nest("foo(", 151, "a") + " = :n AND", 'Syntax error; token: "<EOF>", near: "AND"'),
+    (nest("foo(", 151, "a") + " > :n AND " + nest("size(", 151, "a") + " > :n", NO_FOO),
+    (nest("size(", 151, "a") + " > :n AND " + nest("foo(", 151, "a") + " > :n", SIZE_OF_N),
+    (nest("size(", 320, "a") + " > :n", SIZE_OF_N),
+    (nest("size(", 200, nest("foo(", 120, "a")) + " > :n", NO_FOO),
+    (nest("size(", 160, nest("size(", 160, "a")) + " > :n AND foo(a) = :n", SIZE_OF_N),
 ]
 
 
@@ -144,3 +151,78 @@ def test_scan_filter_names_the_first_fault(dynamodb_client, table, expression, f
     error = e.value.response["Error"]
     assert error["Code"] == "ValidationException"
     assert error["Message"] == "Invalid FilterExpression: " + fault
+
+
+CONDITIONS = [
+    (nest("size(", 151, "a") + " > :n", SIZE_OF_N),
+    (nest("foo(", 151, ":u") + " = :n", UNDEFINED_U),
+    (nest("foo(", 151, "size(a)") + " = :n", NO_FOO),
+]
+
+
+def _single_item_write(client, operation, table, condition):
+    request = {
+        "TableName": table,
+        "ConditionExpression": condition,
+        "ExpressionAttributeValues": NUMBER,
+    }
+    if operation == "put_item":
+        request["Item"] = KEY
+    else:
+        request["Key"] = KEY
+    if operation == "update_item":
+        request["UpdateExpression"] = "SET b = :n"
+    getattr(client, operation)(**request)
+
+
+@pytest.mark.parametrize("operation", ["put_item", "update_item", "delete_item"])
+@pytest.mark.parametrize("condition, fault", CONDITIONS)
+def test_condition_names_the_first_fault(dynamodb_client, table, operation, condition, fault):
+    with pytest.raises(ClientError) as e:
+        _single_item_write(dynamodb_client, operation, table, condition)
+    error = e.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == "1 validation error detected: Invalid ConditionExpression: " + fault
+
+
+def test_transaction_names_the_first_fault(dynamodb_client, table):
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "ConditionCheck": {
+                        "TableName": table,
+                        "Key": KEY,
+                        "ConditionExpression": nest("size(", 151, "a") + " > :n",
+                        "ExpressionAttributeValues": NUMBER,
+                    }
+                }
+            ]
+        )
+    assert e.value.response["Error"]["Message"] == "Invalid ConditionExpression: " + SIZE_OF_N
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": table,
+                        "Key": KEY,
+                        "UpdateExpression": "SET a = " + nest("foo(", 151, ":u"),
+                    }
+                }
+            ]
+        )
+    assert e.value.response["Error"]["Message"] == "Invalid UpdateExpression: " + UNDEFINED_U
+
+
+def test_query_filter_names_the_first_fault(dynamodb_client, table):
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.query(
+            TableName=table,
+            KeyConditionExpression="pk = :p",
+            FilterExpression=nest("size(", 151, "a") + " > :n",
+            ExpressionAttributeValues={":p": {"S": "k"}, **NUMBER},
+        )
+    error = e.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == "Invalid FilterExpression: " + SIZE_OF_N
