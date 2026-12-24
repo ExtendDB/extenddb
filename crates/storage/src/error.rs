@@ -109,7 +109,8 @@ pub enum StorageError {
     /// the SDKs retry. It is also the error of a write of a missing item that
     /// gives up on the create race, which writes nothing: PutItem on MongoDB
     /// and PostgreSQL, UpdateItem on PostgreSQL, and UpdateItem on MongoDB on
-    /// its path without a transaction.
+    /// its path without a transaction (taken only while the GSI cache holds a
+    /// fresh "no GSI" for the table; the transaction path is #2847).
     #[error("{0}")]
     Transient(String),
     /// The backend discarded a consistent snapshot before the reader drained
