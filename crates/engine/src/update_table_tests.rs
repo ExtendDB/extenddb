@@ -103,12 +103,37 @@ fn a_stream_change_refuses_its_companions() {
         ),
         (serde_json::json!({}), None),
     ] {
-        assert_eq!(stream_change_companion(&with(&extra)), expected, "{extra}");
+        assert_eq!(
+            stream_change_companion(&with(&extra), true),
+            expected,
+            "{extra}"
+        );
     }
     let no_stream: UpdateTableInput =
         serde_json::from_value(serde_json::json!({"TableName": "t", "BillingMode": "PROVISIONED"}))
             .unwrap();
-    assert_eq!(stream_change_companion(&no_stream), None);
+    assert_eq!(stream_change_companion(&no_stream, true), None);
+    // A table that does not exist (measured 2026-12-24): the sentences stand
+    // except for a billing mode change without ProvisionedThroughput.
+    let missing = |extra: Value| stream_change_companion(&with(&extra), false);
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PAY_PER_REQUEST"})),
+        None
+    );
+    assert_eq!(
+        missing(serde_json::json!({"ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": true})
+        ),
+        Some(protection)
+    );
 }
 
 #[test]

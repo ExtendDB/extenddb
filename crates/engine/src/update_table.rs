@@ -219,7 +219,7 @@ pub async fn handle_update_table(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
-    let companion = stream_change_companion(&input);
+    let companion = stream_change_companion(&input, true);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
     let index_limit = extenddb_core::validation::online_index_limit(&input);
@@ -291,7 +291,18 @@ pub async fn handle_update_table(
                 },
             )
             .await
-            .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
+            .map_err(|e| {
+                // For a table that does not exist, the service answers the
+                // companion sentence ahead of the missing table (measured
+                // 2026-12-24, twice per row), except for a billing mode
+                // change without ProvisionedThroughput.
+                if matches!(e, extenddb_storage::error::StorageError::TableNotFound(_))
+                    && let Some(companion) = stream_change_companion(&input, false)
+                {
+                    return DynamoDbError::ValidationException(companion.to_owned());
+                }
+                update_table_err_to_dynamo(e, &input.table_name)
+            })?;
         // The stream state refusals (`Table already has an enabled stream`,
         // `Table has no stream to disable`) come before the companion sentence
         // (measured for the IOPS one, 2026-10-24) and before a bare index
@@ -486,13 +497,13 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// present the IOPS sentence is answered (measured); the order of the
 /// `WarmThroughput` and deletion-protection sentences against the others is
 /// not measured.
-fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
+fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
         WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION,
     };
     input.stream_specification.as_ref()?;
-    if input.billing_mode.is_some() || input.provisioned_throughput.is_some() {
+    if input.provisioned_throughput.is_some() || (table_exists && input.billing_mode.is_some()) {
         return Some(
             "One or more parameter values were invalid: You cannot modify stream status while updating table IOPS",
         );
