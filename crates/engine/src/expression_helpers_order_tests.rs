@@ -305,20 +305,20 @@ fn projection_syntax_error_quotes_the_source() {
 fn update_reserved_word_follows_the_limit() {
     let maps = build_expression_maps(None, None);
     let mut limits = LimitsConfig::default();
-    let err = parse_update_expr_checked("REMOVE out", &maps, &limits).unwrap_err();
+    let err = parse_update_expr_checked("REMOVE out", &maps, &limits, false).unwrap_err();
     assert!(
         matches!(&err, DynamoDbError::ValidationException(msg)
             if msg == "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out"),
         "got {err:?}"
     );
     limits.enforce_reserved_keywords = false;
-    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits).is_ok());
+    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits, false).is_ok());
 }
 
 fn update_err(expr: &str) -> String {
     let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
     let maps = build_expression_maps(None, Some(&values));
-    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default()) {
+    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default(), false) {
         Err(DynamoDbError::ValidationException(msg)) => msg,
         other => panic!("{expr}: got {other:?}"),
     }
@@ -381,7 +381,7 @@ fn update_depth_crossing_with_reserved_check_off() {
         ..LimitsConfig::default()
     };
     let expr = format!("SET out = :n, b = {}", deep(151));
-    match parse_update_expr_checked(&expr, &maps, &limits) {
+    match parse_update_expr_checked(&expr, &maps, &limits, false) {
         Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
             msg,
             "Invalid UpdateExpression: expression nesting depth exceeded"

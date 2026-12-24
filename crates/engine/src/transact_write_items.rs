@@ -142,7 +142,7 @@ pub(crate) async fn handle_compared_transact_write_items(
     let parsed: Vec<ParsedExpressions> = input
         .transact_items
         .iter()
-        .map(|twi| parse_write_expressions(twi, &ctx.limits))
+        .map(|twi| parse_write_expressions(twi, &ctx.limits, !strict_vector_bound))
         .collect::<Result<_, _>>()?;
 
     let mut prepared: Vec<PreparedOp> = Vec::with_capacity(input.transact_items.len());
@@ -577,9 +577,13 @@ struct ParsedExpressions {
 ///
 /// Runs for every item before any table is looked up, so a malformed
 /// expression on item three is reported ahead of a missing table on item one.
+///
+/// `translated` is set for the members of an `ExecuteTransaction` (see
+/// [`crate::expression_helpers::parse_update_expr_checked`]).
 fn parse_write_expressions(
     twi: &TransactWriteItem,
     limits: &LimitsConfig,
+    translated: bool,
 ) -> Result<ParsedExpressions, DynamoDbError> {
     use extenddb_core::expression::ExpressionKind;
 
@@ -700,7 +704,7 @@ fn parse_write_expressions(
     }
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
-            expr, &maps, limits,
+            expr, &maps, limits, translated,
         )?),
         None => None,
     };

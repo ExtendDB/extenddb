@@ -44,12 +44,12 @@ fn nested_calls(levels: usize) -> String {
     )
 }
 
-/// `SET qty = if_not_exists(qty, (qty + if_not_exists(qty, (... :v))))`,
-/// a call and a group per `levels` step.
+/// `SET qty = if_not_exists(qty, (if_not_exists(qty, (... :v))))`, a call
+/// and a group per `levels` step.
 fn nested_mixed(levels: usize) -> String {
     format!(
         "SET qty = {}:v{}",
-        "if_not_exists(qty, (qty + ".repeat(levels),
+        "if_not_exists(qty, (".repeat(levels),
         "))".repeat(levels)
     )
 }
