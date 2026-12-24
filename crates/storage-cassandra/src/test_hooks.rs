@@ -1565,9 +1565,9 @@ pub(crate) fn progress_write_fault(account_id: &str) -> Option<ProgressWriteFaul
     }
 }
 
-/// Make the next `count` writes of `update_item_impl` on tables of
-/// `account_id` report a lost version check without running the write, so a
-/// test can make a call lose every attempt.
+/// Make the next `count` writes of `update_item_impl` and `put_item_impl` on
+/// tables of `account_id` report a lost version check without running the
+/// write, so a test can make a call lose every attempt.
 #[cfg(feature = "test-hooks")]
 pub fn lose_update_item_writes(account_id: &str, count: usize) {
     armed::with_hooks(|hooks| {
@@ -1664,8 +1664,8 @@ pub fn clear_update_item_losses(account_id: &str) {
     });
 }
 
-/// Whether a test asked for the next write of `update_item_impl` on
-/// `account_id` to be lost; takes one of the armed losses.
+/// Whether a test asked for the next write of `update_item_impl` or
+/// `put_item_impl` on `account_id` to be lost; takes one of the armed losses.
 pub(crate) fn update_item_write_lost(account_id: &str) -> bool {
     #[cfg(feature = "test-hooks")]
     {

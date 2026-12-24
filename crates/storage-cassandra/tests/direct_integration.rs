@@ -98,6 +98,9 @@ mod policies;
 mod pool_size;
 #[path = "direct/put_get_item.rs"]
 mod put_get_item;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/put_item_lost_race.rs"]
+mod put_item_lost_race;
 #[path = "direct/query.rs"]
 mod query;
 #[path = "direct/query_rows_without_item.rs"]
