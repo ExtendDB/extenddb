@@ -11,6 +11,7 @@ use super::super::reserved_words::is_reserved;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
+use super::condition_rules::distinct_first_operand;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
 use super::refs::{check_path_refs, check_value_defined};
 use crate::error::DynamoDbError;
@@ -142,6 +143,9 @@ fn walk_set_value(expr: &Expr, refs: &Refs<'_>, nested: bool) -> Result<(), Dyna
             }
             if name == "if_not_exists" && !matches!(args[0], Expr::Path(_)) {
                 return Err(requires_document_path(kind, name));
+            }
+            if name == "if_not_exists" {
+                distinct_first_operand(name, &args[0], &args[1..], maps, kind)?;
             }
             if name == "list_append" {
                 for arg in args {

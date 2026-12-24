@@ -156,7 +156,7 @@ fn walk_condition_operand(
 /// neither are the other operands with each other: `size(a) = size(a)`,
 /// `contains(:v, :v)` and `b BETWEEN a AND a` are evaluated, and so is
 /// `m = m.leaf`, whose paths differ.
-fn distinct_first_operand<'e>(
+pub(super) fn distinct_first_operand<'e>(
     operator: &str,
     first: &Expr,
     rest: impl IntoIterator<Item = &'e Expr>,
