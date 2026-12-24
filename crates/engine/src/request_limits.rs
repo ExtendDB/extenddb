@@ -469,20 +469,24 @@ fn with_empty_attributes_to_get(
         return counts;
     }
     empty.sort();
-    let mut parts: Vec<String> = empty
-        .into_iter()
-        .map(|table| {
-            format!(
-                "Value at 'RequestItems.{table}.member.AttributesToGet' failed to satisfy \
-                 constraint: Member must have length greater than or equal to 1"
-            )
-        })
-        .collect();
+    let mut clauses: Vec<String> = Vec::new();
     if let Err(DynamoDbError::ValidationException(text)) = &counts
-        && let Some((_, clauses)) = text.split_once(" detected: ")
+        && let Some((_, listed)) = text.split_once(" detected: ")
     {
-        parts.extend(clauses.split("; ").map(str::to_owned));
+        clauses.extend(listed.split("; ").map(str::to_owned));
     }
+    // The table count clause stays first (measured 2026-12-24: 101 tables,
+    // each with an empty AttributesToGet).
+    let (mut parts, keys): (Vec<String>, Vec<String>) = clauses
+        .into_iter()
+        .partition(|clause| clause.starts_with("Value at 'RequestItems' "));
+    parts.extend(empty.into_iter().map(|table| {
+        format!(
+            "Value at 'RequestItems.{table}.member.AttributesToGet' failed to satisfy \
+             constraint: Member must have length greater than or equal to 1"
+        )
+    }));
+    parts.extend(keys);
     Err(validation_refusal(parts))
 }
 

@@ -36,14 +36,19 @@ pub async fn handle_get_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     // An empty AttributesToGet comes first, ahead of the deserializer's
-    // faults too (measured 2026-12-18, with a ProjectionExpression, a missing
-    // table, a key of the wrong shape and an invalid ReturnConsumedCapacity).
-    if matches!(body.get("AttributesToGet"), Some(Value::Array(attrs)) if attrs.is_empty()) {
+    // validation faults too (measured 2026-12-18, with a ProjectionExpression,
+    // a missing table, a key of the wrong shape and an invalid
+    // ReturnConsumedCapacity), but after a member of the wrong JSON type
+    // (measured 2026-12-24).
+    let empty_attributes_to_get =
+        matches!(body.get("AttributesToGet"), Some(Value::Array(attrs)) if attrs.is_empty());
+    let read = crate::read_body::<GetItemInput>(body).map_err(crate::deserialize_error);
+    if empty_attributes_to_get && !matches!(read, Err(DynamoDbError::SerializationException(_))) {
         return Err(
             crate::query_key_values::input_faults::empty_attributes_to_get("AttributesToGet"),
         );
     }
-    let input: GetItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    let input = read?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks

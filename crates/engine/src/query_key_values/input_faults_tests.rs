@@ -243,3 +243,60 @@ fn a_value_the_service_cannot_read_gets_the_validator_form_limit() {
         )
     );
 }
+
+#[test]
+fn every_value_fault_beside_a_non_int32_limit_names_its_key_in_document_order() {
+    let nested = |levels: usize| (0..levels).fold(json!({"N": "1"}), |v, _| json!({"L": [v]}));
+    let invalid = "One or more parameter values were invalid: ";
+    let nesting = "Nesting Levels have exceeded supported limits: Attributes in the item \
+                   have nested levels beyond supported limit";
+    for (value, text) in [
+        (
+            json!({"NS": ["1", "1"]}),
+            "Input collection contains duplicates".to_owned(),
+        ),
+        (
+            json!({"SS": ["a", "a"]}),
+            format!("{invalid}Input collection [a, a] contains duplicates."),
+        ),
+        (
+            json!({"SS": []}),
+            format!("{invalid}An string set  may not be empty"),
+        ),
+        (
+            json!({"BS": []}),
+            format!("{invalid}Binary sets should not be empty"),
+        ),
+        (
+            json!({"NULL": false}),
+            format!("{invalid}Null attribute value types must have the value of true"),
+        ),
+        (
+            json!({"N": ""}),
+            "The parameter cannot be converted to a numeric value".to_owned(),
+        ),
+        (json!({"L": [nested(33), {"N": "bob"}]}), nesting.to_owned()),
+        (
+            json!({"L": [nested(33), {"NULL": false}]}),
+            nesting.to_owned(),
+        ),
+        (
+            json!({"L": [{"N": "bob"}, nested(33)]}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
+    ] {
+        let values = json!({":p": {"S": "x"}, ":x": value});
+        assert_eq!(
+            checked(json!({"Limit": 1.5, "ExpressionAttributeValues": values})),
+            Some(format!(
+                "ExpressionAttributeValues contains invalid value: {text} for key :x"
+            )),
+            "{value}"
+        );
+    }
+    let values = json!({":p": {"S": "x"}, ":x": nested(32)});
+    assert_eq!(
+        checked(json!({"Limit": 1.5, "ExpressionAttributeValues": values})),
+        None
+    );
+}

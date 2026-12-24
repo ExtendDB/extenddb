@@ -3028,7 +3028,7 @@ fn validate_attribute_number(value: &AttributeValue) -> Result<(), DynamoDbError
 }
 
 /// Maximum total nesting levels (M/L wrappers plus the leaf) `DynamoDB` allows.
-pub(crate) const MAX_ITEM_NESTING_DEPTH: usize = 32;
+pub const MAX_ITEM_NESTING_DEPTH: usize = 32;
 
 /// Validate that no attribute value in `item` nests beyond `MAX_ITEM_NESTING_DEPTH`.
 pub fn validate_item_nesting_depth(item: &Item) -> Result<(), DynamoDbError> {
@@ -3098,10 +3098,11 @@ fn check_attribute_value_depth(
     Ok(())
 }
 
+/// The refusal of an attribute value nested past [`MAX_ITEM_NESTING_DEPTH`].
+pub const NESTING_TOO_DEEP: &str = "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit";
+
 fn nesting_depth_error() -> DynamoDbError {
-    DynamoDbError::ValidationException(
-        "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit".to_owned(),
-    )
+    DynamoDbError::ValidationException(NESTING_TOO_DEEP.to_owned())
 }
 
 fn validate_unique_index_names(input: &CreateTableInput) -> Result<(), DynamoDbError> {

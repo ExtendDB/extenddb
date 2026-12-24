@@ -11,16 +11,20 @@
 //! no enum fault with them. Any other number (`0.0`, `1.5`, `1e10`, an integer
 //! beyond int32) goes through the request validator, which reads it as an
 //! int32 truncated toward zero and saturated, and reports every fault in the
-//! `Value '<v>' at '<member>'` form, in the order `select`,
-//! `returnConsumedCapacity`, `limit`, `attributesToGet`. The order of the last
-//! two is not stable on the service; this reports `limit` first.
+//! `Value '<v>' at '<member>'` form, in the order `select`, `indexName`,
+//! `returnConsumedCapacity`, `conditionalOperator`, `limit`,
+//! `attributesToGet`. The order of the last two is not stable on the service;
+//! this reports `limit` first.
 
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 use extenddb_core::types::saturated_int32;
+use extenddb_core::validation::{MAX_ITEM_NESTING_DEPTH, NESTING_TOO_DEEP};
 
-use super::{Fault, RETURN_CONSUMED_CAPACITY, SELECT, first_fault, sorted_entries};
+use super::{
+    Fault, RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
+};
 
 /// The constraint of an empty `AttributesToGet`, on every operation.
 pub(crate) const ATTRIBUTES_TO_GET_TOO_SHORT: &str =
@@ -159,6 +163,43 @@ pub(crate) fn read_limit_as_int32(body: &mut Value) {
         *limit = Value::from(saturated_int32(number));
     }
 }
+
+/// The first fault of an `ExpressionAttributeValues` value beside a `Limit`
+/// the request validator reads, in document order, as the text the service
+/// wraps with the key (measured 2026-12-24: `{"L": [<33 levels>, {"N":
+/// "bob"}]}` answers the nesting text and `{"L": [{"N": "bob"}, <33
+/// levels>]}` the number text; a duplicate `NS` or `SS` member, an empty `SS`
+/// or `BS`, a `NULL` of false and an empty `N` text are wrapped too).
+/// `depth` counts the `L` and `M` wrappers around `value` below the outermost
+/// one.
+pub(super) fn value_fault(value: &Value, depth: usize) -> Option<String> {
+    let only = value.as_object().and_then(|map| {
+        let mut payloads = TYPE_DESCRIPTORS.iter().filter_map(|&descriptor| {
+            Some((descriptor, map.get(descriptor).filter(|p| !p.is_null())?))
+        });
+        let first = payloads.next();
+        payloads.next().is_none().then_some(first).flatten()
+    });
+    let children: Vec<&Value> = match only {
+        Some(("L", Value::Array(items))) => items.iter().collect(),
+        Some(("M", Value::Object(members))) => members.values().collect(),
+        Some(("NULL", Value::Bool(false))) => return Some(NULL_FALSE.to_owned()),
+        _ => {
+            return first_fault(value, None, true).map(|fault| match fault {
+                Fault::NotANumber("") => fault.reason(),
+                fault => fault.request_time_text(),
+            });
+        }
+    };
+    if depth >= MAX_ITEM_NESTING_DEPTH {
+        return Some(NESTING_TOO_DEEP.to_owned());
+    }
+    children
+        .into_iter()
+        .find_map(|child| value_fault(child, depth + 1))
+}
+
+const NULL_FALSE: &str = "One or more parameter values were invalid: Null attribute value types must have the value of true";
 
 /// Refuse a number the service cannot read in any `N` value or `NS` member of
 /// the `ExclusiveStartKey` of a request `body`, key attribute or not, with the

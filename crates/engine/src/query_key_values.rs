@@ -648,6 +648,14 @@ pub(crate) fn validate_expression_attribute_value_numbers(
             text
         }))
     };
+    if per_key {
+        for (key, value) in sorted_entries(values) {
+            if let Some(text) = input_faults::value_fault(value, 0) {
+                return refuse(text, key);
+            }
+        }
+        return Ok(());
+    }
     for (key, value) in sorted_entries(values) {
         if let Some(fault) = first_fault(value, None, false) {
             return refuse(fault.request_time_text(), key);

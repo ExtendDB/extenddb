@@ -65,9 +65,13 @@ pub(super) fn check_request(
         Err(err) => {
             select_check?;
             // A bad number in the start key is reported ahead of its other
-            // value faults.
-            crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())?;
-            return Err(crate::deserialize_error(err));
+            // value faults, but after a member of the wrong JSON type
+            // (measured 2026-12-24).
+            let fault = crate::deserialize_error(err);
+            if !matches!(fault, DynamoDbError::SerializationException(_)) {
+                crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())?;
+            }
+            return Err(fault);
         }
     };
 
@@ -263,7 +267,15 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
-    crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())?;
+    // A missing key condition and the Select checks `handle_query` makes after
+    // the table is read come ahead of a bad start key number (measured
+    // 2026-12-24).
+    if let Err(fault) = crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())
+    {
+        super::refuse_absent_key_condition(&input, input.key_condition_expression.is_some())?;
+        super::validate_select(&input)?;
+        return Err(fault);
+    }
     let projection_roots = match projection {
         Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
         None => Vec::new(),
@@ -471,6 +483,57 @@ mod wiring_tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         body
+    }
+
+    fn fault(body: Value) -> extenddb_core::error::DynamoDbError {
+        check_request(body, &LimitsConfig::default())
+            .err()
+            .expect("refused")
+    }
+
+    #[test]
+    fn a_start_key_number_waits_for_the_key_condition_and_select_checks() {
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        let no_condition = json!({"TableName": "t", "ExclusiveStartKey": key});
+        let text = |e| match e {
+            extenddb_core::error::DynamoDbError::ValidationException(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(text(fault(no_condition)).starts_with("Either the KeyConditions"));
+        for (extra, part) in [
+            (
+                json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+                "SPECIFIC_ATTRIBUTES",
+            ),
+            (json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}), "IndexName"),
+            (
+                json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+                "only the Count",
+            ),
+        ] {
+            let mut extra = extra;
+            extra["ExclusiveStartKey"] = key.clone();
+            assert!(text(fault(body(extra))).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_json_type_fault_comes_ahead_of_a_start_key_number() {
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        let typed = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}, "y": {"S": 5}});
+        for extra in [
+            json!({"ExclusiveStartKey": key, "ConsistentRead": "x"}),
+            json!({"ExclusiveStartKey": key, "ScanIndexForward": "x"}),
+            json!({"ExclusiveStartKey": typed}),
+        ] {
+            assert!(
+                matches!(
+                    fault(body(extra.clone())),
+                    extenddb_core::error::DynamoDbError::SerializationException(_)
+                ),
+                "{extra}"
+            );
+        }
     }
 
     fn answer(extra: Value) -> String {

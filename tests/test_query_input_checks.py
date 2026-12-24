@@ -400,3 +400,156 @@ def test_start_key_number_comes_after_the_expression_checks_and_before_the_table
     refused(start_key(dynamodb_client, table + "-missing", key), NOT_A_NUMBER + "bob")
     refused(start_key(dynamodb_client, table, key, KeyConditionExpression="a = :p"), NOT_A_NUMBER + "bob")
     refused(start_key(dynamodb_client, table, key, IndexName="Nope"), NOT_A_NUMBER + "bob")
+
+
+SERIALIZATION = "#SerializationException"
+
+
+def serialization_refused(answer: tuple[int, dict]) -> None:
+    status, body = answer
+    assert status == 400, body
+    assert body["__type"].endswith(SERIALIZATION), body
+
+
+def test_start_key_number_comes_after_the_key_condition_and_select_checks(dynamodb_client, table):
+    key = {"pk": {"S": "p0"}, "sk": {"N": "bob"}}
+    for name in (table, table + "-missing"):
+        refused(
+            client_post(dynamodb_client, "Query", {"TableName": name, "ExclusiveStartKey": key}),
+            "Either the KeyConditions or KeyConditionExpression parameter must be "
+            "specified in the request.",
+        )
+        refused(
+            start_key(dynamodb_client, name, key, Select="SPECIFIC_ATTRIBUTES"),
+            one("Must specify the AttributesToGet or ProjectionExpression when choosing "
+                "to get SPECIFIC_ATTRIBUTES"),
+        )
+    refused(
+        start_key(dynamodb_client, table, key, Select="ALL_PROJECTED_ATTRIBUTES"),
+        one("ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"),
+    )
+    refused(
+        start_key(dynamodb_client, table, key, Select="COUNT", ProjectionExpression="a"),
+        one("Cannot specify the ProjectionExpression when choosing to get only the Count"),
+    )
+
+
+def test_a_json_type_fault_comes_ahead_of_a_start_key_number(dynamodb_client, table):
+    key = {"pk": {"S": "p0"}, "sk": {"N": "bob"}}
+    serialization_refused(start_key(dynamodb_client, table, key, ConsistentRead="x"))
+    serialization_refused(start_key(dynamodb_client, table, key, ScanIndexForward="x"))
+    serialization_refused(start_key(dynamodb_client, table, {**key, "y": {"S": 5}}))
+
+
+@pytest.mark.parametrize("extra", [
+    {"ConsistentRead": "x"},
+    {"ReturnConsumedCapacity": 5},
+    {"TableName": 5},
+    {"Key": {"pk": "p0"}},
+    {"Key": {"pk": {"S": 5}}},
+])
+def test_get_item_json_type_fault_comes_ahead_of_empty_attributes_to_get(dynamodb_client, table, extra):
+    body = {"TableName": table, "Key": {"pk": {"S": "p0"}, "sk": {"S": "s1"}},
+            "AttributesToGet": [], **extra}
+    serialization_refused(client_post(dynamodb_client, "GetItem", body))
+
+
+@pytest.mark.parametrize("extra, keys", [
+    ({"ReturnConsumedCapacity": 5}, [{"pk": {"S": "p0"}, "sk": {"S": "s1"}}]),
+    ({}, [{"pk": "p0"}]),
+])
+def test_batch_get_item_json_type_fault_comes_ahead_of_empty_attributes_to_get(
+        dynamodb_client, table, extra, keys):
+    body = {"RequestItems": {table: {"Keys": keys, "AttributesToGet": []}}, **extra}
+    serialization_refused(client_post(dynamodb_client, "BatchGetItem", body))
+
+
+def test_batch_get_item_keeps_the_table_count_clause_first(dynamodb_client):
+    request = {"Keys": [{"pk": {"S": "a"}}], "AttributesToGet": []}
+    tables = {f"query-input-checks-t{i:03d}": request for i in range(101)}
+    status, body = client_post(dynamodb_client, "BatchGetItem", {"RequestItems": tables})
+    assert status == 400, body
+    clauses = body["message"].split(": ", 1)[1].split("; ")
+    assert body["message"].startswith("10 validation errors detected: "), body
+    assert clauses[0] == ("Value at 'RequestItems' failed to satisfy constraint: "
+                          "Member must have length less than or equal to 100"), body
+    # The service names 9 of the tables, in an order that varies.
+    assert all(c.endswith(".member.AttributesToGet' failed to satisfy constraint: "
+                          + ATG_SHORT) for c in clauses[1:]), body
+
+
+@pytest.mark.parametrize("limit, read", [
+    (b"0.99999999999999999999e0", 0),
+    (b"9.9999999999999999999e-1", 0),
+    (b"00.99999999999999999999", 0),
+    (b"-0.99999999999999999999e0", 0),
+])
+def test_a_limit_with_an_exponent_or_leading_zero_keeps_its_whole_part(
+        dynamodb_client, table, limit, read):
+    body = (b'{"TableName":"' + table.encode() + b'","Limit":' + limit +
+            b',"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p0"}}}')
+    status, answer = raw_post(dynamodb_client, "Query", body)
+    assert status == 400, answer
+    assert answer["message"] == one(
+        f"Value '{read}' at 'limit' failed to satisfy constraint: {MIN_ONE}")
+
+
+def test_a_limit_beside_a_rewritten_number_keeps_its_whole_part(dynamodb_client, table):
+    body = (b'{"Zzz":01,"TableName":"' + table.encode() + b'","Limit":0.99999999999999999999,'
+            b'"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p0"}}}')
+    status, answer = raw_post(dynamodb_client, "Query", body)
+    assert status == 400, answer
+    assert answer["message"] == one(f"Value '0' at 'limit' failed to satisfy constraint: {MIN_ONE}")
+
+
+@pytest.mark.parametrize("limit, count", [
+    (b"1.99999999999999999999E0", 1), (b"25e-1", 2), (b"0.15E+1", 1)])
+def test_a_limit_with_an_exponent_reads_its_whole_part(dynamodb_client, table, limit, count):
+    body = (b'{"TableName":"' + table.encode() + b'","Limit":' + limit +
+            b',"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p0"}}}')
+    status, answer = raw_post(dynamodb_client, "Query", body)
+    assert status == 200, answer
+    assert answer["Count"] == count
+
+
+def test_execute_statement_reads_a_long_decimal_limit(dynamodb_client, table):
+    statement = f"SELECT * FROM \\\"{table}\\\" WHERE pk = 'p0'".encode()
+    body = b'{"Statement":"' + statement + b'","Limit":0.99999999999999999999}'
+    status, answer = raw_post(dynamodb_client, "ExecuteStatement", body)
+    assert status == 400, answer
+    assert answer["message"] == one(f"Value '0' at 'limit' failed to satisfy constraint: {MIN_ONE}")
+    body = b'{"Statement":"' + statement + b'","Limit":1.99999999999999999999}'
+    status, answer = raw_post(dynamodb_client, "ExecuteStatement", body)
+    assert status == 200, answer
+    assert len(answer["Items"]) == 1
+
+
+INVALID = "One or more parameter values were invalid: "
+
+
+@pytest.mark.parametrize("value, text", [
+    ({"NS": ["1", "1"]}, "Input collection contains duplicates"),
+    ({"SS": ["a", "a"]}, INVALID + "Input collection [a, a] contains duplicates."),
+    ({"SS": []}, INVALID + "An string set  may not be empty"),
+    ({"BS": []}, INVALID + "Binary sets should not be empty"),
+    ({"NULL": False}, INVALID + "Null attribute value types must have the value of true"),
+    ({"N": ""}, "The parameter cannot be converted to a numeric value"),
+    ({"L": [nested(33), {"N": "bob"}]}, NESTING),
+    ({"L": [nested(33), {"NULL": False}]}, NESTING),
+    ({"L": [{"N": "bob"}, nested(33)]}, NOT_A_NUMBER + "bob"),
+])
+def test_every_value_fault_beside_a_fractional_limit_names_its_key(dynamodb_client, table, value, text):
+    refused(
+        query(dynamodb_client, table, Limit=1.5, values={":x": value}),
+        f"ExpressionAttributeValues contains invalid value: {text} for key :x",
+    )
+
+
+def test_scan_refuses_a_value_nested_33_levels(dynamodb_client, table):
+    def scan(levels):
+        return client_post(dynamodb_client, "Scan", {
+            "TableName": table, "FilterExpression": "a = :x",
+            "ExpressionAttributeValues": {":x": nested(levels)}})
+    refused(scan(33), NESTING)
+    status, body = scan(32)
+    assert status == 200, body
