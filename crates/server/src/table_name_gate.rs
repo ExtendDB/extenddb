@@ -22,11 +22,12 @@
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
 //!   characters, or UTF-16 code units in the operations of `UTF16_LENGTH`,
 //!   the message lists both clauses, the length first, joined by
-//!   `; ` under `2 validation errors detected:`. GetItem, PutItem,
-//!   DeleteItem, Query and Scan give the length clause alone, and UpdateItem
-//!   lists the pattern clause first (measured 2026-12-24). (Measured at `tableName`;
+//!   `; ` under `2 validation errors detected:` (measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
+//!   GetItem, PutItem and DeleteItem with their `Key` or `Item`, and Query
+//!   and Scan, give the length clause alone instead, and UpdateItem with
+//!   its `Key` lists the pattern clause first (measured 2026-12-24).
 //!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
@@ -188,13 +189,7 @@ pub(crate) fn check_table_name_chars(
         }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
-            check_name(
-                input.get("TableName"),
-                "tableName",
-                operation,
-                account_id,
-                region,
-            )
+            check_name(input, "tableName", operation, account_id, region)
         }
         "RestoreTableFromBackup" => {
             let target = input.get("TargetTableName");
@@ -296,13 +291,7 @@ pub(crate) fn check_table_name_chars(
                 }
                 return extenddb_engine::check_read_index_name(input, operation == "Scan");
             }
-            check_name(
-                input.get("TableName"),
-                "tableName",
-                operation,
-                account_id,
-                region,
-            )?;
+            check_name(input, "tableName", operation, account_id, region)?;
             match index {
                 Some(index) if !index.is_empty() && !in_pattern(index) => {
                     Err(one_error(index, "indexName", &pattern_clause()))
@@ -310,13 +299,7 @@ pub(crate) fn check_table_name_chars(
                 _ => Ok(()),
             }
         }
-        _ => check_name(
-            input.get("TableName"),
-            "tableName",
-            operation,
-            account_id,
-            region,
-        ),
+        _ => check_name(input, "tableName", operation, account_id, region),
     }
 }
 
@@ -365,17 +348,17 @@ fn one_error(value: &str, location: &str, constraint: &str) -> DynamoDbError {
     DynamoDbError::ValidationException(validation_error(value, location, constraint))
 }
 
-/// A table name field: a bare name outside the pattern is refused with the
-/// pattern clause (and the length clause when that fails too); an `arn:` value
-/// goes through the ARN rules.
+/// The `TableName` of `input`: a bare name outside the pattern is refused
+/// with the pattern clause (and the length clause when that fails too); an
+/// `arn:` value goes through the ARN rules.
 fn check_name(
-    value: Option<&Value>,
+    input: &Value,
     location: &str,
     operation: &str,
     account_id: &str,
     region: &str,
 ) -> Result<(), DynamoDbError> {
-    let Some(name) = value.and_then(Value::as_str) else {
+    let Some(name) = input.get("TableName").and_then(Value::as_str) else {
         return Ok(());
     };
     if name.starts_with("arn:") {
@@ -386,10 +369,17 @@ fn check_name(
     if in_pattern(name) && !(name.is_empty() && operation == "DescribeTable") {
         return Ok(());
     }
-    // The item operations answer a bad length without the pattern clause,
-    // and UpdateItem lists the pattern clause first (measured 2026-11-18,
-    // 2026-12-10, 2026-12-19 and 2026-12-24).
-    if let Some(length) = length_clause(name, NAME_BOUNDS) {
+    // With their `Key` or `Item` present, even empty, the item operations
+    // answer a bad length without the pattern clause, and UpdateItem lists
+    // the pattern clause first (#1129, measured 2026-12-24). Without it the
+    // service answers the missing member, which is #1248.
+    let member = match operation {
+        "PutItem" => Some("Item"),
+        "GetItem" | "DeleteItem" | "UpdateItem" => Some("Key"),
+        _ => None,
+    };
+    let member_sent = member.is_none_or(|m| input.get(m).is_some_and(|v| !v.is_null()));
+    if let Some(length) = length_clause(name, NAME_BOUNDS).filter(|_| member_sent) {
         match operation {
             "GetItem" | "PutItem" | "DeleteItem" | "Query" | "Scan" => {
                 return Err(one_error(name, location, length));
@@ -686,45 +676,80 @@ mod tests {
         );
     }
 
+    /// A request of `op` naming `name`, with the `Key` or `Item` it carries
+    /// set to `member`.
+    fn item_request(op: &str, name: &str, member: Value) -> Value {
+        match op {
+            "PutItem" => json!({ "TableName": name, "Item": member }),
+            "Query" | "Scan" => json!({ "TableName": name }),
+            _ => json!({ "TableName": name, "Key": member }),
+        }
+    }
+
+    fn two(name: &str, first: &str, second: &str) -> String {
+        format!(
+            "2 validation errors detected: Value '{name}' at 'tableName' failed to satisfy \
+             constraint: {first}; Value '{name}' at 'tableName' failed to satisfy \
+             constraint: {second}"
+        )
+    }
+
+    const ITEM_OPS: [&str; 6] = [
+        "GetItem",
+        "PutItem",
+        "DeleteItem",
+        "UpdateItem",
+        "Query",
+        "Scan",
+    ];
+    const SHORT: &str = "Member must have length greater than or equal to 3";
+    const LONG: &str = "Member must have length less than or equal to 255";
+
     #[test]
     fn item_operations_answer_a_bad_length_alone_and_update_item_the_pattern_first() {
-        const SHORT: &str = "Member must have length greater than or equal to 3";
-        const LONG: &str = "Member must have length less than or equal to 255";
         let long = format!("{}\u{1F600}", "a".repeat(255));
+        let e256 = "\u{e9}".repeat(256);
         let names = [
             ("\u{1F600}a", SHORT),
             ("a!", SHORT),
             ("\u{e9}\u{e9}", SHORT),
             (long.as_str(), LONG),
+            (e256.as_str(), LONG),
         ];
         for (name, length) in names {
-            for op in ["GetItem", "PutItem", "DeleteItem", "Query", "Scan"] {
-                let m = message(op, json!({ "TableName": name })).expect("refused");
-                assert_eq!(m, one(name, "tableName", length), "{op} {name:?}");
+            for member in [json!({ "pk": { "S": "a" } }), json!({})] {
+                for op in ITEM_OPS {
+                    let m = message(op, item_request(op, name, member.clone())).expect("refused");
+                    let want = if op == "UpdateItem" {
+                        two(name, PAT, length)
+                    } else {
+                        one(name, "tableName", length)
+                    };
+                    assert_eq!(m, want, "{op} {name:?} {member}");
+                }
             }
-            let m = message("UpdateItem", json!({ "TableName": name })).expect("refused");
-            assert_eq!(
-                m,
-                format!(
-                    "2 validation errors detected: Value '{name}' at 'tableName' failed to \
-                     satisfy constraint: {PAT}; Value '{name}' at 'tableName' failed to \
-                     satisfy constraint: {length}"
-                ),
-                "{name:?}"
-            );
         }
         // 128 characters: the pattern clause alone everywhere.
         let emoji = "\u{1F600}".repeat(128);
-        for op in [
-            "GetItem",
-            "PutItem",
-            "DeleteItem",
-            "UpdateItem",
-            "Query",
-            "Scan",
-        ] {
-            let m = message(op, json!({ "TableName": emoji })).expect("refused");
+        for op in ITEM_OPS {
+            let m = message(op, item_request(op, &emoji, json!({ "pk": { "S": "a" } })))
+                .expect("refused");
             assert_eq!(m, one(&emoji, "tableName", PAT), "{op}");
+        }
+    }
+
+    /// Without its `Key` or `Item` the service answers the missing member
+    /// (#1248); the gate keeps both clauses, length first.
+    #[test]
+    fn item_operations_without_their_key_or_item_keep_both_clauses() {
+        for op in ["GetItem", "PutItem", "DeleteItem", "UpdateItem"] {
+            for input in [
+                json!({ "TableName": "a!" }),
+                item_request(op, "a!", Value::Null),
+            ] {
+                let m = message(op, input.clone()).expect("refused");
+                assert_eq!(m, two("a!", SHORT, PAT), "{op} {input}");
+            }
         }
     }
 

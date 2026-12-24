@@ -238,18 +238,23 @@ class TestSeveralConstraintsAtOnce:
         )
         assert_validation(exc.value, f"2 validation errors detected: {first}; {second}")
 
-    # Issue #1129, measured on 2026-11-18, 2026-12-10, 2026-12-19 and
-    # 2026-12-24 (us-east-1): these operations count characters, the five
+    # Issue #1129, measured on 2026-12-24 (us-east-1): with their Key or
+    # Item, even an empty one, these operations count characters, the five
     # give the length clause alone and UpdateItem lists the pattern first.
+    @pytest.mark.parametrize("member", [pytest.param(KEY, id="key"), pytest.param({}, id="empty")])
     @pytest.mark.parametrize(
         ("call", "pattern_first"),
         [
-            pytest.param(lambda c, t: c.get_item(TableName=t, Key=KEY), False, id="GetItem"),
-            pytest.param(lambda c, t: c.put_item(TableName=t, Item=KEY), False, id="PutItem"),
-            pytest.param(lambda c, t: c.delete_item(TableName=t, Key=KEY), False, id="DeleteItem"),
-            pytest.param(lambda c, t: c.query(TableName=t), False, id="Query"),
-            pytest.param(lambda c, t: c.scan(TableName=t), False, id="Scan"),
-            pytest.param(lambda c, t: c.update_item(TableName=t, Key=KEY), True, id="UpdateItem"),
+            pytest.param(lambda c, t, k: c.get_item(TableName=t, Key=k), False, id="GetItem"),
+            pytest.param(lambda c, t, k: c.put_item(TableName=t, Item=k), False, id="PutItem"),
+            pytest.param(
+                lambda c, t, k: c.delete_item(TableName=t, Key=k), False, id="DeleteItem"
+            ),
+            pytest.param(lambda c, t, k: c.query(TableName=t), False, id="Query"),
+            pytest.param(lambda c, t, k: c.scan(TableName=t), False, id="Scan"),
+            pytest.param(
+                lambda c, t, k: c.update_item(TableName=t, Key=k), True, id="UpdateItem"
+            ),
         ],
     )
     @pytest.mark.parametrize(
@@ -263,9 +268,9 @@ class TestSeveralConstraintsAtOnce:
             pytest.param("\U0001f600" * 128, None, id="128-emoji"),
         ],
     )
-    def test_item_operations(self, raw_client, call, pattern_first, name, length_clause):
+    def test_item_operations(self, raw_client, call, pattern_first, name, length_clause, member):
         with pytest.raises(ClientError) as exc:
-            call(raw_client, name)
+            call(raw_client, name, member)
         if length_clause is None:
             assert_member_pattern(exc.value, "tableName", name)
             return
