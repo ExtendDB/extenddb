@@ -10,7 +10,10 @@
 //! `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems` answered
 //! `SerializationException` for a short name beside a member of the wrong
 //! type (measured 2026-11-18). So the handlers run these checks after the
-//! request is read and before the first lookup. A name outside the pattern is
+//! request is read and before the first lookup. `GetItem`, `PutItem`,
+//! `UpdateItem` and `DeleteItem` run them after a walk of the body for a value
+//! of the wrong JSON type and before the rest of their checks (measured
+//! 2026-12-24). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.

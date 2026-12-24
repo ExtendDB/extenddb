@@ -28,6 +28,7 @@ pub async fn handle_delete_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("DeleteItem", &body, &ctx.limits)?;
     // Aggregated, in the measured clause order (2026-08-24, us-east-1: both
     // invalid enums answer "2 validation errors detected", RCC's named clause
     // first, then ReturnValues' bare clause). A member merely disallowed for

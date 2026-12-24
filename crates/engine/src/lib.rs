@@ -78,7 +78,7 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
-pub use older_form::{check_older_form_members, single_item_type_fault};
+pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -92,8 +92,6 @@ pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_req
 #[cfg(not(target_arch = "wasm32"))]
 pub mod private_fs;
 mod put_item;
-#[cfg(test)]
-mod put_item_type_fault_tests;
 mod query;
 #[cfg(test)]
 mod query_key_size_tests;
@@ -113,6 +111,11 @@ mod search_vectors_extended;
 mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
+mod single_item;
+pub(crate) use single_item::check_single_item_table_name;
+pub use single_item::single_item_type_fault;
+#[cfg(test)]
+mod single_item_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;

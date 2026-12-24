@@ -8,23 +8,34 @@ DynamoDB reads the body before it checks the TableName, so a string or a
 number in place of a map or a string, at the top level or in an attribute
 value, and a B text that does not decode get SerializationException. That
 answer comes ahead of a TableName that is absent, null, of a bad length or
-outside the pattern, and ahead of a table ARN of another account. A null
-attribute value, an unknown or second type descriptor, an enum value outside
-its set, an unknown member, a ConsistentRead text that reads as a boolean and
-a B text without its = padding are no type fault: the name check answers
-them. Measured in us-east-1 on 24 Dec 2026, each request twice. Only the
-error type is checked for a SerializationException, whose text is ExtendDB's
-own (#1012).
+outside the pattern, ahead of a table ARN of another account and ahead of
+an IAM denial. A null attribute value, an unknown or second type descriptor,
+an enum value outside its set, an unknown member, a BOOL, NULL, Exists or
+ConsistentRead text that reads as a boolean, and a B text without its =
+padding beside a TableName that is a string are no type fault: the name check
+answers them. Measured in us-east-1 on 24 Dec 2026, each request twice. Only
+the error type is checked for a SerializationException, whose text is
+ExtendDB's own (#1012).
 """
 
 from __future__ import annotations
 
-import pytest
+import os
+import uuid
 
+import boto3
+import pytest
+from botocore.config import Config as BotoConfig
+
+from management_helpers import ManagementClient
 from raw_signed_request import client_post
 
 KEY = {"pk": {"S": "a"}}
-OTHER_ACCOUNT = "arn:aws:dynamodb:us-east-1:111122223333:table/t"
+OTHER_ACCOUNT = "arn:aws:dynamodb:us-east-1:111122223333:table/ttt"
+SHORT = ("1 validation error detected: Value 'ab' at 'tableName' failed to satisfy "
+         "constraint: Member must have length greater than or equal to 3")
+NULL_NAME = ("1 validation error detected: Value null at 'tableName' failed to satisfy "
+             "constraint: Member must not be null")
 
 # The names the service refuses, and the member each operation reads as items.
 NAMES = ["ab", "a" * 256, "", "a" * 1025, "a*b"]
@@ -53,15 +64,53 @@ TYPE_FAULTS = [
     ("UpdateItem", {"Key": KEY, "UpdateExpression": 5}),
 ]
 
+TYPE_FAULTS += [
+    ("PutItem", {"Item": {"pk": {"BOOL": "x"}}}),
+    ("PutItem", {"Item": {"pk": {"BOOL": "on"}}}),
+    ("GetItem", {"Key": {"pk": {"NS": [5]}}}),
+    ("UpdateItem", {"Key": {"pk": {"NS": [5]}}}),
+    ("UpdateItem", {"Key": {"pk": "a"}, "ReturnValues": "BOGUS"}),
+    ("DeleteItem", {"Key": {"pk": {"SS": ["a", 5]}}}),
+    ("DeleteItem", {"Key": {"a": {"S": "x", "N": "1"}, "pk": {"S": 5}}}),
+    ("DeleteItem", {"Key": KEY, "Expected": {"a": {"Exists": "x"}}}),
+]
+
 NO_TYPE_FAULT = [
-    {"Item": {"pk": {"B": "YQ"}}},
-    {"Item": {"pk": {"X": "1"}}},
-    {"Item": {"pk": {"S": "a", "N": "1"}}},
-    {"Item": {"pk": {}}},
-    {"Item": {"pk": None}},
-    {"Item": KEY, "ExpressionAttributeNames": {"a": "b"}},
-    {"Item": KEY, "ConditionalOperator": "XOR"},
-    {"Item": KEY, "Bogus": 5},
+    ("PutItem", {"Item": {"pk": {"B": "YQ"}}}),
+    ("PutItem", {"Item": {"pk": {"X": "1"}}}),
+    ("PutItem", {"Item": {"pk": {"S": "a", "N": "1"}}}),
+    ("PutItem", {"Item": {"pk": {}}}),
+    ("PutItem", {"Item": {"pk": None}}),
+    ("PutItem", {"Item": KEY, "ExpressionAttributeNames": {"a": "b"}}),
+    ("PutItem", {"Item": KEY, "ConditionalOperator": "XOR"}),
+    ("PutItem", {"Item": KEY, "Bogus": 5}),
+    ("PutItem", {"Item": {"pk": {"BOOL": "true"}}}),
+    ("PutItem", {"Item": {"pk": {"BOOL": "yes"}}}),
+    ("PutItem", {"Item": {"pk": {"M": {"a": {"BOOL": "true"}}}}}),
+    ("PutItem", {"Item": {"pk": {"L": [{"BOOL": "TRUE"}]}}}),
+    ("PutItem", {"Item": {"pk": {"NULL": "true"}}}),
+    ("PutItem", {"Item": {"pk": {"M": {"a": {"NULL": "false"}}}}}),
+    ("PutItem", {"Item": KEY, "Expected": {"a": {"Exists": "true"}}}),
+    ("PutItem", {"Item": KEY, "Expected": {"a": {"Value": {"BOOL": "TRUE"}}}}),
+    ("PutItem", {"Item": KEY, "Expected": {"a": None}}),
+    ("PutItem", {"Item": KEY, "Expected": {"a": {"Value": {"X": "1"}}}}),
+    ("GetItem", {"Key": {"pk": {"BOOL": "true"}}}),
+    ("GetItem", {"Key": {"pk": None}}),
+    ("GetItem", {"Key": KEY, "ConsistentRead": "true"}),
+    ("GetItem", {"Key": KEY, "ExpressionAttributeValues": {":a": "x"}}),
+    ("GetItem", {"Key": KEY, "Expected": {"a": "x"}}),
+    ("UpdateItem", {"Key": KEY, "ExpressionAttributeValues": {":v": {"BOOL": "no"}}}),
+    ("UpdateItem", {"Key": KEY, "ExpressionAttributeValues": {":v": {"X": "1"}}}),
+    ("UpdateItem", {"Key": KEY, "ExpressionAttributeValues": {":v": None}}),
+    ("UpdateItem", {"Key": KEY, "AttributeUpdates": {"a": None}}),
+    ("UpdateItem", {"Key": KEY, "AttributeUpdates": {"a": {"Value": {"X": "1"}}}}),
+    ("UpdateItem", {"Key": KEY, "AttributeUpdates": {"a": {"Value": {"BOOL": "true"}}}}),
+    ("UpdateItem", {"Key": {"pk": {"X": "1"}}}),
+    ("UpdateItem", {"Key": KEY, "Expected": {"a": {"Exists": "yes"}}}),
+    ("DeleteItem", {"Key": {"pk": {}}}),
+    ("DeleteItem", {"Key": {"pk": {"NULL": "true"}}}),
+    ("DeleteItem", {"Key": KEY, "Expected": {"a": {"Exists": "TRUE"}}}),
+    ("DeleteItem", {"Key": KEY, "Expected": {"a": None}}),
 ]
 
 
@@ -88,13 +137,73 @@ def test_a_type_fault_comes_before_a_missing_name_and_another_account(
     assert kind(dynamodb_client, operation, body) == "SerializationException"
 
 
-@pytest.mark.parametrize("members", NO_TYPE_FAULT)
-def test_other_faults_leave_the_name_first(dynamodb_client, members):
-    status, doc = client_post(dynamodb_client, "PutItem", {"TableName": "ab", **members})
+@pytest.mark.parametrize("operation,members", NO_TYPE_FAULT)
+def test_other_faults_leave_the_name_first(dynamodb_client, operation, members):
+    status, doc = client_post(dynamodb_client, operation, {"TableName": "ab", **members})
     assert status == 400, doc
-    assert doc["message"] == (
-        "1 validation error detected: Value 'ab' at 'tableName' failed to satisfy "
-        "constraint: Member must have length greater than or equal to 3")
+    assert doc["message"] == SHORT
+
+
+@pytest.mark.parametrize("operation", list(VALUES))
+@pytest.mark.parametrize("table_name", ["absent", None])
+def test_a_missing_name_comes_before_the_rest_of_the_body(
+        dynamodb_client, operation, table_name):
+    body = {VALUES[operation]: KEY, "ConsistentRead": "true", "Bogus": 5}
+    if table_name is None:
+        body["TableName"] = None
+    status, doc = client_post(dynamodb_client, operation, body)
+    assert status == 400, doc
+    assert doc["message"] == NULL_NAME
+
+
+@pytest.mark.parametrize("operation", list(VALUES))
+def test_a_b_text_without_padding_is_a_type_fault_beside_a_missing_name(
+        dynamodb_client, operation):
+    body = {VALUES[operation]: {"pk": {"B": "YQ"}}}
+    assert kind(dynamodb_client, operation, body) == "SerializationException"
+
+
+@pytest.fixture(scope="module")
+def denied_client():
+    """A user allowed only dynamodb:ListTables, in a new account."""
+    endpoint = os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()
+    admin_user = os.environ.get("EXTENDDB_ADMIN_USER", "").strip()
+    admin_pass = os.environ.get("EXTENDDB_ADMIN_PASSWORD", "").strip()
+    if not endpoint or not admin_user or not admin_pass:
+        pytest.fail("MISCONFIGURED: these tests require EXTENDDB_TEST_ENDPOINT, "
+                    "EXTENDDB_ADMIN_USER and EXTENDDB_ADMIN_PASSWORD.")
+    mgmt = ManagementClient(endpoint, admin_user, admin_pass)
+    account = f"{uuid.uuid4().int % 10**12:012d}"
+    assert mgmt.create_account(account, f"type-fault-{account}").status_code == 201
+    user = f"u{uuid.uuid4().hex[:10]}"
+    assert mgmt.create_user(account, user, "TestPass123!").status_code == 201
+    policy = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "dynamodb:ListTables", "Resource": "*"}]}
+    assert mgmt.put_user_policy(account, user, "p", policy).status_code == 204
+    resp = mgmt.create_access_key(account, user)
+    assert resp.status_code == 201, resp.text
+    creds = resp.json()
+    yield boto3.client(
+        "dynamodb", endpoint_url=endpoint, aws_access_key_id=creds["access_key_id"],
+        aws_secret_access_key=creds["secret_access_key"],
+        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+        config=BotoConfig(retries={"max_attempts": 0}), verify=False)
+    mgmt.delete_account(account)
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem", "DeleteItem"])
+def test_a_type_fault_comes_before_an_iam_denial(denied_client, operation):
+    clean = {"TableName": "ttt", VALUES[operation]: KEY}
+    assert kind(denied_client, operation, clean) == "AccessDeniedException"
+    for members in ({VALUES[operation]: "x"}, {VALUES[operation]: {"pk": {"BOOL": "x"}}}):
+        body = {"TableName": "ttt", **members}
+        assert kind(denied_client, operation, body) == "SerializationException", members
+
+
+@pytest.mark.parametrize("operation", list(VALUES))
+def test_another_account_is_refused_after_a_type_fault(dynamodb_client, operation):
+    clean = {"TableName": OTHER_ACCOUNT, VALUES[operation]: KEY}
+    assert kind(dynamodb_client, operation, clean) == "AccessDeniedException"
 
 
 def test_a_boolean_text_in_consistent_read_leaves_the_pattern_first(dynamodb_client):

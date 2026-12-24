@@ -55,6 +55,7 @@ pub(crate) async fn handle_update_item_with(
     finished_item_sizing: bool,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("UpdateItem", &body, &ctx.limits)?;
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
     // aggregate all of theirs. Measured 2026-08-24 (us-east-1): ReturnValues
