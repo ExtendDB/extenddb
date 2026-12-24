@@ -120,7 +120,7 @@ Tables transition through `CREATING` → `ACTIVE` status. The transition delay i
 aws dynamodb delete-table --table-name Orders
 ```
 
-Tables transition through `DELETING` before removal.
+Tables transition through `DELETING` before removal. DeleteTable on a table that is still `CREATING` answers `ResourceInUseException`, as on DynamoDB: wait until DescribeTable reports `ACTIVE` first.
 
 ### DescribeTable
 
