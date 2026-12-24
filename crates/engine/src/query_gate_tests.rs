@@ -19,6 +19,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
+    VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
 use extenddb_storage_sqlite::SqliteEngine;
 
@@ -143,4 +144,311 @@ async fn multi_attribute_value_of_another_type_is_refused_before_the_non_key_rul
         refusal(&ctx, query(json!({"N": "1"}))).await,
         "Query condition missed key schema element: r"
     );
+}
+
+const SELECT_PROJECTION: &str = "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get only the Count";
+const SELECT_NEEDS_INDEX: &str = "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName";
+
+#[tokio::test]
+async fn select_faults_come_before_every_key_condition_fault() {
+    // The service reports a Select fault ahead of a missing key schema element,
+    // a missing HASH equality and a wrong-typed value, for KeyConditionExpression
+    // and legacy KeyConditions alike (measured 2026-12-18, us-east-1, each row twice).
+    let table = context(
+        &[("pk", KeyType::Hash), ("sk", KeyType::Range)],
+        &[
+            ("pk", ScalarAttributeType::S),
+            ("sk", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let multi = context(
+        &[("g1", KeyType::Hash), ("g2", KeyType::Hash)],
+        &[
+            ("g1", ScalarAttributeType::S),
+            ("g2", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let kce = |expr: &str, select: Value, extra: Value| {
+        let mut body = json!({
+            "TableName": "kvt",
+            "KeyConditionExpression": expr,
+            "ExpressionAttributeValues": {},
+        });
+        for (name, value) in [(":x", json!({"S": "a"})), (":n", json!({"N": "1"}))] {
+            if expr.contains(name) {
+                body["ExpressionAttributeValues"][name] = value;
+            }
+        }
+        body.as_object_mut().unwrap().extend(
+            [("Select".to_owned(), select)]
+                .into_iter()
+                .chain(extra.as_object().unwrap().clone()),
+        );
+        body
+    };
+    let count = || json!("COUNT");
+    let proj = || json!({"ProjectionExpression": "a"});
+    for expr in ["sk = :x", "zz = :x", "sk = :n", "pk = :n"] {
+        assert_eq!(
+            refusal(&table, kce(expr, count(), proj())).await,
+            SELECT_PROJECTION,
+            "{expr}"
+        );
+        assert_eq!(
+            refusal(
+                &table,
+                kce(expr, json!("ALL_PROJECTED_ATTRIBUTES"), json!({}))
+            )
+            .await,
+            SELECT_NEEDS_INDEX,
+            "{expr}"
+        );
+    }
+    for expr in [
+        "g1 = :x",
+        "zz = :x",
+        "g1 = :n AND g2 = :n",
+        "g1 = :x AND zz = :x",
+    ] {
+        assert_eq!(
+            refusal(&multi, kce(expr, count(), proj())).await,
+            SELECT_PROJECTION,
+            "{expr}"
+        );
+    }
+    // A syntax fault in the expression is reported ahead of a Select fault
+    // (measured 2026-12-18, two sends each).
+    assert_eq!(
+        refusal(&table, kce("pk = :x AND", count(), proj())).await,
+        "Invalid KeyConditionExpression: Syntax error; token: \"<EOF>\", near: \"AND\""
+    );
+    let faults = [
+        (
+            json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
+            SELECT_NEEDS_INDEX,
+        ),
+        (
+            json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+            SELECT_PROJECTION,
+        ),
+        (
+            json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES",
+        ),
+    ];
+    for (attr, kind) in [("sk", "S"), ("zz", "S"), ("pk", "N")] {
+        for (fault, want) in &faults {
+            let mut body = json!({
+                "TableName": "kvt",
+                "KeyConditions": {attr: {"ComparisonOperator": "EQ", "AttributeValueList": [{kind: "1"}]}},
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(fault.as_object().unwrap().clone());
+            assert_eq!(refusal(&table, body).await, *want, "{attr} {fault}");
+        }
+    }
+}
+
+const EITHER: &str = "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.";
+const EMPTY_CONDITIONS: &str = "Conditions must be at least length 1";
+const THREE_CLAUSES: &str = "The number of query conditions (3) exceeds the number of key attributes defined in the schema (2)";
+
+#[tokio::test]
+async fn an_absent_or_empty_key_condition_is_refused_before_a_select_fault() {
+    // Measured 2026-12-18, us-east-1, two sends each.
+    let ctx = context(
+        &[("pk", KeyType::Hash), ("sk", KeyType::Range)],
+        &[
+            ("pk", ScalarAttributeType::S),
+            ("sk", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let faults = [
+        json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+        json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
+        json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+        json!({}),
+    ];
+    for fault in faults {
+        let mut none = json!({"TableName": "kvt"});
+        let mut empty = json!({"TableName": "kvt", "KeyConditions": {}});
+        for body in [&mut none, &mut empty] {
+            body.as_object_mut()
+                .unwrap()
+                .extend(fault.as_object().unwrap().clone());
+        }
+        assert_eq!(refusal(&ctx, none).await, EITHER, "{fault}");
+        assert_eq!(refusal(&ctx, empty).await, EMPTY_CONDITIONS, "{fault}");
+    }
+}
+
+#[tokio::test]
+async fn too_many_clauses_are_refused_after_a_select_fault() {
+    let ctx = context(
+        &[("pk", KeyType::Hash), ("sk", KeyType::Range)],
+        &[
+            ("pk", ScalarAttributeType::S),
+            ("sk", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let eq = |kind: &str| json!({"ComparisonOperator": "EQ", "AttributeValueList": [{kind: "1"}]});
+    let legacy = json!({
+        "TableName": "kvt",
+        "KeyConditions": {"pk": eq("S"), "sk": eq("S"), "zz": eq("S")},
+        "Select": "ALL_PROJECTED_ATTRIBUTES",
+    });
+    assert_eq!(refusal(&ctx, legacy.clone()).await, SELECT_NEEDS_INDEX);
+    let mut plain = legacy;
+    plain.as_object_mut().unwrap().remove("Select");
+    assert_eq!(refusal(&ctx, plain).await, THREE_CLAUSES);
+    let expression = json!({
+        "TableName": "kvt",
+        "KeyConditionExpression": "pk = :x AND sk = :x AND zz = :x",
+        "ExpressionAttributeValues": {":x": {"S": "a"}},
+        "Select": "COUNT",
+        "ProjectionExpression": "a",
+    });
+    assert_eq!(refusal(&ctx, expression).await, SELECT_PROJECTION);
+}
+
+#[tokio::test]
+async fn a_select_fault_on_an_index_query_comes_before_a_key_condition_fault() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    crate::handle_create_table(
+        json!({
+            "TableName": "tbl",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "h", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "gsi1",
+                "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "VectorIndexes": [{
+                "IndexName": "vix",
+                "Dimensions": 4,
+                "DistanceFunction": "COSINE",
+                "VectorAttribute": {"AttributeName": "emb"},
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable");
+    let query = |index: &str, expr: &str, fault: bool| {
+        let mut body = json!({
+            "TableName": "tbl",
+            "IndexName": index,
+            "KeyConditionExpression": expr,
+            "ExpressionAttributeValues": {":x": {"S": "a"}},
+        });
+        if fault {
+            body["Select"] = json!("COUNT");
+            body["ProjectionExpression"] = json!("a");
+        }
+        body
+    };
+    // Wait until the indexes serve reads: the vector index answers its own
+    // refusal, the GSI a key schema fault on `zz`.
+    let ready = || async {
+        let gsi = refusal(&ctx, query("gsi1", "zz = :x", false)).await;
+        let vector = refusal(&ctx, query("vix", "h = :x", false)).await;
+        gsi.starts_with("Query condition missed") && vector == VECTOR_INDEX_QUERY_NOT_SUPPORTED
+    };
+    let mut served = false;
+    for _ in 0..200 {
+        if ready().await {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(served, "the indexes never served reads");
+    assert_eq!(
+        refusal(&ctx, query("gsi1", "zz = :x", true)).await,
+        SELECT_PROJECTION
+    );
+    assert_eq!(
+        refusal(&ctx, query("gsi1", "h = :x AND zz = :x", true)).await,
+        SELECT_PROJECTION
+    );
+    // On a vector index the Select checks and an empty KeyConditions are
+    // refused ahead of the vector index refusal (measured 2026-12-23, two
+    // sends each).
+    for expr in ["pk = :x", "zz = :x"] {
+        assert_eq!(
+            refusal(&ctx, query("vix", expr, true)).await,
+            SELECT_PROJECTION,
+            "{expr}"
+        );
+    }
+    let mut specific = query("vix", "pk = :x", false);
+    specific["Select"] = json!("SPECIFIC_ATTRIBUTES");
+    assert_eq!(
+        refusal(&ctx, specific).await,
+        "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES"
+    );
+    let legacy = |conditions: Value, fault: bool| {
+        let mut body = json!({"TableName": "tbl", "IndexName": "vix", "KeyConditions": conditions});
+        if fault {
+            body["Select"] = json!("COUNT");
+            body["ProjectionExpression"] = json!("a");
+        }
+        body
+    };
+    let eq = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    assert_eq!(refusal(&ctx, legacy(eq, true)).await, SELECT_PROJECTION);
+    for fault in [false, true] {
+        assert_eq!(
+            refusal(&ctx, legacy(json!({}), fault)).await,
+            EMPTY_CONDITIONS,
+            "{fault}"
+        );
+    }
+    let mut all = query("vix", "pk = :x", false);
+    all["Select"] = json!("ALL_ATTRIBUTES");
+    assert_eq!(refusal(&ctx, all).await, VECTOR_INDEX_QUERY_NOT_SUPPORTED);
+}
+
+#[tokio::test]
+async fn a_select_fault_comes_before_a_range_shape_fault_on_a_multi_attribute_key_schema() {
+    // HASH `m1, m2` and RANGE `m3, m4` of a GSI: an inequality on both RANGE
+    // attributes is a shape fault, and the Select text is answered ahead of
+    // it (measured 2026-12-23, two sends each). The shape fault's own text
+    // is #2293.
+    let ctx = context(
+        &[
+            ("m1", KeyType::Hash),
+            ("m2", KeyType::Hash),
+            ("m3", KeyType::Range),
+            ("m4", KeyType::Range),
+        ],
+        &[
+            ("m1", ScalarAttributeType::S),
+            ("m2", ScalarAttributeType::S),
+            ("m3", ScalarAttributeType::S),
+            ("m4", ScalarAttributeType::S),
+        ],
+    )
+    .await;
+    let mut body = json!({
+        "TableName": "kvt",
+        "KeyConditionExpression": "m1 = :x AND m2 = :x AND m3 > :x AND m4 > :x",
+        "ExpressionAttributeValues": {":x": {"S": "a"}},
+    });
+    assert_ne!(refusal(&ctx, body.clone()).await, SELECT_PROJECTION);
+    body["Select"] = json!("COUNT");
+    body["ProjectionExpression"] = json!("a");
+    assert_eq!(refusal(&ctx, body).await, SELECT_PROJECTION);
 }

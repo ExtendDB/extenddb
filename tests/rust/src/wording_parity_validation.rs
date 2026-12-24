@@ -82,9 +82,7 @@ async fn query_count_with_projection_has_validation_prefix() {
 }
 
 #[tokio::test]
-async fn scan_count_with_projection_no_prefix() {
-    // Scan (unlike Query) does NOT carry the "1 validation error detected: "
-    // prefix on this rejection — matches real DynamoDB.
+async fn scan_count_with_projection_has_validation_prefix() {
     let c = client();
     let t = tables().await;
     let err = c
@@ -98,7 +96,8 @@ async fn scan_count_with_projection_no_prefix() {
         .expect_err("COUNT with ProjectionExpression is rejected");
     assert_eq!(
         err_msg(&err),
-        "Cannot specify the ProjectionExpression when choosing to get only the Count"
+        "1 validation error detected: Cannot specify the ProjectionExpression \
+         when choosing to get only the Count"
     );
 }
 
