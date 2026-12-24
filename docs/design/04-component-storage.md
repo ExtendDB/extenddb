@@ -503,8 +503,8 @@ The PostgreSQL backend uses two categories of tables:
   (2) pagination requires a tiebreaker when GSI keys collide; (3) the base
   table PK is needed to look up the full item for projections.
 
-- **GSI consistency**: GSI updates are asynchronous by default (10ms delay) to
-  match DynamoDB behavior. LSI updates are always synchronous. See §6 for
+- **GSI consistency**: GSI updates are applied in the write by default
+  (delay 0), and asynchronously with a positive delay. LSI updates are always synchronous. See §6 for
   details on the propagation delay model.
 
 ### 5.2 Connection Pooling
@@ -686,7 +686,7 @@ propagation delay. LSI updates are always synchronous.
 **Implementation:**
 - Each GSI has an optional `propagation_delay_ms` column in the `indexes` table
 - If `propagation_delay_ms` is `NULL` or negative, the system default is used
-  (default: 10ms, configurable via `index_propagation_delay_ms` setting)
+  (default: 0, configurable via `index_propagation_delay_ms` setting)
 - If `propagation_delay_ms` is `0`, the GSI is updated synchronously in the
   same transaction as the base table write
 - If `propagation_delay_ms` is positive, the GSI update is enqueued and applied

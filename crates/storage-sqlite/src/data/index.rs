@@ -775,15 +775,32 @@ mod pending_context_tests {
         );
     }
 
+    /// A catalog with no delay row applies index rows in the write. The service
+    /// shows a new item in an index read sent right after the write for most
+    /// writes; no positive delay comes close.
+    #[tokio::test]
+    async fn a_catalog_with_no_delay_row_applies_index_rows_in_the_write() {
+        let engine = crate::SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        sqlx::query(
+            "DELETE FROM settings \
+             WHERE key IN ('index_propagation_delay_ms', 'gsi_propagation_delay_ms')",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("drop delay rows");
+
+        assert_eq!(engine.index_propagation_delay().await, 0);
+    }
+
     /// A catalog created before the rename must keep honouring its operator's value.
     ///
     /// This is the compatibility property the whole fallback exists for, and the cost
     /// of getting it wrong is not cosmetic: no catalog migration rewrites the old row
     /// yet, though one could. Reading past it would silently reset a configured delay
-    /// to the default, and
-    /// since 0 means synchronous, the silent change would be from strict to eventually
-    /// consistent, which is exactly the direction that turns a passing test suite into
-    /// a flaky one somewhere else.
+    /// to the default, so the seeded value differs from the default.
     #[tokio::test]
     async fn a_pre_rename_catalog_still_honours_its_configured_delay() {
         let engine = crate::SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
@@ -797,16 +814,16 @@ mod pending_context_tests {
             .execute(&engine.pool)
             .await
             .expect("drop canonical row");
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '0')")
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '25')")
             .execute(&engine.pool)
             .await
             .expect("seed legacy row");
 
         assert_eq!(
             engine.index_propagation_delay().await,
-            0,
+            25,
             "a value set under the pre-rename key must still be honoured, or an \
-             operator's synchronous setting silently becomes asynchronous"
+             operator's delay silently becomes the default"
         );
     }
 

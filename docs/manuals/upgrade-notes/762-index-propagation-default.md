@@ -1,0 +1,5 @@
+### On PostgreSQL and SQLite, a GSI read right after a write finds the item
+
+**What changed** (fixes #762). The default of `index_propagation_delay_ms` on PostgreSQL and SQLite is now 0, so a write applies its GSI and vector index rows in the write itself. Earlier versions used 10 ms, and a GSI `Query` sent right after a `PutItem` missed the item for 396 of 400 writes (measured 2026-12-24). DynamoDB found the item in the first read for 514 of 550 writes and for 385 of 400 in a second run (measured 2026-10-29 and 2026-12-24). A positive delay of 1 ms found it for 26 to 58 percent of writes, so 0 is the closest setting. Cassandra keeps 10 ms.
+
+**Who is affected.** A catalog that a release before 0.1.15 created holds the row `index_propagation_delay_ms = 10`, which these releases wrote at `init`. That row keeps its value. To take the new default, run `extenddb settings set index_propagation_delay_ms 0`. A test that relies on a stale GSI read right after a write sets a positive delay. No catalog migration is required.
