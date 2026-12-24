@@ -415,10 +415,11 @@ pub(crate) fn key_pass_failure(
         };
         let schema_reason = op.key_schema_reason(limits);
         // An Update sized past the limit by its statement is a top-level
-        // refusal. It comes after the same item's key schema fault and ahead of
-        // that item's key attribute and path faults, and of every later item
-        // (measured 2026-12-23).
-        if schema_reason.is_none() {
+        // refusal. It comes after the same item's key schema fault and an
+        // earlier item's index key fault, and ahead of that item's key
+        // attribute and path faults, and of every later item (measured
+        // 2026-12-23).
+        if schema_reason.is_none() && check_paths {
             op.validate_update_statement_size(limits)?;
         }
         if let Some(reason) = schema_reason
@@ -902,5 +903,49 @@ mod tests {
         assert_ne!(size, total);
         assert_ne!(both, total);
         assert_ne!(both, size);
+    }
+
+    /// An `Update` on `u1` whose statement is `SET c = :v`, 1 + `size` bytes.
+    fn statement_update(size: usize, finished_item_sizing: bool) -> PreparedOp {
+        let values = HashMap::from([(":v".to_owned(), AttributeValue::S("x".repeat(size)))]);
+        let mut maps = crate::expression_helpers::build_expression_maps(None, Some(&values));
+        maps.finished_item_sizing = finished_item_sizing;
+        let tokens = extenddb_core::expression::tokenize("SET c = :v").unwrap();
+        PreparedOp::Update {
+            key_info: crate::batch_write_item::scripted::table("t"),
+            key: extenddb_core::types::Item::from([(
+                "pk".to_owned(),
+                AttributeValue::S("u1".to_owned()),
+            )]),
+            actions: extenddb_core::expression::parse_update(&tokens).unwrap(),
+            condition: None,
+            maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }
+    }
+
+    /// The key pass holds an `Update` statement to the configured item size
+    /// limit, and a PartiQL member is not held to it.
+    #[test]
+    fn the_key_pass_sizes_an_update_statement_at_the_configured_limit() {
+        let limits = LimitsConfig {
+            max_item_size_bytes: 10,
+            ..LimitsConfig::default()
+        };
+        assert!(matches!(
+            key_pass_failure(&[statement_update(9, false)], &limits, true),
+            Ok(None)
+        ));
+        match key_pass_failure(&[statement_update(10, false)], &limits, true) {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, extenddb_core::validation::ITEM_SIZE_TO_UPDATE_EXCEEDED);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            key_pass_failure(&[statement_update(10, true)], &limits, false),
+            Ok(None)
+        ));
     }
 }

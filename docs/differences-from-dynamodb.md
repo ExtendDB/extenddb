@@ -290,7 +290,10 @@ In TransactWriteItems, an `Update` whose finished item passes the limit gets a
 2026-10-19). The service also refuses the `if_not_exists` example above there,
 with `ValidationException` before the transaction runs (measured on 2026-12-10,
 2026-12-12 and 2026-12-23). ExtendDB sizes the statement the same way on every
-backend, in the request checks ahead of the key and duplicate checks.
+backend. It checks each item in order, after the item's own key schema fault
+and any earlier item's key fault, and ahead of the duplicate check and every
+condition. A PartiQL `UPDATE` in ExecuteTransaction is sized by its finished
+item, as the service does.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|

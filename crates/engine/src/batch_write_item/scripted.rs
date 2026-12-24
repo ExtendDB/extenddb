@@ -170,7 +170,7 @@ impl DataEngine for Scripted {
 // --- fixtures ---------------------------------------------------------------
 
 /// A hash-only table keyed by a string `pk`.
-pub(super) fn table(name: &str) -> TableKeyInfo {
+pub(crate) fn table(name: &str) -> TableKeyInfo {
     let key_schema = vec![KeySchemaElement {
         attribute_name: "pk".to_owned(),
         key_type: KeyType::Hash,

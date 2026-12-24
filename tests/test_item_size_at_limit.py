@@ -29,9 +29,9 @@ legacy AttributeUpdates form is sized the same way: a PUT or an ADD counts the
 attribute name and the value given. A transacted Update that leaves a finished
 item of 409,600 bytes is stored, and one byte more cancels the transaction. The
 service also holds a transacted Update to the statement limit and refuses a
-breach before the transaction runs (measured 2026-12-10 and 2026-12-23). Both
-update paths word the refusal "Item size to update has exceeded the maximum
-allowed size".
+breach before the transaction runs (tests/test_transact_update_statement_size.py).
+Both update paths word the refusal "Item size to update has exceeded the
+maximum allowed size".
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -458,111 +458,6 @@ class TestTransactedUpdateSizeRule:
         reasons = resp["CancellationReasons"]
         assert reasons[0]["Code"] == "ValidationError"
         assert reasons[0]["Message"] == UPDATE_WORDING
-
-
-def _txn_update(key, expr, size, **extra):
-    return {"Update": {
-        "Key": {"pk": key}, "UpdateExpression": expr,
-        "ExpressionAttributeValues": {":v": {"S": "x" * size}}, **extra,
-    }}
-
-
-class TestTransactedUpdateStatementRule:
-    """A transacted Update whose statement exceeds the limit is refused before the transaction opens."""
-
-    def _refused(self, client, table, *items):
-        for item in items:
-            for op in item.values():
-                op.setdefault("TableName", table)
-        with pytest.raises(ClientError) as exc_info:
-            client.transact_write_items(TransactItems=list(items))
-        return exc_info.value.response
-
-    def _assert_update_wording(self, client, table, *items):
-        err = self._refused(client, table, *items)["Error"]
-        assert (err["Code"], err["Message"]) == ("ValidationException", UPDATE_WORDING)
-
-    def _run(self, client, table, *items):
-        for item in items:
-            for op in item.values():
-                op.setdefault("TableName", table)
-        client.transact_write_items(TransactItems=list(items))
-
-    @pytest.fixture(autouse=True)
-    def _items(self, dynamodb_client, table):
-        for k in ("u1", "u2"):
-            dynamodb_client.put_item(TableName=table, Item={"pk": {"S": k}, "c": {"S": "x"}, "cccccccccc": {"S": "x"}})
-
-    @pytest.mark.parametrize("expr,size", [
-        ("SET c = if_not_exists(c, :v)", MAX),
-        ("SET body = :v", MAX),
-        ("SET cccccccccc = if_not_exists(cccccccccc, :v)", MAX - 9),
-    ])
-    def test_statement_over_the_limit_is_refused(self, dynamodb_client, table, expr, size):
-        self._assert_update_wording(dynamodb_client, table, _txn_update({"S": "u1"}, expr, size))
-        got = dynamodb_client.get_item(TableName=table, Key={"pk": {"S": "u1"}}, ConsistentRead=True)
-        assert got["Item"]["c"] == {"S": "x"}
-
-    @on_default_backends_only
-    @pytest.mark.parametrize("expr,size", [
-        ("SET c = if_not_exists(c, :v)", MAX - 1),
-        ("SET cccccccccc = if_not_exists(cccccccccc, :v)", MAX - 10),
-    ])
-    def test_statement_at_the_limit_runs(self, dynamodb_client, table, expr, size):
-        self._run(dynamodb_client, table, _txn_update({"S": "u1"}, expr, size))
-
-    @on_default_backends_only
-    def test_the_limit_holds_for_each_update_not_the_sum(self, dynamodb_client, table):
-        self._run(
-            dynamodb_client, table,
-            _txn_update({"S": "u1"}, "SET c = if_not_exists(c, :v)", 205_800),
-            _txn_update({"S": "u2"}, "SET c = if_not_exists(c, :v)", 205_800),
-        )
-
-    def test_it_comes_ahead_of_a_failing_condition_check_listed_first(self, dynamodb_client, table):
-        self._assert_update_wording(
-            dynamodb_client, table,
-            {"ConditionCheck": {"Key": {"pk": {"S": "nope"}}, "ConditionExpression": "attribute_exists(pk)"}},
-            _txn_update({"S": "u1"}, "SET c = if_not_exists(c, :v)", MAX),
-        )
-
-    def test_it_comes_ahead_of_a_failing_condition_of_its_own_item(self, dynamodb_client, table):
-        self._assert_update_wording(
-            dynamodb_client, table,
-            _txn_update({"S": "u1"}, "SET big = :v", MAX, ConditionExpression="c = :e",
-                    ExpressionAttributeValues={":v": {"S": "x" * MAX}, ":e": {"S": "z"}}),
-        )
-
-    def test_it_comes_ahead_of_the_duplicate_check(self, dynamodb_client, table):
-        self._assert_update_wording(
-            dynamodb_client, table,
-            _txn_update({"S": "u1"}, "SET c = if_not_exists(c, :v)", MAX),
-            {"ConditionCheck": {"Key": {"pk": {"S": "u1"}}, "ConditionExpression": "attribute_exists(pk)"}},
-        )
-
-    def test_it_comes_ahead_of_a_later_key_fault(self, dynamodb_client, table):
-        self._assert_update_wording(
-            dynamodb_client, table,
-            _txn_update({"S": "u1"}, "SET c = if_not_exists(c, :v)", MAX),
-            {"Delete": {"Key": {"pk": {"N": "5"}}}},
-        )
-
-    def test_it_comes_ahead_of_a_key_attribute_in_its_own_txn_update(self, dynamodb_client, table):
-        self._assert_update_wording(dynamodb_client, table, _txn_update({"S": "u1"}, "SET pk = :v", MAX))
-
-    def test_an_earlier_key_fault_comes_first(self, dynamodb_client, table):
-        err = self._refused(
-            dynamodb_client, table,
-            {"Delete": {"Key": {"pk": {"N": "5"}}}},
-            _txn_update({"S": "u1"}, "SET c = if_not_exists(c, :v)", MAX),
-        )
-        assert err["Error"]["Code"] == "TransactionCanceledException"
-        assert [r["Code"] for r in err["CancellationReasons"]] == ["ValidationError", "None"]
-
-    def test_the_same_items_own_key_fault_comes_first(self, dynamodb_client, table):
-        err = self._refused(dynamodb_client, table, _txn_update({"N": "5"}, "SET c = :v", MAX))
-        assert err["Error"]["Code"] == "TransactionCanceledException"
-        assert [r["Code"] for r in err["CancellationReasons"]] == ["ValidationError"]
 
 
 @on_default_backends_only
