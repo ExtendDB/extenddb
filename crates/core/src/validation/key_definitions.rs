@@ -32,7 +32,12 @@
 //! A key schema that names one attribute in two elements, other than a HASH
 //! and RANGE pair, gets `The KeySchema contains multiple key attributes with
 //! the same name` (`key_attribute_names.rs`, #1509) after rule 1 of a table
-//! or GSI key schema and before rule 4. On an `UpdateTable` GSI `Create` it also comes before rule
+//! or GSI key schema and before rule 4. `CreateTable` runs rule 2 on each
+//! index key schema too. A GSI's rule answers after the faults of the LSIs,
+//! the GSI billing checks and rule 1. An LSI's rule answers after the table's
+//! key definitions, the LSI count and the table's range key check. Each
+//! answers after rules 1 and 4 and the projection of the earlier indexes of
+//! its list (measured 2026-12-24). On an `UpdateTable` GSI `Create` it also comes before rule
 //! 3 (measured 2026-11-25 and 2026-12-13).
 
 use std::collections::HashSet;
