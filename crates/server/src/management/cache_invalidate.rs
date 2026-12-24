@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::authenticate_admin_verified;
 
 /// Request body for `POST /management/cache/invalidate`. The `scope`
 /// discriminator drives validation of `selectors`.
@@ -102,9 +102,9 @@ pub async fn invalidate(
     State(state): State<Arc<ManagementState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    body: Result<axum::Json<InvalidateRequest>, axum::extract::rejection::JsonRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    let admin_name = match authenticate_admin(
+    let (admin_name, verified) = match authenticate_admin_verified(
         &headers,
         &*state.catalog_store,
         &*state.catalog_store,
@@ -112,14 +112,18 @@ pub async fn invalidate(
     )
     .await
     {
-        Ok(name) => name,
+        Ok(caller) => caller,
         Err(e) => return e,
     };
 
-    let body = match body {
-        Ok(axum::Json(b)) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.body_text()).into_response(),
-    };
+    let body: InvalidateRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(b) => b,
+            Err(super::body::BodyError::Rejected(e)) => {
+                return (StatusCode::BAD_REQUEST, e.body_text()).into_response();
+            }
+            Err(refused) => return refused.into_response(),
+        };
 
     match apply(&state.auth_cache, body, &admin_name).await {
         Ok(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),

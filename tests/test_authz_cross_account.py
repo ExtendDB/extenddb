@@ -544,20 +544,22 @@ def test_list_streams_refuses_a_table_arn_as_its_table_name(env, table):
 
 
 def test_import_table_name_is_read_as_a_name(env, table):
-    # Measured 2026-11-03: the service authorizes ImportTable on
-    # table/<value as written> in the caller's account, also for an ARN.
-    d = _principal(env, NO_POLICY)["dynamodb"]
+    # Measured 2026-11-03 and 2026-12-18: the service names the resource as
+    # table/<value as written> in the caller's account, for an ARN too, and
+    # denies it to every caller with no reason clause (#797).
     value = f"arn:aws:dynamodb:{env['region']}:{env['known']}:table/{table['name']}"
-    code, msg = _error(lambda: d.import_table(
-        S3BucketSource={"S3Bucket": "b"},
-        InputFormat="DYNAMODB_JSON",
-        TableCreationParameters={
-            "TableName": value,
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "BillingMode": "PAY_PER_REQUEST",
-        },
-    ))
-    expected = f"arn:aws:dynamodb:{env['region']}:{env['caller']}:table/{value}"
-    assert code == "AccessDeniedException", (code, msg)
-    assert f"dynamodb:ImportTable on resource: {expected}" in msg, msg
+    for policy in (NO_POLICY, ALLOW_ALL):
+        d = _principal(env, policy)["dynamodb"]
+        code, msg = _error(lambda: d.import_table(
+            S3BucketSource={"S3Bucket": "b"},
+            InputFormat="DYNAMODB_JSON",
+            TableCreationParameters={
+                "TableName": value,
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "BillingMode": "PAY_PER_REQUEST",
+            },
+        ))
+        expected = f"arn:aws:dynamodb:{env['region']}:{env['caller']}:table/{value}"
+        assert code == "AccessDeniedException", (policy, code, msg)
+        assert msg.endswith(f"dynamodb:ImportTable on resource: {expected}"), (policy, msg)
