@@ -512,7 +512,7 @@ fn append_query_pagination(
 /// `LastEvaluatedKey` (storage-side: the queried table's own key; the engine
 /// enriches index LEKs with base-table key attributes).
 fn finalize(
-    rows: Vec<serde_json::Value>,
+    rows: Vec<String>,
     limit: Option<i64>,
     key_schema: &[extenddb_core::types::KeySchemaElement],
 ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
@@ -866,8 +866,8 @@ mod tests {
         let ki = key_info(None);
         let rows = || {
             vec![
-                serde_json::json!({"bpk": {"S": "a"}}),
-                serde_json::json!({"bpk": {"S": "b"}}),
+                r#"{"bpk": {"S": "a"}}"#.to_owned(),
+                r#"{"bpk": {"S": "b"}}"#.to_owned(),
             ]
         };
         for limit in [i64::MIN, -1, 0] {

@@ -20,6 +20,7 @@ pub mod map_order;
 pub mod metrics;
 #[cfg(feature = "partiql")]
 pub mod partiql;
+pub mod plain_json;
 pub mod serde_helpers;
 pub mod settings_keys;
 pub mod throttle;

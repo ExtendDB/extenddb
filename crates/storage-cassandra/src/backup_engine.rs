@@ -330,7 +330,8 @@ impl StoredBackup {
         self.definition
             .as_deref()
             .map(|text| {
-                let value = serde_json::from_str(text).map_err(|e| {
+                // Every key an ordinary member (#2076).
+                let value = extenddb_core::plain_json::from_str(text).map_err(|e| {
                     StorageError::Internal(format!(
                         "backup {} table definition: {e}",
                         self.backup_arn
@@ -716,7 +717,14 @@ impl CassandraEngine {
             .map_err(|e| StorageError::Internal(format!("Parse billing_mode: {e}")))?;
         let provisioned_throughput =
             throughput_from_catalog(json_column("provisioned_throughput")?.as_ref());
-        let sse_specification = json_column("sse_specification")?;
+        // Every key an ordinary member, only the members DynamoDB reads (#2076).
+        let sse_specification: Option<String> = row.get_by_name("sse_specification").ok().flatten();
+        let sse_specification = sse_specification
+            .map(|t| {
+                extenddb_core::types::sse_specification::from_stored_str(&t)
+                    .map_err(|e| StorageError::Internal(format!("Parse sse_specification: {e}")))
+            })
+            .transpose()?;
         let on_demand_throughput = json_column("on_demand_throughput")?
             .map(serde_json::from_value)
             .transpose()

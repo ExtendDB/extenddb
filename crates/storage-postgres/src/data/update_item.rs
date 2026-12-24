@@ -137,12 +137,12 @@ impl PostgresEngine {
 
             // Current row, locked when present. First pass: the initial read. Later
             // passes: the post-conflict re-read that waits on the race winner.
-            let old_json: Option<serde_json::Value> = match &sk_parts {
+            let old_json: Option<crate::data::ItemJson> = match &sk_parts {
                 Some((sk, sk_col)) => {
                     let select_sql = format!(
                         "SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 FOR UPDATE"
                     );
-                    let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                    let row: Option<(crate::data::ItemJson,)> = bind_sk_fetch_optional!(
                         sqlx::AssertSqlSafe(select_sql),
                         pk_text.as_ref(),
                         sk,
@@ -153,7 +153,7 @@ impl PostgresEngine {
                 None => {
                     let select_sql =
                         format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 FOR UPDATE");
-                    let row: Option<(serde_json::Value,)> =
+                    let row: Option<(crate::data::ItemJson,)> =
                         sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
                             .bind(pk_text.as_ref())
                             .fetch_optional(&mut *tx)

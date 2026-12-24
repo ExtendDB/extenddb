@@ -2015,7 +2015,10 @@ impl MongoEngine {
             .ok()
             .map(|tc| serde_json::json!({ "TableClass": tc }));
         let sse_description = doc.get("sse_specification").and_then(|b| {
-            let spec: serde_json::Value = bson::from_bson(b.clone()).ok()?;
+            // Every key an ordinary member (#2076).
+            let spec = bson::from_bson::<extenddb_core::plain_json::PlainValue>(b.clone())
+                .ok()?
+                .into_inner();
             let enabled = spec
                 .get("Enabled")
                 .and_then(serde_json::Value::as_bool)

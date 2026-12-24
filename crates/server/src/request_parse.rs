@@ -25,21 +25,19 @@
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
-//! tree. Besides the body, which the caller holds, it holds at most about six
-//! copies of it, however many raw values are nested in each other. The retry
-//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
-//! ([`read_json`]), a string with escapes fills the parser's scratch buffer
-//! up to the length of the string, and the text of a raw value key is copied
-//! out of that buffer. The retry's copy and the scratch buffer each grow by
-//! doubling, so each can hold up to twice its length. That text is read after
-//! the text that holds it has been read and dropped, so a raw value inside a
-//! raw value adds no copy for each level (#1416). The texts wait in a list
-//! until then, so a body with many raw values holds all of their texts at
-//! once. None recurses past `serde_json`'s default depth.
+//! tree. Besides the body, which the caller holds, it holds at most about four
+//! copies of it: the retry on a body whose numbers [`rewrite_numbers`]
+//! rewrites copies the body ([`read_json`]), and a string with escapes fills
+//! the parser's scratch buffer up to the length of the string. The copy and
+//! the buffer each grow by doubling, so each can hold up to twice its length.
+//! None recurses past the depth the byte scan allows.
+//!
+//! Every object key is read as an ordinary member, the key
+//! `$serde_json::private::RawValue` included, as the service reads it (see
+//! `extenddb_core::plain_json`): `serde_json`'s own `Value` reader would read
+//! an object whose first key is that one as the JSON text its string holds
+//! (#2076).
 
-use std::cell::RefCell;
-
-use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde_json::Value;
 
@@ -159,8 +157,9 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
 /// Parse a request body whose [`nesting_depth`] is `depth` into a JSON
 /// [`Value`], matching `serde_json::from_slice` for everything within the depth
 /// ceiling except a number [`rewrite_numbers`] rewrites (leading zeros, a lone
-/// `-`, digits that end in a `.`), and refusing a body nested past the
-/// ceiling.
+/// `-`, digits that end in a `.`) and an object whose first key is
+/// `$serde_json::private::RawValue`, which is an ordinary member here, and
+/// refusing a body nested past the ceiling.
 pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
@@ -171,7 +170,7 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
     read_json(body, |body| {
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
-        let value = Value::deserialize(&mut de)?;
+        let value = extenddb_core::plain_json::PlainSeed.deserialize(&mut de)?;
         de.end()?;
         Ok(value)
     })
@@ -195,71 +194,46 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// Read a request body whose [`nesting_depth`] is `depth` as
 /// [`parse_request_value`] does, and build nothing. It accepts and refuses the
 /// same bodies as `parse_request_value`, with the same refusal: a body nested
-/// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
-/// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
-/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
-/// builds no tree. Besides the body, which the caller holds, it holds at most
-/// about six copies of it, however many raw values are nested in each other:
-/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
-/// body, a string with escapes fills the scratch buffer up to its length, and
-/// the text of a raw value key is copied out of that buffer. The retry's copy
-/// and the scratch buffer each grow by doubling, so each can hold up to twice
-/// its length. That text is read after the text that holds it has been read
-/// and dropped, and the texts wait in a list until then, so a body with many
-/// raw values holds all of their texts at once. A 16 MiB array of
-/// numbers builds a tree of about 300 MB in [`parse_request_value`] (release
-/// build, #1416).
+/// past the ceiling and the retry of a body whose numbers [`rewrite_numbers`]
+/// rewrites included. The handler calls it for a body within
+/// [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It builds no tree.
+/// Besides the body, which the caller holds, it holds at most about four
+/// copies of it: the retry copies the body, and a string with escapes fills
+/// the scratch buffer up to its length, and each grows by doubling. A 16 MiB
+/// array of numbers builds a tree of about 300 MB in [`parse_request_value`]
+/// (release build, #1416).
 ///
-/// It drives the same deserializer through `deserialize_any`, as
-/// `Value::deserialize` does, so every syntax fault, string check and number
-/// range check is the parser's own. The one rule of `Value::deserialize`
-/// that is not the parser's is the raw value key, which `Skip` repeats. A test
-/// compares the two over mutated bodies; it is not a proof that no other body
-/// differs.
+/// It drives the same deserializer through `deserialize_any`, as the parse
+/// does, so every syntax fault, string check and number range check is the
+/// parser's own, and it reads every key as a string, as the parse does. A
+/// test compares the two over mutated bodies; it is not a proof that no other
+/// body differs.
 pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
     read_json(body, |body| {
-        let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
-        Skip(&texts).deserialize(&mut de)?;
-        de.end()?;
-        // `de` is dropped here, with its scratch buffer. Each raw text found
-        // is read after the text that holds it has been read and dropped, so
-        // nesting raw values adds no copy of the body per level.
-        drop(de);
-        loop {
-            let Some(text) = texts.borrow_mut().pop() else {
-                return Ok(());
-            };
-            let mut de = serde_json::Deserializer::from_str(&text);
-            Skip(&texts).deserialize(&mut de)?;
-            de.end()?;
-        }
+        Skip.deserialize(&mut de)?;
+        de.end()
     })
 }
 
-/// The raw value texts found while a JSON text is read, each still to be read
-/// as a JSON text of its own.
-type RawTexts = RefCell<Vec<String>>;
+/// A JSON value read and dropped, element by element.
+struct Skip;
 
-/// A JSON value read and dropped, element by element. The text of a raw value
-/// is not read here: it goes to the list for the caller to read.
-struct Skip<'a>(&'a RawTexts);
-
-impl<'de> serde::de::DeserializeSeed<'de> for Skip<'_> {
+impl<'de> serde::de::DeserializeSeed<'de> for Skip {
     type Value = ();
 
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(SkipVisitor(self.0))
+        deserializer.deserialize_any(SkipVisitor)
     }
 }
 
-struct SkipVisitor<'a>(&'a RawTexts);
+struct SkipVisitor;
 
-impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
+impl<'de> serde::de::Visitor<'de> for SkipVisitor {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -291,99 +265,16 @@ impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(Skip(self.0))?.is_some() {}
+        while seq.next_element_seed(Skip)?.is_some() {}
         Ok(())
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        // `Value::deserialize` classifies the first key of an object, and
-        // this does the same: see [`RAW_VALUE_KEY`].
-        match map.next_key_seed(FirstKey)? {
-            None => {}
-            Some(KeyClass::RawValue) => {
-                let text = map.next_value_seed(RawText)?;
-                self.0.borrow_mut().push(text);
-            }
-            Some(KeyClass::Member) => {
-                map.next_value_seed(Skip(self.0))?;
-                while map.next_key_seed(Skip(self.0))?.is_some() {
-                    map.next_value_seed(Skip(self.0))?;
-                }
-            }
+        // Every key is a string, the parse's `next_key::<String>` included.
+        while map.next_key_seed(Skip)?.is_some() {
+            map.next_value_seed(Skip)?;
         }
         Ok(())
-    }
-}
-
-/// The key `serde_json` reserves for a raw value. `serde_json`'s `raw_value`
-/// feature is on in this crate (the `Cargo.toml` names it), and with it
-/// `Value::deserialize` reads an object whose first key is this one as the
-/// JSON text its string value holds: `{"$serde_json::private::RawValue":"[1]"}`
-/// is the array `[1]`, and a value that is not a string, or a string that is
-/// not one JSON value, is a fault. [`check_request_value`] has to read the key
-/// the same way, or it would accept a body the parse refuses. The text is read
-/// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
-/// default recursion limit. The server reads such a body this way after
-/// authentication too; this module does not change that.
-const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
-
-/// What the first key of an object is.
-enum KeyClass {
-    RawValue,
-    Member,
-}
-
-/// Reads the first key of an object as `serde_json`'s `Value` does.
-struct FirstKey;
-
-impl<'de> serde::de::DeserializeSeed<'de> for FirstKey {
-    type Value = KeyClass;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<KeyClass, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl serde::de::Visitor<'_> for FirstKey {
-    type Value = KeyClass;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a string key")
-    }
-
-    fn visit_str<E>(self, key: &str) -> Result<KeyClass, E> {
-        Ok(if key == RAW_VALUE_KEY {
-            KeyClass::RawValue
-        } else {
-            KeyClass::Member
-        })
-    }
-}
-
-/// The string value of a raw value key, as `serde_json` reads it: a string,
-/// and nothing else.
-struct RawText;
-
-impl<'de> serde::de::DeserializeSeed<'de> for RawText {
-    type Value = String;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl serde::de::Visitor<'_> for RawText {
-    type Value = String;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("raw value")
-    }
-
-    fn visit_str<E>(self, text: &str) -> Result<String, E> {
-        Ok(text.to_owned())
     }
 }
 

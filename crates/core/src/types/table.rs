@@ -1076,7 +1076,8 @@ pub struct CreateTableInput {
     pub vector_indexes: Option<Vec<VectorIndexSpecification>>,
     #[serde(rename = "StreamSpecification")]
     pub stream_specification: Option<StreamSpecification>,
-    #[serde(rename = "SSESpecification")]
+    #[serde(rename = "SSESpecification", default)]
+    #[serde(deserialize_with = "super::sse_specification::option")]
     pub sse_specification: Option<serde_json::Value>,
     #[serde(rename = "Tags")]
     pub tags: Option<Vec<Tag>>,
@@ -1214,8 +1215,10 @@ pub struct UpdateGsiAction {
     #[serde(rename = "WarmThroughput", default)]
     pub warm_throughput: Option<super::WarmThroughput>,
     #[serde(rename = "ProvisionedThroughput", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub provisioned_throughput: Option<serde_json::Value>,
     #[serde(rename = "OnDemandThroughput", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub on_demand_throughput: Option<serde_json::Value>,
 }
 
@@ -1260,12 +1263,15 @@ pub struct UpdateTableInput {
     pub warm_throughput: Option<super::WarmThroughput>,
     /// Accepted so that a request carrying it is recognised: `UpdateTable`
     /// does not act on it (as before), but a table-level `WarmThroughput`
-    /// beside it is refused with the service's sentence.
+    /// beside it is refused with the service's sentence, and a member value
+    /// that is an object or an array is refused as CreateTable refuses it.
     #[serde(rename = "SSESpecification", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub sse_specification: Option<serde_json::Value>,
     /// Read so that a value that is not a list of objects is refused, as the
     /// service refuses it. `UpdateTable` does not act on it.
     #[serde(rename = "ReplicaUpdates", default)]
+    #[serde(deserialize_with = "crate::plain_json::option_objects")]
     pub replica_updates: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
 }
 

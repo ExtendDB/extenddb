@@ -168,9 +168,13 @@ pub struct BackupTableDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub table_class: Option<String>,
+    /// Read with every key an ordinary member and reduced to the members
+    /// DynamoDB reads (#2076), so a definition stored with another member
+    /// restores as the request would have.
     #[serde(
         rename = "SSESpecification",
         default,
+        deserialize_with = "extenddb_core::types::sse_specification::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub sse_specification: Option<serde_json::Value>,

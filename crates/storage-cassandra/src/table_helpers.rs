@@ -172,11 +172,14 @@ impl CassandraEngine {
         let stream_label: Option<String> = table_row.get_r_by_name("stream_label").ok();
 
         let table_class: Option<String> = table_row.get_by_name("table_class").ok().flatten();
+        // Every key an ordinary member (#2076).
         let sse_specification: Option<serde_json::Value> = table_row
             .get_by_name("sse_specification")
             .ok()
             .flatten()
-            .and_then(|s: String| serde_json::from_str(&s).ok());
+            .and_then(|s: String| {
+                extenddb_core::types::sse_specification::from_stored_str(&s).ok()
+            });
         let on_demand_throughput: Option<extenddb_core::types::OnDemandThroughput> = table_row
             .get_by_name("on_demand_throughput")
             .ok()

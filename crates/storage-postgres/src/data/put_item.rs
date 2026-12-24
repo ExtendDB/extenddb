@@ -119,7 +119,7 @@ impl PostgresEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let mut old: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                let mut old: Option<(crate::data::ItemJson,)> = bind_sk_fetch_optional!(
                     sqlx::AssertSqlSafe(select_sql.as_str()),
                     pk_text.as_str(),
                     &sk,
@@ -309,7 +309,7 @@ impl PostgresEngine {
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
                 let fetch_old = async |tx: &mut sqlx::PgConnection| {
-                    sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(
+                    sqlx::query_as::<_, (crate::data::ItemJson,)>(sqlx::AssertSqlSafe(
                         select_sql.as_str(),
                     ))
                     .bind(pk_text.as_str())
@@ -317,7 +317,7 @@ impl PostgresEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))
                 };
-                let mut old: Option<(serde_json::Value,)> = fetch_old(&mut tx).await?;
+                let mut old: Option<(crate::data::ItemJson,)> = fetch_old(&mut tx).await?;
 
                 let mut attempt: u32 = 0;
                 loop {
@@ -501,7 +501,7 @@ impl PostgresEngine {
             let sk = parse_sk(sk_value, sk_type)?;
             let sk_col = sk_column(sk_type);
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
-            let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+            let row: Option<(crate::data::ItemJson,)> = bind_sk_fetch_optional!(
                 sqlx::AssertSqlSafe(sql),
                 pk_text.as_ref(),
                 &sk,
@@ -510,7 +510,7 @@ impl PostgresEngine {
             row.map(|(v,)| v)
         } else {
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1");
-            let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            let row: Option<(crate::data::ItemJson,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(pk_text.as_ref())
                 .fetch_optional(&self.data_pool)
                 .await

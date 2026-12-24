@@ -387,8 +387,11 @@ impl<'de> Visitor<'de> for AttributeValueVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        // The payload is read with every key an ordinary member, so a map
+        // member named `$serde_json::private::RawValue` stays a member (see
+        // `crate::plain_json`).
         let (key, value): (String, serde_json::Value) = map
-            .next_entry()?
+            .next_entry_seed(std::marker::PhantomData, crate::plain_json::PlainSeed)?
             .ok_or_else(|| de::Error::custom(EMPTY_ATTRIBUTE_VALUE))?;
 
         // REQ-TYPE-001: reject if multiple keys

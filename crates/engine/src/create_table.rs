@@ -40,6 +40,16 @@ pub async fn handle_create_table(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // An object or array as an SSESpecification member's value is refused
+    // before any other check, as the service refuses it beside an enum value
+    // outside its set or a StreamSpecification without StreamEnabled
+    // (measured 2026-12-15, #2076).
+    if let Some(refusal) = body
+        .get("SSESpecification")
+        .and_then(extenddb_core::types::SseSpecification::refusal)
+    {
+        return Err(refusal);
+    }
     let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
     // The service refuses an `Enabled` string that it does not read as a
     // boolean while it reads the body: ahead of the table name, a missing
@@ -456,6 +466,10 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
         other => storage_err_to_dynamo(other),
     }
 }
+
+#[cfg(test)]
+#[path = "create_table_sse_tests.rs"]
+mod sse_tests;
 
 #[cfg(test)]
 mod input_error_tests {

@@ -638,7 +638,7 @@ impl MetadataEngine for PostgresEngine {
                  ORDER BY (item_data->$1->>'N')::BIGINT \
                  LIMIT $3"
             );
-            let rows: Vec<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            let rows: Vec<(crate::data::ItemJson,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(&ttl_attribute)
                 .bind(now_i64)
                 .bind(limit_i64)

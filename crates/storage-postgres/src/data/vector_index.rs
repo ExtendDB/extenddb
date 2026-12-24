@@ -663,7 +663,7 @@ impl extenddb_storage::vector_lifecycle::VectorIndexBuild for PostgresVectorBuil
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
                 sort_keys.push(value);
             }
-            let item_json: serde_json::Value = row
+            let item_json: crate::data::ItemJson = row
                 .try_get("item_data")
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -678,7 +678,7 @@ impl extenddb_storage::vector_lifecycle::VectorIndexBuild for PostgresVectorBuil
             };
             // The classification is the shared rule, so a poison row means the same
             // thing on both backends and the count matches.
-            match classify_backfill_row(&item_json.to_string(), &meta, &cursor_label) {
+            match classify_backfill_row(&item_json.0.to_string(), &meta, &cursor_label) {
                 BackfillRow::Index(item) => {
                     // The classifier parsed the row already, so the item comes from
                     // it rather than being deserialised a second time.

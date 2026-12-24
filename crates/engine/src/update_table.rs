@@ -28,7 +28,17 @@ pub async fn handle_update_table(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    // Per-member enum validation precedes everything else, including the table
+    // An object or array as an SSESpecification member's value is refused
+    // before any other check, as CreateTable refuses it: the service answers
+    // it before an enum value outside its set, a StreamSpecification without
+    // StreamEnabled and a missing TableName (measured 2026-12-15, #2076).
+    if let Some(refusal) = body
+        .get("SSESpecification")
+        .and_then(extenddb_core::types::SseSpecification::refusal)
+    {
+        return Err(refusal);
+    }
+    // Per-member enum validation precedes the rest, including the table
     // lookup, matching the measured service ordering. A member of the wrong
     // JSON type answers first, then the table name, as on CreateTable
     // (measured 2026-12-02). Then a TableClass outside its set, ahead of the

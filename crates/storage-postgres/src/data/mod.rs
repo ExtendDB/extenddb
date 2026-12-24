@@ -12,6 +12,8 @@ use extenddb_storage::error::StorageError;
 
 use crate::catalog_json::{from_catalog_json, to_catalog_json};
 
+pub(crate) use item_json::ItemJson;
+
 /// Prefix of every data relation this backend creates for a table: the base
 /// table, its secondary indexes and its vector indexes. It keeps them apart
 /// from the catalog's tables and the data database's queue tables, and it is
@@ -74,8 +76,8 @@ pub(crate) fn all_sort_key_info<'a>(
 /// Reverses [`item_to_json`]: every string in the stored tree is unescaped
 /// before deserialization, so an item written with U+0000 anywhere in it comes
 /// back byte-identical.
-pub(crate) fn json_to_item(v: serde_json::Value) -> Result<Item, StorageError> {
-    from_catalog_json(v)
+pub(crate) fn json_to_item(v: impl Into<serde_json::Value>) -> Result<Item, StorageError> {
+    from_catalog_json(v.into())
 }
 
 /// Serialize an `Item` for an `item_data` JSONB column.
@@ -159,6 +161,7 @@ mod ddl;
 mod delete_item;
 pub(crate) mod gsi_build;
 pub(crate) mod index;
+mod item_json;
 pub(crate) mod key_text;
 mod put_item;
 mod query;

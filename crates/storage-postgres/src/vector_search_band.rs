@@ -39,7 +39,7 @@ const DOT_QUERY_NORM_MAX: f64 = 75_557_863_725_914_323_419_136.0; // 2^76
 
 /// One row of a read by lower bound: `(row address, order key, stored norm, whether
 /// the band holds for the row, the stored item when the read selects it)`.
-type BandRow = (String, f64, f64, bool, Option<serde_json::Value>);
+type BandRow = (String, f64, f64, bool, Option<crate::data::ItemJson>);
 
 /// How far the scorer's score can lie from pgvector's value `v` for one row:
 /// `b0 + b1 * v + b2 * nrm`, with `nrm` the stored norm, in the order of `v` (the
@@ -351,7 +351,7 @@ pub(crate) async fn hit_rows(
     kept: Option<Vec<String>>,
     filter: Option<&dyn VectorItemFilter>,
     map_sql: &(dyn Fn(sqlx::Error) -> StorageError + Send + Sync),
-) -> Result<Vec<(Vector, serde_json::Value)>, StorageError> {
+) -> Result<Vec<(Vector, crate::data::ItemJson)>, StorageError> {
     if k == 0 {
         return Ok(Vec::new());
     }
@@ -378,9 +378,9 @@ pub(crate) async fn hit_rows(
     };
     {
         let mut read = statement.bind(
-            sqlx::query_as::<_, (String, Vector, Option<serde_json::Value>)>(sqlx::AssertSqlSafe(
-                sql.as_str(),
-            )),
+            sqlx::query_as::<_, (String, Vector, Option<crate::data::ItemJson>)>(
+                sqlx::AssertSqlSafe(sql.as_str()),
+            ),
             0,
         );
         if let Some(rids) = kept {
@@ -443,7 +443,7 @@ fn item_column(item: bool) -> &'static str {
 fn item_matches(
     filter: &dyn VectorItemFilter,
     rid: &str,
-    stored: Option<serde_json::Value>,
+    stored: Option<crate::data::ItemJson>,
 ) -> Result<bool, StorageError> {
     let stored = stored.ok_or_else(|| {
         StorageError::Internal(format!("vector row {rid} was read without its item"))
@@ -509,7 +509,7 @@ pub(crate) async fn band_rows(
             let mut matched: HashMap<String, bool> = HashMap::new();
             if let Some(filter) = filter {
                 let rids: Vec<&str> = batch.iter().map(|row| row.0.as_str()).collect();
-                let found: Vec<(String, serde_json::Value)> =
+                let found: Vec<(String, crate::data::ItemJson)> =
                     sqlx::query_as(sqlx::AssertSqlSafe(items_sql.as_str()))
                         .bind(rids)
                         .fetch_all(scan.connection())
