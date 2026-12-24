@@ -13,8 +13,8 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::map_order::hash_map_order;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput, UpdateItemInput,
-    decode_padded_base64,
+    AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, GetItemInput, PutItemInput,
+    UpdateItemInput, decode_base64, decode_padded_base64,
 };
 use extenddb_core::validation::table_name_length::{
     MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause, table_name_bounds,
@@ -125,6 +125,33 @@ const ENUM_MEMBERS: &[&str] = &[
 
 const TABLE_NAME: &str = "tableName";
 
+/// How a `B` text or a `BS` member is decoded.
+type Decode = fn(&str) -> Result<Vec<u8>, String>;
+
+/// The `SerializationException` of a `GetItem`, `PutItem`, `UpdateItem` or
+/// `DeleteItem` body that holds a value of the wrong JSON type, or `None`.
+/// The service gives it ahead of every check of the table name, its length,
+/// its pattern and a table ARN of another account, and ahead of the IAM
+/// decision (measured in us-east-1 on 2026-12-24, each request twice, for a
+/// string or a number in place of a map or a string, at the top level and in
+/// an attribute value, for a `B` text that does not decode and for a
+/// `TableName` that is absent or null). It reads a `B` text as an item does,
+/// with its `=` padding left out or cut short. An enum member outside its
+/// value set, a `ConsistentRead` text that reads as a boolean, a null
+/// attribute value, an unknown or second type descriptor and an empty
+/// attribute value are no fault here: the service answers the table name
+/// first for each (measured the same day). The answer is ExtendDB's text, as
+/// for the same fault beside a valid name (#1012).
+pub fn single_item_type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    match operation {
+        "GetItem" => type_fault::<GetItemInput>(body, "Key", false, decode_base64),
+        "PutItem" => type_fault::<PutItemInput>(body, "Item", false, decode_base64),
+        "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true, decode_base64),
+        "DeleteItem" => type_fault::<DeleteItemInput>(body, "Key", false, decode_base64),
+        _ => None,
+    }
+}
+
 /// Check the members of a `PutItem`, `UpdateItem` or `DeleteItem` body that
 /// the service reads in its older form. Any other operation passes.
 ///
@@ -229,9 +256,9 @@ pub fn check_older_form_members(
     });
     if answer.is_err() {
         let fault = match operation {
-            "PutItem" => type_fault::<PutItemInput>(body, "Item", false),
-            "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true),
-            _ => type_fault::<DeleteItemInput>(body, "Key", false),
+            "PutItem" => type_fault::<PutItemInput>(body, "Item", false, decode_padded_base64),
+            "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true, decode_padded_base64),
+            _ => type_fault::<DeleteItemInput>(body, "Key", false, decode_padded_base64),
         };
         if let Some(fault) = fault {
             return Err(fault);
@@ -283,6 +310,7 @@ fn type_fault<T: DeserializeOwned>(
     body: &Value,
     values: &str,
     updates: bool,
+    decode: Decode,
 ) -> Option<DynamoDbError> {
     let name = Value::String(String::new());
     let empty = Value::Object(Map::new());
@@ -291,13 +319,22 @@ fn type_fault<T: DeserializeOwned>(
         let member = member.as_str();
         match (member, value.as_object()) {
             _ if value.is_null() || (ENUM_MEMBERS.contains(&member) && value.is_string()) => None,
+            ("ConsistentRead", _)
+                if value
+                    .as_str()
+                    .is_some_and(crate::query_key_values::reads_as_boolean) =>
+            {
+                None
+            }
             (_, Some(map)) if member == values || member == "ExpressionAttributeValues" => {
-                map.values().find_map(value_fault)
+                map.values().find_map(|value| value_fault(value, decode))
             }
-            ("Expected", Some(map)) => map.values().find_map(entry_fault::<ExpectedAttributeValue>),
-            ("AttributeUpdates", Some(map)) if updates => {
-                map.values().find_map(entry_fault::<AttributeValueUpdate>)
-            }
+            ("Expected", Some(map)) => map
+                .values()
+                .find_map(|entry| entry_fault::<ExpectedAttributeValue>(entry, decode)),
+            ("AttributeUpdates", Some(map)) if updates => map
+                .values()
+                .find_map(|entry| entry_fault::<AttributeValueUpdate>(entry, decode)),
             _ => {
                 let others = fillers.into_iter().filter(|(filler, _)| *filler != member);
                 read_fault::<T>(MapDeserializer::new(once((member, value)).chain(others)))
@@ -318,9 +355,10 @@ fn read_fault<'de, T: Deserialize<'de>>(
 }
 
 /// The `SerializationException` of [`check_types`] for the attribute value
-/// `value`, or `None`. It decodes a `B` text or `BS` member with its `=`
-/// padding, as for a `PartiQL` parameter: the service refuses `YQ` and `YQ=`
-/// in this form (measured 2026-12-17). It finds a payload of the wrong JSON
+/// `value`, or `None`. It decodes a `B` text or `BS` member with `decode`.
+/// The older form decodes it with its `=` padding, as for a `PartiQL`
+/// parameter: the service refuses `YQ` and `YQ=` in that form (measured
+/// 2026-12-17). It finds a payload of the wrong JSON
 /// type anywhere in `value`, the first in the order of the body. It reads a
 /// null `value`, a null value of an `M` and a null item of an `L` as no
 /// fault, and a type descriptor with a null payload as absent, and passes
@@ -328,11 +366,11 @@ fn read_fault<'de, T: Deserialize<'de>>(
 /// member faults beside these, and gives the exception for a payload of the
 /// wrong JSON type before or after them in one value, in a list, in a set,
 /// or two maps deep (measured 2026-12-17).
-fn value_fault(value: &Value) -> Option<DynamoDbError> {
+fn value_fault(value: &Value, decode: Decode) -> Option<DynamoDbError> {
     if value.is_null() {
         return None;
     }
-    check_types(value, decode_padded_base64)
+    check_types(value, decode)
         .err()
         .map(crate::serialization_exception)
 }
@@ -342,7 +380,7 @@ fn value_fault(value: &Value) -> Option<DynamoDbError> {
 /// `AttributeValueList` go through [`value_fault`], and each other field is
 /// read alone. A null entry or field is left out, as a missing one is
 /// (measured 2026-12-17).
-fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
+fn entry_fault<E: DeserializeOwned>(entry: &Value, decode: Decode) -> Option<DynamoDbError> {
     if entry.is_null() {
         return None;
     }
@@ -353,8 +391,10 @@ fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
         .iter()
         .find_map(|(field, value)| match (field.as_str(), value) {
             (_, Value::Null) => None,
-            ("Value", value) => value_fault(value),
-            ("AttributeValueList", Value::Array(list)) => list.iter().find_map(value_fault),
+            ("Value", value) => value_fault(value, decode),
+            ("AttributeValueList", Value::Array(list)) => {
+                list.iter().find_map(|value| value_fault(value, decode))
+            }
             (field, value) => read_fault::<E>(MapDeserializer::new(once((field, value)))),
         })
 }
@@ -493,6 +533,62 @@ mod tests {
                 format!("Start of structure or map found where not expected: {text}"),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn a_single_item_body_reads_its_type_faults_as_the_service_does() {
+        // Each body with a name the service refuses. `true` is a type fault
+        // the service answers ahead of that name, `false` a fault it answers
+        // after it (measured 2026-12-24, us-east-1).
+        let key = json!({"pk": {"S": "a"}});
+        let rows = [
+            ("PutItem", json!({"Item": "x"}), true),
+            ("PutItem", json!({"Item": {"pk": "a"}}), true),
+            ("PutItem", json!({"Item": {"pk": {"B": "!!"}}}), true),
+            (
+                "PutItem",
+                json!({"Item": "x", "ReturnValues": "BOGUS"}),
+                true,
+            ),
+            ("PutItem", json!({"Item": key, "Expected": "x"}), true),
+            ("GetItem", json!({"Key": key, "ConsistentRead": "x"}), true),
+            (
+                "GetItem",
+                json!({"Key": key, "ProjectionExpression": 5}),
+                true,
+            ),
+            (
+                "UpdateItem",
+                json!({"Key": key, "UpdateExpression": 5}),
+                true,
+            ),
+            ("DeleteItem", json!({"Key": {"pk": "a"}}), true),
+            ("PutItem", json!({"Item": {"pk": {"B": "YQ"}}}), false),
+            ("PutItem", json!({"Item": {"pk": {"X": "1"}}}), false),
+            ("PutItem", json!({"Item": {"pk": null}}), false),
+            (
+                "PutItem",
+                json!({"Item": key, "ReturnValues": "BOGUS"}),
+                false,
+            ),
+            ("PutItem", json!({"Item": key, "Bogus": 5}), false),
+            (
+                "GetItem",
+                json!({"Key": key, "ConsistentRead": "true"}),
+                false,
+            ),
+            ("Query", json!({"Limit": "x"}), false),
+        ];
+        for (operation, mut body, fault) in rows {
+            body["TableName"] = json!("ab");
+            let answer = super::single_item_type_fault(operation, &body);
+            assert_eq!(
+                matches!(answer, Some(DynamoDbError::SerializationException(_))),
+                fault,
+                "{operation} {body}: {answer:?}"
+            );
+            assert!(fault || answer.is_none(), "{operation} {body}: {answer:?}");
         }
     }
 }

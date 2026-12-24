@@ -653,7 +653,10 @@ async fn serve_request(
                 // rules, a batch outside its count limits, an IAM denial)
                 // records UserErrors and RequestCount, as a request the engine
                 // refuses does. A storage fault of the key info lookup records
-                // SystemErrors in place of UserErrors.
+                // SystemErrors in place of UserErrors. A single-item request
+                // with a value of the wrong JSON type gets that fault first,
+                // as the service reads the body before it checks anything.
+                let e = extenddb_engine::single_item_type_fault(operation, &input).unwrap_or(e);
                 record_refused_request(&state.metrics, &e, &account_id, operation);
                 return Err(Refused {
                     error: e,
