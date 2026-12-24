@@ -313,9 +313,7 @@ pub(crate) async fn authorize_request(
                 ));
             }
             authz_resource::GetRecordsResource::Invalid => {
-                return Err(DynamoDbError::ValidationException(
-                    "Invalid ShardIterator".to_owned(),
-                ));
+                return Err(extenddb_engine::get_records_iterator_fault(input));
             }
         }
     } else {
