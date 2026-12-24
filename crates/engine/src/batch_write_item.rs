@@ -294,9 +294,11 @@ async fn write_batch(
     // A batch of which no request applied is an error. The same measurement
     // answered 500 InternalServerError for batches whose requests were all on
     // held items (one request or two), and never 200 with every request
-    // unprocessed. This server answers 503 ServiceUnavailable, which the SDKs
-    // retry with backoff, so a client's UnprocessedItems loop cannot spin on a
-    // batch that makes no progress. Each failed request spends its own retry
+    // unprocessed. A batch whose every deferral was a conflict answers 500
+    // InternalServerError as the service does (measured again 2026-12-23: 4
+    // shapes, 150 batches each, two runs). A batch with a transient or
+    // connection deferral answers 503 ServiceUnavailable, the answer for a
+    // storage fault that no request of the batch got past. Each failed request spends its own retry
     // budget first, so a batch of 25 contended requests can spend 25 budgets
     // before it answers. On MongoDB the requests also share one contention
     // deadline, measured from the start of the batch (the request clock scope
@@ -329,6 +331,8 @@ async fn write_batch(
     // The error of the last request that was not applied, for the warning
     // logged once per batch below.
     let mut last_error = String::new();
+    // A deferral for a storage fault, not for contention or a throttle.
+    let mut storage_fault = false;
     // The first throttle error; `throttled_tables` counts the throttled requests.
     let mut first_throttle: Option<DynamoDbError> = None;
 
@@ -401,6 +405,8 @@ async fn write_batch(
                         "BatchWriteItem: write not applied after {applied} committed; it is reported in UnprocessedItems if another request of the batch applies"
                     );
                     last_error = e.to_string();
+                    storage_fault |=
+                        matches!(e, StorageError::Transient(_) | StorageError::Connection(_));
                     if matches!(e, StorageError::Connection(_)) {
                         // The backend is unreachable and the requests after
                         // this one would wait on it as well: leave them, and
@@ -472,8 +478,10 @@ async fn write_batch(
         let all_throttled = throttled_tables.values().sum::<u32>() as usize == not_applied;
         let outcome = if applied == 0 && all_throttled {
             "every request was throttled and the batch answers the first throttle error"
-        } else if applied == 0 {
+        } else if applied == 0 && storage_fault {
             "no request applied and the batch answers 503"
+        } else if applied == 0 {
+            "no request applied and the batch answers 500"
         } else {
             "they are returned in UnprocessedItems"
         };
@@ -490,9 +498,11 @@ async fn write_batch(
             {
                 return Err(e);
             }
-            return Err(DynamoDbError::ServiceUnavailable(
-                "Service is temporarily unavailable".to_owned(),
-            ));
+            return Err(if storage_fault {
+                DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned())
+            } else {
+                DynamoDbError::InternalServerError("Internal server error".to_owned())
+            });
         }
     }
 
