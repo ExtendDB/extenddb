@@ -74,22 +74,6 @@ impl CassandraEngine {
                 (rcu, wcu)
             });
 
-        // No-op rejection: PROVISIONED billing with identical throughput values.
-        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
-            && let Some(ref pt) = input.provisioned_throughput
-        {
-            let is_provisioned = stored_bm.as_deref() == Some("PROVISIONED") || stored_bm.is_none();
-            if is_provisioned
-                && cur_rcu == pt.read_capacity_units
-                && cur_wcu == pt.write_capacity_units
-            {
-                return Err(StorageError::throughput_unchanged(
-                    (cur_rcu, cur_wcu),
-                    (pt.read_capacity_units, pt.write_capacity_units),
-                ));
-            }
-        }
-
         // Reject ProvisionedThroughput when the effective billing mode is PAY_PER_REQUEST.
         // Covers the case where BillingMode is omitted but the table is already PAY_PER_REQUEST.
         if input.provisioned_throughput.is_some() {
@@ -118,10 +102,27 @@ impl CassandraEngine {
             table_class: stored_table_class.as_deref(),
         };
         let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change
+        if (capacity_change || input.provisioned_throughput.is_some())
             && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
         {
             return Err(capacity_change_in_window(&input.table_name));
+        }
+        // No-op rejection: identical throughput values, with or without BillingMode.
+        // After the window check, because inside the window the stored units are
+        // those of the change that opened it.
+        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
+            && let Some(ref pt) = input.provisioned_throughput
+        {
+            let is_provisioned = stored_bm.as_deref() == Some("PROVISIONED") || stored_bm.is_none();
+            if is_provisioned
+                && cur_rcu == pt.read_capacity_units
+                && cur_wcu == pt.write_capacity_units
+            {
+                return Err(StorageError::throughput_unchanged(
+                    (cur_rcu, cur_wcu),
+                    (pt.read_capacity_units, pt.write_capacity_units),
+                ));
+            }
         }
         let opens_window = enters_updating(&input, &stored);
         // Counted on the value read here. The write of the `tables` row below

@@ -325,10 +325,24 @@ impl PostgresEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        // No-op rejection: setting same billing mode to PROVISIONED with same
-        // throughput values is rejected by DynamoDB. This check runs under the
-        // FOR UPDATE lock to eliminate the TOCTOU race that existed when the
-        // check was in the engine layer.
+        // Of capacity changes sent at the same moment, the first to take the
+        // row lock opens the window and the others read it here.
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
+            table_class: stored_table_class.as_deref(),
+        };
+        if in_window == Some(true)
+            && (changes_capacity(&input, &stored) || input.provisioned_throughput.is_some())
+        {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        // No-op rejection: the same throughput values are rejected by DynamoDB,
+        // with or without BillingMode. This check runs under the FOR UPDATE
+        // lock to eliminate the TOCTOU race that existed when the check was in
+        // the engine layer. It follows the window check, because inside the
+        // window the stored units are those of the change that opened it.
         if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
             && let Some(ref pt) = input.provisioned_throughput
         {
@@ -345,18 +359,6 @@ impl PostgresEngine {
                     (pt.read_capacity_units, pt.write_capacity_units),
                 ));
             }
-        }
-
-        // Of capacity changes sent at the same moment, the first to take the
-        // row lock opens the window and the others read it here.
-        let stored = StoredCapacity {
-            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: stored_throughput
-                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
-            table_class: stored_table_class.as_deref(),
-        };
-        if in_window == Some(true) && changes_capacity(&input, &stored) {
-            return Err(capacity_change_in_window(&input.table_name));
         }
         // Counted under the row lock and on the database clock, as the
         // UPDATING window below, so of class changes sent at the same moment

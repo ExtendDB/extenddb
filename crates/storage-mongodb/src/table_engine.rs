@@ -1011,6 +1011,14 @@ impl MongoEngine {
             units: stored_units,
             table_class: table_doc.get_str("table_class").ok(),
         };
+        let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
+        let capacity_change = changes_capacity(&input, &stored);
+        let in_window = transition_read.is_some_and(|at| at > bson::DateTime::now());
+        if (capacity_change || input.provisioned_throughput.is_some()) && in_window {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        // After the window check: inside it the stored units are those of the
+        // change that opened it.
         if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
             && !stored.pay_per_request
             && let Some(pt) = &input.provisioned_throughput
@@ -1020,11 +1028,6 @@ impl MongoEngine {
                 stored.units,
                 (pt.read_capacity_units, pt.write_capacity_units),
             ));
-        }
-        let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
-        let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
-            return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that

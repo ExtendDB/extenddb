@@ -74,3 +74,40 @@ def test_same_units_are_refused_after_a_raise(dynamodb_client, table_factory):
     )
     wait_for_active(dynamodb_client, name)
     _assert_refused(dynamodb_client, 9, 11, TableName=name)
+
+
+@pytest.mark.parametrize("units", [(5, 11), (9, 7)], ids=["read-equal", "write-equal"])
+def test_units_with_one_side_equal_are_accepted(dynamodb_client, table_factory, units):
+    name = _provisioned(table_factory, 5, 7)
+    resp = dynamodb_client.update_table(
+        TableName=name,
+        ProvisionedThroughput={"ReadCapacityUnits": units[0], "WriteCapacityUnits": units[1]},
+    )
+    assert resp["TableDescription"]["TableStatus"] == "UPDATING"
+
+
+@pytest.mark.parametrize(
+    "extra, sentence",
+    [
+        ({"TableClass": "STANDARD_INFREQUENT_ACCESS"}, "TableClass"),
+        ({"DeletionProtectionEnabled": True}, "DeletionProtection"),
+    ],
+    ids=["table-class", "deletion-protection"],
+)
+def test_same_units_beside_a_table_setting_get_the_only_operation_refusal(
+    dynamodb_client, table_factory, extra, sentence
+):
+    name = _provisioned(table_factory, 5, 7)
+    for _ in range(2):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_table(
+                TableName=name,
+                ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 7},
+                **extra,
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            "One or more parameter values were invalid: "
+            f"{sentence} modification must be the only operation in the request"
+        )

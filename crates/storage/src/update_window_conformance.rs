@@ -11,13 +11,18 @@
 //!   window, as before windows existed. A switch of that on-demand table to
 //!   `PROVISIONED` is then accepted.
 //! - A `ProvisionedThroughput` equal to the stored units is refused as the
-//!   service refuses it, and the table stays `ACTIVE`.
+//!   service refuses it, and the table stays `ACTIVE`. The refusal text is
+//!   pinned by the wire tests; here the check is of the error kind. Units
+//!   with one side equal and the other changed are accepted and answer
+//!   `UPDATING` (measured 2026-12-24).
 //! - Of [`CONCURRENT`] capacity changes sent at the same moment, one applies
 //!   and answers `UPDATING`. Each other one gets the service's
 //!   `ResourceInUseException` text, as
 //!   [`StorageError::IndexesInUse`](crate::error::StorageError::IndexesInUse).
 //!   The table then reports `UPDATING` and the units of the change that
-//!   applied.
+//!   applied. A request with those units, which now equal the stored ones,
+//!   gets the same `ResourceInUseException` text, as the service keeps the
+//!   old units until the change finishes.
 //! - A `DeletionProtectionEnabled` change inside that window answers `ACTIVE`.
 
 use futures::future::{BoxFuture, join_all};
@@ -36,7 +41,8 @@ pub const CONCURRENT: i64 = 8;
 /// Writes `control_plane_delay_seconds` in the backend's settings.
 pub type SetDelay<'a> = &'a (dyn Fn(&'static str) -> BoxFuture<'static, ()> + Sync);
 
-/// Run the check on tables named `<prefix>p` and `<prefix>d` of `account_id`.
+/// Run the check on tables named `<prefix>p`, `<prefix>d`, `<prefix>r` and
+/// `<prefix>w` of `account_id`.
 pub async fn run(
     engine: &dyn TableEngine,
     account_id: &str,
@@ -45,6 +51,8 @@ pub async fn run(
 ) {
     let provisioned = format!("{prefix}p");
     let on_demand = format!("{prefix}d");
+    let read_equal = format!("{prefix}r");
+    let write_equal = format!("{prefix}w");
     set_delay("0").await;
     create(
         engine,
@@ -54,6 +62,16 @@ pub async fn run(
         "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
     )
     .await;
+    for table in [&read_equal, &write_equal] {
+        create(
+            engine,
+            account_id,
+            table,
+            &json!({"BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+        )
+        .await;
+    }
     create(
         engine,
         account_id,
@@ -96,6 +114,14 @@ pub async fn run(
         TableStatus::Active,
         "after the refusal"
     );
+    for (table, units) in [(&read_equal, (5, 6)), (&write_equal, (6, 5))] {
+        let members = json!({"ProvisionedThroughput":
+            {"ReadCapacityUnits": units.0, "WriteCapacityUnits": units.1}});
+        let desc = update(engine, account_id, table, &members)
+            .await
+            .unwrap_or_else(|e| panic!("{members}: {e:?}"));
+        assert_eq!(desc.table_status, TableStatus::Updating, "{members}");
+    }
     let switch = json!({"BillingMode": "PROVISIONED",
         "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
     let desc = update(engine, account_id, &on_demand, &switch)
@@ -137,6 +163,13 @@ pub async fn run(
         desc.provisioned_throughput.write_capacity_units,
     );
     assert_eq!(units, (applied[0], applied[0]), "the stored units");
+    let again = json!({"ProvisionedThroughput":
+        {"ReadCapacityUnits": applied[0], "WriteCapacityUnits": applied[0]}});
+    assert!(
+        matches!(update(engine, account_id, &provisioned, &again).await,
+            Err(StorageError::IndexesInUse(m)) if m == iops),
+        "the units of the change that applied"
+    );
 
     let desc = update(
         engine,

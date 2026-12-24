@@ -25,6 +25,7 @@ STREAM_VIEW_TYPE_REQUIRED = (
 NO_DEFINITION = "Invalid KeySchema: Some index key attribute have no definition"
 STREAM_NO_VIEW = {"StreamEnabled": True}
 WARM = {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000}
+UNITS = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}
 
 
 def _validation_message(exc_info) -> str:
@@ -141,6 +142,31 @@ NEVER_CREATED_ROWS = [
         "One or more parameter values were invalid: "
         "ProvisionedThroughput must be specified when BillingMode is PROVISIONED",
         id="missing-throughput-before-the-view-type",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, "TableClass": "STANDARD_INFREQUENT_ACCESS"},
+        "One or more parameter values were invalid: "
+        "TableClass modification must be the only operation in the request",
+        id="table-class-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, "DeletionProtectionEnabled": True},
+        "One or more parameter values were invalid: "
+        "DeletionProtection modification must be the only operation in the request",
+        id="deletion-protection-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {
+            "ProvisionedThroughput": UNITS,
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "DeletionProtectionEnabled": True,
+        },
+        "One or more parameter values were invalid: "
+        "TableClass modification must be the only operation in the request",
+        id="table-class-before-deletion-protection-beside-throughput",
     ),
     pytest.param(
         "update_table",

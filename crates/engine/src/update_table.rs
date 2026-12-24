@@ -219,6 +219,21 @@ pub async fn handle_update_table(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
+    // TableClass and DeletionProtectionEnabled stand alone beside a table
+    // ProvisionedThroughput too, whether or not the units change and whether
+    // or not the table exists, TableClass first (measured 2026-12-24).
+    if input.provisioned_throughput.is_some() {
+        if input.table_class.is_some() {
+            return Err(DynamoDbError::ValidationException(
+                extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
+            ));
+        }
+        if input.deletion_protection_enabled.is_some() {
+            return Err(DynamoDbError::ValidationException(
+                extenddb_core::validation::DELETION_PROTECTION_MUST_BE_ONLY_OPERATION.to_owned(),
+            ));
+        }
+    }
     let companion = stream_change_companion(&input);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).

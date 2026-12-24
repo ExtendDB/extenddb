@@ -256,7 +256,24 @@ impl SqliteEngine {
             .map(|s| crate::table_helpers::parse_json(s, "provisioned_throughput"))
             .transpose()?;
 
-        // No-op rejection: same PROVISIONED throughput.
+        // Decided under the write lock, so of capacity changes sent at the
+        // same moment the first opens the window and the others are refused.
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
+            table_class: stored_table_class.as_deref(),
+        };
+        let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc());
+        if in_window
+            && (changes_capacity(&input, &stored) || input.provisioned_throughput.is_some())
+        {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        // No-op rejection: same PROVISIONED throughput. After the window check,
+        // because inside the window the stored units are those of the change that
+        // opened it.
         if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
             && let Some(ref pt) = input.provisioned_throughput
         {
@@ -274,19 +291,6 @@ impl SqliteEngine {
             }
         }
 
-        // Decided under the write lock, so of capacity changes sent at the
-        // same moment the first opens the window and the others are refused.
-        let stored = StoredCapacity {
-            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: stored_throughput
-                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
-            table_class: stored_table_class.as_deref(),
-        };
-        let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
-            .is_some_and(|at| at > time::OffsetDateTime::now_utc());
-        if in_window && changes_capacity(&input, &stored) {
-            return Err(capacity_change_in_window(&input.table_name));
-        }
         // Counted under the write lock, so of class changes sent at the same
         // moment no more than the limit apply.
         let class_updates = if input.table_class.is_some() {
