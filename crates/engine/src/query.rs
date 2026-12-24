@@ -177,6 +177,22 @@ pub async fn handle_query(
         }
     }
 
+    // No key condition at all, and an empty legacy KeyConditions, are refused
+    // ahead of the Select checks, on a table and on every index type
+    // (measured 2026-12-18 and on a vector index 2026-12-23, two sends each).
+    // The empty KeyConditions is refused here, before its desugar below
+    // reports a missing key schema element.
+    refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
+
+    // Validate Select vs ProjectionExpression and index requirements (shared
+    // with Scan so both reject the same combinations identically). The service
+    // reports them ahead of every key condition fault: a missing key schema
+    // element, a missing HASH equality, a wrong-typed value, an entry outside
+    // the key schema, for KeyConditionExpression and legacy KeyConditions
+    // alike (measured 2026-12-18), and ahead of the vector index refusal
+    // (measured 2026-12-23).
+    validate_select(&input)?;
+
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
     // and the attribute types of the queried table or index.
@@ -190,8 +206,7 @@ pub async fn handle_query(
         None => {
             let Some(ref kc) = input.key_conditions else {
                 return Err(DynamoDbError::ValidationException(
-                    "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                        .to_owned(),
+                    EITHER_KEY_CONDITION.to_owned(),
                 ));
             };
             let (kc_parsed, kc_maps) = desugar_key_conditions(
@@ -204,8 +219,9 @@ pub async fn handle_query(
     };
 
     // A vector index is searched only via the vector search API, never
-    // queried. Measured 2026-08-20: the service refuses after the
-    // KeyConditionExpression presence and syntax checks, hence below the parse.
+    // queried. Measured 2026-08-20 and 2026-12-23: the service refuses after
+    // the key condition presence, syntax and Select checks, hence below the
+    // parse.
     if vector_index_named {
         return Err(DynamoDbError::ValidationException(
             VECTOR_INDEX_QUERY_NOT_SUPPORTED.to_owned(),
@@ -254,8 +270,9 @@ pub async fn handle_query(
     // classifier did not check (`!check_types_here`). For a legacy value of
     // the wrong type on a single-attribute key schema, the service reports the
     // projection, Select, filter, QueryFilter and unused-value checks first
-    // (measured 2026-11-11 and 2026-11-12), so the classifier's check answers
-    // ahead of them there, where the service does not.
+    // (measured 2026-11-11 and 2026-11-12). The Select checks run above, so
+    // the classifier's check answers ahead of the others there, where the
+    // service does not.
     let multipart = extenddb_core::types::is_multipart_key_schema(&query_key_info.key_schema);
     let key_schema_definitions: Vec<extenddb_core::types::AttributeDefinition> = query_key_info
         .attribute_definitions
@@ -308,10 +325,6 @@ pub async fn handle_query(
             }
         }
     }
-
-    // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Scan so both reject the same combinations identically).
-    validate_select(&input)?;
 
     // A key condition that skipped the classification above is refused here,
     // the key schema of the table or index queried picking the wording. An
@@ -644,6 +657,22 @@ fn check_hash_value_types(
         }
     }
     Ok(())
+}
+
+const EITHER_KEY_CONDITION: &str = "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.";
+
+/// The refusals of a request with no usable key condition, which the service
+/// reports ahead of the Select checks.
+fn refuse_absent_key_condition(
+    input: &extenddb_core::types::QueryInput,
+    has_expression: bool,
+) -> Result<(), DynamoDbError> {
+    let text = match (&input.key_conditions, has_expression) {
+        (None, false) => EITHER_KEY_CONDITION,
+        (Some(kc), false) if kc.is_empty() => "Conditions must be at least length 1",
+        _ => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(text.to_owned()))
 }
 
 /// The Select and ProjectionExpression checks shared with Scan.
