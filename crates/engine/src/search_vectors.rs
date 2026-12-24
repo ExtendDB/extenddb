@@ -98,7 +98,9 @@ pub async fn handle_search_vectors(
 }
 
 /// Handle a `SearchVectors` request that [`check_search_vectors_request`]
-/// checked for the account and storage engine of `ctx`.
+/// checked for the account and storage engine of `ctx`. The server calls this
+/// in place of [`crate::dispatch_with_throttle_events`], inside the request
+/// scope, so it writes that function's trace event at entry.
 ///
 /// # Errors
 ///
@@ -108,6 +110,7 @@ pub async fn handle_checked_search_vectors(
     checked: CheckedSearchVectors,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::trace_dispatch_entry("SearchVectors");
     search(checked.0, ctx).await
 }
 
@@ -141,25 +144,35 @@ async fn search(
         )
         .await
         .map_err(storage_err_to_dynamo)?;
-    let vector_index = table
+    let found = table
         .vector_indexes
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .find(|vi| vi.index_name == input.index_name)
-        // An index that is not ACTIVE cannot serve, and the service reports that by
-        // saying the table does not have the index at all: measured four times
-        // against DynamoDB on 2026-08-11 while an index sat in CREATING, which
-        // returned exactly this message rather than naming the status.
-        //
-        // Filtered here rather than excluded from DescribeTable, because
-        // DescribeTable MUST still report a CREATING index with its status and
-        // `Backfilling` member; only the search path treats it as absent.
-        //
-        // This is load-bearing now that the backfill runs asynchronously. While it
-        // was awaited inline inside one transaction, a partially populated index was
-        // unobservable; a search can now arrive mid-build and must be refused rather
-        // than answered from incomplete data.
+        .find(|vi| vi.index_name == input.index_name);
+    // An index that is not ACTIVE cannot serve. While it allocates resources
+    // (`Backfilling` false) the service says the table does not have the index at
+    // all, and once its backfill runs it names the backfill: measured against
+    // DynamoDB on 2026-12-16, on four tables. The phase comes from the same
+    // classifier as the Query and Scan refusals.
+    //
+    // Refused here rather than excluded from DescribeTable, because DescribeTable
+    // MUST still report a CREATING index with its status and `Backfilling`
+    // member; only the search path refuses it.
+    //
+    // This is load-bearing now that the backfill runs asynchronously. While it
+    // was awaited inline inside one transaction, a partially populated index was
+    // unobservable; a search can now arrive mid-build and must be refused rather
+    // than answered from incomplete data.
+    if crate::index_helpers::classify_vector_index_read(found)
+        == crate::index_helpers::VectorIndexReadRefusal::Backfilling
+    {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Cannot search backfilling vector index: {}",
+            input.index_name
+        )));
+    }
+    let vector_index = found
         .filter(|vi| vi.index_status.is_active())
         .ok_or_else(|| {
             DynamoDbError::ValidationException(format!(

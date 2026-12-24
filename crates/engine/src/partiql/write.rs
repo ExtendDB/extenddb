@@ -15,19 +15,24 @@
 //! handlers, so the measured classic semantics (condition evaluation, capacity,
 //! item sizing, error mapping) are reused rather than re-implemented.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
-use extenddb_core::partiql::ast::{Operand, Returning, WhereExpr};
+use extenddb_core::partiql::ast::{DeleteStatement, Operand, Returning, WhereExpr};
 use extenddb_core::partiql::plan::SCALAR_KEY_REFUSAL;
 use extenddb_core::types::{AttributeValue, ScalarAttributeType, TableKeyInfo};
 use extenddb_core::validation::IndexKeyRef;
 
 use super::authorize::Gate;
 use super::{SingleRequest, bind_parameter, common};
+use crate::expression_helpers::{
+    build_expression_maps, parse_condition_checked, parse_update_expr_checked,
+};
 use crate::{DispatchResult, OperationContext};
 
 use delete::run_delete;
@@ -35,7 +40,7 @@ use expr_builder::ExprBuilder;
 use insert::run_insert;
 use update::run_update;
 
-pub(super) use delete::build_delete_parts;
+pub(super) use delete::{DeleteParts, build_delete_parts};
 pub(super) use exists::build_exists_parts;
 pub(super) use insert::{PutParts, build_insert_parts, insert_refusal};
 pub(super) use update::{
@@ -78,32 +83,51 @@ pub(super) async fn run(
     }
 }
 
-/// Translate a parsed write statement into the request it runs as, without
-/// running it: the checks [`run`] makes before it authorizes the statement.
+/// Translate a `DELETE` into the request it runs as, without running it: the
+/// checks [`run`] makes before it authorizes the statement.
 ///
 /// # Errors
 ///
 /// The refusal [`run`] answers for a statement that fails one of them.
-pub(super) async fn check_translation(
+pub(super) async fn translate_delete(
     ctx: &OperationContext,
-    stmt: &Statement,
+    delete: &DeleteStatement,
     params: &[AttributeValue],
-) -> Result<(), DynamoDbError> {
-    match stmt {
-        Statement::Insert(insert) => build_insert_parts(ctx, insert, params).await.map(drop),
-        Statement::Update(update) => build_update_parts(ctx, update, params).await.map(drop),
-        Statement::Delete(delete) => {
-            if let Some(returning) = delete.returning
-                && returning != Returning::AllOld
-            {
-                return Err(invalid_delete_returning(returning));
-            }
-            build_delete_parts(ctx, delete, params).await.map(drop)
-        }
-        Statement::Select(_) | Statement::Exists(_) => Err(DynamoDbError::InternalServerError(
-            "SELECT or EXISTS routed to the write executor".to_owned(),
-        )),
+) -> Result<DeleteParts, DynamoDbError> {
+    if let Some(returning) = delete.returning
+        && returning != Returning::AllOld
+    {
+        return Err(invalid_delete_returning(returning));
     }
+    build_delete_parts(ctx, delete, params).await
+}
+
+/// Check the condition and the update expression of a write's request as
+/// `UpdateItem` and `DeleteItem` check them, the condition first. The names
+/// and values are the request's maps in wire form.
+///
+/// # Errors
+///
+/// The refusal of the condition or the update expression, with the label
+/// that names the expression, or the error of a map that does not read back
+/// (see [`from_wire`]).
+pub(super) fn check_expressions(
+    limits: &LimitsConfig,
+    condition: Option<&str>,
+    update: Option<&str>,
+    names: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Result<(), DynamoDbError> {
+    let names: HashMap<String, String> = from_wire(names)?;
+    let values: HashMap<String, AttributeValue> = from_wire(values)?;
+    let maps = build_expression_maps(Some(&names), Some(&values));
+    if let Some(condition) = condition {
+        parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
+    }
+    if let Some(update) = update {
+        parse_update_expr_checked(update, &maps, limits)?;
+    }
+    Ok(())
 }
 
 // --- response shaping -----------------------------------------------------
@@ -232,6 +256,76 @@ fn wire_key(
         );
     }
     Ok(key)
+}
+
+/// The member that the `ClientRequestToken` of an `ExecuteTransaction` write
+/// is compared by: `member`, the `TransactWriteItems` member that `stmt` runs
+/// as, with the condition the service compares the statement by in place of
+/// the one it runs. The service compares the `WHERE` without its key
+/// equalities and as written (see `ExprBuilder::compared`): an `UPDATE` as
+/// `attribute_exists` of the partition key `AND` that, a `DELETE` and an
+/// `EXISTS` as that alone (measured 2026-12-17). An `INSERT` is compared by
+/// the member it runs as. The evaluator keeps its own member, whose condition
+/// is written for the evaluator (see `expr_bridge::condition_text`).
+///
+/// # Errors
+///
+/// The errors the member's own translation gives, which it passed.
+pub(super) async fn compared_member(
+    ctx: &OperationContext,
+    stmt: &Statement,
+    params: &[AttributeValue],
+    mut member: Value,
+) -> Result<Value, DynamoDbError> {
+    let (table, where_clause, action) = match stmt {
+        Statement::Update(update) => (&update.table, update.where_clause.as_ref(), "Update"),
+        Statement::Delete(delete) => (&delete.table, Some(&delete.where_clause), "Delete"),
+        Statement::Exists(select) => (
+            &select.from.table,
+            select.where_clause.as_ref(),
+            "ConditionCheck",
+        ),
+        Statement::Insert(_) | Statement::Select(_) => return Ok(member),
+    };
+    let (Some(where_clause), Some(Value::Object(op))) = (where_clause, member.get_mut(action))
+    else {
+        return Ok(member);
+    };
+    let key_info = ctx
+        .table_key_info(table)
+        .await
+        .map_err(crate::create_table::storage_err_to_dynamo)?;
+    let (pk_name, sk_name) = key_names(&key_info)?;
+    let residual = match common::where_key(where_clause, pk_name, sk_name, params) {
+        common::WhereKey::Pinned { residual, .. } => Some(residual),
+        _ => None,
+    };
+    let map = |op: &Map<String, Value>, key| op.get(key).and_then(Value::as_object).cloned();
+    let mut names = map(op, "ExpressionAttributeNames").unwrap_or_default();
+    let mut values = map(op, "ExpressionAttributeValues").unwrap_or_default();
+    let mut builder = ExprBuilder::following(&names, &values);
+    let compared = builder.compared(where_clause, residual.as_deref(), params)?;
+    let condition = if action == "Update" {
+        let exists = format!("attribute_exists({})", builder.name(pk_name));
+        Some(match compared {
+            Some(further) => format!("({exists} AND {further})"),
+            None => exists,
+        })
+    } else {
+        compared
+    };
+    match condition {
+        Some(condition) => op.insert("ConditionExpression".to_owned(), Value::String(condition)),
+        None => op.remove("ConditionExpression"),
+    };
+    names.extend(builder.names);
+    values.extend(builder.values);
+    op.insert("ExpressionAttributeNames".to_owned(), Value::Object(names));
+    op.insert(
+        "ExpressionAttributeValues".to_owned(),
+        Value::Object(values),
+    );
+    Ok(member)
 }
 
 /// Build a condition expression from residual WHERE terms, or `None` when there

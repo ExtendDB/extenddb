@@ -20,6 +20,7 @@ fn index() -> VectorIndexKeyInfo {
             projection_type: ProjectionType::All,
             non_key_attributes: None,
         },
+        active: true,
     }
 }
 

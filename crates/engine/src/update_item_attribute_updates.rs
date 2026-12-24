@@ -77,7 +77,8 @@ pub(super) fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }

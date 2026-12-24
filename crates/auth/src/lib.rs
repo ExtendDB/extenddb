@@ -5,12 +5,14 @@
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
 //! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
-//! cache of a local credential store) and the locked key store (`secmem`).
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
 pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
@@ -150,11 +152,11 @@ impl AuthProvider for BuiltinAuthProvider {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<AuthIdentity, DynamoDbError> {
-        // Extract Authorization header
+        // Extract Authorization header. An absent header reads as an empty
+        // value, which the parse answers as a request with no header.
         let auth_header = headers
             .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(DynamoDbError::missing_authentication_token)?;
+            .map_or(&b""[..], |value| value.as_bytes());
 
         // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
         // DynamoDB reads the parts by position on these operations when the
@@ -162,25 +164,9 @@ impl AuthProvider for BuiltinAuthProvider {
         // on the other operations. The body is not checked here, so these
         // operations read the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
-        let by_position = headers
-            .get("x-amz-target")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
-            .is_some_and(|operation| {
-                matches!(
-                    operation,
-                    "PutItem"
-                        | "GetItem"
-                        | "DeleteItem"
-                        | "UpdateItem"
-                        | "Query"
-                        | "Scan"
-                        | "BatchGetItem"
-                        | "TransactGetItems"
-                        | "TransactWriteItems"
-                )
-            });
-        let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
+        let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
+        let parsed = sigv4::parse::parse_authorization(auth_header, has_date, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key

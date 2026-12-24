@@ -17,8 +17,8 @@ use super::resolver::{ExpressionMaps, resolve_element_name, resolve_path};
 
 /// Apply a list of update actions to an item.
 ///
-/// Modifies `item` in place. Actions are applied in order: all SET actions
-/// first, then all REMOVE actions (matching `DynamoDB`'s documented behavior).
+/// Modifies `item` in place: SET, then ADD and DELETE, then REMOVE, with the
+/// paths resolved against the pre-update item as [`remove`] describes.
 ///
 /// # Errors
 ///
@@ -45,28 +45,26 @@ pub(crate) fn apply_update(
         == 1;
     for action in actions {
         if let UpdateAction::Set { path, value } = action {
+            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
             let resolved_value = evaluate_set_value(value, &snapshot, maps, each_first)?;
             set_path(item, path, resolved_value, maps)?;
         }
     }
     for action in actions {
-        if let UpdateAction::Remove { path } = action {
-            remove_path(item, path, maps)?;
-        }
-    }
-    for action in actions {
         if let UpdateAction::Add { path, value } = action {
+            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
             let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
             apply_add(item, path, resolved_value, maps)?;
         }
     }
     for action in actions {
         if let UpdateAction::Delete { path, value } = action {
+            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
             let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
             apply_delete(item, path, &resolved_value, maps)?;
         }
     }
-    Ok(())
+    remove::apply_removals(actions, &snapshot, item, maps)
 }
 
 /// Apply a list of update actions and validate the resulting item image
@@ -555,15 +553,9 @@ fn set_nested(
                 )),
             }
         }
-        (PathElement::Index(idx), AttributeValue::L(list)) => {
-            if *idx < list.len() {
-                set_nested(&mut list[*idx], &path[1..], value, maps)
-            } else {
-                Err(DynamoDbError::ValidationException(
-                    "The provided expression refers to an attribute that does not exist in the item"
-                        .to_owned(),
-                ))
-            }
+        // An index past the end is invalid for update (measured 2026-11-20).
+        (PathElement::Index(idx), AttributeValue::L(list)) if *idx < list.len() => {
+            set_nested(&mut list[*idx], &path[1..], value, maps)
         }
         _ => Err(DynamoDbError::ValidationException(
             "The document path provided in the update expression is invalid for update".to_owned(),
@@ -647,6 +639,9 @@ fn resolve_path_to_value<'a>(
 ) -> Result<Option<&'a AttributeValue>, DynamoDbError> {
     resolve_path(elements, item, maps)
 }
+
+#[path = "update_remove.rs"]
+mod remove;
 
 #[cfg(test)]
 #[path = "update_evaluator_tests.rs"]

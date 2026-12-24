@@ -12,8 +12,8 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    BillingMode, ON_DEMAND_WARM_READ_UNITS, ON_DEMAND_WARM_WRITE_UNITS, TableDescription,
-    UpdateTableInput, WarmThroughput, WarmThroughputDefaults, epoch_seconds_now,
+    BillingMode, GsiDescription, ON_DEMAND_WARM_READ_UNITS, ON_DEMAND_WARM_WRITE_UNITS,
+    TableDescription, UpdateTableInput, WarmThroughput, WarmThroughputDefaults, epoch_seconds_now,
 };
 use extenddb_core::validation::{
     WarmThroughputSubject, validate_created_gsi_warm_throughput, validate_warm_throughput_on_update,
@@ -94,9 +94,10 @@ fn current_table_values(existing: &TableDescription) -> (BillingMode, (i64, i64)
 /// carries this reset.
 ///
 /// Global secondary indexes are not stored here: a provisioned index never
-/// set reports the on-demand minimum while the table is on-demand, and its
-/// own units again after a switch back; the service's behaviour for an index
-/// was not measured.
+/// set reports the on-demand minimum while the table is on-demand. The
+/// service keeps that minimum on the index after a switch back (measured on
+/// 2026-12-16: 12000/4000 with index units 3/3), but `ExtendDB` cannot switch a
+/// table with indexes back to `PROVISIONED` (#716).
 #[must_use]
 pub(crate) fn on_demand_switch_warm_throughput(
     existing: &TableDescription,
@@ -136,21 +137,63 @@ pub(crate) fn on_demand_switch_warm_throughput(
     })
 }
 
+/// The `WarmThroughput` an `UpdateTable` that sets the table's
+/// `ProvisionedThroughput` stores with the new units: each side of what the
+/// table reports now, at least its current units. `None` when the request
+/// sets no units or the table is on-demand after it.
+///
+/// Measured against `DynamoDB` in us-east-1 on 2026-12-16: each side of a
+/// provisioned table's warm throughput rises with its units and stays when the
+/// units go down. A 5/7 table raised to 25/30 reports 25/30, and 25/30 again
+/// after a decrease to 4/6; a change to 40/2 then reports 40/30. A 5/7 table
+/// lowered to 4/6 reports 5/7. A table created with 30/35 reports 40/35 after
+/// a change to 40/10, and a later `WarmThroughput` of 35 read units is refused
+/// as a decrease. Until the table is `ACTIVE` the service reports the pair
+/// from before the change with `Status: ACTIVE`, and checks a `WarmThroughput`
+/// request against it.
+///
+/// The backends store this pair through `WarmThroughputRecord::apply_update`
+/// with the new units: each side becomes the largest of the stored side, this
+/// pair and the new units, and the record reports this pair `ACTIVE` until
+/// its window ends. The current units are in the pair because an earlier
+/// release did not raise a stored record with the units, so a table it
+/// changed can store less than its units. Every change stores, so a raise and
+/// a decrease sent at one moment both reach the backend's merge, and the
+/// raise stays in either order. The client cannot send `WarmThroughput`
+/// beside `ProvisionedThroughput` (the only-operation rule refuses it), so a
+/// request reaching a backend with both carries this pair.
+#[must_use]
+pub(crate) fn provisioned_change_warm_throughput(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Option<WarmThroughput> {
+    input.provisioned_throughput.as_ref()?;
+    if crate::gsi_updates::pay_per_request_after(input, existing.billing_mode_summary.as_ref()) {
+        return None;
+    }
+    let (_, now) = current_table_values(existing);
+    let units = &existing.provisioned_throughput;
+    Some(WarmThroughput {
+        read_units_per_second: Some(now.0.max(units.read_capacity_units)),
+        write_units_per_second: Some(now.1.max(units.write_capacity_units)),
+    })
+}
+
 /// Apply the measured update rules to `input` against `existing`:
 ///
 /// - the table's `WarmThroughput` may not go below its current values
 ///   (the "for table" sentence);
 /// - an `Update` action's `WarmThroughput` may not go below the named
-///   index's current values (the "for index <name>" sentence), and the
-///   index must exist;
+///   index's current values (the "for index <name>" sentence);
 /// - a `Create` action's `WarmThroughput` follows the create rule under the
 ///   table's current billing mode.
 ///
+/// An `Update` that names an index the table does not have is refused later,
+/// by [`refuse_warm_updates_of_missing_indexes`].
+///
 /// # Errors
 ///
-/// `ValidationException` with the measured sentence;
-/// `ResourceNotFoundException` for an `Update` naming an index the table
-/// does not have.
+/// `ValidationException` with the measured sentence.
 pub(crate) fn validate_warm_throughput_updates(
     input: &UpdateTableInput,
     existing: &TableDescription,
@@ -167,18 +210,8 @@ pub(crate) fn validate_warm_throughput_updates(
         }
         if let Some(update) = &action.update
             && let Some(spec) = &update.warm_throughput
+            && let Some(gsi) = named_gsi(existing, &update.index_name)
         {
-            let gsi = existing
-                .global_secondary_indexes
-                .iter()
-                .flatten()
-                .find(|g| g.index_name == update.index_name)
-                .ok_or_else(|| {
-                    DynamoDbError::ResourceNotFoundException(format!(
-                        "Requested resource not found: Index {} for table {}",
-                        update.index_name, input.table_name
-                    ))
-                })?;
             let (rcu, wcu) = gsi.provisioned_throughput.as_ref().map_or((0, 0), |pt| {
                 (pt.read_capacity_units, pt.write_capacity_units)
             });
@@ -198,6 +231,42 @@ pub(crate) fn validate_warm_throughput_updates(
                 current,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// The GSI of `existing` named `name`.
+fn named_gsi<'a>(existing: &'a TableDescription, name: &str) -> Option<&'a GsiDescription> {
+    existing
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .find(|g| g.index_name == name)
+}
+
+/// Refuse an index `Update` with `WarmThroughput` that names an index the
+/// table does not have. `UpdateTable` checks it after an index `Update` that
+/// gets the PAY_PER_REQUEST sentence, as main did, and after the
+/// `WarmThroughput` value rules of every index action.
+///
+/// # Errors
+///
+/// `ResourceNotFoundException` for the first such `Update`.
+pub(crate) fn refuse_warm_updates_of_missing_indexes(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    if let Some(update) = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|a| a.update.as_ref())
+        .find(|u| u.warm_throughput.is_some() && named_gsi(existing, &u.index_name).is_none())
+    {
+        return Err(DynamoDbError::ResourceNotFoundException(format!(
+            "Requested resource not found: Index {} for table {}",
+            update.index_name, input.table_name
+        )));
     }
     Ok(())
 }
@@ -264,6 +333,7 @@ mod tests {
             previous_read_units_per_second: None,
             previous_write_units_per_second: None,
             updating_until: 0.0,
+            capacity_change: false,
         }));
         validate_warm_throughput_updates(
             &input(json!({"WarmThroughput": {"ReadUnitsPerSecond": 20000, "WriteUnitsPerSecond": 4000}})),
@@ -308,18 +378,20 @@ mod tests {
                 if m.contains("WriteUnitsPerSecond for WarmThroughput for index gsi is lower than current")),
             "{low:?}"
         );
-        let missing = validate_warm_throughput_updates(
-            &input(json!({"GlobalSecondaryIndexUpdates": [{"Update": {
-                "IndexName": "nope",
-                "WarmThroughput": {"ReadUnitsPerSecond": 12000}
-            }}]})),
-            &existing,
-        )
-        .expect_err("no such index");
-        assert!(matches!(
-            missing,
-            DynamoDbError::ResourceNotFoundException(_)
-        ));
+        // The value rules pass an index the table does not have, and the
+        // lookup refuses it.
+        let missing = input(json!({"GlobalSecondaryIndexUpdates": [{"Update": {
+            "IndexName": "nope",
+            "WarmThroughput": {"ReadUnitsPerSecond": 1}
+        }}]}));
+        validate_warm_throughput_updates(&missing, &existing).expect("left to the lookup");
+        let refused =
+            refuse_warm_updates_of_missing_indexes(&missing, &existing).expect_err("no such index");
+        assert!(
+            matches!(&refused, DynamoDbError::ResourceNotFoundException(m)
+                if m == "Requested resource not found: Index nope for table t"),
+            "{refused:?}"
+        );
     }
 
     /// A created index's WarmThroughput follows the create rule under the
@@ -363,6 +435,7 @@ mod tests {
             previous_read_units_per_second: None,
             previous_write_units_per_second: None,
             updating_until: 0.0,
+            capacity_change: false,
         })
     }
 
@@ -435,6 +508,127 @@ mod tests {
             ))),
             Some((50_000, 50_000))
         );
+    }
+
+    /// Measured 2026-12-16: a capacity change stores the pair the table
+    /// reports, at least its current units, and the backend's merge keeps each
+    /// side at the largest of the stored side, that pair and the new units.
+    /// Each row: the pair, then the value once the window ends.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one data table
+    fn a_capacity_change_keeps_the_highest_warm_throughput() {
+        let provisioned = |(read, write): (i64, i64), record| {
+            let mut table = provisioned_table(read, record);
+            table.provisioned_throughput.write_capacity_units = write;
+            table
+        };
+        let change = |(read, write): (i64, i64), billing: Option<&str>| {
+            let mut v = json!({"ProvisionedThroughput": {
+                "ReadCapacityUnits": read, "WriteCapacityUnits": write
+            }});
+            if let Some(mode) = billing {
+                v["BillingMode"] = json!(mode);
+            }
+            input(v)
+        };
+        for (row, existing, request, expected) in [
+            (
+                "raise, never set",
+                provisioned((5, 7), None),
+                change((25, 30), None),
+                Some(((5, 7), (25, 30))),
+            ),
+            (
+                "lower, never set",
+                provisioned((5, 7), None),
+                change((4, 6), None),
+                Some(((5, 7), (5, 7))),
+            ),
+            (
+                "lower below the stored pair",
+                provisioned((25, 30), stored(Some(25), Some(30))),
+                change((4, 6), None),
+                Some(((25, 30), (25, 30))),
+            ),
+            (
+                "40/2 over a stored 25/30",
+                provisioned((4, 6), stored(Some(25), Some(30))),
+                change((40, 2), None),
+                Some(((25, 30), (40, 30))),
+            ),
+            (
+                "40/10 over a created 30/35",
+                provisioned((5, 7), stored(Some(30), Some(35))),
+                change((40, 10), None),
+                Some(((30, 35), (40, 35))),
+            ),
+            (
+                "raise beside a read-only record",
+                provisioned((5, 5), stored(Some(100), None)),
+                change((10, 10), None),
+                Some(((100, 5), (100, 10))),
+            ),
+            (
+                "lower beside a read-only record",
+                provisioned((10, 10), stored(Some(100), None)),
+                change((5, 5), None),
+                Some(((100, 10), (100, 10))),
+            ),
+            (
+                "an earlier release raised 30/35 to 40/10, then 4/6",
+                provisioned((40, 10), stored(Some(30), Some(35))),
+                change((4, 6), None),
+                Some(((40, 35), (40, 35))),
+            ),
+            (
+                "an earlier release raised read 100 to 200/10, then 50/5",
+                provisioned((200, 10), stored(Some(100), None)),
+                change((50, 5), None),
+                Some(((200, 10), (200, 10))),
+            ),
+            (
+                "on-demand never set, to provisioned",
+                on_demand_table(None),
+                change((5, 5), Some("PROVISIONED")),
+                Some(((12_000, 4_000), (12_000, 4_000))),
+            ),
+            (
+                "on-demand with the stored minimum, to provisioned",
+                on_demand_table(stored(Some(12_000), Some(4_000))),
+                change((5, 5), Some("PROVISIONED")),
+                Some(((12_000, 4_000), (12_000, 4_000))),
+            ),
+            (
+                "units on an on-demand table",
+                on_demand_table(None),
+                change((5, 5), None),
+                None,
+            ),
+            (
+                "no units in the request",
+                provisioned_table(5, None),
+                input(json!({"DeletionProtectionEnabled": true})),
+                None,
+            ),
+        ] {
+            let warm = provisioned_change_warm_throughput(&request, &existing);
+            let settled = warm.map(|w| {
+                let units = request.provisioned_throughput.as_ref().expect("units");
+                WarmThroughputRecord::apply_update(
+                    existing.warm_throughput_record,
+                    &w,
+                    Some(units),
+                    0.0,
+                    0.0,
+                )
+                .effective(WarmThroughputDefaults::for_billing(
+                    false,
+                    units.read_capacity_units,
+                    units.write_capacity_units,
+                ))
+            });
+            assert_eq!(pair(warm).zip(settled), expected, "{row}");
+        }
     }
 
     #[test]

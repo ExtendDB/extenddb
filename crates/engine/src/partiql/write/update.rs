@@ -89,7 +89,7 @@ pub(super) async fn run_update(
     // The service sizes an UPDATE by its finished item alone, not by the
     // statement as it sizes UpdateItem (measured 2026-11-04).
     let finished_item_sizing = true;
-    let mut result = handle_update_item_with(body, ctx, finished_item_sizing)
+    let mut result = handle_update_item_with(body, ctx, finished_item_sizing, false)
         .await
         .map_err(|err| stored_vector_error(crate::partiql::bare_expression_error(err)))?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;

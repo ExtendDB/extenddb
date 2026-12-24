@@ -4,7 +4,8 @@ mod messages;
 
 pub use messages::{
     ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
-    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    error_message, hash_attributes_without_equality, missed_key_schema_element,
+    missed_range_element, query_conditions_exceed_key_attributes, validation_error,
     validation_errors, validation_errors_detected,
 };
 
@@ -126,8 +127,15 @@ pub enum DynamoDbError {
     /// `VECTOR_INDEX_COUNT_LIMIT_UPDATE`.
     #[error("{0}")]
     LimitExceededException(String),
+    /// HTTP 400. The message, the stored item the answer returns under
+    /// `ReturnValuesOnConditionCheckFailure` `ALL_OLD`, and the write units
+    /// the failed write consumed, which the answer does not carry (see
+    /// [`Self::condition_check_write_units`]). The item is boxed so that this
+    /// variant is not the largest one: every `Result` that carries the error
+    /// is at least as large as the error, and a PartiQL translation holds
+    /// such a `Result` on each level of its recursion.
     #[error("{0}")]
-    ConditionalCheckFailedException(String, Option<Item>),
+    ConditionalCheckFailedException(String, Option<Box<Item>>, f64),
     /// A PartiQL `INSERT` targeted a primary key that already exists.
     ///
     /// `INSERT` is create-only, so a duplicate full key fails with this error
@@ -147,7 +155,7 @@ pub enum DynamoDbError {
     IdempotentParameterMismatchException(String),
     #[error("{0}")]
     SerializationException(String),
-    /// SP-ERR-002: HTTP 404.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnknownOperationException(String),
     #[error("{0}")]
@@ -162,10 +170,10 @@ pub enum DynamoDbError {
     /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     MissingAuthenticationToken(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     IncompleteSignature(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnrecognizedClientException(String),
     /// Returned when session credentials (ASIA*) have expired.
@@ -259,9 +267,13 @@ pub enum DynamoDbError {
     /// SP-ERR-002: Per-request timeout. HTTP 408.
     #[error("{0}")]
     RequestTimeoutException(String),
-    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 403.
+    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 400.
     #[error("{0}")]
     InvalidSignatureException(String),
+    /// A query string that cannot be read, such as a `%` not followed by two
+    /// hex digits. HTTP 400.
+    #[error("{0}")]
+    InvalidQueryStringException(String),
 }
 
 impl DynamoDbError {
@@ -307,6 +319,7 @@ impl DynamoDbError {
             // SP-ERR-002: real DynamoDB returns 400 for invalid/unknown credentials.
             | Self::UnrecognizedClientException(_)
             | Self::InvalidSignatureException(_)
+            | Self::InvalidQueryStringException(_)
             // SP-ERR-002: DynamoDB returns 400 for missing/incomplete auth
             // (unlike IAM which uses 403). Verified against real DynamoDB.
             | Self::MissingAuthenticationToken(_)
@@ -372,6 +385,7 @@ impl DynamoDbError {
             }
             Self::RequestTimeoutException(_) => "RequestTimeoutException",
             Self::InvalidSignatureException(_) => "InvalidSignatureException",
+            Self::InvalidQueryStringException(_) => "InvalidQueryStringException",
         }
     }
 
@@ -383,7 +397,10 @@ impl DynamoDbError {
     /// - `ValidationException` → `com.amazon.coral.validate#`
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
+    ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
+    ///   `UnrecognizedClientException` (measured 2026-11-21),
+    ///   `ExpiredTokenException` (measured 2026-12-10 and 2026-12-19),
     ///   `InvalidSignatureException`)
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
     ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
@@ -402,8 +419,11 @@ impl DynamoDbError {
             Self::ValidationException(_) => "com.amazon.coral.validate#",
             Self::SerializationException(_)
             | Self::UnknownOperationException(_)
+            | Self::InvalidQueryStringException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
+            | Self::UnrecognizedClientException(_)
+            | Self::ExpiredTokenException(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
@@ -428,7 +448,7 @@ impl DynamoDbError {
             | Self::TableInUseException(m)
             | Self::TableNotFoundException(m)
             | Self::LimitExceededException(m)
-            | Self::ConditionalCheckFailedException(m, _)
+            | Self::ConditionalCheckFailedException(m, ..)
             | Self::DuplicateItemException(m)
             | Self::IdempotentParameterMismatchException(m)
             | Self::SerializationException(m)
@@ -453,7 +473,8 @@ impl DynamoDbError {
             | Self::TransactionInProgressException(m)
             | Self::ItemCollectionSizeLimitExceededException(m)
             | Self::RequestTimeoutException(m)
-            | Self::InvalidSignatureException(m) => m,
+            | Self::InvalidSignatureException(m)
+            | Self::InvalidQueryStringException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
             Self::InternalFailure => "",
         }
@@ -476,8 +497,19 @@ impl DynamoDbError {
     #[must_use]
     pub fn condition_check_item(&self) -> Option<&Item> {
         match self {
-            Self::ConditionalCheckFailedException(_, item) => item.as_ref(),
+            Self::ConditionalCheckFailedException(_, item, _) => item.as_deref(),
             _ => None,
+        }
+    }
+
+    /// For `ConditionalCheckFailedException`, the write units the failed
+    /// write consumed: those of the item its condition was checked on, or 1
+    /// for a key with no item. 0 for any other error.
+    #[must_use]
+    pub fn condition_check_write_units(&self) -> f64 {
+        match self {
+            Self::ConditionalCheckFailedException(_, _, units) => *units,
+            _ => 0.0,
         }
     }
 
@@ -672,7 +704,7 @@ mod tests {
         let cases: Vec<(DynamoDbError, u16)> = vec![
             (DynamoDbError::AccessDeniedException(String::new()), 400),
             (
-                DynamoDbError::ConditionalCheckFailedException(String::new(), None),
+                DynamoDbError::ConditionalCheckFailedException(String::new(), None, 1.0),
                 400,
             ),
             (
@@ -756,6 +788,10 @@ mod tests {
             ),
             (DynamoDbError::TableNotFoundException(String::new()), 400),
             (DynamoDbError::InvalidSignatureException(String::new()), 400),
+            (
+                DynamoDbError::InvalidQueryStringException(String::new()),
+                400,
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(
@@ -765,6 +801,26 @@ mod tests {
                 err.error_type(),
                 expected
             );
+        }
+    }
+
+    /// The `__type` the service sends for `UnrecognizedClientException`
+    /// (us-east-1, 21 Nov 2026) and `ExpiredTokenException` (us-east-1,
+    /// 10 and 19 Dec 2026), each request sent twice.
+    #[test]
+    fn error_types_carry_the_namespace_the_service_sends() {
+        let rows = [
+            (
+                DynamoDbError::UnrecognizedClientException(String::new()),
+                "com.amazon.coral.service#UnrecognizedClientException",
+            ),
+            (
+                DynamoDbError::ExpiredTokenException(String::new()),
+                "com.amazon.coral.service#ExpiredTokenException",
+            ),
+        ];
+        for (err, expected) in rows {
+            assert_eq!(err.full_error_type(), expected);
         }
     }
 
@@ -864,7 +920,11 @@ mod tests {
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
             ),
             (
-                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
+                DynamoDbError::ConditionalCheckFailedException(
+                    failed.to_owned(),
+                    Some(Box::new(item)),
+                    1.0,
+                ),
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
             ),
         ];

@@ -42,7 +42,8 @@ use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
 use crate::transact_get_items::transact_get;
-use crate::{DispatchResult, OperationContext, handle_transact_write_items};
+use crate::transact_write_items::handle_compared_transact_write_items;
+use crate::{DispatchResult, OperationContext};
 
 use members::{
     build_write_member, check_exists_form, member_reason, reword_vector_reasons, vector_messages,
@@ -146,11 +147,7 @@ pub(super) async fn run(
 /// projection list that names an identifier twice or two paths that
 /// overlap, and a `?` without a parameter (measured 2026-11-05).
 fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), DynamoDbError> {
-    let positional = |message: &str| {
-        DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{i}]: {message}"
-        ))
-    };
+    let positional = |message: &str| member_refusal(i, message);
     let statement = SingleRequest::without_parameters(obj)?.statement;
     if super::request_checks::is_blank_statement(&statement) {
         return Err(DynamoDbError::ValidationException(
@@ -169,6 +166,14 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     super::check_parameter_count(&stmt, req.parameters.len())
         .map_err(|message| positional(&message))?;
     Ok((req, stmt))
+}
+
+/// The service's refusal of the member at position `i`: `message` after the
+/// prefix that names the member's position.
+fn member_refusal(i: usize, message: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "Validation failed in TransactStatements[{i}]: {message}"
+    ))
 }
 
 /// The refusals the member at position `i` gets against its table, before
@@ -391,8 +396,19 @@ async fn run_write(
         return Err(cancellation(reasons));
     }
 
+    // The token is compared by the members in the form the service compares
+    // the statements in (see `write::compared_member`).
+    let token = body.get("ClientRequestToken").and_then(Value::as_str);
+    let mut compared = None;
+    if token.is_some() {
+        let mut members = Vec::with_capacity(parsed.len());
+        for ((req, stmt), member) in parsed.iter().zip(&transact_items) {
+            members.push(write::compared_member(ctx, stmt, &req.parameters, member.clone()).await?);
+        }
+        compared = Some(json!({ "TransactItems": members }));
+    }
     let mut tbody = json!({ "TransactItems": transact_items });
-    if let Some(token) = body.get("ClientRequestToken").and_then(Value::as_str) {
+    if let Some(token) = token {
         tbody["ClientRequestToken"] = json!(token);
     }
     if let Some(rcc) = rcc {
@@ -400,7 +416,7 @@ async fn run_write(
     }
 
     let vector_messages = vector_messages(ctx, parsed).await;
-    match handle_transact_write_items(tbody, ctx).await {
+    match handle_compared_transact_write_items(tbody, compared, ctx, false).await {
         Ok(result) => Ok(reshape_write(result)),
         Err(e) => Err(remap_write_error(e, &is_insert, &vector_messages)),
     }

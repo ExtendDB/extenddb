@@ -174,12 +174,13 @@ pub fn vector_index_descriptions(
 /// function, so a search still reads the catalog for them. Widening
 /// `VectorIndexKeyInfo` would remove the last per-search catalog read.
 ///
-/// This path deliberately does not look at `index_status`, and that asymmetry with
+/// This path deliberately does not parse `index_status`, and that asymmetry with
 /// the describe path is load-bearing rather than an oversight: a catalog row whose
 /// status cannot be read must fail a describe, which reports index state, but must
 /// not fail every write to the table, which does not depend on it. Validating
 /// everything everywhere here would turn one bad row into a table-wide data-plane
-/// outage.
+/// outage. `active` only compares the stored text with `ACTIVE`, so a status that
+/// cannot be read is not active and fails no write.
 ///
 /// An unscoped index reports an empty search schema here, not `None`: the
 /// distinction matters on the describe path, where the member's absence is
@@ -213,6 +214,7 @@ pub fn vector_index_key_info(
             vector_attribute_name: attr.attribute_name,
             search_schema,
             projection,
+            active: row.index_status == "ACTIVE",
         });
     }
     out.sort_by(|a, b| a.index_name.as_bytes().cmp(b.index_name.as_bytes()));

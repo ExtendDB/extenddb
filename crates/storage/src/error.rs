@@ -16,6 +16,12 @@ pub enum StorageError {
     /// differently from the others; the engine owns the sentence.
     #[error("Table is being deleted: {0}")]
     TableBeingDeleted(String),
+    /// An `UpdateTable` refused because `CreateTable` is still creating the
+    /// table: it is `CREATING` and is not a restore target. Distinct from
+    /// [`Self::TableNotActive`] for the same reason as
+    /// [`Self::TableBeingDeleted`].
+    #[error("Table is being created: {0}")]
+    TableBeingCreated(String),
     /// A table name taken by a `CREATING` restore target. Raised by
     /// `RestoreTableFromBackup` into that name (the engine answers
     /// `TableInUseException`), distinct from [`Self::TableAlreadyExists`].
@@ -52,8 +58,12 @@ pub enum StorageError {
     ConditionFailed(Option<Item>),
     #[error("Transaction canceled")]
     TransactionCanceled(Vec<CancellationReason>),
+    /// A committed token with the same fingerprint. `created_at` is when the
+    /// backend stored the token, as seconds since the Unix epoch in the same
+    /// form as `TableKeyInfo::creation_date_time`, or `None` when the stored
+    /// row carries no time the backend can read.
     #[error("Idempotent replay")]
-    IdempotentReplay,
+    IdempotentReplay { created_at: Option<f64> },
     #[error("Idempotent parameter mismatch")]
     IdempotentMismatch,
     /// A single-item write met a concurrent writer that the backend could not
@@ -114,4 +124,36 @@ pub enum StorageError {
     Unsupported(String),
     #[error("Internal error: {0}")]
     Internal(String),
+    /// A client error the backend has already classified. The engine passes it
+    /// to the client with its variant and message unchanged and does not log it
+    /// as a storage fault. One exception: a `ConditionalCheckFailedException`
+    /// carries its item to the client only when the request set
+    /// `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`, the rule the engine
+    /// applies to its own `ConditionFailed`. Use this
+    /// when the backend can map its own failure onto a specific service error
+    /// with its own message, for example a hosted database reporting a
+    /// documented unavailability or capacity condition.
+    ///
+    /// The message inside crosses the wire verbatim; the engine does not
+    /// inspect or redact it. It must be the text the service documents for that
+    /// error class, or text of the same shape, and must not contain driver
+    /// output, host names, connection strings or credentials. A failure the
+    /// backend cannot classify stays [`Self::Internal`], which the engine
+    /// redacts behind a fixed string. Distinct from [`Self::Transient`], which
+    /// the engine also redacts and which the queue workers read as the retry
+    /// signal; `Service` is for request paths only.
+    #[error(transparent)]
+    Service(extenddb_core::error::DynamoDbError),
+}
+
+/// The error of a request that has already written: `Transient` becomes
+/// `Internal`, because the request can have applied. BatchWriteItem reports a
+/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
+/// and the engine answers 503.
+#[must_use]
+pub fn written(error: StorageError) -> StorageError {
+    match error {
+        StorageError::Transient(text) => StorageError::Internal(text),
+        other => other,
+    }
 }

@@ -47,6 +47,7 @@ pub mod password;
 pub mod policy_migration;
 pub mod read_rows;
 pub mod request_clock;
+pub mod request_scope;
 pub mod restore_engine;
 pub mod secret_cipher;
 pub mod secret_keys;
@@ -70,6 +71,7 @@ pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;
+pub mod vector_score;
 
 pub use backend::{Backend, BackendAlreadySet, backend_name, set_backend, try_backend};
 pub use backup_catalog::{
@@ -78,6 +80,7 @@ pub use backup_catalog::{
 pub use backup_definition::{
     BackupRestoreSource, RestoreRequest, RestoreSource, RestoreTableOverrides,
 };
+pub use request_scope::RequestScope;
 pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
@@ -134,7 +137,7 @@ use extenddb_core::types::{
 use error::StorageError;
 
 /// Default fixed width for stream record sequence numbers in characters (left-padded).
-pub(crate) const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
+pub const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
 
 // Type aliases for complex return types used in trait methods.
 /// Result of an update/put/delete that may return old and/or new item images.
@@ -805,6 +808,9 @@ pub trait StreamEngine: Send + Sync {
     /// another stream of the same table therefore yields no records; a closed stream's
     /// shards keep reading under the closed stream's ARN after the table has a newer
     /// stream.
+    ///
+    /// It returns fewer than `limit` records only when the shard has no more records to
+    /// return now: `handle_get_records` reads in batches and ends a page at a short batch.
     fn get_stream_records(
         &self,
         account_id: &str,

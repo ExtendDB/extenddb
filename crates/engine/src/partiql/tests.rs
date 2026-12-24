@@ -34,6 +34,14 @@ fn a_translated_expression_may_reach_sixteen_bytes_a_statement_character() {
 }
 
 #[test]
+fn only_a_translated_condition_takes_a_condition_function_as_an_operand() {
+    let classic = LimitsConfig::default();
+    let translated = translation_limits(&classic);
+    assert!(!classic.condition_function_operands);
+    assert!(translated.condition_function_operands);
+}
+
+#[test]
 fn the_expression_prefix_is_dropped() {
     let sentence = "Incorrect operand type for operator or function; operator or function: <, \
                     operand type: BOOL";
@@ -188,6 +196,33 @@ fn a_projected_call_is_checked_after_the_name_rule_and_before_literals() {
         "SELECT COUNT(*) FROM \"tbl\" WHERE pk = 'a' AND v < true",
     ] {
         assert_eq!(checked(sql, &[]), Err(PROJECTED_CALL.to_owned()), "{sql}");
+    }
+}
+
+#[test]
+fn a_set_call_whose_first_argument_is_not_its_target_comes_after_the_condition() {
+    const SET_ADD: &str = "The first argument to SET_ADD must equal the assignment value at 1:22:7";
+    for (sql, expected) in [
+        (
+            "UPDATE \"tbl\" SET x = set_add(z, 1) WHERE pk = 'a' AND y BETWEEN 1 AND 'b'",
+            "The BETWEEN operator requires same data type for lower and upper bounds; lower \
+             bound operand: AttributeValue: {N:1}, upper bound operand: AttributeValue: {S:b}",
+        ),
+        (
+            "UPDATE \"tbl\" SET x = set_add(z, 1) WHERE pk = 'a' AND x > true",
+            "Incorrect operand type for operator or function; operator or function: >, \
+             operand type: BOOL",
+        ),
+        (
+            "UPDATE \"tbl\" SET x = set_add(z, 1), y = 1e126 WHERE pk = 'a'",
+            SET_ADD,
+        ),
+        (
+            "UPDATE \"tbl\" SET x = set_add(z, 1), y = -0.0 WHERE pk = 'a'",
+            SET_ADD,
+        ),
+    ] {
+        assert_eq!(checked(sql, &[]), Err(expected.to_owned()), "{sql}");
     }
 }
 

@@ -7,10 +7,10 @@
 //! OR with a condition on a key attribute on either side, and at every IN on a
 //! key attribute (one disjunct per value), and AND distributes over the split.
 //! A condition that tests another attribute, with a key attribute after it
-//! (`a = sk`, `a IN [sk]`), is not on a key attribute and splits no OR
-//! (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)` is refused for
-//! sk in the filter, not as overlapping). The service then takes the
-//! disjuncts in order (measured 2026-11-02):
+//! (`a = sk`, `a IN [sk]`, `contains(a, sk)`), is not on a key attribute and
+//! splits no OR (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)`
+//! is refused for sk in the filter, not as overlapping). The service then
+//! takes the disjuncts in order (measured 2026-11-02):
 //!
 //! * A disjunct reads by key when it holds one distinct equality of the
 //!   partition key with a literal or parameter and no other predicate on the
@@ -452,6 +452,19 @@ pub use crate::expression::CONDITION_KEY_REFUSAL;
 #[must_use]
 pub fn path_tested_against_values<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     roles::value_test_of_path_into_key(expr, keys)
+}
+
+/// Whether a condition function other than `size` is an operand of the
+/// WHERE with a key attribute of the target as an argument. The service
+/// reads `begins_with` of the sort key there as the sort key condition, and
+/// returns other items than the BOOL of the call selects (measured
+/// 2026-12-13: with `pk = 'p'`, `b = begins_with(sk, 's2')` returns no item
+/// where an item with a false `b` does not begin with s2, and `b IN
+/// [begins_with(sk, 's2')]` refuses sk in the filter), so a SELECT with such
+/// a call keeps the refusal of a call as an operand.
+#[must_use]
+pub fn call_operand_names_key(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    roles::call_operand_names_key(expr, keys)
 }
 
 /// The key attribute the refusal of a path into a key attribute among a

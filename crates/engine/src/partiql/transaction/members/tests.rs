@@ -136,6 +136,7 @@ fn a_vector_reason_takes_the_statement_words() {
                 projection_type: ProjectionType::All,
                 non_key_attributes: None,
             },
+            active: true,
         }],
         ..composite_table()
     };

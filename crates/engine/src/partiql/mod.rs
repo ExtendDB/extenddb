@@ -205,6 +205,9 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 /// onto the predicates under it or a key existence condition is added
 /// (measured 2026-11-19: a SELECT whose WHERE is NOT over 150 ANDed
 /// comparisons, 449 operators as classic text, returns the item).
+/// A translated condition also takes a condition function as an operand, as
+/// the service runs a statement with one (measured 2026-12-12:
+/// `pk = attribute_exists(a)` runs).
 ///
 /// A statement's parameters are not `ExpressionAttributeValues`, and the size
 /// limits of those values and of a condition with its values do not apply
@@ -216,6 +219,7 @@ fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_operators: usize::MAX,
+        condition_function_operands: true,
         max_expression_values_bytes: usize::MAX,
         max_resolved_expression_bytes: usize::MAX,
         ..limits.clone()
@@ -227,6 +231,18 @@ fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
 fn translation_context(ctx: &OperationContext) -> OperationContext {
     OperationContext {
         limits: Arc::new(translation_limits(&ctx.limits)),
+        ..snapshot::context_with_key_info(ctx, ctx.authorized_key_info.clone())
+    }
+}
+
+/// `ctx` with a condition function refused as an operand, as in an
+/// expression a caller writes.
+fn classic_operands_context(ctx: &OperationContext) -> OperationContext {
+    OperationContext {
+        limits: Arc::new(LimitsConfig {
+            condition_function_operands: false,
+            ..LimitsConfig::clone(&ctx.limits)
+        }),
         ..snapshot::context_with_key_info(ctx, ctx.authorized_key_info.clone())
     }
 }
@@ -402,10 +418,12 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// this order: the table name rule, a projected call (`COUNT(*)`), the
 /// literals of the condition (number literals against the item number
 /// rules, empty bags, number sets with two equal members), the operand types
-/// of ordering comparisons, the values an INSERT or an UPDATE writes (the
-/// same literal checks, and the calls of a SET value), update paths that
-/// overlap or conflict, then the operator count of the SET values, which a
-/// `?` with no parameter comes ahead of. `source` is the statement's text.
+/// of ordering comparisons and the bounds of a BETWEEN, a `set_add` or
+/// `set_delete` whose first argument is not its target (see the parser's
+/// `walk`), the values an INSERT or an UPDATE writes (the same literal
+/// checks, and the calls of a SET value), update paths that overlap or
+/// conflict, then the operator count of the SET values, which a `?` with no
+/// parameter comes ahead of. `source` is the statement's text.
 /// The first three come in that order on all three operations (measured
 /// 2026-11-02), except that `ExecuteStatement` reports a projected call once
 /// the target is resolved; the condition's literals come ahead of the
@@ -430,6 +448,11 @@ pub(crate) fn check_statement(
     }
     check_condition_values_in(stmt, source)?;
     check_ordering_operands(stmt, params)?;
+    if let Statement::Update(update) = stmt
+        && let Some(refusal) = &update.set_call_refusal
+    {
+        return Err(refusal.clone());
+    }
     check_written_values(stmt, source)?;
     let Statement::Update(update) = stmt else {
         return Ok(());

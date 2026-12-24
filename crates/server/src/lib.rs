@@ -16,6 +16,7 @@ pub mod backup_store;
 pub mod console;
 pub mod dev_credentials;
 pub(crate) mod dev_host_guard;
+pub mod extensions;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
@@ -25,11 +26,14 @@ pub mod key_file;
 pub mod key_info_cache;
 mod leading_keys;
 mod listener;
+pub mod log_filter;
 pub mod management;
 mod metrics_endpoint;
 mod parameter_keys;
 #[cfg(unix)]
 pub mod pid_file;
+#[cfg(test)]
+mod presigned_query_tests;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;
@@ -62,9 +66,16 @@ pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The `axum` this server is built with, for a thin binary's extension routers.
+pub use axum;
+pub use console::ConsoleIdentity;
 pub use dev_host_guard::{
     dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
     rule_line as dev_host_rule_line,
+};
+pub use extensions::{
+    ConsoleTab, ExtensionMountError, Extensions, RequestObserver, RequestRecord,
+    validate_console_slugs, validate_extension_prefixes,
 };
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
 pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
@@ -147,10 +158,35 @@ pub struct AppState {
     pub config_entries: Vec<(String, String)>,
     /// Runtime documentation store. `None` if `docs_dir` is not configured.
     pub docs_store: Option<console::docs_embed::DocsStore>,
+    /// Called once per request after the response is built, when a thin
+    /// binary installed one through [`Extensions::request_observer`]. `None`
+    /// leaves the request path as it was and builds no record.
+    pub request_observer: Option<Arc<dyn extensions::RequestObserver>>,
     /// Whether new requests are admitted, and whether the server must stop:
     /// set while the backend's serving registration is lost
     /// ([`registration`]).
     pub(crate) admission: registration::Admission,
+}
+
+/// The response security headers over the whole app: `X-Content-Type-Options`,
+/// `X-Frame-Options` and `Referrer-Policy`. HSTS is added in [`start_server`]
+/// when TLS is on. A function of its own so the extension mount tests apply
+/// the layer the server applies.
+fn apply_security_headers(app: Router) -> Router {
+    let security_layers = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ));
+    app.layer(security_layers)
 }
 
 /// TLS configuration passed from the binary crate.
@@ -177,6 +213,18 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// When `tls` is `Some`, the server serves HTTPS using `axum-server` with rustls.
 /// When `tls` is `None`, the server serves plaintext HTTP.
 ///
+/// `extension_routers` are a thin binary's HTTP routers (see
+/// [`Extensions::http`]). Each is mounted after the built-in routes and before
+/// the response security layer, so an extension response carries the security
+/// headers too. A prefix that is not absolute, is `/`, has a segment that
+/// [`Extensions::http`] refuses, or collides with a built-in route or an
+/// earlier extension is an error and the server does not start.
+/// `console_tabs` are the thin binary's console pages (see
+/// [`extensions::ConsoleTab`]); each is nested at `/console/<slug>` behind the
+/// console's session check and listed in the navigation bar. A malformed,
+/// reserved or repeated slug is an error whether or not the console is
+/// mounted.
+///
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener
 /// the same way and remove the PID file.
@@ -195,6 +243,8 @@ pub async fn start_server(
     state: AppState,
     pid_file: Option<PathBuf>,
     tls: Option<ServerTlsConfig>,
+    extension_routers: Vec<(String, Router)>,
+    console_tabs: Vec<extensions::ConsoleTab>,
 ) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -237,6 +287,10 @@ pub async fn start_server(
         .layer(DefaultBodyLimit::max(1024))
         .with_state(shared);
 
+    // Tab slugs are checked in every deployment, as extension prefixes are,
+    // so a bad slug is a startup error whether or not the console is mounted.
+    extensions::validate_console_slugs(&console_tabs).map_err(|e| anyhow::anyhow!("{e}"))?;
+
     // Mount management API and web console if catalog store is available.
     if let Some(catalog_store) = catalog_store {
         let mgmt_state = Arc::new(management::ManagementState {
@@ -251,8 +305,15 @@ pub async fn start_server(
         let mgmt_router = management::router().with_state(mgmt_state);
         app = app.nest("/management", mgmt_router);
 
+        // Each tab is nested at /console/<slug> behind the console's session
+        // check and listed in the navigation bar.
+        let tab_links: Arc<[(String, String)]> = console_tabs
+            .iter()
+            .map(|t| (t.label.clone(), format!("/console/{}", t.slug)))
+            .collect();
         let console_state = Arc::new(console::ConsoleState {
             sessions: console::session::SessionStore::new(),
+            tabs: tab_links,
             version_info,
             listen_url,
             config_entries,
@@ -263,7 +324,41 @@ pub async fn start_server(
             max_policy_document_bytes,
             secure_cookies: tls_enabled,
         });
-        let console_router = console::router().with_state(console_state);
+        // With a tab mounted, the console's own fallback is explicit so that
+        // the fallbacks nested below it (each tab's, inside its session layer)
+        // are kept when the console is nested into the app; axum drops a
+        // child's fallback when its parent still has the default one. With no
+        // tab the console keeps the default, so an unmatched console path gets
+        // the app's 404, headers included.
+        let mut console_router = console::router();
+        if !console_tabs.is_empty() {
+            console_router = console_router.fallback(|| async { StatusCode::NOT_FOUND });
+        }
+        let mut console_router = console_router.with_state(console_state.clone());
+        for tab in console_tabs {
+            let gate = axum::middleware::from_fn_with_state(
+                console_state.clone(),
+                console::require_console_session,
+            );
+            // The fallback sits inside the layer, so every path under the tab
+            // (its routes and its non-routes alike) meets the session check.
+            let gated = tab
+                .router
+                .fallback(|| async { StatusCode::NOT_FOUND })
+                .layer(gate.clone());
+            // The trailing-slash form redirects to the page, as /console/ does
+            // below, behind the same check. Without a session every path under
+            // the slug answers 303 to the login page, as a GET of a built-in
+            // page does, and an unmounted slug answers 404, as an unknown
+            // console path does.
+            let page = format!("/console/{}", tab.slug);
+            let slash = Router::new()
+                .route("/", get(move || async move { Redirect::permanent(&page) }))
+                .layer(gate);
+            console_router = console_router
+                .nest(&format!("/{}", tab.slug), gated)
+                .nest(&format!("/{}/", tab.slug), slash);
+        }
         app = app
             // The Content-Security-Policy layer goes on at the nest, so it
             // covers every route the console router holds by then.
@@ -281,6 +376,12 @@ pub async fn start_server(
                 get(|| async { Redirect::permanent("/console") }),
             );
     }
+
+    // Thin-bin extension routers go after the built-in nests and before the
+    // security layer, so their responses carry the security headers too. A
+    // refused prefix is a startup error.
+    let app =
+        extensions::mount_extensions(app, extension_routers).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let requests = run_to_completion::Requests::new(
         run_to_completion::MAX_REQUESTS_IN_FLIGHT,
@@ -320,21 +421,6 @@ pub(crate) fn with_request_layers(
     dev_mode: bool,
     dev_allowed_hosts: std::sync::Arc<[String]>,
 ) -> Router {
-    // Security headers applied to all responses.
-    let security_layers = ServiceBuilder::new()
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ));
-
     // Every route runs on a task of its own, so a client that closes the
     // connection does not stop a request part way through its writes.
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -353,16 +439,15 @@ pub(crate) fn with_request_layers(
     let app = dev_host_guard::install(app, dev_mode, dev_allowed_hosts);
 
     // Refuse a repeated host or authorization header on every route, then
-    // apply security headers to all routes (the refusal carries them too).
-    // A body that stops delivering data for `request_timeout` errors out, so a
-    // client that announces a Content-Length it never sends cannot hold the
-    // connection open. The handler answers that error with 408.
-    let app = app
-        .layer(axum::middleware::from_fn(
-            repeated_headers::refuse_repeated_headers,
-        ))
-        .layer(security_layers)
-        .layer(RequestBodyTimeoutLayer::new(request_timeout));
+    // apply security headers to all routes, built-in and extension (the
+    // refusal carries them too). A body that stops delivering data for
+    // `request_timeout` errors out, so a client that announces a
+    // Content-Length it never sends cannot hold the connection open. The
+    // handler answers that error with 408.
+    let app = app.layer(axum::middleware::from_fn(
+        repeated_headers::refuse_repeated_headers,
+    ));
+    let app = apply_security_headers(app).layer(RequestBodyTimeoutLayer::new(request_timeout));
 
     // Add HSTS header only when TLS is enabled.
     if tls_enabled {

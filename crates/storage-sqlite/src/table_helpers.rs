@@ -156,19 +156,28 @@ fn parse_gsi_throughput(s: &str) -> Result<ProvisionedThroughputDescription, Sto
 }
 
 impl SqliteEngine {
-    /// Build a `TableDescription` by reading the catalog.
+    /// Build a `TableDescription` by reading the catalog, in one read
+    /// transaction. The control-plane pass activates a table and the vector
+    /// indexes created with it in one write; read in separate snapshots, the
+    /// table row could come from before that write and the vector index rows
+    /// from after it, reporting the index `ACTIVE` on a `CREATING` table.
     pub(crate) async fn build_table_description(
         &self,
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.build_table_description_on(&mut conn, account_id, table_name)
+        let desc = self
+            .build_table_description_on(&mut tx, account_id, table_name)
+            .await?;
+        tx.commit()
             .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(desc)
     }
 
     /// Build the description through one connection, so a caller holding a
@@ -190,6 +199,8 @@ impl SqliteEngine {
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
+        #[cfg(feature = "test-hooks")]
+        crate::describe_pause::reached(table_name).await;
 
         let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
@@ -460,8 +471,8 @@ impl SqliteEngine {
     /// The RestoreSummary of a table created by RestoreTableFromBackup, or
     /// `None` for any other table. In progress until the table is ACTIVE.
     /// Takes the connection so a snapshot reads it inside the transaction
-    /// that pinned its WAL snapshot.
-    async fn restore_summary_on(
+    /// that pinned its WAL snapshot, and `UpdateTable` inside its write.
+    pub(crate) async fn restore_summary_on(
         conn: &mut sqlx::SqliteConnection,
         table_id: &str,
         status: &extenddb_core::types::TableStatus,

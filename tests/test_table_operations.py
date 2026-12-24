@@ -25,6 +25,7 @@ from conftest import (
     wait_for_active,
     wait_for_deleted,
 )
+from raw_signed_request import client_post
 class TestCreateTable:
     """CreateTable operation tests."""
 
@@ -806,8 +807,145 @@ class TestUpdateTable:
 
 
 
+def _index(name: str, *keys, projection: dict | None = None, **extra) -> dict:
+    return {"IndexName": name, "KeySchema": _keys(*keys),
+            "Projection": projection or {"ProjectionType": "KEYS_ONLY"}, **extra}
+
+
+def _defined(*pairs) -> list:
+    return [{"AttributeName": name, "AttributeType": kind} for name, kind in pairs]
+
+
+_ONE_AND_ONE = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+_GSI1 = _index("gsi1", ("pk", "HASH"), ("gsiSk", "RANGE"))
+# Each row: the members of a table keyed on pk and sk (on demand unless the
+# row sets PROVISIONED), the GSI deleted, the GSIs of the UpdateTable answer
+# with their IndexStatus, and its AttributeDefinitions. The service lists the
+# definitions by name, and the GSIs in its own order, which is name order for
+# the index names of these rows. The rows create both in name order, so the
+# lists hold on every store. Measured in us-east-1 on 18 Dec 2026, each shape
+# twice.
+GSI_DELETE_ROWS = {
+    "the-only-gsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [_GSI1]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("pk", "S"), ("sk", "S")),
+    ),
+    "a-gsi-beside-an-lsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("lsiSk", "N"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "LocalSecondaryIndexes": [_index("lsi1", ("pk", "HASH"), ("lsiSk", "RANGE"))],
+         "GlobalSecondaryIndexes": [_GSI1]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("lsiSk", "N"), ("pk", "S"), ("sk", "S")),
+    ),
+    "one-of-two-gsis": (
+        {"AttributeDefinitions": _defined(("onlyB", "S"), ("pk", "S"), ("shared", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiA", ("pk", "HASH"), ("shared", "RANGE")),
+             _index("gsiB", ("onlyB", "HASH"), ("shared", "RANGE"),
+                  projection={"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]}),
+         ]},
+        "gsiB",
+        [("gsiA", "ACTIVE"), ("gsiB", "DELETING")],
+        _defined(("pk", "S"), ("shared", "S"), ("sk", "S")),
+    ),
+    "the-middle-of-three-gsis": (
+        {"AttributeDefinitions": _defined(
+            ("aSk", "S"), ("bSk", "S"), ("cSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiA", ("pk", "HASH"), ("aSk", "RANGE")),
+             _index("gsiB", ("pk", "HASH"), ("bSk", "RANGE"), projection={"ProjectionType": "ALL"}),
+             _index("gsiC", ("pk", "HASH"), ("cSk", "RANGE")),
+         ]},
+        "gsiB",
+        [("gsiA", "ACTIVE"), ("gsiB", "DELETING"), ("gsiC", "ACTIVE")],
+        _defined(("aSk", "S"), ("cSk", "S"), ("pk", "S"), ("sk", "S")),
+    ),
+    "the-only-gsi-of-a-provisioned-table": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "BillingMode": "PROVISIONED", "ProvisionedThroughput": _ONE_AND_ONE,
+         "GlobalSecondaryIndexes": [dict(_GSI1, ProvisionedThroughput=_ONE_AND_ONE)]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("pk", "S"), ("sk", "S")),
+    ),
+}
+# The members that the entry of a deleted GSI keeps from the index, beside
+# IndexStatus DELETING and a ProvisionedThroughput of the index's two units
+# with NumberOfDecreasesToday 0: no KeySchema, Projection or WarmThroughput.
+# Measured with the rows above.
+GSI_DELETING_MEMBERS = ("IndexArn", "IndexName", "IndexSizeBytes", "ItemCount")
+
+_ZERO_UNITS = {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}
+# Each row: the members of a table keyed on pk and sk (on demand unless the
+# row sets PROVISIONED), and the ProvisionedThroughput of each of its GSIs, by
+# name, in the CreateTable answer and in DescribeTable. Measured in us-east-1
+# on 18 Dec 2026, each shape twice: 0 and 0 on each GSI of an on-demand table,
+# also beside an OnDemandThroughput, and the request's units on a
+# provisioned one.
+GSI_THROUGHPUT_ROWS = {
+    "one-keys-only-gsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [_GSI1]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "all-and-include-gsis": (
+        {"AttributeDefinitions": _defined(("g", "S"), ("h", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiAll", ("g", "HASH"), projection={"ProjectionType": "ALL"}),
+             _index("gsiInclude", ("h", "HASH"), ("sk", "RANGE"),
+                    projection={"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]}),
+         ]},
+        {"gsiAll": _ZERO_UNITS, "gsiInclude": _ZERO_UNITS},
+    ),
+    "a-gsi-with-on-demand-throughput": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, OnDemandThroughput={"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 6})]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "a-gsi-of-a-provisioned-table": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "BillingMode": "PROVISIONED", "ProvisionedThroughput": _ONE_AND_ONE,
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, ProvisionedThroughput={"ReadCapacityUnits": 2, "WriteCapacityUnits": 1})]},
+        {"gsi1": {**_ZERO_UNITS, "ReadCapacityUnits": 2, "WriteCapacityUnits": 1}},
+    ),
+}
+
+
+class TestCreateTableGsiThroughput:
+    """The ProvisionedThroughput of each GSI of a new table."""
+
+    @pytest.mark.parametrize("row", sorted(GSI_THROUGHPUT_ROWS))
+    def test_each_gsi_lists_its_throughput(
+        self, row, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """The CreateTable answer and DescribeTable list ProvisionedThroughput
+        on each GSI, by name: the service may list the GSIs of DescribeTable in
+        another order than the request."""
+        members, expected = GSI_THROUGHPUT_ROWS[row]
+        created = create_and_cleanup_table(unique_table_name, **members)["TableDescription"]
+        described = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+        for answer, desc in (("CreateTable", created), ("DescribeTable", described)):
+            listed = {g["IndexName"]: g.get("ProvisionedThroughput") for g in desc["GlobalSecondaryIndexes"]}
+            assert listed == expected, answer
+
+
 class TestUpdateTableGsiDeletion:
-    """UpdateTable GSI deletion error handling."""
+    """UpdateTable GSI deletion: the answer, and the refusal of a missing index."""
 
     def test_delete_nonexistent_gsi_returns_resource_not_found(
         self, dynamodb_client, create_and_cleanup_table
@@ -825,3 +963,42 @@ class TestUpdateTableGsiDeletion:
         err = exc.value.response["Error"]
         assert err["Code"] == "ResourceNotFoundException"
         assert "Requested resource not found" in err["Message"]
+
+    @pytest.mark.parametrize("row", sorted(GSI_DELETE_ROWS))
+    def test_the_answer_lists_the_deleted_gsi_deleting(
+        self, row, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """The UpdateTable answer lists the deleted GSI at DELETING in its
+        place, with the members of GSI_DELETING_MEMBERS and the index's two
+        units in ProvisionedThroughput, and the definitions without those
+        only it used. The service also answers TableStatus
+        UPDATING (#1081) and lists the index DELETING in DescribeTable for a
+        few seconds, which no store reproduces; the table is checked once the
+        index is gone."""
+        members, index, statuses, definitions = GSI_DELETE_ROWS[row]
+        create_and_cleanup_table(unique_table_name, **members)
+        status, before = client_post(dynamodb_client, "DescribeTable", {"TableName": unique_table_name})
+        assert status == 200, before
+        status, answer = client_post(dynamodb_client, "UpdateTable", {
+            "TableName": unique_table_name,
+            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": index}}],
+        })
+        assert status == 200, answer
+        desc, listed = answer["TableDescription"], before["Table"]["GlobalSecondaryIndexes"]
+        gsis = desc["GlobalSecondaryIndexes"]
+        assert [(g["IndexName"], g["IndexStatus"]) for g in gsis] == statuses
+        old = next(g for g in listed if g["IndexName"] == index)
+        units = {u: old["ProvisionedThroughput"][u] for u in ("ReadCapacityUnits", "WriteCapacityUnits")}
+        assert gsis[[n for n, _ in statuses].index(index)] == {
+            **{m: old[m] for m in GSI_DELETING_MEMBERS}, "IndexStatus": "DELETING",
+            "ProvisionedThroughput": {**units, "NumberOfDecreasesToday": 0}}
+        assert [g for g in gsis if g["IndexName"] != index] == [
+            g for g in listed if g["IndexName"] != index]
+        assert desc["AttributeDefinitions"] == definitions
+        assert desc.get("LocalSecondaryIndexes") == before["Table"].get("LocalSecondaryIndexes")
+        wait_for_active(dynamodb_client, unique_table_name)
+        after = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+        kept = [n for n, _ in statuses if n != index]
+        assert [g["IndexName"] for g in after.get("GlobalSecondaryIndexes", [])] == kept
+        assert ("GlobalSecondaryIndexes" in after) == bool(kept)
+        assert after["AttributeDefinitions"] == definitions
