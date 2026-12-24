@@ -35,3 +35,15 @@ pub const PARSE_ERROR_PREFIX: &str = "Statement wasn't well formed, can't be pro
 pub fn parse_error(reason: &str) -> String {
     format!("{PARSE_ERROR_PREFIX}{reason}")
 }
+
+/// A refusal of the expression checks as a statement words it. The
+/// `attribute_type` refusal of a statement lists the valid types in another
+/// order than a condition or filter expression (measured 2026-12-24 in
+/// SELECT, UPDATE and DELETE, in each request kind; #1040).
+#[must_use]
+pub fn statement_refusal(message: &str) -> String {
+    message.replace(
+        "valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}",
+        "valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}",
+    )
+}
