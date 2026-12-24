@@ -1,0 +1,91 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The first `TransactWriteItems` checks, which the service makes on the
+//! request body ahead of every other validation and lists in one message.
+//!
+//! Measured 2026-12-24 (us-east-1, each body twice, a table that does not
+//! exist): the service lists, in this order, the `ClientRequestToken` length,
+//! the `TransactItems` count and then, per action in list order, each
+//! `TableName` that is empty or over the member's bound, the members of one
+//! action in the order `ConditionCheck`, `Delete`, `Put`, `Update`. At most
+//! ten clauses are listed. These come ahead of an invalid
+//! `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics`, an action with
+//! two operations and a name outside the pattern. A name of 1 to 2
+//! characters is not listed here. A member of the wrong JSON type answers
+//! `SerializationException` ahead of these.
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
+use extenddb_core::types::TransactWriteItemsInput;
+use extenddb_core::validation::table_name_length::{
+    MEMBER_TOO_LONG, MEMBER_TOO_SHORT, over_member_bound,
+};
+use serde_json::Value;
+
+use crate::request_limits::{
+    MAX_CLIENT_REQUEST_TOKEN, length_constraint, transact_count_constraint, validation_refusal,
+};
+
+/// The action members, in the order the service lists their names.
+const MEMBERS: [&str; 4] = ["ConditionCheck", "Delete", "Put", "Update"];
+
+/// The checks of the module comment on the raw `body`.
+///
+/// # Errors
+///
+/// `ValidationException` listing each fault, or the `SerializationException`
+/// of a member of the wrong JSON type when there is a fault.
+pub fn check_transact_write_members(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let mut parts = Vec::new();
+    let clause = |location: &str, constraint: &str| {
+        format!("Value at '{location}' failed to satisfy constraint: {constraint}")
+    };
+    if let Some(token) = body.get("ClientRequestToken").and_then(Value::as_str)
+        && let Some(constraint) = length_constraint(token, MAX_CLIENT_REQUEST_TOKEN)
+    {
+        parts.push(clause("ClientRequestToken", &constraint));
+    }
+    let items = body.get("TransactItems").and_then(Value::as_array);
+    if let Some(constraint) = items.and_then(|items| transact_count_constraint(items.len())) {
+        parts.push(clause("TransactItems", constraint));
+    }
+    for (i, item) in items.into_iter().flatten().enumerate() {
+        for member in MEMBERS {
+            let Some(name) = item
+                .get(member)
+                .and_then(|op| op.get("TableName"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let constraint = if name.is_empty() {
+                MEMBER_TOO_SHORT
+            } else if over_member_bound(name, limits.max_table_name_length) {
+                MEMBER_TOO_LONG
+            } else {
+                continue;
+            };
+            parts.push(clause(
+                &format!("TransactItems.{i}.member.{member}.TableName"),
+                constraint,
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return Ok(());
+    }
+    match crate::read_body::<TransactWriteItemsInput>(body.clone())
+        .map_err(crate::deserialize_error)
+    {
+        Err(shape @ DynamoDbError::SerializationException(_)) => Err(shape),
+        _ => Err(validation_refusal(parts)),
+    }
+}
+
+#[cfg(test)]
+#[path = "transact_write_members/tests.rs"]
+mod tests;

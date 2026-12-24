@@ -183,27 +183,30 @@ pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
     }
 }
 
-/// Check the item count of a transaction. `member` is `TransactGetItem` or
-/// `TransactWriteItem`. Over the limit, the message lists the member name once
-/// per item; the service lists each item's full serialization instead, so the
-/// count matches and the item text does not.
+/// The constraint a transaction of `count` items fails, if any.
+pub(crate) fn transact_count_constraint(count: usize) -> Option<&'static str> {
+    if count == 0 {
+        Some(AT_LEAST_ONE)
+    } else if count > MAX_TRANSACT_ITEMS {
+        Some("Member must have length less than or equal to 100")
+    } else {
+        None
+    }
+}
+
+/// Check the item count of a transaction. The service names `TransactItems`
+/// with no value for both bounds and both operations (measured 2026-12-24).
 ///
 /// # Errors
 ///
 /// `ValidationException` when `count` is 0 or above [`MAX_TRANSACT_ITEMS`].
-pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), DynamoDbError> {
-    if count == 0 {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
-        ));
+pub(crate) fn check_transact_count(count: usize) -> Result<(), DynamoDbError> {
+    match transact_count_constraint(count) {
+        Some(constraint) => Err(validation_refusal(vec![format!(
+            "Value at 'TransactItems' failed to satisfy constraint: {constraint}"
+        )])),
+        None => Ok(()),
     }
-    if count > MAX_TRANSACT_ITEMS {
-        let items = vec![member; count].join(", ");
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '[{items}]' at 'transactItems' failed to satisfy constraint: Member must have length less than or equal to 100"
-        )));
-    }
-    Ok(())
 }
 
 /// The request map of a `BatchWriteItem` as a validation message quotes it:
@@ -373,13 +376,8 @@ pub fn check_request_item_counts(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
-            let member = if operation == "TransactGetItems" {
-                "TransactGetItem"
-            } else {
-                "TransactWriteItem"
-            };
             if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
-                check_transact_count(items.len(), member)?;
+                check_transact_count(items.len())?;
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
@@ -777,19 +775,17 @@ mod tests {
 
     #[test]
     fn transactions_outside_the_limits_fail() {
-        for (op, member) in [
-            ("TransactGetItems", "TransactGetItem"),
-            ("TransactWriteItems", "TransactWriteItem"),
-        ] {
+        // Measured 2026-12-24 on both operations.
+        for op in ["TransactGetItems", "TransactWriteItems"] {
             assert!(check(op, &transact(op, 1)).is_ok());
             assert!(check(op, &transact(op, 100)).is_ok());
-            let m = message(check(op, &transact(op, 101)));
-            assert!(m.starts_with(&format!("1 validation error detected: Value '[{member}, ")));
-            assert!(m.ends_with("Member must have length less than or equal to 100"));
-            assert_eq!(m.matches(member).count(), 101);
+            assert_eq!(
+                message(check(op, &transact(op, 101))),
+                "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: Member must have length less than or equal to 100"
+            );
             assert_eq!(
                 message(check(op, &transact(op, 0))),
-                "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
+                "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
             );
         }
     }

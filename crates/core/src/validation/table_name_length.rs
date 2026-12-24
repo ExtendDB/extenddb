@@ -187,7 +187,7 @@ pub fn transact_name_location(index: usize, member: &str) -> String {
 /// A name over the bound of the `TableName` member and over the
 /// deployment's maximum `max`, so that a name the deployment can create is
 /// never refused for it. A table ARN is left to the code after these checks.
-fn over_member_bound(name: &str, max: usize) -> bool {
+pub fn over_member_bound(name: &str, max: usize) -> bool {
     !name.starts_with("arn:") && name.chars().count() > MEMBER_MAX.max(max)
 }
 
