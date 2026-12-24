@@ -35,7 +35,9 @@
 //!   bad length is left to the engine handlers, for the reason given in
 //!   `extenddb_core::validation::table_name_length`. Beside a name outside the
 //!   pattern, `TransactWriteItems` lists the other actions' names of a bad
-//!   length here (measured 2026-11-13 and 2026-11-14). An empty
+//!   length here (measured 2026-11-13 and 2026-11-14). `TransactGetItems`
+//!   lists every Get's fault, with the pattern clause before the length
+//!   clause (see `check_transact_get_items`). An empty
 //!   `DescribeTable` name fails both clauses (measured 2026-11-18). An
 //!   `IndexName` of a bad length is refused first, with
 //!   the text of `extenddb_engine::check_index_name_length` and no pattern
@@ -162,10 +164,10 @@ pub(crate) fn check_table_name_chars(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
-        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
+        "TransactGetItems" => check_transact_get_items(input),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            check_transact_items(input, &subs, true, account_id).or_else(|e| {
+            check_transact_items(input, &subs, account_id).or_else(|e| {
                 transact_member_bound(input, &subs)?;
                 Err(e)
             })
@@ -493,20 +495,18 @@ fn check_request_items_keys(
 }
 
 /// A `TransactItems` member whose sub-operation names a table outside the
-/// pattern, or by an ARN that the ARN rules refuse. With `list_lengths`
-/// (`TransactWriteItems`) the message lists every action's name outside the
-/// pattern and every name of a bad length, as the service does (measured
-/// 2026-11-13 and 2026-11-14), up to the first ARN that the ARN rules refuse.
+/// pattern, or by an ARN that the ARN rules refuse, in `TransactWriteItems`.
+/// The message lists every action's name outside the pattern and every name
+/// of a bad length, as the service does (measured 2026-11-13 and 2026-11-14),
+/// up to the first ARN that the ARN rules refuse.
 /// The list ends at that ARN. The service also lists the ARN's fault and the
 /// later actions' faults (measured 2026-11-25), and this check leaves them
 /// out. Names of a bad length alone are left to the engine, which checks them
-/// after the request is read. With `list_lengths`, so is a table ARN in the
-/// caller's account `account_id` whose table segment has a bad length and is
+/// after the request is read. So is a table ARN in the caller's account `account_id` whose table segment has a bad length and is
 /// inside the pattern (`arn_gate::length_left_to_engine`).
 fn check_transact_items(
     input: &Value,
     subs: &[&str],
-    list_lengths: bool,
     account_id: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(items) = input.get("TransactItems").and_then(Value::as_array) else {
@@ -528,7 +528,7 @@ fn check_transact_items(
             }
             let location = transact_name_location(i, sub);
             if name.starts_with("arn:") {
-                if list_lengths && arn_gate::length_left_to_engine(name, account_id) {
+                if arn_gate::length_left_to_engine(name, account_id) {
                     continue;
                 }
                 if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
@@ -539,12 +539,9 @@ fn check_transact_items(
                     });
                 }
             } else if !in_pattern(name) {
-                if !list_lengths {
-                    return Err(bare_name_error(name, &location));
-                }
                 outside = true;
                 names.push((name, location));
-            } else if list_lengths && length_clause(name, NAME_BOUNDS).is_some() {
+            } else if length_clause(name, NAME_BOUNDS).is_some() {
                 names.push((name, location));
             }
         }
@@ -553,6 +550,65 @@ fn check_transact_items(
         return Err(bare_names_error(&names, false));
     }
     Ok(())
+}
+
+/// The `TransactGetItems` table names, when one of them is outside the
+/// pattern or an ARN that the ARN rules refuse (measured 2026-12-24). The
+/// service then answers the empty names and the names over 1024 characters
+/// alone, or else one message with every Get's faults in request order: for
+/// a bare name the pattern clause and then its length clause, for an ARN its
+/// fault. Any other request passes on, so names of a bad length alone get the
+/// deployment's bounds in the engine. A Get with no string `TableName` is
+/// left to the engine, and so is a request of more than 100 Gets, which the
+/// service refuses for its count first (measured 2026-12-24).
+fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
+    let items = input.get("TransactItems").and_then(Value::as_array);
+    if items.is_some_and(|items| items.len() > extenddb_engine::MAX_TRANSACT_ITEMS) {
+        return Ok(());
+    }
+    let names: Vec<(usize, &str)> = items
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, item)| Some((i, item.get("Get")?.get("TableName")?.as_str()?)))
+        .collect();
+    let pattern = pattern_clause();
+    let mut faults: Vec<(&str, String, &str)> = Vec::new();
+    let mut refused = false;
+    for &(i, name) in &names {
+        if name.is_empty() {
+            continue;
+        }
+        let location = transact_name_location(i, "Get");
+        if name.starts_with("arn:") {
+            if let Some(clause) = arn_gate::transact_member_arn_clause(name) {
+                refused = true;
+                faults.push((name, location, clause));
+            }
+            continue;
+        }
+        if !in_pattern(name) {
+            refused = true;
+            faults.push((name, location.clone(), &pattern));
+        }
+        if let Some(clause) = length_clause(name, NAME_BOUNDS) {
+            faults.push((name, location, clause));
+        }
+    }
+    if !refused {
+        return Ok(());
+    }
+    extenddb_core::validation::table_name_length::check_transact_get_member_bounds(
+        names.iter().copied(),
+        NAME_BOUNDS.1,
+    )?;
+    let faults: Vec<(&str, &str, &str)> = faults
+        .iter()
+        .map(|(name, location, clause)| (*name, location.as_str(), *clause))
+        .collect();
+    Err(DynamoDbError::ValidationException(validation_errors(
+        &faults,
+    )))
 }
 
 /// The names over 1024 characters in the `TransactItems` members `subs`. The
@@ -576,6 +632,10 @@ fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbErr
         NAME_BOUNDS.1,
     )
 }
+
+#[cfg(test)]
+#[path = "table_name_gate_tgi_tests.rs"]
+mod tgi_tests;
 
 #[cfg(test)]
 mod tests {

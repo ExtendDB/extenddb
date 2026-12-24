@@ -310,10 +310,15 @@ pub(crate) fn length_left_to_engine(arn: &str, account_id: &str) -> bool {
 /// table segment is measured; the other faults take the same constraints as a
 /// top-level `TableName` (derived).
 pub(crate) fn check_transact_member_arn(arn: &str, location: &str) -> Result<(), DynamoDbError> {
-    match table_arn_fault(arn, false) {
+    match transact_member_arn_clause(arn) {
         None => Ok(()),
-        Some(fault) => Err(one_error(arn, location, arn_constraint(fault))),
+        Some(clause) => Err(one_error(arn, location, clause)),
     }
+}
+
+/// The constraint [`check_transact_member_arn`] refuses `arn` with, if any.
+pub(crate) fn transact_member_arn_clause(arn: &str) -> Option<&'static str> {
+    table_arn_fault(arn, false).map(arn_constraint)
 }
 
 /// `SourceTableArn` of `RestoreTableToPointInTime` and `TableArn` of

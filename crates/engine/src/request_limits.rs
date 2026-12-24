@@ -66,7 +66,7 @@ pub(crate) const MAX_BATCH_GET_KEYS: usize = 100;
 /// and the maximum number of tables in its `RequestItems`.
 pub(crate) const MAX_BATCH_WRITE_ITEMS: usize = 25;
 /// Maximum number of items in one `TransactGetItems` or `TransactWriteItems`.
-pub(crate) const MAX_TRANSACT_ITEMS: usize = 100;
+pub const MAX_TRANSACT_ITEMS: usize = 100;
 /// The most failed constraints one refusal lists; its count then says 10 too
 /// (measured 2026-11-02).
 pub(crate) const MAX_PARTS: usize = 10;
