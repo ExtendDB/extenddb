@@ -18,6 +18,7 @@ mod scan_segment;
 mod shard_stream;
 mod table_class;
 mod throughput;
+mod update_window;
 mod warm_throughput;
 
 pub use arn::{
@@ -46,6 +47,10 @@ pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
 pub use table_class::{class_change_in_window, table_class_updates};
 pub use throughput::{TableThroughputRecord, table_throughput_description};
+pub use update_window::{
+    CapacityStamp, StoredStreamSpecification, StreamChangeStamp, WindowChange, WindowStamps,
+    refuse_delete_in_window, refuse_update_in_window, window_change,
+};
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,
     warm_throughput_record_for_update, warm_throughput_record_json, warm_throughput_updating_until,

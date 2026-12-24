@@ -150,9 +150,13 @@ impl SqliteEngine {
                 return Err(refusal);
             }
         };
-        let stored =
-            serde_json::to_string(&stored_specification(change, current.as_ref(), requested))
-                .map_err(internal)?;
+        let stored = serde_json::to_string(&stored_specification(
+            change,
+            current.as_ref(),
+            requested,
+            extenddb_core::types::epoch_seconds_now(),
+        ))
+        .map_err(internal)?;
         sqlx::query(
             "UPDATE tables SET stream_specification = ? WHERE account_id = ? AND table_name = ?",
         )

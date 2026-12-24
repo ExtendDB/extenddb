@@ -106,6 +106,14 @@ impl CassandraEngine {
                     return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
                 }
 
+                // Inside the window of an UpdateTable change, ahead of
+                // deletion protection (measured 2026-12-24).
+                if let Some(change) = self.window_change(table_row).await? {
+                    return Err(extenddb_storage::util::refuse_delete_in_window(
+                        &input.table_name,
+                        &change,
+                    ));
+                }
                 // Check deletion protection
                 let deletion_protection: bool = table_row
                     .get_r_by_name("deletion_protection_enabled")

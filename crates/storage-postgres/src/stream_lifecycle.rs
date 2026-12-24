@@ -315,6 +315,7 @@ impl PostgresEngine {
         table_name: &str,
         table_id: &str,
         requested: &StreamSpecification,
+        now: f64,
     ) -> Result<PendingStream, StorageError> {
         let current: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT stream_specification FROM tables WHERE account_id = $1 AND table_name = $2",
@@ -346,9 +347,13 @@ impl PostgresEngine {
                 return Err(refusal);
             }
         };
-        let stored =
-            serde_json::to_value(stored_specification(change, current.as_ref(), requested))
-                .map_err(internal)?;
+        let stored = serde_json::to_value(stored_specification(
+            change,
+            current.as_ref(),
+            requested,
+            now,
+        ))
+        .map_err(internal)?;
         sqlx::query(
             "UPDATE tables SET stream_specification = $1 \
              WHERE account_id = $2 AND table_name = $3",

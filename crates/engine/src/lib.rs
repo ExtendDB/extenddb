@@ -85,6 +85,8 @@ mod per_table_capacity;
 mod pre_dispatch;
 #[cfg(test)]
 mod test_context;
+#[cfg(test)]
+mod update_window_tests;
 pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file

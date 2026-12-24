@@ -207,8 +207,13 @@ impl PendingStream {
         let change = stream_change(table_name, current.as_ref(), requested)?;
         let mut cols = vec![(
             "stream_specification",
-            serde_json::to_string(&stored_specification(change, current.as_ref(), requested))
-                .map_err(internal)?,
+            serde_json::to_string(&stored_specification(
+                change,
+                current.as_ref(),
+                requested,
+                extenddb_core::types::epoch_seconds_now(),
+            ))
+            .map_err(internal)?,
         )];
         let open = match change {
             StreamChange::Disable => None,

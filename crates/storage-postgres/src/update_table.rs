@@ -9,8 +9,8 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
-    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    effective_attribute_definitions, enters_updating, refuse_unless_active,
+    refuse_update_in_window, table_class_updates, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -294,6 +294,29 @@ impl PostgresEngine {
             }
         }
 
+        // The description parses the same value. A value it cannot parse
+        // stops the request here, before any write.
+        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // Of changes sent at the same moment, the first to take the row lock
+        // opens the window and the others read it here, with the text that
+        // names the first. The service answers this ahead of the
+        // PAY_PER_REQUEST refusal below (measured 2026-12-24).
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
+            table_class: stored_table_class.as_deref(),
+        };
+        if in_window == Some(true)
+            && let Some(change) = Self::window_change(&mut tx, &table_id).await?
+            && let Some(refusal) = refuse_update_in_window(&input, &stored, &change)
+        {
+            return Err(refusal);
+        }
+
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode when
         // the request changes it, otherwise the table's current mode. Real
@@ -317,13 +340,6 @@ impl PostgresEngine {
                 ));
             }
         }
-
-        // The description parses the same value. A value it cannot parse
-        // stops the request here, before any write.
-        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         // No-op rejection: setting same billing mode to PROVISIONED with same
         // throughput values is rejected by DynamoDB. This check runs under the
@@ -355,17 +371,6 @@ impl PostgresEngine {
             }
         }
 
-        // Of capacity changes sent at the same moment, the first to take the
-        // row lock opens the window and the others read it here.
-        let stored = StoredCapacity {
-            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: stored_throughput
-                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
-            table_class: stored_table_class.as_deref(),
-        };
-        if in_window == Some(true) && changes_capacity(&input, &stored) {
-            return Err(capacity_change_in_window(&input.table_name));
-        }
         // Counted under the row lock and on the database clock, as the
         // UPDATING window below, so of class changes sent at the same moment
         // no more than the limit apply.
@@ -474,6 +479,7 @@ impl PostgresEngine {
                     &input.table_name,
                     &table_id,
                     spec,
+                    now,
                 )
                 .await?,
             ),

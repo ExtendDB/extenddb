@@ -239,6 +239,9 @@ mod table_helpers;
 #[cfg(test)]
 mod test_engine;
 mod update_table;
+mod update_window;
+#[cfg(test)]
+mod update_window_tests;
 mod vector_bench;
 #[cfg(all(test, feature = "search-inequality-filters"))]
 mod vector_filter_tests;

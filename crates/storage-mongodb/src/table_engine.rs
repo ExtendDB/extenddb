@@ -21,8 +21,8 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
     changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
-    table_class_updates, table_throughput_description,
+    index_arn, merge_attribute_definitions, refuse_update_in_window, reported_status, sk_info,
+    stream_arn, table_arn, table_class_updates, table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -716,6 +716,24 @@ impl MongoEngine {
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
+        // Inside the window of an UpdateTable change ahead of deletion
+        // protection (measured 2026-12-24).
+        let table_filter =
+            doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } };
+        let table_doc = self
+            .catalog_db
+            .collection::<Document>("tables")
+            .find_one(table_filter)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if let Some(table_doc) = table_doc
+            && let Some(change) = self.window_change(&table_doc).await?
+        {
+            return Err(extenddb_storage::util::refuse_delete_in_window(
+                &input.table_name,
+                &change,
+            ));
+        }
         // Check deletion protection
         if desc.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(input.table_name.clone()));
@@ -1013,8 +1031,12 @@ impl MongoEngine {
         };
         let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
         let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
-            return Err(capacity_change_in_window(&input.table_name));
+        // Refused with the text that names the change that opened the window
+        // (measured 2026-12-24).
+        if let Some(change) = self.window_change(&table_doc).await?
+            && let Some(refusal) = refuse_update_in_window(&input, &stored, &change)
+        {
+            return Err(refusal);
         }
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that

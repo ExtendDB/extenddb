@@ -33,6 +33,15 @@ pub struct TableThroughputRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub reported_until: Option<f64>,
+    /// The end of the `UPDATING` window that the request which stored this
+    /// record opened, the value it wrote to `status_transition_at`. It names
+    /// a capacity change as the change that opened the window (#1091).
+    #[serde(
+        rename = "WindowUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_until: Option<f64>,
 }
 
 impl TableThroughputRecord {
@@ -74,6 +83,7 @@ impl TableThroughputRecord {
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
+            window_until: updating_until,
         }
     }
 
@@ -114,6 +124,7 @@ mod tests {
             write_capacity_units: 7,
             last_increase_date_time: Some(100.0),
             reported_until: Some(105.0),
+            window_until: None,
         };
         let created: TableThroughputRecord =
             serde_json::from_str(r#"{"ReadCapacityUnits":5,"WriteCapacityUnits":7}"#)
@@ -138,6 +149,7 @@ mod tests {
             write_capacity_units: 11,
             last_increase_date_time: Some(1_794_674_043.024),
             reported_until: None,
+            window_until: None,
         };
         let switched = TableThroughputRecord {
             reported_until: Some(1_794_674_044.024),
