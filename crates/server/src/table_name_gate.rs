@@ -1000,10 +1000,23 @@ mod tests {
             "Invalid Backup ARN"
         );
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            let tagged = json!({
+                "ResourceArn": ARN,
+                "Tags": [{"Key": "k", "Value": "v"}],
+                "TagKeys": ["k"],
+            });
             assert_eq!(
-                message(op, json!({ "ResourceArn": ARN })).unwrap(),
+                message(op, tagged).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
+            // With no tags, the empty list comes first (measured 2026-12-24).
+            if op != "ListTagsOfResource" {
+                assert!(
+                    message(op, json!({ "ResourceArn": ARN }))
+                        .unwrap()
+                        .starts_with("Atleast one Tag")
+                );
+            }
             assert_eq!(
                 message(op, json!({ "ResourceArn": stream })).unwrap(),
                 "Invalid StreamArn"

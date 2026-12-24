@@ -174,6 +174,98 @@ pub fn validate_tag_keys(keys: &[String]) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+/// The refusal of a `TagResource` (`untag` false) or `UntagResource` (`untag`
+/// true) request whose `Tags` or `TagKeys` holds nothing. On a table ARN the
+/// service answers an absent, null or empty list so, after the ARN shape and
+/// account checks and before the IAM decision, a bad table segment, the
+/// region and the table lookup. On a stream ARN it answers an empty list so
+/// after the IAM decision and the region check, and an absent or null list
+/// with [`null_tag_list`] (measured 2026-12-24).
+#[must_use]
+pub fn empty_tag_list(untag: bool) -> DynamoDbError {
+    let what = if untag { "Tag Key" } else { "Tag" };
+    DynamoDbError::ValidationException(format!("Atleast one {what} needs to be provided as Input."))
+}
+
+/// The refusal of a tag operation on a stream ARN whose `Tags` or `TagKeys` is
+/// absent or null. The service answers it after the IAM decision and ahead of
+/// the region check (measured 2026-12-24).
+#[must_use]
+pub fn null_tag_list(untag: bool) -> DynamoDbError {
+    let member = if untag { "tagKeys" } else { "tags" };
+    DynamoDbError::ValidationException(crate::error::validation_errors_detected(&[format!(
+        "Value null at '{member}' failed to satisfy constraint: Member must not be null"
+    )]))
+}
+
+/// Whether the `Tags` or `TagKeys` member of `input` is absent, null or an
+/// empty array. Another JSON type is left to the request parse.
+#[must_use]
+pub fn tag_list_is_empty(input: &serde_json::Value, untag: bool) -> bool {
+    let member = if untag { "TagKeys" } else { "Tags" };
+    match input.get(member) {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(list)) => list.is_empty(),
+        Some(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod empty_list_tests {
+    use super::{empty_tag_list, null_tag_list, tag_list_is_empty};
+    use crate::error::DynamoDbError;
+    use serde_json::json;
+
+    fn message(e: DynamoDbError) -> String {
+        match e {
+            DynamoDbError::ValidationException(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The texts measured on 2026-12-24, "Atleast" as one word.
+    #[test]
+    fn the_refusals_carry_the_service_texts() {
+        assert_eq!(
+            message(empty_tag_list(false)),
+            "Atleast one Tag needs to be provided as Input."
+        );
+        assert_eq!(
+            message(empty_tag_list(true)),
+            "Atleast one Tag Key needs to be provided as Input."
+        );
+        assert_eq!(
+            message(null_tag_list(false)),
+            "1 validation error detected: Value null at 'tags' failed to satisfy constraint: \
+             Member must not be null"
+        );
+        assert_eq!(
+            message(null_tag_list(true)),
+            "1 validation error detected: Value null at 'tagKeys' failed to satisfy constraint: \
+             Member must not be null"
+        );
+    }
+
+    #[test]
+    fn absent_null_and_empty_lists_hold_nothing() {
+        for (untag, member) in [(false, "Tags"), (true, "TagKeys")] {
+            assert!(tag_list_is_empty(&json!({}), untag));
+            assert!(tag_list_is_empty(&json!({ member: null }), untag));
+            assert!(tag_list_is_empty(&json!({ member: [] }), untag));
+            assert!(!tag_list_is_empty(&json!({ member: ["k"] }), untag));
+            // Another JSON type is the parse's to refuse.
+            assert!(!tag_list_is_empty(&json!({ member: {} }), untag));
+            assert!(!tag_list_is_empty(&json!({ member: "k" }), untag));
+        }
+        // Each operation reads its own member.
+        assert!(tag_list_is_empty(&json!({"TagKeys": ["k"]}), false));
+        assert!(tag_list_is_empty(
+            &json!({"Tags": [{"Key": "k", "Value": "v"}]}),
+            true
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
