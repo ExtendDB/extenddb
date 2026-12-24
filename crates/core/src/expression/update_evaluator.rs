@@ -43,18 +43,47 @@ pub(crate) fn apply_update(
         .filter(|a| matches!(a, UpdateAction::Set { .. }))
         .count()
         == 1;
-    for action in actions {
-        if let UpdateAction::Set { path, value } = action {
-            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
-            let resolved_value = evaluate_set_value(value, &snapshot, maps, each_first)?;
-            set_path(item, path, resolved_value, maps)?;
+    // DynamoDB resolves each list index against the list as it was before the
+    // update. A SET or ADD at an index past the end of that list appends its
+    // value after the other actions, in index order (measured 2026-12-23).
+    let mut appends = Vec::new();
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Set { path, .. } | UpdateAction::Add { path, .. } = action
+            && let Some(idx) = index_past_the_end(path, &snapshot, maps)?
+        {
+            appends.push((idx, position));
         }
     }
-    for action in actions {
-        if let UpdateAction::Add { path, value } = action {
-            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
-            let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
-            apply_add(item, path, resolved_value, maps)?;
+    // shortcut: a SET-only expression keeps the written order, which #2106
+    // changes to index order; drop this guard once that lands.
+    if !appends
+        .iter()
+        .any(|&(_, p)| matches!(actions[p], UpdateAction::Add { .. }))
+    {
+        appends.clear();
+    }
+    appends.sort_by_key(|&(idx, _)| idx);
+    let is_append = |position: usize| appends.iter().any(|&(_, p)| p == position);
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Set { .. } = action
+            && !is_append(position)
+        {
+            apply_set(action, &snapshot, item, maps, each_first)?;
+        }
+    }
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Add { .. } = action
+            && !is_append(position)
+        {
+            apply_add_action(action, &snapshot, item, maps, each_first)?;
+        }
+    }
+    for &(_, position) in &appends {
+        match &actions[position] {
+            action @ UpdateAction::Set { .. } => {
+                apply_set(action, &snapshot, item, maps, each_first)?;
+            }
+            action => apply_add_action(action, &snapshot, item, maps, each_first)?,
         }
     }
     for action in actions {
@@ -65,6 +94,54 @@ pub(crate) fn apply_update(
         }
     }
     remove::apply_removals(actions, &snapshot, item, maps)
+}
+
+/// The index of a path whose last element is a list index at or past the end
+/// of that list in `snapshot`, or `None`.
+fn index_past_the_end(
+    path: &[PathElement],
+    snapshot: &BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+) -> Result<Option<usize>, DynamoDbError> {
+    let Some((PathElement::Index(idx), parent)) = path.split_last() else {
+        return Ok(None);
+    };
+    Ok(match resolve_path_to_value(parent, snapshot, maps)? {
+        Some(AttributeValue::L(list)) if *idx >= list.len() => Some(*idx),
+        _ => None,
+    })
+}
+
+/// Apply one SET action.
+fn apply_set(
+    action: &UpdateAction,
+    snapshot: &BTreeMap<String, AttributeValue>,
+    item: &mut BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+    each_first: bool,
+) -> Result<(), DynamoDbError> {
+    let UpdateAction::Set { path, value } = action else {
+        return Ok(());
+    };
+    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    let resolved_value = evaluate_set_value(value, snapshot, maps, each_first)?;
+    set_path(item, path, resolved_value, maps)
+}
+
+/// Apply one ADD action.
+fn apply_add_action(
+    action: &UpdateAction,
+    snapshot: &BTreeMap<String, AttributeValue>,
+    item: &mut BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+    each_first: bool,
+) -> Result<(), DynamoDbError> {
+    let UpdateAction::Add { path, value } = action else {
+        return Ok(());
+    };
+    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
+    apply_add(item, path, resolved_value, maps)
 }
 
 /// Apply a list of update actions and validate the resulting item image
@@ -305,15 +382,36 @@ fn apply_add(
     value: AttributeValue,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    let target = navigate_to_existing_parent_map(item, path, maps)?;
-    let attr_name = resolve_attr_name(
-        path.last()
-            .ok_or_else(|| DynamoDbError::ValidationException("Empty path in ADD".to_owned()))?,
-        maps,
-    )?;
-    let existing = target.get(&attr_name);
+    let leaf = path
+        .last()
+        .ok_or_else(|| DynamoDbError::ValidationException("Empty path in ADD".to_owned()))?;
+    match navigate_to_existing_parent(item, path, maps)? {
+        AddParent::Map(target) => {
+            let attr_name = resolve_attr_name(leaf, maps)?;
+            let new_value = add_to_existing(target.get(&attr_name), value)?;
+            target.insert(attr_name, new_value);
+        }
+        AddParent::List(list) => {
+            let PathElement::Index(idx) = leaf else {
+                return Err(add_path_invalid());
+            };
+            // An index past the end appends, as a list SET does.
+            if let Some(slot) = list.get_mut(*idx) {
+                *slot = add_to_existing(Some(slot), value)?;
+            } else {
+                list.push(add_to_existing(None, value)?);
+            }
+        }
+    }
+    Ok(())
+}
 
-    let new_value = match (&existing, &value) {
+/// The value an ADD leaves at a leaf that holds `existing` (`None` if absent).
+fn add_to_existing(
+    existing: Option<&AttributeValue>,
+    value: AttributeValue,
+) -> Result<AttributeValue, DynamoDbError> {
+    let new_value = match (existing, &value) {
         // Number or set: set if missing
         (
             None,
@@ -348,9 +446,7 @@ fn apply_add(
             ));
         }
     };
-
-    target.insert(attr_name, new_value);
-    Ok(())
+    Ok(new_value)
 }
 
 /// Apply a DELETE action to an item.
@@ -412,43 +508,50 @@ fn apply_delete(
     Ok(())
 }
 
-/// Navigate a document path to the parent map of the leaf element for ADD.
+/// The container an ADD leaf lives in.
+enum AddParent<'a> {
+    Map(&'a mut BTreeMap<String, AttributeValue>),
+    List(&'a mut Vec<AttributeValue>),
+}
+
+fn add_path_invalid() -> DynamoDbError {
+    DynamoDbError::ValidationException(
+        "The document path provided in the update expression is invalid for update".to_owned(),
+    )
+}
+
+/// Navigate a document path to the parent of the leaf element for ADD.
 /// Every element above the leaf must exist with the container type the next
-/// element needs: ADD creates no missing map (measured 2026-10-26).
+/// element needs: ADD creates no missing map (measured 2026-10-26). The
+/// leaf's parent is a map for a name and a list for an index.
 ///
 /// For a single-element path, returns the item itself.
-fn navigate_to_existing_parent_map<'a>(
+fn navigate_to_existing_parent<'a>(
     item: &'a mut BTreeMap<String, AttributeValue>,
     path: &[PathElement],
     maps: &ExpressionMaps,
-) -> Result<&'a mut BTreeMap<String, AttributeValue>, DynamoDbError> {
-    let invalid = || {
-        DynamoDbError::ValidationException(
-            "The document path provided in the update expression is invalid for update".to_owned(),
-        )
-    };
+) -> Result<AddParent<'a>, DynamoDbError> {
     if path.len() <= 1 {
-        return Ok(item);
+        return Ok(AddParent::Map(item));
     }
     let mut current = item
         .get_mut(&resolve_attr_name(&path[0], maps)?)
-        .ok_or_else(invalid)?;
+        .ok_or_else(add_path_invalid)?;
     for element in &path[1..path.len() - 1] {
         current = match (element, current) {
             (PathElement::Attribute(_), AttributeValue::M(map)) => map
                 .get_mut(&resolve_attr_name(element, maps)?)
-                .ok_or_else(invalid)?,
+                .ok_or_else(add_path_invalid)?,
             (PathElement::Index(idx), AttributeValue::L(list)) => {
-                list.get_mut(*idx).ok_or_else(invalid)?
+                list.get_mut(*idx).ok_or_else(add_path_invalid)?
             }
-            _ => return Err(invalid()),
+            _ => return Err(add_path_invalid()),
         };
     }
-    // A list element as the leaf is not supported here: `ADD l[0] :n` is
-    // refused for every parent, the service's answer when the parent is a map.
     match (path.last(), current) {
-        (Some(PathElement::Attribute(_)), AttributeValue::M(map)) => Ok(map),
-        _ => Err(invalid()),
+        (Some(PathElement::Attribute(_)), AttributeValue::M(map)) => Ok(AddParent::Map(map)),
+        (Some(PathElement::Index(_)), AttributeValue::L(list)) => Ok(AddParent::List(list)),
+        _ => Err(add_path_invalid()),
     }
 }
 
