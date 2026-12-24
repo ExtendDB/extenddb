@@ -189,3 +189,135 @@ fn a_list_element_under_a_missing_parent_is_refused() {
     refused("ADD a[0] :one", BTreeMap::from([("a".to_owned(), n("1"))]));
     refused("ADD a[1][0] :one", l(vec![AttributeValue::L(vec![])]));
 }
+
+fn nl(items: &[&str]) -> AttributeValue {
+    AttributeValue::L(items.iter().map(|v| n(v)).collect())
+}
+
+fn run(
+    expr: &str,
+    mut item: BTreeMap<String, AttributeValue>,
+    vals: &[(&str, &str)],
+) -> BTreeMap<String, AttributeValue> {
+    let actions = parse_update(&tokenize(expr).unwrap()).unwrap();
+    let values = vals.iter().map(|(k, v)| ((*k).to_owned(), n(v))).collect();
+    let maps = ExpressionMaps::new(HashMap::new(), values);
+    apply_update(&actions, &mut item, &maps).unwrap();
+    item
+}
+
+const XYZ: &[(&str, &str)] = &[("x", "10"), ("y", "20"), ("z", "30")];
+
+/// Measured on live DynamoDB 2026-12-23, each request twice: every index of
+/// one list resolves against the list as it was before the update. An index
+/// at or past the end appends, in ascending index order, whatever the order
+/// the actions were written in. A SET at such an index joins the same order.
+#[test]
+fn indexes_past_the_end_append_in_index_order() {
+    let cases: Vec<(&str, AttributeValue, AttributeValue)> = vec![
+        ("ADD a[1] :x, a[0] :y", nl(&[]), nl(&["20", "10"])),
+        ("ADD a[5] :x, a[0] :y", nl(&[]), nl(&["20", "10"])),
+        (
+            "ADD a[0] :x, a[2] :x, a[1] :x",
+            nl(&[]),
+            nl(&["10", "10", "10"]),
+        ),
+        (
+            "ADD a[2] :x, a[0] :z, a[1] :y",
+            nl(&[]),
+            nl(&["30", "20", "10"]),
+        ),
+        (
+            "ADD a[4] :x, a[1] :y, a[0] :z",
+            nl(&["9"]),
+            nl(&["39", "20", "10"]),
+        ),
+        (
+            "ADD a[3] :x, a[2] :y",
+            nl(&["9", "8"]),
+            nl(&["9", "8", "20", "10"]),
+        ),
+        ("ADD a[3] :x, a[2] :y", nl(&["0"]), nl(&["0", "20", "10"])),
+        (
+            "ADD a[2] :x, a[1] :y REMOVE a[0]",
+            nl(&["7"]),
+            nl(&["20", "10"]),
+        ),
+        (
+            "ADD a[4] :x, a[3] :y REMOVE a[0]",
+            nl(&["5", "6"]),
+            nl(&["6", "20", "10"]),
+        ),
+        (
+            "SET a[3] = :x ADD a[1] :y",
+            nl(&["5"]),
+            nl(&["5", "20", "10"]),
+        ),
+        (
+            "SET a[1] = :x ADD a[3] :y",
+            nl(&["5"]),
+            nl(&["5", "10", "20"]),
+        ),
+        ("SET a[3] = :x ADD a[0] :y", nl(&["5"]), nl(&["25", "10"])),
+        ("SET a[0] = :x ADD a[1] :y", nl(&["5"]), nl(&["10", "20"])),
+        (
+            "SET a[5] = :x ADD a[3] :y, a[1] :z",
+            nl(&[]),
+            nl(&["30", "20", "10"]),
+        ),
+        (
+            "SET a[2] = :x ADD a[4] :y, a[3] :z",
+            nl(&["5"]),
+            nl(&["5", "10", "30", "20"]),
+        ),
+    ];
+    for (expr, before, after) in cases {
+        let item = run(expr, BTreeMap::from([("a".to_owned(), before)]), XYZ);
+        assert_eq!(item["a"], after, "{expr}");
+    }
+}
+
+#[test]
+fn nested_and_separate_lists_keep_their_own_index_order() {
+    let item = BTreeMap::from([("m".to_owned(), m(&[("l", nl(&[]))]))]);
+    let item = run("ADD m.l[2] :x, m.l[1] :y", item, XYZ);
+    assert_eq!(item["m"], m(&[("l", nl(&["20", "10"]))]));
+
+    let item = BTreeMap::from([("m".to_owned(), m(&[("l", nl(&["1"]))]))]);
+    let item = run("ADD m.l[3] :x, m.l[2] :y, m.l[0] :z", item, XYZ);
+    assert_eq!(item["m"], m(&[("l", nl(&["31", "20", "10"]))]));
+
+    let inner = AttributeValue::L(vec![nl(&[]), nl(&[])]);
+    let item = run(
+        "ADD a[1][3] :x, a[1][1] :y, a[0][2] :z",
+        BTreeMap::from([("a".to_owned(), inner)]),
+        XYZ,
+    );
+    assert_eq!(
+        item["a"],
+        AttributeValue::L(vec![nl(&["30"]), nl(&["20", "10"])])
+    );
+
+    let item = BTreeMap::from([("a".to_owned(), nl(&[])), ("b".to_owned(), nl(&[]))]);
+    let item = run("ADD a[1] :x, b[1] :y, a[0] :z, b[0] :x", item, XYZ);
+    assert_eq!(item["a"], nl(&["30", "10"]));
+    assert_eq!(item["b"], nl(&["10", "20"]));
+
+    let item = BTreeMap::from([("a".to_owned(), AttributeValue::L(vec![nl(&["1"])]))]);
+    let item = run("ADD a[2] :x, a[0][0] :y", item, XYZ);
+    assert_eq!(item["a"], AttributeValue::L(vec![nl(&["21"]), n("10")]));
+}
+
+#[test]
+fn sets_append_in_index_order() {
+    let mut item = l(vec![]);
+    let actions = parse_update(&tokenize("ADD a[1] :s, a[0] :t").unwrap()).unwrap();
+    let values = HashMap::from([("s".to_owned(), ns("1")), ("t".to_owned(), ns("2"))]);
+    apply_update(
+        &actions,
+        &mut item,
+        &ExpressionMaps::new(HashMap::new(), values),
+    )
+    .unwrap();
+    assert_eq!(item["a"], AttributeValue::L(vec![ns("2"), ns("1")]));
+}

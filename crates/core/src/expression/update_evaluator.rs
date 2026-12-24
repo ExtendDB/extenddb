@@ -43,18 +43,47 @@ pub(crate) fn apply_update(
         .filter(|a| matches!(a, UpdateAction::Set { .. }))
         .count()
         == 1;
-    for action in actions {
-        if let UpdateAction::Set { path, value } = action {
-            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
-            let resolved_value = evaluate_set_value(value, &snapshot, maps, each_first)?;
-            set_path(item, path, resolved_value, maps)?;
+    // DynamoDB resolves each list index against the list as it was before the
+    // update. A SET or ADD at an index past the end of that list appends its
+    // value after the other actions, in index order (measured 2026-12-23).
+    let mut appends = Vec::new();
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Set { path, .. } | UpdateAction::Add { path, .. } = action
+            && let Some(idx) = index_past_the_end(path, &snapshot, maps)?
+        {
+            appends.push((idx, position));
         }
     }
-    for action in actions {
-        if let UpdateAction::Add { path, value } = action {
-            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
-            let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
-            apply_add(item, path, resolved_value, maps)?;
+    // shortcut: a SET-only expression keeps the written order, which #2106
+    // changes to index order; drop this guard once that lands.
+    if !appends
+        .iter()
+        .any(|&(_, p)| matches!(actions[p], UpdateAction::Add { .. }))
+    {
+        appends.clear();
+    }
+    appends.sort_by_key(|&(idx, _)| idx);
+    let is_append = |position: usize| appends.iter().any(|&(_, p)| p == position);
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Set { .. } = action
+            && !is_append(position)
+        {
+            apply_set(action, &snapshot, item, maps, each_first)?;
+        }
+    }
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Add { .. } = action
+            && !is_append(position)
+        {
+            apply_add_action(action, &snapshot, item, maps, each_first)?;
+        }
+    }
+    for &(_, position) in &appends {
+        match &actions[position] {
+            action @ UpdateAction::Set { .. } => {
+                apply_set(action, &snapshot, item, maps, each_first)?;
+            }
+            action => apply_add_action(action, &snapshot, item, maps, each_first)?,
         }
     }
     for action in actions {
@@ -65,6 +94,54 @@ pub(crate) fn apply_update(
         }
     }
     remove::apply_removals(actions, &snapshot, item, maps)
+}
+
+/// The index of a path whose last element is a list index at or past the end
+/// of that list in `snapshot`, or `None`.
+fn index_past_the_end(
+    path: &[PathElement],
+    snapshot: &BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+) -> Result<Option<usize>, DynamoDbError> {
+    let Some((PathElement::Index(idx), parent)) = path.split_last() else {
+        return Ok(None);
+    };
+    Ok(match resolve_path_to_value(parent, snapshot, maps)? {
+        Some(AttributeValue::L(list)) if *idx >= list.len() => Some(*idx),
+        _ => None,
+    })
+}
+
+/// Apply one SET action.
+fn apply_set(
+    action: &UpdateAction,
+    snapshot: &BTreeMap<String, AttributeValue>,
+    item: &mut BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+    each_first: bool,
+) -> Result<(), DynamoDbError> {
+    let UpdateAction::Set { path, value } = action else {
+        return Ok(());
+    };
+    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    let resolved_value = evaluate_set_value(value, snapshot, maps, each_first)?;
+    set_path(item, path, resolved_value, maps)
+}
+
+/// Apply one ADD action.
+fn apply_add_action(
+    action: &UpdateAction,
+    snapshot: &BTreeMap<String, AttributeValue>,
+    item: &mut BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+    each_first: bool,
+) -> Result<(), DynamoDbError> {
+    let UpdateAction::Add { path, value } = action else {
+        return Ok(());
+    };
+    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
+    apply_add(item, path, resolved_value, maps)
 }
 
 /// Apply a list of update actions and validate the resulting item image
