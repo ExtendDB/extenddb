@@ -12,6 +12,8 @@ operations and a name outside the pattern. Both transaction operations write
 the count at `TransactItems` with no value.
 """
 
+import os
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -112,6 +114,34 @@ def test_the_token_and_the_count_come_first(raw_client, request_, parts):
     ],
 )
 def test_names_of_the_member_bound_are_listed_beside_the_token(raw_client, request_, parts):
+    assert_validation(refused(raw_client, **request_), detected(*parts))
+
+
+def arn(n):
+    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    return f"arn:aws:dynamodb:{region}:123456789012:table/" + "a" * n
+
+
+@pytest.mark.parametrize(
+    "request_, parts",
+    [
+        ({"TransactItems": [put("a" * 1024)], "ClientRequestToken": T37}, [TOKEN_LONG]),
+        ({"TransactItems": [put("\u00e9" * 1024)], "ClientRequestToken": T37}, [TOKEN_LONG]),
+        ({"TransactItems": [put("\u00e9" * 1025)], "ClientRequestToken": T37}, [TOKEN_LONG, member(0, "Put", LONG)]),
+        ({"TransactItems": [put(arn(978))], "ClientRequestToken": T37}, [TOKEN_LONG]),
+        ({"TransactItems": [put(arn(979))], "ClientRequestToken": T37}, [TOKEN_LONG, member(0, "Put", LONG)]),
+        ({"TransactItems": [put("arn:" + "a" * 1021)], "ClientRequestToken": T37}, [TOKEN_LONG, member(0, "Put", LONG)]),
+        ({"TransactItems": [put(arn(1100))]}, [member(0, "Put", LONG)]),
+        ({"TransactItems": [put("bad name"), put(arn(1100))]}, [member(1, "Put", LONG)]),
+        ({"TransactItems": [put(""), put(arn(1100))]}, [member(0, "Put", EMPTY), member(1, "Put", LONG)]),
+        ({"TransactItems": [{}], "ClientRequestToken": T37}, [TOKEN_LONG]),
+        (
+            {"TransactItems": [put("a" * 1025)] * 100},
+            [member(i, "Put", LONG) for i in range(10)],
+        ),
+    ],
+)
+def test_the_member_bound_counts_code_points_and_takes_table_arns(raw_client, request_, parts):
     assert_validation(refused(raw_client, **request_), detected(*parts))
 
 

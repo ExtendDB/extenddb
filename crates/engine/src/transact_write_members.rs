@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The first `TransactWriteItems` checks, which the service makes on the
-//! request body ahead of every other validation and lists in one message.
+//! request body and lists in one message, ahead of every other validation
+//! that it words in the newer `Value at '<member>'` form. Beside a missing
+//! required member or a deeply nested item the service uses its older form
+//! instead (#2815), which these checks do not give.
 //!
 //! Measured 2026-12-24 (us-east-1, each body twice, a table that does not
 //! exist): the service lists, in this order, the `ClientRequestToken` length,
 //! the `TransactItems` count and then, per action in list order, each
-//! `TableName` that is empty or over the member's bound, the members of one
+//! `TableName` that is empty or over the member's bound of 1024 code points,
+//! a table ARN counted like a bare name (measured again 2026-12-24 with ARNs
+//! of 1025 and 1146 characters, alone and beside the token, the count and an
+//! empty name), the members of one
 //! action in the order `ConditionCheck`, `Delete`, `Put`, `Update`. At most
 //! ten clauses are listed. These come ahead of an invalid
 //! `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics`, an action with
@@ -18,9 +24,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::TransactWriteItemsInput;
-use extenddb_core::validation::table_name_length::{
-    MEMBER_TOO_LONG, MEMBER_TOO_SHORT, over_member_bound,
-};
+use extenddb_core::validation::table_name_length::{MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT};
 use serde_json::Value;
 
 use crate::request_limits::{
@@ -64,7 +68,7 @@ pub fn check_transact_write_members(
             };
             let constraint = if name.is_empty() {
                 MEMBER_TOO_SHORT
-            } else if over_member_bound(name, limits.max_table_name_length) {
+            } else if name.chars().count() > MEMBER_MAX.max(limits.max_table_name_length) {
                 MEMBER_TOO_LONG
             } else {
                 continue;

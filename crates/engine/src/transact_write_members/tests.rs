@@ -168,3 +168,84 @@ fn what_this_check_leaves_to_later_checks() {
         );
     }
 }
+
+#[test]
+fn the_member_bound_counts_code_points_and_takes_table_arns() {
+    let one =
+        |table: &str| json!({"TransactItems": [put(table)], "ClientRequestToken": "a".repeat(37)});
+    let token_alone = format!("1 validation error detected: {TOKEN_LONG}");
+    let with_name = format!(
+        "2 validation errors detected: {TOKEN_LONG}; {}",
+        name(0, "Put", MEMBER_TOO_LONG)
+    );
+    let arn = |n: usize| {
+        format!(
+            "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+            "a".repeat(n)
+        )
+    };
+    // 1024 code points pass, 1025 are listed, whatever their bytes.
+    assert_eq!(message(&one(&"a".repeat(1024))), token_alone);
+    assert_eq!(message(&one(&"a".repeat(1025))), with_name);
+    assert_eq!(message(&one(&"\u{e9}".repeat(1024))), token_alone);
+    assert_eq!(message(&one(&"\u{e9}".repeat(1025))), with_name);
+    // A table ARN counts like a bare name, valid or not.
+    assert_eq!(message(&one(&arn(978))), token_alone);
+    assert_eq!(message(&one(&arn(979))), with_name);
+    assert_eq!(
+        message(&one(&format!("arn:{}", "a".repeat(1021)))),
+        with_name
+    );
+    assert_eq!(
+        message(&json!({"TransactItems": [put(&arn(1100))]})),
+        format!(
+            "1 validation error detected: {}",
+            name(0, "Put", MEMBER_TOO_LONG)
+        )
+    );
+    let body = json!({"TransactItems": [put(""), put(&arn(1100))]});
+    assert_eq!(
+        message(&body),
+        format!(
+            "2 validation errors detected: {}; {}",
+            name(0, "Put", MEMBER_TOO_SHORT),
+            name(1, "Put", MEMBER_TOO_LONG)
+        )
+    );
+    // A deployment whose maximum is above 1024 can create such names.
+    let limits = LimitsConfig {
+        max_table_name_length: 2000,
+        ..LimitsConfig::default()
+    };
+    let body = json!({"TransactItems": [put(&"a".repeat(1025))]});
+    assert!(check_transact_write_members(&body, &limits).is_ok());
+}
+
+#[test]
+fn the_other_action_shapes() {
+    let t37 = "a".repeat(37);
+    // An action with no operation is left to the later check.
+    assert_eq!(
+        message(&json!({"TransactItems": [{}], "ClientRequestToken": t37})),
+        format!("1 validation error detected: {TOKEN_LONG}")
+    );
+    assert!(check(&json!({"TransactItems": [{}]})).is_ok());
+    let both = json!({"TransactItems": [{
+        "Update": {"TableName": "u".repeat(1025), "Key": {"pk": {"S": "a"}}, "UpdateExpression": "SET a = :v"},
+        "ConditionCheck": {"TableName": "c".repeat(1025), "Key": {"pk": {"S": "a"}}, "ConditionExpression": "attribute_exists(pk)"}
+    }]});
+    assert_eq!(
+        message(&both),
+        format!(
+            "2 validation errors detected: {}; {}",
+            name(0, "ConditionCheck", MEMBER_TOO_LONG),
+            name(0, "Update", MEMBER_TOO_LONG)
+        )
+    );
+    let names: Vec<Value> = (0..100).map(|_| put(&"a".repeat(1025))).collect();
+    let expected: Vec<String> = (0..10).map(|i| name(i, "Put", MEMBER_TOO_LONG)).collect();
+    assert_eq!(
+        message(&json!({"TransactItems": names})),
+        format!("10 validation errors detected: {}", expected.join("; "))
+    );
+}
