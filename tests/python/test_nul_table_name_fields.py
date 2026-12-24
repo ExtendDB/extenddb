@@ -234,9 +234,13 @@ class TestSeveralConstraintsAtOnce:
     )
     @pytest.mark.parametrize(
         ("name", "length_clause"),
+        # Each name was also measured on all ten operations on 2026-12-24
+        # (us-east-1).
         [
             pytest.param("\U0001f600" * 2, None, id="2-emoji"),
             pytest.param("\U0001f600a", None, id="emoji-a"),
+            pytest.param("a\U0001f600", None, id="a-emoji"),
+            pytest.param("\U0001f600\u0000", None, id="emoji-nul"),
             pytest.param("\U0001f600" * 127 + "a", None, id="127-emoji-a"),
             pytest.param(
                 "\U0001f600" * 128,

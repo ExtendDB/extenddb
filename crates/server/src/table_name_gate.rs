@@ -146,7 +146,8 @@ const NAME_BOUNDS: (usize, usize) = (3, 255);
 /// live and backup operations). The gate counts characters for every other
 /// operation. The service counts characters on GetItem and PutItem with
 /// their `Key` or `Item`, Query, Scan and TransactWriteItems (measured
-/// 2026-11-18), and on ListTables (measured 2026-11-25).
+/// 2026-11-18), on ListTables (measured 2026-11-25), and on DeleteItem and
+/// UpdateItem with their `Key` (measured 2026-12-24).
 const UTF16_LENGTH: [&str; 10] = [
     "CreateTable",
     "DeleteTable",
