@@ -10,7 +10,7 @@ use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
     UpdateAction, check_expression_size, check_expression_size_with,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
-    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
+    parse_key_condition_with_maps, parse_projection_from, parse_update_from,
     parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
     validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
     validate_update_semantics,
@@ -28,10 +28,16 @@ pub fn tokenize_expression(
     limits: &LimitsConfig,
 ) -> Result<Vec<Token>, DynamoDbError> {
     let tokens = tokenize_with_limit(input, limits.max_expression_tokens)?;
-    if limits.enforce_reserved_keywords {
-        validate_no_reserved_words(&tokens)?;
-    }
+    check_reserved_words(&tokens, limits)?;
     Ok(tokens)
+}
+
+/// The reserved-word check, when `enforce_reserved_keywords` is set.
+fn check_reserved_words(tokens: &[Token], limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+    if limits.enforce_reserved_keywords {
+        validate_no_reserved_words(tokens)?;
+    }
+    Ok(())
 }
 
 /// Build `ExpressionMaps` from optional request fields.
@@ -119,10 +125,16 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-/// Tokenize, reserved-word check, and parse a required `ConditionExpression`,
+/// Tokenize, parse, and reserved-word check a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
 /// `check_expression_size_with`). Also returns the first list index of the
 /// expression above 2147483647, which the semantic pass refuses.
+///
+/// A syntax error and redundant parentheses come ahead of a reserved word,
+/// and a reserved word ahead of the parser's other refusals (measured
+/// 2026-12-24: `status` answers token "<EOF>", near "status"; `((status =
+/// :v))` answers the redundant parentheses; `status = :v` answers the
+/// reserved word).
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
@@ -136,9 +148,14 @@ pub fn parse_condition_expr_with(
     include_length: bool,
 ) -> Result<(Expr, Option<String>), DynamoDbError> {
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
-    tokenize_expression(expr, limits)
+    tokenize_with_limit(expr, limits.max_expression_tokens)
         .and_then(|tokens| {
-            let parsed = parse_condition_from(&tokens, expr, limits.max_expression_depth)?;
+            let parsed = parse_condition_classified(&tokens, expr, limits.max_expression_depth);
+            if let Err(ConditionFault::Syntax(err)) = parsed {
+                return Err(err);
+            }
+            check_reserved_words(&tokens, limits)?;
+            let parsed = parsed.map_err(DynamoDbError::from)?;
             Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
         })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
@@ -344,9 +361,11 @@ pub fn resolve_condition(
     Ok((condition, maps))
 }
 
-/// Tokenize, reserved-word check, and parse a `ProjectionExpression`. Also
+/// Tokenize, parse, and reserved-word check a `ProjectionExpression`. Also
 /// returns the first list index of the expression above 2147483647, which
-/// `Projection::compile` refuses.
+/// `Projection::compile` refuses. A syntax error comes ahead of a reserved
+/// word (measured 2026-12-24: `some-name` answers token "-", near
+/// "some-name").
 ///
 /// Errors carry the `ProjectionExpression` prefix, matching Amazon `DynamoDB`.
 ///
@@ -364,10 +383,8 @@ pub fn parse_projection_expr(
         ExpressionKind::Projection,
     )
     .and_then(|tokens| {
-        if limits.enforce_reserved_keywords {
-            validate_no_reserved_words(&tokens)?;
-        }
         let paths = parse_projection_from(&tokens, proj_str)?;
+        check_reserved_words(&tokens, limits)?;
         Ok((paths, list_index_out_of_range(&tokens).map(str::to_owned)))
     });
     result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
@@ -413,9 +430,6 @@ pub fn parse_key_condition_expr(
         ExpressionKind::KeyCondition,
     )
     .and_then(|tokens| {
-        if limits.enforce_reserved_keywords {
-            validate_no_reserved_words(&tokens)?;
-        }
         // The service reads a key condition with the condition grammar first.
         // A syntax error in that grammar comes before the operator count and
         // the key condition rules (measured 2026-11-19: `pk = :p OR` answers
@@ -446,27 +460,30 @@ pub fn parse_key_condition_expr(
         // OR (#2583), `expected ')'` for another parenthesised OR (#2584),
         // and the nested operation text for `size(sk) IN (...)` (#2529). When
         // the condition grammar refuses the text in another way, the key
-        // condition parser reports the error in its own words.
-        match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
-            Ok(condition) => {
-                let count = validate_operator_count(
+        // condition parser reports the error in its own words. A reserved word
+        // comes after the syntax error and before the rest (measured
+        // 2026-12-24: `pk-name = :v` answers token "-", near "pk-name").
+        let condition = parse_condition_classified(&tokens, expr, limits.max_expression_depth);
+        if let Err(ConditionFault::Syntax(err)) = condition {
+            return Err(err);
+        }
+        check_reserved_words(&tokens, limits)?;
+        if let Ok(condition) = condition {
+            let count = validate_operator_count(
+                &condition,
+                ExpressionKind::KeyCondition,
+                limits.max_expression_operators,
+            );
+            if count.is_err() || needs_condition_checks(&condition) {
+                validate_condition_semantics(
                     &condition,
+                    list_index_out_of_range(&tokens),
+                    maps,
                     ExpressionKind::KeyCondition,
-                    limits.max_expression_operators,
-                );
-                if count.is_err() || needs_condition_checks(&condition) {
-                    validate_condition_semantics(
-                        &condition,
-                        list_index_out_of_range(&tokens),
-                        maps,
-                        ExpressionKind::KeyCondition,
-                        limits.condition_function_operands,
-                    )?;
-                    count?;
-                }
+                    limits.condition_function_operands,
+                )?;
+                count?;
             }
-            Err(ConditionFault::Syntax(err)) => return Err(err),
-            Err(ConditionFault::Other(_)) => {}
         }
         parse_key_condition_with_maps(&tokens, expr, maps)
     })
@@ -878,3 +895,7 @@ mod tests {
 #[cfg(test)]
 #[path = "expression_helpers_order_tests.rs"]
 mod order_tests;
+
+#[cfg(test)]
+#[path = "expression_helpers_syntax_order_tests.rs"]
+mod syntax_order_tests;
