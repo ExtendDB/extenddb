@@ -208,16 +208,45 @@ class TestSeveralConstraintsAtOnce:
                 lambda c, t: c.update_table(TableName=t, BillingMode="PAY_PER_REQUEST"),
                 id="UpdateTable",
             ),
+            # Issue #1128, measured on 2026-12-24 (us-east-1).
+            pytest.param(lambda c, t: c.describe_time_to_live(TableName=t), id="DescribeTimeToLive"),
+            pytest.param(
+                lambda c, t: c.update_time_to_live(
+                    TableName=t,
+                    TimeToLiveSpecification={"Enabled": True, "AttributeName": "ttl"},
+                ),
+                id="UpdateTimeToLive",
+            ),
+            pytest.param(
+                lambda c, t: c.describe_continuous_backups(TableName=t),
+                id="DescribeContinuousBackups",
+            ),
+            pytest.param(
+                lambda c, t: c.update_continuous_backups(
+                    TableName=t,
+                    PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True},
+                ),
+                id="UpdateContinuousBackups",
+            ),
+            pytest.param(lambda c, t: c.create_backup(TableName=t, BackupName="b1128"), id="CreateBackup"),
+            pytest.param(lambda c, t: c.list_backups(TableName=t), id="ListBackups"),
         ],
     )
     @pytest.mark.parametrize(
         ("name", "length_clause"),
         [
             pytest.param("\U0001f600" * 2, None, id="2-emoji"),
+            pytest.param("\U0001f600a", None, id="emoji-a"),
+            pytest.param("\U0001f600" * 127 + "a", None, id="127-emoji-a"),
             pytest.param(
                 "\U0001f600" * 128,
                 "Member must have length less than or equal to 255",
                 id="128-emoji",
+            ),
+            pytest.param(
+                "a" * 254 + "\U0001f600",
+                "Member must have length less than or equal to 255",
+                id="254-a-emoji",
             ),
             pytest.param("\u00e9" * 200, None, id="200-e-acute"),
         ],
