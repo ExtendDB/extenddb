@@ -94,7 +94,7 @@ def _stream_pks(streams, stream_arn: str) -> list[str]:
 @pytest.mark.xfail(
     configured_backend() == "couchbase",
     strict=True,
-    reason="CB-54: the Couchbase backend resolves a dropped table's stream ARN to the new stream",
+    reason="CB-54: the test expects ResourceNotFoundException for the old stream ARN; the service reports it DISABLED and lists both streams, as the Couchbase backend does",
 )
 def test_recreate_stream_table_under_same_name(dynamodb_client):
     streams = _streams_client_for(dynamodb_client)

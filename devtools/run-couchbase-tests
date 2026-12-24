@@ -37,7 +37,7 @@
 #   - `~/.extenddb/tls/` populated (from a prior `extenddb init`)
 #
 # Settings the run exports for the server (override them in the environment):
-#   EXTENDDB_DURABILITY=none   a single node cannot satisfy `majority`
+#   EXTENDDB_DURABILITY=none   faster writes on one node (`majority` also works there)
 #   EXTENDDB_GSI_ADD_WAIT_SECONDS=12  UpdateTable that adds an index waits for it,
 #                              as the Rust integration tests expect
 

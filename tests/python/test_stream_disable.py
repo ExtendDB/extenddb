@@ -25,14 +25,6 @@ from botocore.exceptions import ClientError
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
 
-# The module fixture pages DescribeStream two shards at a time, so it needs a stream of at
-# least three shards; the Couchbase backend gives a stream one shard per generation.
-pytestmark = pytest.mark.xfail(
-    os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() == "couchbase",
-    strict=True,
-    reason="the Couchbase backend gives a stream one shard; the fixture needs three or more",
-)
-
 NEW_AND_OLD = {"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"}
 ITEMS = ["k0", "k1", "k2"]
 
@@ -203,8 +195,11 @@ def run(dynamodb_client, endpoint_url):
                 )
 
         page1 = _stream(streams, old_arn, Limit=2)
-        page2 = _stream(
-            streams, old_arn, Limit=2, ExclusiveStartShardId=page1.get("LastEvaluatedShardId", "")
+        # A stream of fewer than three shards has no second page.
+        page2 = (
+            _stream(streams, old_arn, Limit=2, ExclusiveStartShardId=page1["LastEvaluatedShardId"])
+            if "LastEvaluatedShardId" in page1
+            else None
         )
         rows["paged"] = (page1, page2)
 
@@ -338,6 +333,11 @@ def test_every_closed_shard_carries_its_ending_sequence_number(run):
     assert sum(len(v) for v in run["records"].values()) == len(ITEMS)
 
 
+@pytest.mark.xfail(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() == "couchbase",
+    strict=True,
+    reason="the Couchbase backend gives a stream one shard, so there is no second page",
+)
 def test_describe_stream_pages_a_disabled_stream(run):
     page1, page2 = run["paged"]
     assert [s["ShardId"] for s in page1["Shards"]] == run["old_shards"][:2]

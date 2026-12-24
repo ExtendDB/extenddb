@@ -104,7 +104,7 @@ const _: () = assert!(
 
 /// Whether a build with these settings may proceed: anything but the
 /// fault-hooks feature in a release profile, or that with the explicit opt-in.
-// rustc 1.88 (the declared MSRV) does not count a use inside `const _`, so it
+// rustc 1.88 (an older MSRV) does not count a use inside `const _`, so it
 // reports this as dead outside the tests; 1.94 and later do count it.
 #[allow(dead_code)]
 const fn fault_hooks_build_allowed(hooks: bool, debug: bool, allow: Option<&str>) -> bool {

@@ -121,8 +121,9 @@ Couchbase backend. One bucket holds the catalog and the data. See [Couchbase set
 | Key | Default | Description |
 |-----|---------|-------------|
 | `connection_string` | none | The endpoint, the user, the password and the bucket, as couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. Example: `connection_string = "couchbase://Administrator@localhost/extenddb"` |
-| `max_connections` | `50` | Maximum connections of the data traffic. |
-| `max_catalog_connections` | `20` | Maximum connections of the catalog traffic. |
+| `bucket`, `username`, `password` | none | Optional cross-checks that must agree with the connection string. |
+
+`max_connections` and `max_catalog_connections` are accepted and have no effect on this backend: the SDK manages its own connections.
 
 ## `[auth]`
 

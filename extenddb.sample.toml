@@ -442,12 +442,6 @@
 # default.
 # connection_string = "couchbase://Administrator@localhost/extenddb"
 
-# Maximum connections of the data traffic.
-# max_connections = 50
-
-# Maximum connections of the catalog traffic.
-# max_catalog_connections = 20
-
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption
 # key and the admin user before the first start.

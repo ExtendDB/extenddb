@@ -79,8 +79,9 @@ With `couchbases://`, the server trusts the public CA roots, or the PEM bundle i
 
 The `[storage.couchbase]` section accepts `connection_string`, and optionally
 `bucket`, `username` and `password` as cross-checks that must agree with the
-connection string, `max_connections` (default 50) and `max_catalog_connections`
-(default 20). An unknown key is refused at start-up.
+connection string. The two pool keys `max_connections` and `max_catalog_connections`
+are accepted and have no effect: the SDK manages its own connections. An unknown
+key is refused at start-up.
 
 Run `init` and `migrate` as a user that can create collections and indexes (the
 `admin` role). The user that serves must read and write the bucket's documents and
@@ -117,7 +118,7 @@ export EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING='couchbase://Administrato
 ```
 
 With the connection string still in the environment. Check the health endpoint as
-in [Getting started](getting-started.md).
+in [First requests](first-requests.md).
 
 ## Settings that matter
 
@@ -126,7 +127,7 @@ Enterprise cluster with replicas.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `EXTENDDB_DURABILITY` | `majority` | The durability level of every key-value write: `none`, `majority`, `majority_and_persist_active` or `persist_to_majority`. A single node or a bucket with no replicas cannot satisfy `majority`: set `none` (or `majority_and_persist_active` on one node with its cost in mind). |
+| `EXTENDDB_DURABILITY` | `majority` | The durability level of every key-value write: `none`, `majority`, `majority_and_persist_active` or `persist_to_majority`. `majority` works on a one-node bucket with no replicas (every operation, including a GSI and a transaction, answered 200 on Enterprise and Community in a single-node check); set `none` only to trade durability for write latency. |
 | `EXTENDDB_TABLE_ISOLATION` | `shared` | Where a table's items live: all tables in one collection (`shared`), one collection for each table (`collection`) or one scope for each account (`scope`). |
 | `EXTENDDB_INDEX_NUM_REPLICAS` | `0` | Index replicas for new indexes. Ignored, with a warning, on Community Edition. |
 | `EXTENDDB_GSI_ADD_WAIT_SECONDS` | `0` | How long an `UpdateTable` that adds an index waits for it to become active before it answers. |
@@ -151,7 +152,7 @@ Community Edition lacks a feature:
 | Index replicas | ignored with a warning; 0 is used |
 | Magma buckets | not available: create the bucket with `couchbase-cli bucket-create --storage-backend couchstore` |
 | Roles | only `admin`, `bucket_full_access` and `ro_admin` exist. Run `init` and `migrate` as `admin`. `collection` and `scope` isolation need `admin` for the serving user. |
-| Eventing | not part of Community Edition. Writes made outside ExtendDB (Couchbase Lite, Sync Gateway, the SDK) are not reconciled: those items get no derived fields and are invisible to Query, GSIs and TTL. A warning at start-up says so. |
+| Eventing | not part of Community Edition, and the Enterprise setup in this repository has no eventing node either. Writes made outside ExtendDB (Couchbase Lite, Sync Gateway, the SDK) are not reconciled: those items get no derived fields and are invisible to Query, GSIs and TTL. A warning at start-up says so. |
 | Per-account RBAC | skipped with a warning. Tenant isolation is logical only: scopes separate the data, but nothing in Couchbase stops one account's credentials from reading another's. |
 
 ## Cluster Deployment
@@ -183,8 +184,10 @@ none, so a deployment that moves from it sets `off` until that server is gone.
   LSI returns the attributes the index projects. DynamoDB also fetches
   non-projected attributes of an LSI from the base table for
   `Select=ALL_ATTRIBUTES` or a `ProjectionExpression` that names them, and a
-  `FilterExpression` on such an attribute then matches. The storage trait does not
-  carry `Select` yet.
+  `FilterExpression` on such an attribute is refused by the service ("Secondary
+  index ... does not project one or more filter attributes"); this backend, like
+  SQLite, answers it from the projected attributes. The storage trait does not carry
+  `Select` yet.
 - **Backups stay in the catalog.** CreateBackup keeps each backup in the catalog, with or
   without a backup store configured, and RestoreTableFromBackup restores the backups
   this backend made; restoring from a filesystem or S3 backup store is not supported.

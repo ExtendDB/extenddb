@@ -21,8 +21,8 @@ concurrency:
 # Couchbase Server 8.0 Enterprise container with the data, index and query
 # services. devtools/setup-couchbase initialises the cluster and the bucket;
 # devtools/run-couchbase-tests serves extenddb on it and runs devtools/run-tests.
-# Settings the run exports: EXTENDDB_DURABILITY=none (one node cannot satisfy
-# `majority`) and EXTENDDB_GSI_ADD_WAIT_SECONDS=12 (see run-couchbase-tests).
+# Settings the run exports: EXTENDDB_DURABILITY=none (faster writes on one node;
+# `majority` also works there) and EXTENDDB_GSI_ADD_WAIT_SECONDS=12 (see run-couchbase-tests).
 #
 # The suites run unsharded for now, each on its own container.
 
