@@ -67,10 +67,11 @@
 //!   storage, which binds only the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
-//!   map inside `Value '...'`; the first offending key the parsed map yields
-//!   is rendered alone here, which is the first in request order: this crate
-//!   turns on `serde_json`'s `preserve_order` feature. A key that is an ARN
-//!   takes the ARN constraint list (`arn_gate::MAP_KEYS_ARN`).
+//!   map inside `Value '...'`, as compact JSON (`quote_request_items`). The
+//!   first offending key the parsed map yields decides the sentence, which is
+//!   the first in request order: this crate turns on `serde_json`'s
+//!   `preserve_order` feature. A key that is an ARN takes the ARN constraint
+//!   list (`arn_gate::MAP_KEYS_ARN`).
 //! - ARN-shaped values: see `arn_gate`.
 //! - A RestoreTableFromBackup `TargetTableName` outside the pattern gets the
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
@@ -433,9 +434,9 @@ fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
 
 /// A `RequestItems` key outside the pattern, or an ARN key that the ARN rules
 /// refuse. The sentence from `at 'requestItems'` onward is the service's; the
-/// offending key alone is rendered where the service renders the whole map.
-/// The engine handlers give a key of a bad length the same sentence, after
-/// the request is read.
+/// whole map is quoted as the service quotes it. The engine handlers give a
+/// key of a bad length the same sentence, after the request is read, and
+/// quote the key alone (#1056).
 ///
 /// `BatchWriteItem` refuses a `table/` ARN key for its account segment only
 /// when the segment carries U+0000; any other bad account segment is passed on to the
@@ -483,13 +484,58 @@ fn check_request_items_keys(
                 Some(_) => true,
             };
             if refused {
-                return Err(one_error(key, "requestItems", arn_gate::MAP_KEYS_ARN));
+                let value = quote_request_items(operation, map);
+                return Err(one_error(&value, "requestItems", arn_gate::MAP_KEYS_ARN));
             }
         } else if !in_pattern(key) {
-            return Err(one_error(key, "requestItems", MAP_KEYS_NAME));
+            let value = quote_request_items(operation, map);
+            return Err(one_error(&value, "requestItems", MAP_KEYS_NAME));
         }
     }
     Ok(())
+}
+
+/// The whole `RequestItems` value as the service quotes it in a map-key
+/// refusal: compact JSON, each entry holding only the members its operation
+/// reads, in name order, with null members left out (measured 2026-12-24,
+/// two sends per row). Keys keep the request's order, and so do the
+/// attributes of an item; the service varied both from one send to the next.
+/// shortcut: the members inside a `PutRequest` or `DeleteRequest` and any
+/// attribute value are quoted as sent, which the service was not measured
+/// to change.
+fn quote_request_items(operation: &str, map: &serde_json::Map<String, Value>) -> String {
+    const GET: [&str; 5] = [
+        "AttributesToGet",
+        "ConsistentRead",
+        "ExpressionAttributeNames",
+        "Keys",
+        "ProjectionExpression",
+    ];
+    const WRITE: [&str; 2] = ["DeleteRequest", "PutRequest"];
+    let (known, writes) = if operation == "BatchGetItem" {
+        (&GET[..], false)
+    } else {
+        (&WRITE[..], true)
+    };
+    let entry = |value: &Value| match value {
+        Value::Object(members) => Value::Object(
+            known
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), members.get(*name)?.clone())))
+                .filter(|(_, member)| !member.is_null())
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    let quoted = map.iter().map(|(table, value)| {
+        let value = match value {
+            Value::Array(requests) if writes => Value::Array(requests.iter().map(entry).collect()),
+            other if !writes => entry(other),
+            other => other.clone(),
+        };
+        (table.clone(), value)
+    });
+    Value::Object(quoted.collect()).to_string()
 }
 
 /// A `TransactItems` member whose sub-operation names a table outside the
@@ -1380,14 +1426,22 @@ mod tests {
                     json!({ "RequestItems": { k.as_str(): {} } })
                 )
                 .unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN)
+                one(
+                    &json!({ k.as_str(): {} }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                )
             );
         }
         let k = key("1234\u{0}");
         for op in ["BatchWriteItem", "BatchGetItem"] {
             assert_eq!(
                 message(op, json!({ "RequestItems": { k.as_str(): [] } })).unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN),
+                one(
+                    &json!({ k.as_str(): [] }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                ),
                 "{op}"
             );
         }
@@ -1410,20 +1464,56 @@ mod tests {
             for op in ["BatchGetItem", "BatchWriteItem"] {
                 assert_eq!(
                     message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
-                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    one(
+                        &json!({ key: {} }).to_string(),
+                        "requestItems",
+                        arn_gate::MAP_KEYS_ARN
+                    ),
                     "{op} {key}"
                 );
             }
         }
     }
 
+    /// Measured 2026-12-24, two sends per row, in us-east-1: the service
+    /// quotes the whole value as compact JSON, each entry with its known
+    /// members in name order and without nulls, and a member it does not know
+    /// left out.
+    #[test]
+    fn the_whole_request_items_value_is_quoted_as_the_service_does() {
+        let quoted = |op: &str, items: Value| {
+            let m = message(op, json!({ "RequestItems": items })).expect("refused");
+            let from = "Value '".len() + "1 validation error detected: ".len();
+            m[from..m.find("' at 'requestItems'").unwrap()].to_owned()
+        };
+        let get = json!({ "bad name": {
+            "ProjectionExpression": "pk", "Foo": 1, "AttributesToGet": null,
+            "ConsistentRead": true, "ExpressionAttributeNames": { "#a": "pk" },
+            "Keys": [{ "pk": { "S": "q\"\\/\u{1}é" } }],
+        }});
+        assert_eq!(
+            quoted("BatchGetItem", get),
+            r##"{"bad name":{"ConsistentRead":true,"ExpressionAttributeNames":{"#a":"pk"},"Keys":[{"pk":{"S":"q\"\\/\u0001é"}}],"ProjectionExpression":"pk"}}"##
+        );
+        let write = json!({ "bad name": [
+            { "PutRequest": { "Item": { "pk": { "S": "a" } } }, "Foo": 1, "DeleteRequest": null },
+            { "PutRequest": { "Item": { "pk": { "S": "a" } } }, "DeleteRequest": { "Key": { "pk": { "S": "b" } } } },
+        ]});
+        assert_eq!(
+            quoted("BatchWriteItem", write),
+            r#"{"bad name":[{"PutRequest":{"Item":{"pk":{"S":"a"}}}},{"DeleteRequest":{"Key":{"pk":{"S":"b"}}},"PutRequest":{"Item":{"pk":{"S":"a"}}}}]}"#
+        );
+    }
+
     #[test]
     fn batch_request_items_keys_are_refused_at_request_items() {
         for op in ["BatchWriteItem", "BatchGetItem"] {
             let m = message(op, json!({ "RequestItems": { "ok": {}, NUL: {} } })).expect("refused");
-            assert_eq!(m, one(NUL, "requestItems", MAP_KEYS_NAME));
+            let whole = json!({ "ok": {}, NUL: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", MAP_KEYS_NAME));
             let m = message(op, json!({ "RequestItems": { ARN: {} } })).expect("refused");
-            assert_eq!(m, one(ARN, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ ARN: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             assert!(message(op, json!({ "RequestItems": { "ok": {} } })).is_none());
             assert!(message(op, json!({ "RequestItems": [] })).is_none());
         }
@@ -1462,7 +1552,8 @@ mod tests {
         ];
         for (row, (account, segment, get_refused, write_refused)) in rows.into_iter().enumerate() {
             let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
-            let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ key.as_str(): {} }).to_string();
+            let refused = Some(one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             let input = json!({ "RequestItems": { key.as_str(): {} } });
             assert_eq!(
                 message("BatchGetItem", input.clone()),
