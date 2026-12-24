@@ -199,6 +199,21 @@ class TestTagRequestConditions:
         )
         assert "secret" not in self._stored_tags(), "a refused TagResource stores nothing"
 
+    def test_deny_comes_before_the_count_of_the_stored_tags(self):
+        """One new key on a table with 50 tags is AccessDeniedException for a denied
+        caller: the service counts the stored tags after authorization (measured
+        2026-12-24, twice, with a caller that has no TagResource permission)."""
+        held = [{"Key": f"k{i:02d}", "Value": "v"} for i in range(50)]
+        self.admin_client.tag_resource(ResourceArn=self.arn, Tags=held)
+        client, _ = self._restricted(
+            _deny({"ForAnyValue:StringEquals": {"aws:TagKeys": "secret"}})
+        )
+        self._assert_denied(
+            client.tag_resource,
+            ResourceArn=self.arn,
+            Tags=[{"Key": "secret", "Value": "x"}],
+        )
+
     def test_tagkeys_deny_allows_another_key(self):
         client, _ = self._restricted(
             _deny({"ForAnyValue:StringEquals": {"aws:TagKeys": "secret"}})

@@ -104,7 +104,12 @@ def _skip_unless_window_can_be_held(dynamodb_client, name: str) -> None:
 
 
 def _open_window(
-    dynamodb_client, is_extenddb: bool, name: str, with_index: bool = False, stream: bool = False
+    dynamodb_client,
+    is_extenddb: bool,
+    name: str,
+    with_index: bool = False,
+    stream: bool = False,
+    tags: list | None = None,
 ) -> _HeldLock | None:
     """Create the table (with a GSI ``gsi1`` on ``gk`` when ``with_index``, with a
     stream when ``stream`` is set) and, on ExtendDB, hold the lock that keeps it
@@ -122,6 +127,8 @@ def _open_window(
         ]
     if stream:
         extra["StreamSpecification"] = {"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"}
+    if tags:
+        extra["Tags"] = tags
     dynamodb_client.create_table(
         TableName=name,
         AttributeDefinitions=attributes,
@@ -224,6 +231,29 @@ class TestDeletingWindowControlPlane:
                 lock.release()
             if not deleted:
                 _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
+    def test_tag_count_comes_before_being_deleted(self, dynamodb_client, is_extenddb):
+        """A TagResource that would leave a DELETING table with more than 50 tags gets the
+        count error; a key the table holds gets the DELETING sentence (measured 2026-12-24,
+        two tables)."""
+        name = unique_name("del-window")
+        held = [{"Key": f"k{i:02d}", "Value": "v"} for i in range(50)]
+        lock = _open_window(dynamodb_client, is_extenddb, name, tags=held)
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            _delete_table_after_tag_write(dynamodb_client, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "new", "Value": "x"}])
+            assert_validation(
+                exc.value, "Number of Tags exceed the current limit for the provided ResourceArn"
+            )
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k00", "Value": "z"}])
+            _assert_in_use(exc.value, name)
+        finally:
+            if lock is not None:
+                lock.release()
         wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
 

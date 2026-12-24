@@ -91,7 +91,6 @@ See `docs/dynamodb-limits.md` for the full catalog. The following are the highes
 | L-2 | Expression attribute names counted with the values (2 MB total; the values alone are enforced) | 2 MB | Low | P42 |
 | L-3 | Batch/transaction aggregate request size | 4–16 MB | Low | P42 |
 | L-5 | Shard iterator lifetime | 15 minutes | Medium | P42 |
-| L-6 | Tag count per resource | 50 | Low | P42 |
 | L-8 | LSI item collection size | 10 GB | Low | P42 |
 | L-9 | Provisioned capacity decrease limit | 27/day | Low | P42 |
 

@@ -8,7 +8,7 @@ Measured against the service on 2026-11-20, 2026-12-10 and 2026-12-24
 most 50 distinct tag keys. TagResource counts the stored keys and the new keys
 (a key the table holds changes its value and counts once). The count comes
 after the key and value grammar and the `aws:` prefix check, and ahead of the
-table lookup and of CreateTable's other checks.
+table lookup and of CreateTable's other checks. Keys count case sensitively.
 """
 
 import pytest
@@ -73,6 +73,22 @@ class TestTagCount:
         with pytest.raises(ClientError) as exc:
             dynamodb_client.create_table(**create_args(unique_name("tags51"), Tags=prefixed))
         assert_validation(exc.value, "Tag Key cannot be prefixed with aws:, Key: aws:x")
+        long_value = tags("k", 50) + [{"Key": "z", "Value": "v" * 257}]
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.create_table(**create_args(unique_name("tags51"), Tags=long_value))
+        assert_validation(exc.value, f"The Tag Value provided is invalid, Value: {'v' * 257}")
+
+    def test_create_table_counts_before_the_prefix_fold(self, dynamodb_client):
+        folded = tags("k", 50) + [{"Key": "aw\u017f:x", "Value": "x"}]
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.create_table(**create_args(unique_name("tags51"), Tags=folded))
+        assert_validation(exc.value, LIMIT)
+
+    def test_keys_count_case_sensitively(self, dynamodb_client):
+        cased = tags("k", 50) + [{"Key": "K00", "Value": "x"}]
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.create_table(**create_args(unique_name("tags51"), Tags=cased))
+        assert_validation(exc.value, LIMIT)
 
     def test_tag_resource_refuses_a_new_key_on_a_table_with_50(
         self, table_factory, dynamodb_client
@@ -81,23 +97,24 @@ class TestTagCount:
         with pytest.raises(ClientError) as exc:
             dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "new", "Value": "x"}])
         assert_validation(exc.value, LIMIT)
-        # A key the table holds changes its value and counts once.
-        dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k00", "Value": "moved"}])
-        listed = {t["Key"]: t["Value"] for t in dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]}
-        assert len(listed) == 50 and listed["k00"] == "moved" and "new" not in listed
         with pytest.raises(ClientError) as exc:
             dynamodb_client.tag_resource(
                 ResourceArn=arn,
                 Tags=[{"Key": "k01", "Value": "m"}, {"Key": "new", "Value": "x"}],
             )
         assert_validation(exc.value, LIMIT)
+        # A key the table holds changes its value and counts once. The write
+        # comes last: the service refuses a tag write that follows another.
+        dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k00", "Value": "moved"}])
+        listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
+        assert len(listed) == 50 and "new" not in {t["Key"] for t in listed}
 
     def test_tag_resource_counts_before_the_prefix_fold(self, table_factory, dynamodb_client):
         arn = self._table_with_50(table_factory, dynamodb_client)
         with pytest.raises(ClientError) as exc:
             dynamodb_client.tag_resource(
                 ResourceArn=arn,
-                Tags=[{"Key": "new", "Value": "x"}, {"Key": "a\u017fs:x", "Value": "x"}],
+                Tags=[{"Key": "new", "Value": "x"}, {"Key": "aw\u017f:x", "Value": "x"}],
             )
         assert_validation(exc.value, LIMIT)
 

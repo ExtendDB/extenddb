@@ -304,8 +304,9 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
 /// deleted.
-/// Returns `ValidationException` if the resource ARN is empty or a tag key or
-/// value is outside the grammar the service accepts.
+/// Returns `ValidationException` if the resource ARN is empty, a tag key or
+/// value is outside the grammar the service accepts, or the resource would
+/// hold more than 50 tag keys.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -334,17 +335,18 @@ pub async fn handle_tag_resource(
         Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
         Err(other) => return Err(other),
     };
-    if deleting.is_none() {
-        // shortcut: the stored tags are read before the write, so two
-        // concurrent TagResource calls can together pass 50; move the count
-        // into storage when a backend needs it exact.
-        let stored = ctx
-            .storage
-            .list_tags(&input.resource_arn)
-            .await
-            .map_err(sanitize_storage_error)?;
-        validate_tag_count(&stored, &input.tags)?;
-    }
+    // The service counts the stored keys of a DELETING table too, ahead of
+    // its ResourceInUseException (measured 2026-12-24).
+    // shortcut: the stored tags are read before the write, so concurrent
+    // TagResource calls can together pass 50. The service refuses the second
+    // of two close tag writes with LimitExceededException (#608); revisit the
+    // count when #608 lands.
+    let stored = ctx
+        .storage
+        .list_tags(&input.resource_arn)
+        .await
+        .map_err(sanitize_storage_error)?;
+    validate_tag_count(&stored, &input.tags)?;
     validate_folded_tag_prefix(&input.tags)?;
     if let Some(refusal) = deleting {
         return Err(refusal);

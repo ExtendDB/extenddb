@@ -127,7 +127,11 @@ pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
 /// keys: the keys in `stored` plus the keys in `new`. The service checks this
 /// after the key and value grammar and the `aws:` prefix, and ahead of the
 /// table lookup, the `U+017F` prefix fold and CreateTable's other checks
-/// (measured 2026-12-24).
+/// (measured 2026-12-24). The service counts the request's keys ahead of
+/// authorization and the stored keys after it.
+///
+/// shortcut: the engine runs the request count after authorization, like the
+/// key checks; revisit with #2801.
 ///
 /// # Errors
 ///
