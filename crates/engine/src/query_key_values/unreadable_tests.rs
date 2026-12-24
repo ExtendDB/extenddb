@@ -384,6 +384,11 @@ fn an_invalid_conditional_operator_is_counted_beside_a_value_the_service_cannot_
                  {LIMIT_ZERO}"
             ),
         ),
+        // Query has no segments: measured the same, each request twice.
+        (
+            json!({"ConditionalOperator": "XOR", "TotalSegments": 0, "Segment": -1}),
+            one_error(OPERATOR_BAD),
+        ),
         // A valid operator is not a fault: the mix answers, as before.
         (
             json!({"ConditionalOperator": "AND"}),
