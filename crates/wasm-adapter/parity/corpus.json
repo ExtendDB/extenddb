@@ -4347,7 +4347,7 @@
       ]
     },
     {
-      "name": "table names: TransactWriteItems with an empty member TableName answers the member bound",
+      "name": "table names: TransactWriteItems with an empty member TableName answers the length clause at the member",
       "op": "TransactWriteItems",
       "body": {
         "TransactItems": [
