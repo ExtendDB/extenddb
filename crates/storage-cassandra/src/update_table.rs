@@ -75,7 +75,7 @@ impl CassandraEngine {
             });
 
         // No-op rejection: PROVISIONED billing with identical throughput values.
-        if matches!(input.billing_mode, Some(BillingMode::Provisioned))
+        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
             && let Some(ref pt) = input.provisioned_throughput
         {
             let is_provisioned = stored_bm.as_deref() == Some("PROVISIONED") || stored_bm.is_none();
@@ -83,15 +83,10 @@ impl CassandraEngine {
                 && cur_rcu == pt.read_capacity_units
                 && cur_wcu == pt.write_capacity_units
             {
-                return Err(StorageError::NoOpUpdate(format!(
-                    "The provisioned throughput for the table will not change. \
-                     The requested value equals the current value. \
-                     Current ReadCapacityUnits provisioned for the table: {}. \
-                     Requested ReadCapacityUnits: {}. \
-                     Current WriteCapacityUnits provisioned for the table: {}. \
-                     Requested WriteCapacityUnits: {}.",
-                    cur_rcu, pt.read_capacity_units, cur_wcu, pt.write_capacity_units
-                )));
+                return Err(StorageError::throughput_unchanged(
+                    (cur_rcu, cur_wcu),
+                    (pt.read_capacity_units, pt.write_capacity_units),
+                ));
             }
         }
 

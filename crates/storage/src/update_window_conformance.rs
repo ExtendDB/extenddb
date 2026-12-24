@@ -6,11 +6,12 @@
 //!
 //! With `control_plane_delay_seconds` at 3600:
 //!
-//! - A `ProvisionedThroughput` equal to the stored units, a `TableClass` of
-//!   `STANDARD` on a `STANDARD` table and a `BillingMode` of
+//! - A `TableClass` of `STANDARD` on a `STANDARD` table and a `BillingMode` of
 //!   `PAY_PER_REQUEST` on an on-demand table each answer `ACTIVE` and open no
 //!   window, as before windows existed. A switch of that on-demand table to
 //!   `PROVISIONED` is then accepted.
+//! - A `ProvisionedThroughput` equal to the stored units is refused as the
+//!   service refuses it, and the table stays `ACTIVE`.
 //! - Of [`CONCURRENT`] capacity changes sent at the same moment, one applies
 //!   and answers `UPDATING`. Each other one gets the service's
 //!   `ResourceInUseException` text, as
@@ -63,10 +64,6 @@ pub async fn run(
     set_delay("3600").await;
 
     for (table, members) in [
-        (
-            &provisioned,
-            json!({"ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
-        ),
         (&provisioned, json!({"TableClass": "STANDARD"})),
         (&on_demand, json!({"BillingMode": "PAY_PER_REQUEST"})),
     ] {
@@ -84,6 +81,21 @@ pub async fn run(
             "{members}: after"
         );
     }
+    let same = json!({"ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
+    let refused = update(engine, account_id, &provisioned, &same)
+        .await
+        .expect_err("the units of the table");
+    assert!(
+        matches!(&refused, StorageError::NoOpUpdate(m)
+            if matches!(StorageError::throughput_unchanged((5, 5), (5, 5)),
+                StorageError::NoOpUpdate(ref e) if e == m)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        status(engine, account_id, &provisioned).await,
+        TableStatus::Active,
+        "after the refusal"
+    );
     let switch = json!({"BillingMode": "PROVISIONED",
         "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
     let desc = update(engine, account_id, &on_demand, &switch)

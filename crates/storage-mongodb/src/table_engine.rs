@@ -1011,6 +1011,16 @@ impl MongoEngine {
             units: stored_units,
             table_class: table_doc.get_str("table_class").ok(),
         };
+        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
+            && !stored.pay_per_request
+            && let Some(pt) = &input.provisioned_throughput
+            && (pt.read_capacity_units, pt.write_capacity_units) == stored.units
+        {
+            return Err(StorageError::throughput_unchanged(
+                stored.units,
+                (pt.read_capacity_units, pt.write_capacity_units),
+            ));
+        }
         let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
         let capacity_change = changes_capacity(&input, &stored);
         if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {

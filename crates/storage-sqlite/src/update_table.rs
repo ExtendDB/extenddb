@@ -257,7 +257,7 @@ impl SqliteEngine {
             .transpose()?;
 
         // No-op rejection: same PROVISIONED throughput.
-        if matches!(input.billing_mode, Some(BillingMode::Provisioned))
+        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
             && let Some(ref pt) = input.provisioned_throughput
         {
             let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
@@ -267,18 +267,10 @@ impl SqliteEngine {
                 && cur.read_capacity_units == pt.read_capacity_units
                 && cur.write_capacity_units == pt.write_capacity_units
             {
-                return Err(StorageError::NoOpUpdate(format!(
-                    "The provisioned throughput for the table will not change. \
-                     The requested value equals the current value. \
-                     Current ReadCapacityUnits provisioned for the table: {}. \
-                     Requested ReadCapacityUnits: {}. \
-                     Current WriteCapacityUnits provisioned for the table: {}. \
-                     Requested WriteCapacityUnits: {}.",
-                    cur.read_capacity_units,
-                    pt.read_capacity_units,
-                    cur.write_capacity_units,
-                    pt.write_capacity_units
-                )));
+                return Err(StorageError::throughput_unchanged(
+                    (cur.read_capacity_units, cur.write_capacity_units),
+                    (pt.read_capacity_units, pt.write_capacity_units),
+                ));
             }
         }
 
