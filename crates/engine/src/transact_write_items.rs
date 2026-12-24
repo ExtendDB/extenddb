@@ -681,7 +681,6 @@ fn parse_write_expressions(
             expr,
             &maps,
             limits,
-            true,
             ExpressionKind::Condition,
         )?),
         None => None,

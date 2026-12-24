@@ -282,19 +282,19 @@ class TestSingleItemWritePrefix:
         _expect(lambda: dynamodb_client.update_item(TableName=table, Key=KEY, UpdateExpression="SET " + "a" * 4097 + " = :v",
                                                     ExpressionAttributeValues=V), P + self.SIZE_U)
 
-    def test_transaction_condition_keeps_the_length_suffix(self, dynamodb_client, table):
+    def test_transaction_condition_has_no_length_suffix(self, dynamodb_client, table):
         big = "attribute_exists(" + "a" * 4097 + ")"
         _expect(
             lambda: dynamodb_client.transact_write_items(TransactItems=[
                 {"ConditionCheck": {"TableName": table, "Key": KEY, "ConditionExpression": big}}]),
-            self.SIZE_C + f" expression size: {len(big)}",
+            self.SIZE_C,
         )
 
-    def test_query_filter_has_no_suffix_scan_filter_has_one(self, dynamodb_client, table):
+    def test_query_and_scan_filters_have_no_suffix(self, dynamodb_client, table):
         big = "attribute_exists(" + "a" * 4097 + ")"
         _expect(lambda: dynamodb_client.query(TableName=table, KeyConditionExpression="pk = :v", FilterExpression=big,
                                               ExpressionAttributeValues={":v": {"S": "p"}}), self.SIZE_F)
-        _expect(lambda: dynamodb_client.scan(TableName=table, FilterExpression=big), self.SIZE_F + f" expression size: {len(big)}")
+        _expect(lambda: dynamodb_client.scan(TableName=table, FilterExpression=big), self.SIZE_F)
 
     def test_read_apis_carry_no_prefix(self, dynamodb_client, table):
         _expect(lambda: dynamodb_client.get_item(TableName=table, Key=KEY, ProjectionExpression="#a",

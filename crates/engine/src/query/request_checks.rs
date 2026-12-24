@@ -141,7 +141,6 @@ pub(super) fn check_request(
                         expr,
                         &maps,
                         limits,
-                        false,
                         ExpressionKind::Filter,
                     )?;
                     // The operator count of a FilterExpression comes after its

@@ -88,13 +88,8 @@ impl BaseTableJoin {
             .map(|t| bridge.render_condition(t))
             .collect::<Result<_, _>>()?;
         let maps = build_expression_maps(Some(&bridge.names_map()), Some(&bridge.values_map()));
-        let filter = parse_condition_checked(
-            &parts.join(" AND "),
-            &maps,
-            limits,
-            true,
-            ExpressionKind::Filter,
-        )?;
+        let filter =
+            parse_condition_checked(&parts.join(" AND "), &maps, limits, ExpressionKind::Filter)?;
         validate_begins_with_operands(&filter, &maps)
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter))?;
         validate_ordering_operand_types(&filter, &maps)

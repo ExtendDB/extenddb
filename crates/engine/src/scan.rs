@@ -116,7 +116,6 @@ pub async fn handle_scan(
                         expr,
                         &maps,
                         &ctx.limits,
-                        true,
                         ExpressionKind::Filter,
                     )?),
                     None,
