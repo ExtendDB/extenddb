@@ -112,7 +112,9 @@
 //! `ExclusiveStartTableName` and the `ListStreams` `TableName` as names, never
 //! as ARNs; the service model gives each the `TableName` shape. For an ARN in
 //! `ImportTable` it answers with the authorization of
-//! `table/<value as written>` (measured 2026-11-03), and for an ARN in
+//! `table/<value as written>` (measured 2026-11-03), a name the service reads
+//! as a sub-resource path (a table ARN among them) with a denial for every
+//! caller (`authz_resource::sub_resource_name`, #797), and for an ARN in
 //! `SourceTableName` with the pattern sentence at `sourceTableName` for a
 //! caller allowed every action (measured 2026-11-04). So the ARN rules do not
 //! apply in these members: a value that starts with `arn:` and carries no
@@ -128,6 +130,7 @@ use serde_json::Value;
 
 use crate::arn_gate::{self, PATTERN, in_pattern};
 use crate::authz_resource::cross_account;
+use crate::authz_resource::sub_resource_name::is_denied_name;
 
 const LIST_STREAMS_NAME: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
@@ -209,6 +212,11 @@ pub(crate) fn check_table_name_chars(
                 // The account and the shape of the `BackupArn` come before the
                 // name, an absent one included (measured on 21 Nov 2026).
                 extenddb_engine::check_restore_backup_arn(input, account_id)?;
+                // The authorization layer denies this name after the backup (see
+                // the ImportTable arm below for the invariant this relies on).
+                if is_denied_name(operation, input) {
+                    return Ok(());
+                }
                 let name = target.and_then(Value::as_str).unwrap_or_default();
                 extenddb_engine::check_restore_table_name(name, "targetTableName", (3, 255))
             })
@@ -225,6 +233,9 @@ pub(crate) fn check_table_name_chars(
         "ExportTableToPointInTime" => with_str(input, "TableArn", |a| {
             arn_gate::check_table_arn_field(operation, a)
         }),
+        // Safe only while `authorize_request` always reaches `denied_name` for
+        // ImportTable and RestoreTableFromBackup: add no early return before it.
+        "ImportTable" if is_denied_name(operation, input) => Ok(()),
         "ImportTable" => check_name_member(
             input
                 .get("TableCreationParameters")
@@ -805,17 +816,57 @@ mod tests {
                     "{op} {passed}"
                 );
             }
+            // A new table name of two pieces is denied by authorization, NUL
+            // included (measured 2026-12-18, #797).
+            let expected = (op != "RestoreTableFromBackup").then(|| one(ARN, location, PAT));
             assert_eq!(
-                message(op, json!({ member: ARN, "BackupArn": BACKUP })).as_deref(),
-                Some(one(ARN, location, PAT).as_str()),
+                message(op, json!({ member: ARN, "BackupArn": BACKUP })),
+                expected,
                 "{op}"
             );
         }
         let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
         assert!(message("ImportTable", import(good)).is_none());
+        assert!(message("ImportTable", import(ARN)).is_none());
+    }
+
+    /// A new table name the authorization layer denies to every caller (#797)
+    /// is not refused by the gate, and one it does not deny still is.
+    #[test]
+    fn a_new_table_name_that_authorization_denies_passes_the_gate() {
+        let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
+        let restore = |name: &str| json!({ "TargetTableName": name, "BackupArn": BACKUP });
+        for name in ["a/b", "abc/d/e/f", "abc/d/", "///"] {
+            assert!(message("ImportTable", import(name)).is_none(), "{name}");
+            assert!(
+                message("RestoreTableFromBackup", restore(name)).is_none(),
+                "{name}"
+            );
+            // A bad or absent `BackupArn` is answered before the denial.
+            for backup in [json!("notarn"), Value::Null] {
+                let input = json!({ "TargetTableName": name, "BackupArn": backup });
+                assert_eq!(
+                    message("RestoreTableFromBackup", input).unwrap(),
+                    "Invalid Backup ARN",
+                    "{name}"
+                );
+            }
+        }
+        for name in ["a/b/c", "abc/", "a b"] {
+            assert_eq!(
+                message("ImportTable", import(name)).unwrap(),
+                one(name, "tableCreationParameters.tableName", PAT),
+                "{name}"
+            );
+            assert!(
+                message("RestoreTableFromBackup", restore(name)).is_some(),
+                "{name}"
+            );
+        }
+        // Another operation keeps the pattern answer for a slash name.
         assert_eq!(
-            message("ImportTable", import(ARN)).unwrap(),
-            one(ARN, "tableCreationParameters.tableName", PAT)
+            message("CreateTable", json!({ "TableName": "a/b" })).unwrap(),
+            one("a/b", "tableName", PAT)
         );
     }
 
