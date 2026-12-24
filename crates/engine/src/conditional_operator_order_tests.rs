@@ -24,14 +24,40 @@ const UNUSED_VALUES: &str =
     "ExpressionAttributeValues can only be specified when using expressions";
 const UNUSED_NAMES: &str = "ExpressionAttributeNames can only be specified when using expressions";
 
-/// The value set clause of `value`. The service sends it without the
-/// `1 validation error detected: ` prefix ExtendDB puts in front (#1049), so
-/// the answer is matched on its end.
+/// The prefix ExtendDB puts in front of the value set clause, which the
+/// service leaves out (#1049).
+const PREFIX: &str = "1 validation error detected: ";
+
+/// The value set clause of `value`.
 fn value_set(value: &str) -> String {
     format!(
         "Value '{value}' at 'conditionalOperator' failed to satisfy constraint: Member must \
          satisfy enum value set: [AND, OR]"
     )
+}
+
+/// The start of the value set clause of `value`, as the service writes it
+/// beside another clause, where it lists the set as `[OR, AND]`.
+fn value_clause(value: &str) -> String {
+    format!("Value '{value}' at 'conditionalOperator' failed to satisfy constraint: ")
+}
+
+/// Two filter entries, `entry` and an `EQ`.
+fn two_with(entry: Value) -> Value {
+    json!({"a": entry, "b": eq("y")})
+}
+
+fn eq_two() -> Value {
+    json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}, {"S": "y"}]})
+}
+
+fn op(name: &str) -> Value {
+    json!({"ComparisonOperator": name, "AttributeValueList": [{"S": "x"}]})
+}
+
+/// An `EQ` whose value is an AttributeValue with no type.
+fn eq_empty() -> Value {
+    json!({"ComparisonOperator": "EQ", "AttributeValueList": [{}]})
 }
 
 fn eq(value: &str) -> Value {
@@ -56,6 +82,12 @@ fn request(operation: &str, table: &str, filter: Option<usize>, members: &Value)
         body[key] = Value::Object(entries);
     }
     for (name, value) in members.as_object().expect("members") {
+        // `Filter` stands for the operation's QueryFilter or ScanFilter.
+        let name = match name.as_str() {
+            "Filter" if operation == "Query" => "QueryFilter",
+            "Filter" => "ScanFilter",
+            other => other,
+        };
         if value.is_null() {
             body.as_object_mut().expect("body").remove(name);
         } else {
@@ -67,8 +99,11 @@ fn request(operation: &str, table: &str, filter: Option<usize>, members: &Value)
 
 enum Answer {
     Text(&'static str),
-    /// A `ValidationException` that ends with this text.
-    Ending(String),
+    /// The value set clause, with or without [`PREFIX`].
+    ValueSet(String),
+    /// A `ValidationException` that holds this clause. The service lists
+    /// another clause beside it, which ExtendDB does not (#1248).
+    Lists(String),
     Serialization,
 }
 
@@ -92,8 +127,8 @@ async fn usage_then_value_then_select() {
         .await
         .expect("table");
 
-    use Answer::{Ending, Serialization, Text};
-    let xor = || Ending(value_set("XOR"));
+    use Answer::{Lists, Serialization, Text, ValueSet};
+    let xor = || ValueSet(value_set("XOR"));
     // (operations, filter entries, members, answer)
     let both: &[&str] = &["Query", "Scan"];
     let rows: Vec<(&[&str], Option<usize>, Value, Answer)> = vec![
@@ -162,7 +197,7 @@ async fn usage_then_value_then_select() {
             both,
             Some(2),
             json!({"ConditionalOperator": "and"}),
-            Ending(value_set("and")),
+            ValueSet(value_set("and")),
         ),
         (
             both,
@@ -268,6 +303,107 @@ async fn usage_then_value_then_select() {
             json!({"ConditionalOperator": "XOR", "Segment": 5, "TotalSegments": 2}),
             xor(),
         ),
+        // The value comes ahead of the legacy filter and key condition checks.
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(eq_two())}),
+            xor(),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(op("NOPE"))}),
+            xor(),
+        ),
+        (
+            &["Query"],
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "KeyConditions": {"pk": eq_two()}}),
+            xor(),
+        ),
+        // A number is of the wrong JSON type, also where the usage check would answer.
+        (both, None, json!({"ConditionalOperator": 5}), Serialization),
+        (
+            both,
+            Some(1),
+            json!({"ConditionalOperator": 5}),
+            Serialization,
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": 5, "Select": "BOGUS"}),
+            Serialization,
+        ),
+        // A value the read refuses, and a null or missing member, come after
+        // the deferred faults.
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(eq_empty())}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq_empty()}}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "ExclusiveStartKey": {"pk": {}}}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "AND", "Select": "BOGUS", "ExclusiveStartKey": {"pk": {}}}),
+            Text(SELECT),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "AND", "Select": "BOGUS", "Filter": two_with(eq_empty())}),
+            Text(SELECT),
+        ),
+        (
+            &["Query"],
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "KeyConditions": {"pk": eq_empty()}}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(Value::Null)}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"SS": ["a", "a"]}]}))}),
+            xor(),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(json!({}))}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "XOR", "TableName": null}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "TableName": null}),
+            Lists(value_clause("XOR")),
+        ),
     ];
     for (operations, filter, members, answer) in &rows {
         for table in ["cotable", "cotable-missing"] {
@@ -276,7 +412,12 @@ async fn usage_then_value_then_select() {
                 let got = dispatch(operation, body.clone(), &ctx, "").await.err();
                 let ok = match (answer, &got) {
                     (Text(text), Some(DynamoDbError::ValidationException(m))) => m == text,
-                    (Ending(end), Some(DynamoDbError::ValidationException(m))) => m.ends_with(end),
+                    (ValueSet(clause), Some(DynamoDbError::ValidationException(m))) => {
+                        m.strip_prefix(PREFIX).unwrap_or(m) == clause
+                    }
+                    (Lists(clause), Some(DynamoDbError::ValidationException(m))) => {
+                        m.contains(clause.as_str())
+                    }
                     (Serialization, Some(DynamoDbError::SerializationException(_))) => true,
                     _ => false,
                 };
@@ -284,4 +425,60 @@ async fn usage_then_value_then_select() {
             }
         }
     }
+}
+
+/// The server runs `validate_scan_request_body` ahead of the IAM decision.
+/// Beside an invalid `Select`, it answers the operator's faults in the order
+/// of the handler, so a caller that may not Scan gets the same
+/// `ValidationException` as one that may.
+#[test]
+fn scan_answers_the_operator_ahead_of_authorization_beside_an_invalid_select() {
+    use crate::scan_request::validate_scan_request_body;
+    let rows = [
+        (
+            Some(2),
+            json!({"ConditionalOperator": "AND"}),
+            SELECT.to_owned(),
+        ),
+        (
+            Some(2),
+            json!({"ConditionalOperator": "XOR"}),
+            format!("{PREFIX}{}", value_set("XOR")),
+        ),
+        (
+            None,
+            json!({"ConditionalOperator": "AND"}),
+            NO_FILTER.to_owned(),
+        ),
+        (
+            Some(1),
+            json!({"ConditionalOperator": "XOR"}),
+            ONE_ENTRY.to_owned(),
+        ),
+        (
+            None,
+            json!({"ConditionalOperator": "XOR", "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            UNUSED_VALUES.to_owned(),
+        ),
+        (
+            None,
+            json!({"ConditionalOperator": "AND", "ExclusiveStartKey": {"pk": {}}}),
+            SELECT.to_owned(),
+        ),
+    ];
+    for (filter, members, text) in rows {
+        let mut body = request("Scan", "cotable", filter, &members);
+        body["Select"] = json!("BOGUS");
+        match validate_scan_request_body(&body) {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, text, "{body}"),
+            other => panic!("{body}: got {other:?}"),
+        }
+    }
+    let valid = request(
+        "Scan",
+        "cotable",
+        None,
+        &json!({"ConditionalOperator": "XOR"}),
+    );
+    assert!(validate_scan_request_body(&valid).is_ok());
 }
