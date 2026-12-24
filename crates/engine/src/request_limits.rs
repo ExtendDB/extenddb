@@ -427,7 +427,67 @@ pub(crate) fn raw_checks(
         })
         .collect();
     let total = check_batch_total(operation, tables.iter().filter_map(|t| t.1));
-    (check_batch_counts(operation, &tables), total)
+    let counts = check_batch_counts(operation, &tables);
+    let counts = if operation == "BatchGetItem" {
+        with_empty_attributes_to_get(map, counts)
+    } else {
+        counts
+    };
+    (counts, total)
+}
+
+/// Whether a table of a `BatchGetItem` `body` has an empty `AttributesToGet`.
+pub(crate) fn has_empty_attributes_to_get(body: &Value) -> bool {
+    body.get("RequestItems")
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            map.values()
+                .any(|entry| empty_list(entry, "AttributesToGet"))
+        })
+}
+
+fn empty_list(entry: &Value, member: &str) -> bool {
+    matches!(entry.get(member), Some(Value::Array(items)) if items.is_empty())
+}
+
+/// `counts` with a clause for each table whose `AttributesToGet` is empty
+/// (measured 2026-12-15 and 2026-12-18: the service joins them with the
+/// `Keys` clauses of the same request, the `AttributesToGet` clause of a
+/// table ahead of its `Keys` clause, and ahead of every other fault of the
+/// body). The service lists the tables in a different order from one send to
+/// the next; this lists them by name.
+fn with_empty_attributes_to_get(
+    map: &serde_json::Map<String, Value>,
+    counts: Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
+    let mut empty: Vec<&String> = map
+        .iter()
+        .filter(|(_, entry)| empty_list(entry, "AttributesToGet"))
+        .map(|(table, _)| table)
+        .collect();
+    if empty.is_empty() {
+        return counts;
+    }
+    empty.sort();
+    let mut clauses: Vec<String> = Vec::new();
+    if let Err(DynamoDbError::ValidationException(text)) = &counts
+        && let Some((_, listed)) = text.split_once(" detected: ")
+    {
+        clauses.extend(listed.split("; ").map(str::to_owned));
+    }
+    // The table count clause stays first (measured 2026-12-24: 101 tables,
+    // each with an empty AttributesToGet).
+    let (mut parts, keys): (Vec<String>, Vec<String>) = clauses
+        .into_iter()
+        .partition(|clause| clause.starts_with("Value at 'RequestItems' "));
+    parts.extend(empty.into_iter().map(|table| {
+        format!(
+            "Value at 'RequestItems.{table}.member.AttributesToGet' failed to satisfy \
+             constraint: Member must have length greater than or equal to 1"
+        )
+    }));
+    parts.extend(keys);
+    Err(validation_refusal(parts))
 }
 
 /// `body` read as `T` in one [`read_request`], as `crate::read_body` reads

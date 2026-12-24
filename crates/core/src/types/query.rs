@@ -184,7 +184,9 @@ pub struct ScanInput {
 /// digits can read as the next integer in magnitude here:
 /// `0.99999999999999999` reads as 1 here and as 0 in the service, and
 /// `-100.999999999999999` as -101 here and -100 there (measured 2026-11-20,
-/// us-east-1, #1203).
+/// us-east-1, #1203). On `Query` and `ExecuteStatement` the server first
+/// replaces a `Limit` with the whole number its text spells, so there it reads
+/// as in the service.
 ///
 /// Measured on `Scan` 2026-10-25 (us-east-1): `Limit: 1.5` and `Limit: 1.0`
 /// return one item, `Limit: 1e2`, `Limit: 2147483648` and

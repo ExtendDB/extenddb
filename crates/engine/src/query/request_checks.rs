@@ -45,6 +45,7 @@ pub(super) fn check_request(
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
     crate::query_key_values::validate_query_request_body(&body)?;
+    crate::query_key_values::input_faults::read_limit_as_int32(&mut body);
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -58,11 +59,19 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
+    let start_key = body.get("ExclusiveStartKey").cloned();
     let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;
-            return Err(crate::deserialize_error(err));
+            // A bad number in the start key is reported ahead of its other
+            // value faults, but after a member of the wrong JSON type
+            // (measured 2026-12-24).
+            let fault = crate::deserialize_error(err);
+            if !matches!(fault, DynamoDbError::SerializationException(_)) {
+                crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())?;
+            }
+            return Err(fault);
         }
     };
 
@@ -258,6 +267,15 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
+    // A missing key condition and the Select checks `handle_query` makes after
+    // the table is read come ahead of a bad start key number (measured
+    // 2026-12-24).
+    if let Err(fault) = crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())
+    {
+        super::refuse_absent_key_condition(&input, input.key_condition_expression.is_some())?;
+        super::validate_select(&input)?;
+        return Err(fault);
+    }
     let projection_roots = match projection {
         Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
         None => Vec::new(),
@@ -444,5 +462,101 @@ mod tests {
                 "{label}: {got:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use serde_json::{Value, json};
+
+    use extenddb_core::limits::LimitsConfig;
+
+    use super::check_request;
+
+    fn body(extra: Value) -> Value {
+        let mut body = json!({
+            "TableName": "t",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "x"}},
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    fn fault(body: Value) -> extenddb_core::error::DynamoDbError {
+        check_request(body, &LimitsConfig::default())
+            .err()
+            .expect("refused")
+    }
+
+    #[test]
+    fn a_start_key_number_waits_for_the_key_condition_and_select_checks() {
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        let no_condition = json!({"TableName": "t", "ExclusiveStartKey": key});
+        let text = |e| match e {
+            extenddb_core::error::DynamoDbError::ValidationException(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(text(fault(no_condition)).starts_with("Either the KeyConditions"));
+        for (extra, part) in [
+            (
+                json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+                "SPECIFIC_ATTRIBUTES",
+            ),
+            (json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}), "IndexName"),
+            (
+                json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+                "only the Count",
+            ),
+        ] {
+            let mut extra = extra;
+            extra["ExclusiveStartKey"] = key.clone();
+            assert!(text(fault(body(extra))).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_json_type_fault_comes_ahead_of_a_start_key_number() {
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        let typed = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}, "y": {"S": 5}});
+        for extra in [
+            json!({"ExclusiveStartKey": key, "ConsistentRead": "x"}),
+            json!({"ExclusiveStartKey": key, "ScanIndexForward": "x"}),
+            json!({"ExclusiveStartKey": typed}),
+        ] {
+            assert!(
+                matches!(
+                    fault(body(extra.clone())),
+                    extenddb_core::error::DynamoDbError::SerializationException(_)
+                ),
+                "{extra}"
+            );
+        }
+    }
+
+    fn answer(extra: Value) -> String {
+        match check_request(body(extra), &LimitsConfig::default()) {
+            Err(extenddb_core::error::DynamoDbError::ValidationException(text)) => text,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => String::new(),
+        }
+    }
+
+    #[test]
+    fn the_checks_run_from_check_request() {
+        let limit: Value = serde_json::from_str("1.5").unwrap();
+        let checked = check_request(body(json!({"Limit": limit})), &LimitsConfig::default());
+        assert_eq!(checked.ok().and_then(|c| c.input.limit), Some(1));
+        assert!(answer(json!({"Limit": 0.5})).contains("at 'limit'"));
+        assert!(answer(json!({"AttributesToGet": []})).contains("AttributesToGet"));
+        let deep = (0..33).fold(json!({"N": "1"}), |v, _| json!({"L": [v]}));
+        let values = json!({":p": {"S": "x"}, ":d": deep});
+        assert!(answer(json!({"ExpressionAttributeValues": values})).starts_with("Nesting"));
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        assert!(answer(json!({"ExclusiveStartKey": key})).contains("numeric value: bob"));
+        let two = json!({"pk": {"S": "x"}, "sk": {"N": "bob", "S": "a"}});
+        assert!(answer(json!({"ExclusiveStartKey": two})).contains("numeric value: bob"));
     }
 }

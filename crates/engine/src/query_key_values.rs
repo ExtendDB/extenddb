@@ -36,10 +36,12 @@ use extenddb_core::types::{
     read_request,
 };
 use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has_equal_numbers};
+use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 mod condition_values;
+pub(crate) mod input_faults;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
@@ -325,6 +327,15 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
     if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        // The service answers such a body in the request validator form
+        // (measured 2026-12-18: `Limit` 0.5, -3000000000 and an empty
+        // `AttributesToGet` beside a value it cannot read).
+        let clauses = input_faults::validator_clauses(body);
+        if !clauses.is_empty() {
+            return Err(DynamoDbError::ValidationException(
+                extenddb_core::error::validation_errors_detected(&clauses),
+            ));
+        }
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
@@ -332,13 +343,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         );
     }
 
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        return Err(DynamoDbError::ValidationException(
-            LIMIT_BELOW_ONE.to_owned(),
-        ));
-    }
+    input_faults::limit_and_attributes_to_get(body)?;
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
     }
@@ -359,7 +364,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     validate_names(body)?;
 
     if let Some(values) = values {
-        validate_expression_attribute_value_numbers(values)?;
+        validate_expression_attribute_value_numbers(values, input_faults::validator_form(body))?;
     }
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
@@ -632,8 +637,42 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub(crate) fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
+    per_key: bool,
 ) -> Result<(), DynamoDbError> {
-    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))
+    // Beside a `Limit` the request validator reads, the service words the
+    // fault with the key of the value (measured 2026-12-18).
+    let refuse = |text: String, key: &str| {
+        Err(DynamoDbError::ValidationException(if per_key {
+            format!("ExpressionAttributeValues contains invalid value: {text} for key {key}")
+        } else {
+            text
+        }))
+    };
+    if per_key {
+        for (key, value) in sorted_entries(values) {
+            if let Some(text) = input_faults::value_fault(value, 0) {
+                return refuse(text, key);
+            }
+        }
+        return Ok(());
+    }
+    for (key, value) in sorted_entries(values) {
+        if let Some(fault) = first_fault(value, None, false) {
+            return refuse(fault.request_time_text(), key);
+        }
+    }
+    // A value 33 levels deep is refused with the item nesting text, ahead of
+    // every expression check, whether an expression reads the value or not
+    // (measured 2026-12-18, `L` and `M` alike).
+    for (key, value) in sorted_entries(values) {
+        if let Ok(parsed) = AttributeValue::deserialize(value)
+            && let Err(DynamoDbError::ValidationException(text)) =
+                extenddb_core::validation::validate_expression_value_nesting_depth(&parsed)
+        {
+            return refuse(text, key);
+        }
+    }
+    Ok(())
 }
 
 /// Refuse the first fault [`first_fault`] finds in `values`, with its
@@ -714,3 +753,6 @@ mod unreadable_tests;
 
 #[cfg(test)]
 mod names_tests;
+
+#[cfg(test)]
+mod input_faults_tests;

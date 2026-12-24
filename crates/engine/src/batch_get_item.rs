@@ -54,10 +54,20 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
-    let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
+    // An empty AttributesToGet is reported ahead of the deserializer's
+    // validation faults (measured 2026-12-18, beside an invalid
+    // ReturnConsumedCapacity), but after a member of the wrong JSON type
+    // (measured 2026-12-24); `bounds` holds its clauses.
+    let empty_attributes_to_get = request_limits::has_empty_attributes_to_get(&body);
+    let read = request_limits::read::<BatchGetItemInput>(body);
+    if empty_attributes_to_get && !matches!(read, Err(DynamoDbError::SerializationException(_))) {
+        bounds.clone()?;
+    }
+    let input = read.map_err(|fault| match &total {
         Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
         Ok(()) => fault,
     })?;
+
     bounds?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
@@ -421,7 +431,70 @@ fn read_throttle_events(keys: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::read_throttle_events;
+    use std::borrow::Cow;
+
+    use extenddb_core::error::DynamoDbError;
+    use extenddb_core::limits::LimitsConfig;
+    use serde_json::{Value, json};
+
+    use super::{check_request, read_throttle_events};
+
+    fn fault(body: Value) -> DynamoDbError {
+        check_request(Cow::Owned(body), &LimitsConfig::default())
+            .err()
+            .expect("refused")
+    }
+
+    /// Measured 2026-12-24, each body twice.
+    #[test]
+    fn an_empty_attributes_to_get_comes_after_a_json_type_fault() {
+        let key = json!({"pk": {"S": "a"}});
+        let one = |keys: Value, extra: Value| {
+            let mut body = json!({"RequestItems": {"t": {"Keys": keys, "AttributesToGet": []}}});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for body in [
+            one(json!([key]), json!({"ReturnConsumedCapacity": 5})),
+            one(json!([{"pk": "a"}]), json!({})),
+        ] {
+            assert!(matches!(
+                fault(body),
+                DynamoDbError::SerializationException(_)
+            ));
+        }
+        let enum_fault = one(json!([key]), json!({"ReturnConsumedCapacity": "NOPE"}));
+        let DynamoDbError::ValidationException(text) = fault(enum_fault) else {
+            panic!("a validation fault");
+        };
+        assert!(text.ends_with("member.AttributesToGet' failed to satisfy constraint: Member must have length greater than or equal to 1"));
+    }
+
+    #[test]
+    fn the_table_count_clause_stays_first() {
+        let tables: serde_json::Map<String, Value> = (0..101)
+            .map(|i| {
+                (
+                    format!("t{i:03}"),
+                    json!({"Keys": [{"pk": {"S": "a"}}], "AttributesToGet": []}),
+                )
+            })
+            .collect();
+        let DynamoDbError::ValidationException(text) = fault(json!({"RequestItems": tables}))
+        else {
+            panic!("a validation fault");
+        };
+        assert!(
+            text.starts_with(
+                "10 validation errors detected: Value at 'RequestItems' failed to satisfy \
+             constraint: Member must have length less than or equal to 100; Value at \
+             'RequestItems.t000.member.AttributesToGet'"
+            ),
+            "{text}"
+        );
+    }
 
     /// `read_throttle_events` against the `ReadThrottleEvents` the service
     /// recorded for one `BatchGetItem` on 2026-12-05 (CloudWatch per-minute
