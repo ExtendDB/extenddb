@@ -26,8 +26,10 @@
 //!   :b), :v)`); the name must be `if_not_exists` or `list_append` in that
 //!   case (`IF_NOT_EXISTS(x, :v)` is refused); a condition function is
 //!   refused by name (`SET x = size(x)`); both take two operands; the first
-//!   operand of `if_not_exists` is a document path; a placeholder operand of
-//!   `list_append` is a list;
+//!   operand of `if_not_exists` is a document path and is not repeated among
+//!   the other operands once each `#name` is resolved (measured 2026-12-24:
+//!   `if_not_exists(b, b, b)` reports the count, `if_not_exists(name, name)`
+//!   the reserved word); a placeholder operand of `list_append` is a list;
 //! - an `ADD` or `DELETE` action: after the path and the placeholder, the
 //!   value is a number or a set for `ADD` and a set for `DELETE`;
 //! - a section: after its actions, the keyword may not have appeared before
@@ -146,6 +148,8 @@ mod refs;
 mod reserved_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_distinct_tests;
 mod update_rules;
 
 pub(crate) use condition_rules::check_call_operands;
