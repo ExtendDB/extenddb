@@ -143,7 +143,8 @@ fn vector_table(name: &str) -> TableKeyInfo {
 /// per-request check. The batch must be rejected with a 400 that carries the
 /// message of that check, and the double must have recorded no write: a check
 /// that ran after the write of the put ahead of it would leave `t/a` written.
-async fn rejected_before_any_write(table: TableKeyInfo, faulty: Value, expected: &str) {
+/// Returns the message, for a caller that pins all of it.
+async fn rejected_before_any_write(table: TableKeyInfo, faulty: Value, expected: &str) -> String {
     let data = Scripted::new(vec![]);
     let items = json!({"t": [put("a"), faulty]});
 
@@ -155,6 +156,7 @@ async fn rejected_before_any_write(table: TableKeyInfo, faulty: Value, expected:
     };
     assert!(message.contains(expected), "{message}");
     assert!(data.writes().is_empty(), "wrote {:?}", data.writes());
+    message.clone()
 }
 
 /// 401 KB is past the item limit of 400 KB (409,600 bytes).
@@ -277,7 +279,7 @@ fn indexed_table(name: &str) -> TableKeyInfo {
 
 /// The storage layer also checks the index keys, inside `put_item`, so a
 /// check left to it alone would write `t/a` before the 400. The service
-/// answered this message and applied nothing (us-east-1, 2026-11-10).
+/// answered this message (us-east-1, 2026-11-10).
 #[tokio::test]
 async fn a_global_secondary_index_key_of_the_wrong_type_rejects_the_batch_before_any_write() {
     let item = json!({"pk": {"S": "b"}, "g": {"N": "1"}});
@@ -291,8 +293,7 @@ async fn a_global_secondary_index_key_of_the_wrong_type_rejects_the_batch_before
     .await;
 }
 
-/// The service answered this message and applied nothing (us-east-1,
-/// 2026-11-10).
+/// The service answered this message (us-east-1, 2026-11-10).
 #[tokio::test]
 async fn an_empty_global_secondary_index_key_rejects_the_batch_before_any_write() {
     let item = json!({"pk": {"S": "b"}, "g": {"S": ""}});
@@ -307,23 +308,98 @@ async fn an_empty_global_secondary_index_key_rejects_the_batch_before_any_write(
     .await;
 }
 
-/// A local secondary index key goes through the same check. The service's
-/// answer to this batch was not measured, so the test pins only that the
-/// batch is refused with a 400 before any write.
+/// A put of `item` after a valid put on `indexed_table` is rejected with
+/// exactly `expected` and nothing is written.
+async fn indexed_put_rejected_with(item: Value, expected: &str) {
+    let message = rejected_before_any_write(
+        indexed_table("t"),
+        json!({"PutRequest": {"Item": item}}),
+        expected,
+    )
+    .await;
+    assert_eq!(message, expected);
+}
+
+const KEY_MISMATCH: &str = "The provided key element does not match the schema";
+const ITEM_TOO_LARGE: &str = "Item size has exceeded the maximum allowed size";
+
+/// A local secondary index key goes through the same check as a global one
+/// (us-east-1, 2026-12-23, two sends).
 #[tokio::test]
 async fn a_local_secondary_index_key_of_the_wrong_type_rejects_the_batch_before_any_write() {
-    let data = Scripted::new(vec![]);
-    let faulty = json!({"PutRequest": {"Item": {"pk": {"S": "b"}, "l": {"N": "1"}}}});
-    let items = json!({"t": [put("a"), faulty]});
+    indexed_put_rejected_with(
+        json!({"pk": {"S": "b"}, "l": {"N": "1"}}),
+        "One or more parameter values were invalid: Type mismatch for Index Key l Expected: S \
+         Actual: N IndexName: by-l",
+    )
+    .await;
+}
 
-    let err = rejected(run(&data, items, &["t"], vec![Ok(indexed_table("t"))]).await);
+/// The service answered this message for an empty string in a string LSI
+/// key (us-east-1, 2026-12-24, two sends).
+#[tokio::test]
+async fn an_empty_local_secondary_index_key_rejects_the_batch_before_any_write() {
+    indexed_put_rejected_with(
+        json!({"pk": {"S": "b"}, "l": {"S": ""}}),
+        "One or more parameter values are not valid. A value specified for a secondary index \
+         key is not supported. The AttributeValue for a key attribute cannot contain an empty \
+         string value. IndexName: by-l, IndexKey: l",
+    )
+    .await;
+}
 
-    assert!(
-        matches!(err, DynamoDbError::ValidationException(_)),
-        "{err:?}"
-    );
-    assert_eq!(err.status_code(), 400);
-    assert!(data.writes().is_empty(), "wrote {:?}", data.writes());
+// A table key fault comes ahead of a secondary index key fault in the same
+// put, for a global and for a local index (us-east-1, 2026-12-23 and
+// 2026-12-24, two sends each).
+
+#[tokio::test]
+async fn a_table_key_of_the_wrong_type_is_reported_ahead_of_a_global_index_key_fault() {
+    indexed_put_rejected_with(json!({"pk": {"N": "1"}, "g": {"N": "1"}}), KEY_MISMATCH).await;
+}
+
+#[tokio::test]
+async fn a_table_key_of_the_wrong_type_is_reported_ahead_of_a_local_index_key_fault() {
+    indexed_put_rejected_with(json!({"pk": {"N": "1"}, "l": {"N": "1"}}), KEY_MISMATCH).await;
+}
+
+#[tokio::test]
+async fn a_missing_table_key_is_reported_ahead_of_a_global_index_key_fault() {
+    indexed_put_rejected_with(json!({"g": {"N": "1"}}), KEY_MISMATCH).await;
+}
+
+#[tokio::test]
+async fn a_missing_table_key_is_reported_ahead_of_a_local_index_key_fault() {
+    indexed_put_rejected_with(json!({"l": {"N": "1"}}), KEY_MISMATCH).await;
+}
+
+/// A table key of the wrong type comes ahead of the item size limit
+/// (us-east-1, 2026-12-23, two sends).
+#[tokio::test]
+async fn a_table_key_of_the_wrong_type_is_reported_ahead_of_the_item_size_limit() {
+    let item = json!({"pk": {"N": "1"}, "pad": {"S": "x".repeat(401 * 1024)}});
+
+    indexed_put_rejected_with(item, KEY_MISMATCH).await;
+}
+
+// An item over the size limit is reported ahead of a secondary index key
+// fault in the same put (us-east-1, 2026-12-23, two sends each).
+
+fn oversized_with(index_attribute: &str) -> Value {
+    json!({
+        "pk": {"S": "b"},
+        index_attribute: {"N": "1"},
+        "pad": {"S": "x".repeat(401 * 1024)},
+    })
+}
+
+#[tokio::test]
+async fn an_item_over_the_size_limit_is_reported_ahead_of_a_global_index_key_fault() {
+    indexed_put_rejected_with(oversized_with("g"), ITEM_TOO_LARGE).await;
+}
+
+#[tokio::test]
+async fn an_item_over_the_size_limit_is_reported_ahead_of_a_local_index_key_fault() {
+    indexed_put_rejected_with(oversized_with("l"), ITEM_TOO_LARGE).await;
 }
 
 /// Index keys of the declared type, and an item without them, are written.
