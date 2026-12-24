@@ -90,13 +90,16 @@ pub fn batch_get_keys(keys: &[Item]) -> Result<(), DynamoDbError> {
         .map_err(bare)
 }
 
-/// Refuse a `DeleteItem` key holding a number the service cannot read.
+/// Refuse a `DeleteItem` key holding a number the service cannot read, then
+/// an empty attribute name, then a value nested past the item limit
+/// ([`key_names_then_nesting`]).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
-    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
+    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
+    key_names_then_nesting(&input.key)
 }
 
 /// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value of 33
@@ -110,13 +113,16 @@ pub fn delete_item_values(input: &DeleteItemInput) -> Result<(), DynamoDbError> 
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse an `UpdateItem` key holding a number the service cannot read.
+/// Refuse an `UpdateItem` key holding a number the service cannot read, then
+/// an empty attribute name, then a value nested past the item limit
+/// ([`key_names_then_nesting`]).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
+    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
+    key_names_then_nesting(&input.key)
 }
 
 /// Refuse `PutItem` `ExpressionAttributeValues` holding a value of 33
@@ -212,15 +218,16 @@ pub fn condition_values(
 /// that answered the same on both sends; two other rows answered nesting on
 /// one send and the number on the other.
 ///
-/// The message carries no prefix, as `PutItem`'s item errors already ship
-/// without one.
+/// The nesting message carries the prefix. The number message carries none
+/// here, though the service prefixes it (measured 2026-12-18); that is a
+/// separate divergence.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
     crate::validation::validate_item_numbers(&input.item)?;
-    crate::validation::validate_item_nesting_depth(&input.item)
+    item_nesting(&input.item)
 }
 
 /// Refuse a `TransactGetItems` key holding a number the service cannot read,
@@ -567,6 +574,11 @@ fn bare(message: String) -> DynamoDbError {
 pub fn single_write(message: String) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("{SINGLE_WRITE_PREFIX}{message}"))
 }
+
+mod nesting;
+
+pub use nesting::{attribute_updates_nesting, attribute_updates_wrappers};
+use nesting::{item_nesting, key_names_then_nesting};
 
 #[cfg(test)]
 mod tests;

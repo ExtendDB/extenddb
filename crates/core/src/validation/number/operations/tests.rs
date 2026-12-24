@@ -669,7 +669,10 @@ fn the_put_item_item_reports_a_malformed_number_before_a_value_nested_too_deep()
         "TableName": "t",
         "Item": {"pk": {"S": "a"}, "d": deep(33)},
     }));
-    assert_eq!(refused(put_item_item(&item)), NESTING);
+    assert_eq!(
+        refused(put_item_item(&item)),
+        format!("1 validation error detected: {NESTING}")
+    );
 }
 
 #[test]
@@ -818,3 +821,5 @@ fn import_row_accepts_what_the_service_imports() {
     let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
     assert_eq!(import_row(&import_item(&zero)), Ok(()));
 }
+
+mod nesting;

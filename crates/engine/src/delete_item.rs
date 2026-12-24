@@ -52,9 +52,10 @@ pub async fn handle_delete_item(
     let input: DeleteItemInput = crate::read_single_item_write(body)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
-    // A number the service cannot read in the key comes next, ahead of the
-    // parameter checks, the condition, the table lookup and the key schema
-    // checks (measured 2026-10-27).
+    // A number the service cannot read in the key comes next, then an empty
+    // attribute name and a value nested past the limit in the key, ahead of
+    // the parameter checks, the condition, the table lookup and the key
+    // schema checks (measured 2026-10-27 and 2026-12-18).
     extenddb_core::validation::number::operations::delete_item_key(&input)?;
 
     // An attribute name over the size limit that arrives through the
