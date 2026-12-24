@@ -216,7 +216,7 @@ pub(crate) fn unreadable_value_checks(
     // `Segment` and `TotalSegments` belong to `Scan` only; `Query` ignores them.
     let segments =
         |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
-    let mut violations: Vec<String> = [
+    let violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
         enum_violation(
             body,
