@@ -655,8 +655,8 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 /// the IAM denial and `Access is denied`. An `UnknownOperationException` has
 /// a message only in an engine build without its `backup` feature; `DynamoDB`
 /// sends its message under `Message` for an operation the endpoint does not
-/// serve (`SearchVectors` on us-east-1). REQ-ERR-002 in `docs/design/01-requirements.md` lists the
-/// errors measured.
+/// serve (`SearchVectors` on us-east-1). REQ-ERR-002 in
+/// `docs/design/01-requirements.md` lists the errors measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
