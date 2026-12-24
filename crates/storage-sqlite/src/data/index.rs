@@ -775,15 +775,99 @@ mod pending_context_tests {
         );
     }
 
+    /// A catalog with no delay row applies index rows in the write. The service
+    /// shows a new item in an index read sent right after the write for most
+    /// writes; no positive delay comes close.
+    #[tokio::test]
+    async fn a_catalog_with_no_delay_row_applies_index_rows_in_the_write() {
+        use extenddb_storage::{DataEngine, TableEngine};
+        let engine = crate::SqliteEngine::new(":memory:", 2, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0')",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("control-plane delay");
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES ('123456789012', 'a')")
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM settings \
+             WHERE key IN ('index_propagation_delay_ms', 'gsi_propagation_delay_ms')",
+        )
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count delay rows");
+        assert_eq!(rows, 0, "a fresh catalog must hold no delay row");
+        assert_eq!(engine.index_propagation_delay().await, 0);
+
+        let input: extenddb_core::types::CreateTableInput =
+            serde_json::from_value(serde_json::json!({
+                "TableName": "t",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"}
+                ],
+                "BillingMode": "PAY_PER_REQUEST",
+                "GlobalSecondaryIndexes": [{
+                    "IndexName": "byg",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }]
+            }))
+            .expect("input");
+        engine
+            .create_table_impl("123456789012", input, false)
+            .await
+            .expect("create table");
+        let key_info = engine
+            .table_key_info("123456789012", "t")
+            .await
+            .expect("key info");
+        let item: extenddb_core::types::Item =
+            serde_json::from_str(r#"{"pk":{"S":"a"},"g":{"S":"x"}}"#).expect("item");
+        engine
+            .put_item(
+                &key_info,
+                item,
+                false,
+                None,
+                &extenddb_core::expression::ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .expect("put");
+
+        let (queued,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM gsi_pending")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("queue depth");
+        assert_eq!(queued, 0, "the put must not queue the index row");
+        let (index_id,): (String,) = sqlx::query_as("SELECT index_id FROM indexes")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("index id");
+        let (applied,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            super::index_table_name(&index_id)
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("index rows");
+        assert_eq!(applied, 1, "the index row must exist when the put returns");
+    }
+
     /// A catalog created before the rename must keep honouring its operator's value.
     ///
     /// This is the compatibility property the whole fallback exists for, and the cost
     /// of getting it wrong is not cosmetic: no catalog migration rewrites the old row
     /// yet, though one could. Reading past it would silently reset a configured delay
-    /// to the default, and
-    /// since 0 means synchronous, the silent change would be from strict to eventually
-    /// consistent, which is exactly the direction that turns a passing test suite into
-    /// a flaky one somewhere else.
+    /// to the default, so the seeded value differs from the default.
     #[tokio::test]
     async fn a_pre_rename_catalog_still_honours_its_configured_delay() {
         let engine = crate::SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
@@ -797,16 +881,16 @@ mod pending_context_tests {
             .execute(&engine.pool)
             .await
             .expect("drop canonical row");
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '0')")
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '25')")
             .execute(&engine.pool)
             .await
             .expect("seed legacy row");
 
         assert_eq!(
             engine.index_propagation_delay().await,
-            0,
+            25,
             "a value set under the pre-rename key must still be honoured, or an \
-             operator's synchronous setting silently becomes asynchronous"
+             operator's delay silently becomes the default"
         );
     }
 

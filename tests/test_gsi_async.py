@@ -98,11 +98,12 @@ class TestGsiAsyncPropagation:
     def test_gsi_update_is_eventually_consistent(
         self, dynamodb_client, gsi_table
     ):
-        """GSI updates appear after a delay, not immediately.
+        """GSI updates appear within the propagation delay.
 
         Writes items to the base table and measures the time until
-        each item appears in the GSI. With the default propagation
-        delay (10ms), items should appear within a few hundred ms.
+        each item appears in the GSI. Whatever the propagation delay
+        (0 by default on PostgreSQL and SQLite), items should appear
+        within a few hundred ms.
         """
         table_name = gsi_table
         delays = []
@@ -154,7 +155,8 @@ class TestGsiAsyncPropagation:
     def test_gsi_delete_is_eventually_consistent(
         self, dynamodb_client, gsi_table
     ):
-        """Deleting a base table item removes it from the GSI after a delay."""
+        """Deleting a base table item removes it from the GSI within the
+        propagation delay."""
         table_name = gsi_table
         pk = f"del-async-{uuid.uuid4().hex[:8]}"
         gsi_pk = "del-gsi-partition"

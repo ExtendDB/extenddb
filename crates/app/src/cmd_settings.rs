@@ -290,7 +290,7 @@ mod tests {
     fn engine_default(key: &str) -> Option<String> {
         match key {
             "control_plane_delay_seconds" => Some("0.25".to_owned()),
-            "index_propagation_delay_ms" => Some("10".to_owned()),
+            "index_propagation_delay_ms" => Some("0".to_owned()),
             _ => None,
         }
     }
@@ -361,7 +361,7 @@ mod tests {
         let value = stored_or_default(&fresh, "gsi_propagation_delay_ms", engine_default)
             .await
             .expect("get");
-        assert_eq!(value.as_deref(), Some("10"));
+        assert_eq!(value.as_deref(), Some("0"));
         // With rows under both names the engine reads the current name's,
         // and either name prints it.
         let both = Rows(rows(&[
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(
             format_list(&listed),
             "catalog_version = 4\ncontrol_plane_delay_seconds = 0.25\n\
-             index_propagation_delay_ms = 10\nlog_level = debug\n"
+             index_propagation_delay_ms = 0\nlog_level = debug\n"
         );
         let listed = with_defaults(rows(&[("index_propagation_delay_ms", "0")]), engine_default);
         assert_eq!(

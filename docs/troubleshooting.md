@@ -1137,9 +1137,9 @@ The items ahead of the line or item that ends the file are imported, and the lin
 
 ### GSI query returns stale data after a write
 
-**Cause:** GSI updates are applied asynchronously with a configurable propagation delay (default 10ms). This matches the DynamoDB service's eventually consistent GSI behavior. Each GSI can have its own `propagation_delay_ms` setting; the system-wide default is controlled by the `index_propagation_delay_ms` runtime setting.
+**Cause:** GSI updates are applied asynchronously when the propagation delay is positive (default 0 on PostgreSQL and SQLite, which applies them in the write, and 10 ms on Cassandra). The DynamoDB service's GSIs are eventually consistent too. Each GSI can have its own `propagation_delay_ms` setting; the system-wide default is controlled by the `index_propagation_delay_ms` runtime setting.
 
-**Fix:** This is expected behavior. For tests that query GSIs after writes, poll/retry the GSI query until the expected data appears. To make all GSIs synchronous for testing, set `extenddb settings set index_propagation_delay_ms 0`. For production-like testing, keep the default async delay.
+**Fix:** This is expected behavior. For tests that query GSIs after writes, poll/retry the GSI query until the expected data appears. To make all GSIs synchronous for testing, set `extenddb settings set index_propagation_delay_ms 0`. To exercise stale index reads, set a positive delay.
 
 ## Connection Pool Exhaustion
 

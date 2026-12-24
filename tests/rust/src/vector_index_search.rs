@@ -1333,8 +1333,8 @@ async fn switching_a_vector_table_to_provisioned_is_refused_with_the_measured_me
 /// also had a secondary index, so a vector-only table applied every write inline and
 /// no suite ever exercised the queued path for a vector row: not the delay, not the
 /// jitter, not the monotonic clamp on `ready_at`. Fixing that made the queued path
-/// the ONLY path on a vector-only table, because the default delay is non-zero, so
-/// the queue is now what every such deployment relies on.
+/// the ONLY path on a vector-only table with a positive delay, so the queue is what
+/// every such deployment relies on.
 ///
 /// Convergence is the assertion rather than absence-then-presence: a delay is a lower
 /// bound, so checking that the hit is missing immediately after the write is a race
@@ -1369,9 +1369,9 @@ async fn a_vector_only_table_converges_through_the_delayed_queue() {
     put_vector(&name, "delayed", None, &[1.0, 0.0]).await;
     search_until_pks(&name, &[1.0, 0.0], 5, None, &["delayed"]).await;
 
-    // Back to the default, because this setting is deployment-wide and every later
-    // test in this process would otherwise inherit it.
-    set_vector_setting("index_propagation_delay_ms", 10).await;
+    // Back to the default (0 on PostgreSQL and SQLite), because this setting is
+    // deployment-wide and every later test in this process would otherwise inherit it.
+    set_vector_setting("index_propagation_delay_ms", 0).await;
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }
 
