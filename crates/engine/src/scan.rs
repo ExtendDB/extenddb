@@ -107,7 +107,7 @@ pub async fn handle_scan(
     let (filter, filter_maps) =
         if let Some(sf) = input.scan_filter.as_ref().filter(|sf| !sf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(sf, cond_op)?;
+            let (expr, fmaps) = desugar_filter(sf, cond_op, "scanFilter")?;
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {

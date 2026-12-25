@@ -52,10 +52,13 @@ def table_name() -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
-def signed_post(operation: str, body: dict) -> requests.Response:
-    """POST ``body`` under the DynamoDB JSON-1.0 protocol, SigV4-signed."""
+def signed_post(operation: str, body: dict | bytes) -> requests.Response:
+    """POST ``body`` under the DynamoDB JSON-1.0 protocol, SigV4-signed.
+
+    ``bytes`` go out as they are, so a test can choose the exact text.
+    """
     url = SEARCH_ENDPOINT if operation == "SearchVectors" else ENDPOINT
-    body_bytes = json.dumps(body).encode("utf-8")
+    body_bytes = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
     headers = {
         "X-Amz-Target": f"DynamoDB_20120810.{operation}",
         "Content-Type": "application/x-amz-json-1.0",
