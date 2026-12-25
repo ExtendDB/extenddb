@@ -5,10 +5,10 @@
 
 The service names the missing member before it refuses a table or index name
 and before it refuses a ``ReturnConsumedCapacity`` outside its set (review of
-ExtendDB/extenddb#1568, issue #1461). The service ends the message with
-`` at line L column N``; ExtendDB does not, so these tests compare the text
-up to that suffix. The requests name a table that does not exist, so no table
-is needed.
+ExtendDB/extenddb#1568, issue #1461). The message ends with
+`` at line L column N``, the position of the closing brace; ``TestPosition``
+checks that suffix and the other tests compare the text up to it. The
+requests name a table that does not exist, so no table is needed.
 
 A row skips when the target backend answers that it does not support
 SearchVectors. The missing member answers before that check, so every row
@@ -180,6 +180,43 @@ class TestReturnConsumedCapacity:
         request = body(TableName="bad name!", TopK=None, ReturnConsumedCapacity="BAD")
         resp = search(request)
         names_missing(resp, "TopK")
+
+
+T = '"TableName": "missing"'
+I = '"IndexName": "vix"'
+V = '"SearchVector": [{"N": "1"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]'
+K = '"TopK": 5'
+
+
+class TestPosition:
+    """The text ends with the line and byte column of the closing brace.
+
+    Each row is the service's answer to the same bytes, measured on
+    2026-12-24 in us-east-1, twice each.
+    """
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("{" + f"{T}, {I}, {V}" + "}", "missing field `TopK` at line 1 column 110"),
+            ("{\n  " + f"{T},\n  {I},\n  {V}" + "\n}", "missing field `TopK` at line 5 column 1"),
+            ("{\r\n  " + f"{T},\r\n  {I}" + "\r\n}", "missing field `SearchVector` at line 4 column 1"),
+            ("{\t" + f"{T},\t{I},\t{V}" + "\t}", "missing field `TopK` at line 1 column 112"),
+            ("  \n {" + f"{T}, {I}, {V}" + "}  \n", "missing field `TopK` at line 2 column 111"),
+            ("{" + f"{T}, {V}, {K}" + "     }", "missing field `IndexName` at line 1 column 106"),
+            ("{" + f'{T}, "IndexName": "v\u00e9\u00e9\u00e9\u4e2d", {V}' + "}", "missing field `TopK` at line 1 column 117"),
+            ("{" + f"{T},\n{I}, {V}" + "}", "missing field `TopK` at line 2 column 85"),
+            ("{" + f'{I}, {V}, {K}, "Foo": ' + '{"a": [1, 2]}' + "}", "missing field `TableName` at line 1 column 119"),
+            ("{}", "missing field `IndexName` at line 1 column 2"),
+            ("{\n}", "missing field `IndexName` at line 2 column 1"),
+        ],
+        ids=["one_line", "pretty", "crlf", "tabs", "outer_space", "space_before_brace", "multibyte", "second_line", "extra_member", "empty", "empty_two_lines"],
+    )
+    def test_the_answer_names_the_position(self, text, expected):
+        resp = search(text.encode("utf-8"))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("ValidationException"), resp.text
+        assert message(resp) == expected, resp.text
 
 
 BAD_ELEMENT = [{"N": "abc"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]
