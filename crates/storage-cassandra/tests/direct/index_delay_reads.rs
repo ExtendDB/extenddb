@@ -21,7 +21,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::management_store::SettingsStore;
 use extenddb_storage::{DataEngine as _, MetadataEngine as _, TransactWriteOp};
 
-const GSI: &str = "GsiIdx";
+pub(crate) const GSI: &str = "GsiIdx";
 
 fn all_projected() -> Projection {
     Projection {

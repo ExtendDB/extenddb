@@ -8,20 +8,19 @@
 //! window with `ResourceInUseException` and the sentence `Attempt to change a
 //! resource which is still in use: Table is being deleted: <name>` (measured
 //! 2026-10-24). On this backend `DeleteTable` drops the data and the catalog
-//! row in one call and never sets `DELETING` itself; the removal of a restore
-//! target does. The window is produced here by setting the row's status
-//! directly.
+//! row in one call and never sets `DELETING` itself. The removal of a restore
+//! target does, and so does a control-plane round that removes a `CREATING`
+//! table whose tables were not created. The window is produced here by
+//! setting the row's status directly.
 //!
 //! The catalog keyspace is shared by every test in this binary, and the
 //! control-plane sweep (`process_control_plane_transitions`) removes any
-//! `DELETING` row whose `status_transition_at` has passed, then clears the
-//! table's TTL entries in the account keyspace. A fresh table carries its
-//! activation deadline in that column, so a row left as `DELETING` with it
-//! would be swept by whichever test runs the sweep next; after this test's
-//! account keyspace is dropped, that sweep fails on the missing keyspace and
-//! takes an unrelated test down with it. `set_status` therefore clears the
-//! column, as activation does, which keeps the row out of the sweep, and each
-//! test removes its row before it returns.
+//! `DELETING` row whose `status_transition_at` has passed. A fresh table
+//! carries its activation deadline in that column. So whichever test runs the
+//! sweep next would remove a row left as `DELETING` with it, while this test
+//! still uses it. `set_status` therefore clears the column, as activation
+//! does, which keeps the row out of the sweep, and each test removes its row
+//! before it returns.
 
 use extenddb_core::types::{DeleteTableInput, UpdateTableInput};
 use extenddb_storage::TableEngine;
