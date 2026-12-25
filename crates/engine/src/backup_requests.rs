@@ -124,7 +124,9 @@ pub(crate) fn required_str<'a>(
 /// (`region`, compared as written, so `US-EAST-1` differs from `us-east-1`)
 /// is `ValidationException` with the service's text (`1 validation error
 /// detected: Invalid AWS region in '<arn>'`, measured the same way). The
-/// name part is then checked as a name.
+/// name part is then checked as a name. Over HTTP the server's ARN gate
+/// answers a partition or region fault before this code runs; these checks
+/// serve the WebAssembly build, which has no gate (#2725).
 pub(crate) fn create_backup_table_name<'a>(
     body: &'a Value,
     account_id: &str,
