@@ -12,11 +12,17 @@ the parser recurses further. The tests nest each form one level past the
 limit, and as deep as the configured size and token limits allow, and then
 read the item back to show the server still answers and nothing was written.
 
+A group that holds a sum is never an operand of ``+`` or ``-``, so nested
+``(qty+(qty+...))`` groups are refused with the syntax error at the second
+``+`` at any depth, before the depth limit (#1177, measured 2026-12-25 in
+us-east-1 at 2, 151 and 681 levels, each request twice with the same answer).
+The group tests assert that text.
+
 The deepest form uses the server's ``[limits] max_expression_length_bytes``
 and ``max_expression_tokens`` when its config file sets them, so a server
-started with raised limits is driven far past the depth limit. The error
-class is asserted; the message is not, since the service's wording for this
-condition has not been measured.
+started with raised limits is driven far past the depth limit. For the call
+forms the error class is asserted; the message is not, since the service's
+wording for this condition has not been measured.
 
 A PartiQL UPDATE is written as a classic UpdateExpression, so the same limit
 applies to it. A nested ``if_not_exists`` step becomes two classic levels (the
@@ -63,7 +69,7 @@ def _levels(fixed_bytes: int, bytes_per_level: int, fixed_tokens: int, tokens_pe
 
 def groups(levels: int) -> str:
     """``SET qty=(qty+(qty+...:v))``: 10 bytes and 4 tokens, then 6 bytes and
-    4 tokens a level."""
+    4 tokens a level. Refused at the second ``+`` whatever the depth."""
     return "SET qty=" + "(qty+" * levels + ":v" + ")" * levels
 
 
@@ -101,6 +107,16 @@ def _assert_refused(call) -> None:
     assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
 
+GROUPS_SYNTAX = 'Invalid UpdateExpression: Syntax error; token: "+", near: "qty+("'
+
+
+def _assert_groups_syntax(call, prefix: str = "1 validation error detected: ") -> None:
+    with pytest.raises(ClientError) as exc_info:
+        call()
+    error = exc_info.value.response["Error"]
+    assert (error["Code"], error["Message"]) == ("ValidationException", prefix + GROUPS_SYNTAX)
+
+
 def _assert_unchanged(client, table: str) -> None:
     item = client.get_item(TableName=table, Key={"pk": {"S": "k"}}, ConsistentRead=True)["Item"]
     assert item == {"pk": {"S": "k"}, "qty": {"N": "1"}, "lst": {"L": []}}
@@ -116,13 +132,19 @@ def _update(client, table: str, expression: str, value: dict) -> None:
 
 
 class TestUpdateExpressionDepth:
-    def test_groups_one_past_the_limit_are_refused(self, dynamodb_client, table):
-        _assert_refused(lambda: _update(dynamodb_client, table, groups(DEPTH_LIMIT + 1), {"N": "1"}))
+    def test_groups_one_past_the_limit_answer_the_syntax_error(self, dynamodb_client, table):
+        _assert_groups_syntax(
+            lambda: _update(dynamodb_client, table, groups(DEPTH_LIMIT + 1), {"N": "1"})
+        )
         _assert_unchanged(dynamodb_client, table)
 
-    def test_deepest_groups_are_refused_and_the_server_stays_up(self, dynamodb_client, table):
+    def test_deepest_groups_answer_the_syntax_error_and_the_server_stays_up(
+        self, dynamodb_client, table
+    ):
         assert GROUPS_DEEPEST > DEPTH_LIMIT
-        _assert_refused(lambda: _update(dynamodb_client, table, groups(GROUPS_DEEPEST), {"N": "1"}))
+        _assert_groups_syntax(
+            lambda: _update(dynamodb_client, table, groups(GROUPS_DEEPEST), {"N": "1"})
+        )
         _assert_unchanged(dynamodb_client, table)
 
     def test_calls_one_past_the_limit_are_refused(self, dynamodb_client, table):
@@ -134,8 +156,8 @@ class TestUpdateExpressionDepth:
         _assert_refused(lambda: _update(dynamodb_client, table, calls(CALLS_DEEPEST), {"L": []}))
         _assert_unchanged(dynamodb_client, table)
 
-    def test_deepest_groups_in_a_transaction_are_refused(self, dynamodb_client, table):
-        _assert_refused(
+    def test_deepest_groups_in_a_transaction_answer_the_syntax_error(self, dynamodb_client, table):
+        _assert_groups_syntax(
             lambda: dynamodb_client.transact_write_items(
                 TransactItems=[
                     {
@@ -147,7 +169,8 @@ class TestUpdateExpressionDepth:
                         }
                     }
                 ]
-            )
+            ),
+            prefix="",
         )
         _assert_unchanged(dynamodb_client, table)
 
