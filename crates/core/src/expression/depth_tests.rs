@@ -44,12 +44,12 @@ fn nested_calls(levels: usize) -> String {
     )
 }
 
-/// `SET qty = if_not_exists(qty, (qty + if_not_exists(qty, (... :v))))`,
-/// a call and a group per `levels` step.
+/// `SET qty = if_not_exists(qty, (if_not_exists(qty, (... :v))))`, a call
+/// and a group per `levels` step.
 fn nested_mixed(levels: usize) -> String {
     format!(
         "SET qty = {}:v{}",
-        "if_not_exists(qty, (qty + ".repeat(levels),
+        "if_not_exists(qty, (".repeat(levels),
         "))".repeat(levels)
     )
 }
@@ -106,7 +106,8 @@ fn update_calls_nest_to_the_limit_and_no_further() {
 
 #[test]
 fn update_calls_and_groups_count_together() {
-    // Each step is a call and a group, two levels.
+    // Each step is a call and a group, two levels. This pins ExtendDB's own
+    // limit: the service runs this shape at 76 steps and more (#2772).
     assert!(update(&nested_mixed(LIMIT / 2)).is_ok());
     assert_eq!(
         message(update(&nested_mixed(LIMIT / 2 + 1))),
