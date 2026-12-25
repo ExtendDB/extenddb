@@ -178,15 +178,17 @@ jobs:
           EXTENDDB_TEST_MONGODB_URI: mongodb://127.0.0.1:27018/?directConnection=true
           EXTENDDB_TEST_MONGODB_REQUIRED: "1"
         run: cargo test -p extenddb-storage-mongodb --lib deleting_window_tests
-      - name: The catalog-check command test
+      - name: The catalog-check and refused connection string command tests
         # `extenddb catalog-check` run as the MongoDB binary: it opens no
         # PostgreSQL connection, and it refuses a catalog that no `init`
         # created on the replica set above (crates/bin/tests/catalog_check.rs).
+        # `verify` prints no part of a connection string the guarded client
+        # refuses (crates/bin/tests/mongodb_refused_connection_string.rs).
         if: ${{ !cancelled() }}
         env:
           EXTENDDB_TEST_MONGODB_URI: mongodb://127.0.0.1:27018/?directConnection=true
           EXTENDDB_TEST_MONGODB_REQUIRED: "1"
-        run: cargo test -p extenddb --no-default-features --features mongodb --test catalog_check
+        run: cargo test -p extenddb --no-default-features --features mongodb --test catalog_check --test mongodb_refused_connection_string
       - name: Stop MongoDB containers
         if: always()
         run: docker rm -f extenddb-runtests-mongo-27018 extenddb-snapshot-standalone-27019
