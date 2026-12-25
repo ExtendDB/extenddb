@@ -292,10 +292,8 @@ fn catalog_options(target: &Target) -> Result<PgConnectOptions, MigrationError> 
     // `serve` loads its configuration before any subscriber is set, so its
     // catalog check is where it can first log this warning.
     crate::unread_parameters::warn_once(&target.location, crate::unread_parameters::CONFIGURED);
-    target.location.parse::<PgConnectOptions>().map_err(|e| {
-        MigrationError::Refused(format!(
-            "the catalog connection string is not a PostgreSQL URL: {e}"
-        ))
+    crate::connect_options::parse(&target.location).map_err(|e| {
+        MigrationError::Refused(format!("the catalog connection string cannot be read: {e}"))
     })
 }
 
@@ -318,7 +316,7 @@ fn no_catalog_database(catalog: &PgConnectOptions) -> MigrationError {
 ///
 /// # Errors
 ///
-/// The connection string is not a PostgreSQL URL, or the catalog cannot be
+/// sqlx cannot read the connection string, or the catalog cannot be
 /// reached or read.
 pub async fn resolve(target: &Target) -> Result<Option<PostgresTarget>, MigrationError> {
     let keyed = |resolved: PostgresTarget| {
