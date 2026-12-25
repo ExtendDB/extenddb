@@ -413,6 +413,10 @@ fn search_request_bytes(
 mod order_tests;
 
 #[cfg(test)]
+#[path = "search_vectors_array_tests.rs"]
+mod array_tests;
+
+#[cfg(test)]
 mod tests {
     use super::condition::resolve_search_scope;
     use super::request::{
