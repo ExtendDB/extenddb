@@ -63,8 +63,10 @@ fn pg_timestamp_to_epoch(ts: time::OffsetDateTime) -> f64 {
     }
 }
 
-/// Seed for the 64-bit job lock keys: a restore's lock on its target name
-/// and a backup job's lock on its backup id share this one key space. The
+/// Seed for the 64-bit job lock keys: a restore's lock on its target name,
+/// a backup job's lock on its backup id and the lock that serializes the
+/// `DeleteTable`s of one table (`delete_table_row.rs`) share this one key
+/// space. The
 /// locks use the single-`bigint` advisory lock form, which PostgreSQL keeps
 /// in a key space separate from the two-`int4` form the migration and
 /// vector-build locks use, so they cannot meet; the seed keeps this key
