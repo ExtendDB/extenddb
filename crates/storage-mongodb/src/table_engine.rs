@@ -1877,6 +1877,10 @@ impl MongoEngine {
         let pt_desc = table_throughput_description(
             doc.get("provisioned_throughput")
                 .and_then(|b| bson::from_bson(b.clone()).ok()),
+            doc.get_datetime("status_transition_at")
+                .ok()
+                .filter(|_| table_status == TableStatus::Updating)
+                .map(|at| crate::backup_catalog::datetime_epoch_secs(*at)),
         );
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
