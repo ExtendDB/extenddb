@@ -1392,13 +1392,30 @@ impl MongoEngine {
                         create.warm_throughput.as_ref(),
                         self.control_plane_delay_seconds().await,
                     )?;
+                    // The row carries the types of its own key attributes, so
+                    // index maintenance on an instance whose cached table key
+                    // info predates this index types the entries from the row
+                    // (`index_recheck::IndexRow`). `reconcile_pending` asks for
+                    // the pass that repairs writes made through another
+                    // instance's stale "no indexes" cache
+                    // (`data_engine::index_reconcile`).
+                    let key_definitions = crate::data_engine::index_recheck::key_definitions(
+                        &create.key_schema,
+                        merged_attr_defs
+                            .as_deref()
+                            .unwrap_or(&desc.attribute_definitions),
+                    );
+                    let key_definitions_bson = bson::to_bson(&key_definitions)
+                        .map_err(|e| StorageError::Internal(e.to_string()))?;
                     let index_doc = doc! {
                         "_id": { "table_id": &desc.table_id, "index_name": &create.index_name },
                         "index_id": &index_id,
                         "index_type": "GSI",
                         "key_schema": key_schema_bson,
+                        "key_attribute_definitions": key_definitions_bson,
                         "projection": projection_bson,
                         "index_status": "CREATING",
+                        "reconcile_pending": true,
                         "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
                         "warm_throughput": gsi_warm_bson,
                     };
