@@ -1484,7 +1484,7 @@
       ]
     },
     {
-      "name": "UpdateExpression nested past the depth limit is refused",
+      "name": "UpdateExpression groups nested in sums past the depth limit answer the syntax error",
       "op": "UpdateItem",
       "body": {
         "TableName": "Products",
@@ -1504,7 +1504,7 @@
       "checks": [
         {
           "path": "/message",
-          "contains": "Invalid UpdateExpression: expression nesting depth exceeded"
+          "contains": "Invalid UpdateExpression: Syntax error; token: \"+\", near: \"qty + (\""
         }
       ]
     },
