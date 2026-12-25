@@ -468,3 +468,61 @@ fn a_type_descriptor_with_a_null_payload_counts_as_absent() {
     );
     assert!(validate_query_request_body(&body).is_ok());
 }
+
+#[test]
+fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_usage_text() {
+    // Measured 2026-12-24 (each request twice).
+    let usage = "ExpressionAttributeValues can only be specified when using expressions: \
+                 FilterExpression and KeyConditionExpression are null";
+    let key_conditions =
+        json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    for extra in [
+        json!({"ExpressionAttributeValues": {":v": {}}}),
+        json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "ExclusiveStartKey": {"pk": {}}}),
+        json!({"ExpressionAttributeValues": {":v": {"S": "x"}},
+               "QueryFilter": {"a": {"ComparisonOperator": "EQ",
+                                     "AttributeValueList": [{"S": "x", "N": "1"}]}}}),
+    ] {
+        let mut body = json!({"TableName": "tbl", "KeyConditions": key_conditions});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(usage),
+            "{body}"
+        );
+    }
+    // A KeyConditionExpression reads the values: the text of the value stays.
+    let body = json!({"TableName": "tbl", "KeyConditionExpression": "pk = :v",
+                      "ExpressionAttributeValues": {":v": {}}});
+    assert!(
+        message(validate_query_request_body(&body))
+            .unwrap()
+            .contains("contains invalid value")
+    );
+}
+
+#[test]
+fn a_query_does_not_read_the_values_of_a_scan_filter() {
+    // Measured 2026-12-24 (each request twice): the answer has no suffix.
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+        "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+    assert_eq!(message(validate_query_request_body(&body)), None);
+}
+
+#[test]
+fn a_query_checks_the_parameter_mix_ahead_of_the_unused_maps() {
+    // Measured 2026-12-24 (each request twice).
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {}}, "ProjectionExpression": "a",
+        "AttributesToGet": ["a"]});
+    assert!(
+        message(validate_query_request_body(&body))
+            .unwrap()
+            .starts_with("Can not use both expression and non-expression")
+    );
+}

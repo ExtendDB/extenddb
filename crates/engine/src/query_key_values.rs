@@ -44,7 +44,9 @@ pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
 use unreadable::has_null_name;
-pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+pub(crate) use unreadable::{
+    QUERY, SCAN, readable_for_shape_check, takes_unreadable_order, unreadable_value_checks,
+};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -167,7 +169,9 @@ fn shape_fault_ahead_of(
     body: &Value,
     checked: Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
-    checked.map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    checked.map_err(|check| {
+        shape_fault_first::<QueryInput>(&readable_for_shape_check(body, &QUERY), check)
+    })
 }
 
 /// When a request-time check has failed with `check`, the deserializer's
@@ -324,10 +328,11 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+    if has_null_name(body) || takes_unreadable_order(body, &QUERY) {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
+            &QUERY,
             validate_no_parameter_mix,
         );
     }
