@@ -162,7 +162,7 @@ pub async fn handle_update_table(
     // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
-    crate::gsi_updates::validate_gsi_updates(&input)?;
+    crate::gsi_updates::validate_gsi_updates_with(&input, enum_faults.null_projections())?;
 
     // A switch to PROVISIONED beside a vector index Create or Delete gets the
     // text the stores give for a table with vector indexes, before the table
@@ -178,6 +178,18 @@ pub async fn handle_update_table(
     // The service answers the element, attribute definition and ProjectionType
     // rules of the vector index changes, element by element, after the rules
     // above and before the stream rules below (measured 2026-12-17).
+    // A null or missing ProjectionType of a vector index Create answers
+    // before the table lookup (measured 2026-12-25 on a missing table). Its
+    // order against the vector index rules is not measured.
+    if enum_faults
+        .null_projections()
+        .iter()
+        .any(|n| n.list == extenddb_core::validation::IndexList::Vector)
+    {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::validation::UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
+        ));
+    }
     extenddb_core::validation::validate_vector_index_actions(&input)?;
 
     validate_stream_specification(&input)?;

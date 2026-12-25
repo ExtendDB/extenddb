@@ -125,7 +125,7 @@ pub async fn handle_create_table(
     // key schema, the attribute definitions, the indexes, a GSI's throughput
     // and the stream (measured 2026-11-18, 2026-12-14 and 2026-12-18).
     check_sse_specification(input.sse_specification.as_ref())?;
-    validate_create_table_definition(&input, &ctx.limits)?;
+    validate_create_table_definition(&input, &ctx.limits, enum_faults.null_projections())?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
     // here, once, rather than in each backend. Storing the empty list would make

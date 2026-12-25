@@ -38,9 +38,11 @@ use creation_parameters::validate_table_creation_parameters;
 /// `TableCreationParameters`, then read the items from the local file named by
 /// `FileSource` and insert them.
 pub(super) async fn import_table(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let enum_faults = crate::nested_enums::EnumFaults::import_table(&mut body)?;
+    enum_faults.check()?;
     let input: ImportTableInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     let start_time = epoch_seconds();
@@ -50,7 +52,7 @@ pub(super) async fn import_table(
     // The service refuses parameters CreateTable would refuse before it reads
     // the source: a bad name with an S3 bucket that does not exist is the
     // name's refusal (measured 2026-11-02 and 2026-12-04).
-    validate_table_creation_parameters(&create_input, &ctx.limits)?;
+    validate_table_creation_parameters(&create_input, &ctx.limits, enum_faults.null_projections())?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
