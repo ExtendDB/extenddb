@@ -4358,10 +4358,13 @@ fn described(request: &RestoreRequest) -> TableDescription {
         key_schema: input.key_schema.clone(),
         attribute_definitions: input.attribute_definitions.clone(),
         table_status: TableStatus::Creating,
-        billing_mode_summary: Some(BillingModeSummary {
-            billing_mode: input.billing_mode.unwrap_or(BillingMode::Provisioned),
-            last_update_to_pay_per_request_date_time: Some(1.0),
-        }),
+        // As the backends describe a new table: a summary only when on demand.
+        billing_mode_summary: (input.billing_mode == Some(BillingMode::PayPerRequest)).then_some(
+            BillingModeSummary {
+                billing_mode: BillingMode::PayPerRequest,
+                last_update_to_pay_per_request_date_time: Some(1.0),
+            },
+        ),
         provisioned_throughput: ProvisionedThroughputDescription {
             read_capacity_units: 9,
             write_capacity_units: 9,
@@ -6633,10 +6636,9 @@ async fn the_response_matches_the_service_shape() {
     let gsi = td["GlobalSecondaryIndexes"][0].as_object().unwrap();
     assert!(!gsi.contains_key("IndexStatus"), "{gsi:?}");
     assert!(gsi.contains_key("IndexName"));
-    assert!(
-        td["BillingModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
+    assert_eq!(
+        td["BillingModeSummary"],
+        json!({ "BillingMode": "PROVISIONED" })
     );
     // Omitted by the service here; the backend's description carries them.
     assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
