@@ -440,6 +440,7 @@ impl PostgresEngine {
                 stored_throughput,
                 stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
+                now,
                 updating_until,
             );
             let pt_json =

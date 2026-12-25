@@ -71,17 +71,22 @@ impl TableThroughputRecord {
     /// a request that lowers the units with the instant `DescribeTable`
     /// reported before it, and every later `DescribeTable` reports it too
     /// (measured in us-east-1 on 2026-12-18).
+    ///
+    /// `now` is the instant of the request, in epoch seconds, read once by the
+    /// backend on the clock that also starts the window, so the instant the
+    /// raise stamps and the end of its window never come from two readings
+    /// (#1206).
     #[must_use]
     pub fn for_update(
         stored: Option<Self>,
         was_provisioned: bool,
         requested: &ProvisionedThroughput,
+        now: f64,
         updating_until: Option<f64>,
     ) -> Self {
         let before = stored.filter(|_| was_provisioned).unwrap_or_default();
         let raises = requested.read_capacity_units > before.read_capacity_units
             || requested.write_capacity_units > before.write_capacity_units;
-        let now = epoch_seconds_now();
         let stamp = Some((now * 1000.0).round() / 1000.0);
         let (last_increase_date_time, reported_until, settled_at) = match (raises, was_provisioned)
         {
@@ -190,7 +195,13 @@ mod tests {
                     write_capacity_units: units.1,
                 };
                 assert_eq!(
-                    TableThroughputRecord::for_update(Some(stored), true, &requested, None),
+                    TableThroughputRecord::for_update(
+                        Some(stored),
+                        true,
+                        &requested,
+                        epoch_seconds_now(),
+                        None,
+                    ),
                     TableThroughputRecord {
                         read_capacity_units: units.0,
                         write_capacity_units: units.1,
@@ -205,6 +216,7 @@ mod tests {
     fn raise(
         stored: Option<TableThroughputRecord>,
         units: (i64, i64),
+        now: f64,
         until: f64,
     ) -> TableThroughputRecord {
         TableThroughputRecord::for_update(
@@ -214,6 +226,7 @@ mod tests {
                 read_capacity_units: units.0,
                 write_capacity_units: units.1,
             },
+            now,
             Some(until),
         )
     }
@@ -226,7 +239,7 @@ mod tests {
     fn the_instant_follows_the_reported_status() {
         let now = epoch_seconds_now();
         let until = now + 2.0004;
-        let record = raise(None, (9, 11), until);
+        let record = raise(None, (9, 11), now, until);
         let stamp = record.last_increase_date_time.expect("the instant");
         assert_eq!(record.settled_at, Some(until));
         let reported =
@@ -249,11 +262,26 @@ mod tests {
     #[test]
     fn the_instant_is_never_before_the_request() {
         let now = epoch_seconds_now();
-        let record = raise(None, (9, 11), now - 5.0);
+        let record = raise(None, (9, 11), now, now - 5.0);
         let stamp = record.last_increase_date_time.expect("the instant");
         assert_eq!(
             record.description(now, None).last_increase_date_time,
             Some(stamp)
+        );
+    }
+
+    /// The raise stamps the instant the backend read for the request, not a
+    /// second reading of the host clock: on PostgreSQL the window starts on
+    /// the database clock, and a stamp from the host clock could land after
+    /// the window end (#1206).
+    #[test]
+    fn the_stamp_is_the_instant_the_backend_passed() {
+        let record = raise(None, (9, 11), 1000.0, 1000.25);
+        assert_eq!(record.last_increase_date_time, Some(1000.0));
+        assert_eq!(record.settled_at, Some(1000.25));
+        assert_eq!(
+            record.description(1000.5, None).last_increase_date_time,
+            Some(1000.25)
         );
     }
 
@@ -267,6 +295,7 @@ mod tests {
                 read_capacity_units: 9,
                 write_capacity_units: 11,
             },
+            epoch_seconds_now(),
             None,
         );
         let stamp = record.last_increase_date_time.expect("the instant");
@@ -283,7 +312,7 @@ mod tests {
     #[test]
     fn a_lowering_keeps_the_window_end() {
         let now = epoch_seconds_now();
-        let record = raise(None, (9, 11), now + 2.0);
+        let record = raise(None, (9, 11), now, now + 2.0);
         let lowered = TableThroughputRecord::for_update(
             Some(record),
             true,
@@ -291,6 +320,7 @@ mod tests {
                 read_capacity_units: 4,
                 write_capacity_units: 6,
             },
+            now,
             Some(now + 4.0),
         );
         assert_eq!(lowered.settled_at, record.settled_at);

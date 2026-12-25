@@ -341,13 +341,11 @@ impl SqliteEngine {
 
         // The end of the UPDATING window this request opens, written to
         // `status_transition_at` below.
+        let request_at = time::OffsetDateTime::now_utc();
         let updating_until = if opens_window {
             let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
-            (delay_secs > 0.0).then(|| {
-                format_timestamp(
-                    time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
-                )
-            })
+            (delay_secs > 0.0)
+                .then(|| format_timestamp(request_at + time::Duration::seconds_f64(delay_secs)))
         } else {
             None
         };
@@ -384,6 +382,7 @@ impl SqliteEngine {
                 stored_throughput,
                 stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
+                (request_at - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64(),
                 updating_until.as_deref().map(timestamp_epoch_seconds),
             );
             let j = serde_json::to_string(&record)

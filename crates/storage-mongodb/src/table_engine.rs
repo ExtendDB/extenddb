@@ -1136,11 +1136,12 @@ impl MongoEngine {
 
         // The end of the UPDATING window this request opens, written to
         // `status_transition_at` below.
+        let request = bson::DateTime::now();
         let updating_until = if opens_window {
             let delay_secs = self.control_plane_delay_seconds().await;
             (delay_secs > 0.0).then(|| {
                 bson::DateTime::from_millis(
-                    bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64,
+                    request.timestamp_millis() + (delay_secs * 1000.0) as i64,
                 )
             })
         } else {
@@ -1154,6 +1155,7 @@ impl MongoEngine {
                     .and_then(|b| bson::from_bson(b.clone()).ok()),
                 table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
                 pt,
+                crate::backup_catalog::datetime_epoch_secs(request),
                 updating_until.map(crate::backup_catalog::datetime_epoch_secs),
             );
             let pt_bson =
