@@ -1930,8 +1930,9 @@ def test_a_parameter_in_parentheses_and_a_key_in_parentheses_read_by_key(dynamod
 # ---- size before IN and BETWEEN (#1673) -------------------------------------------
 #
 # The items of `pair` have a map m of two members. A size call is the first
-# operand of IN, BETWEEN and their NOT forms; of a key attribute, size is
-# refused before IN and BETWEEN (also inside the list) and answered before `=`.
+# operand of IN, BETWEEN and their NOT forms; the size of a key attribute is
+# refused before IN and BETWEEN (also inside the list) unless the first operand
+# is a bare key attribute (measured 2026-12-24), and answered before `=`.
 # Measured 2026-12-07: the bare forms (`size(m) IN [2]`, `size(sk) IN [1]`).
 # Measured 2026-12-16 (SELECT only): the NOT forms, the forms inside an OR, and
 # the path forms (`size(sk.x)`, `size(sk[0])`, `size(pk.x)`, `a IN [size(sk.x)]`).
@@ -1940,6 +1941,9 @@ def test_a_parameter_in_parentheses_and_a_key_in_parentheses_read_by_key(dynamod
 
 _SIZE_KEY_REFUSAL = (
     "Filter Expression can only contain non-primary key attributes: Primary key attribute: "
+)
+_PATH_INTO_KEY = (
+    "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: "
 )
 _SIZE_ARITY = (
     "Incorrect number of operands for operator or function; operator or function: size, number of operands: 2"
@@ -1979,7 +1983,10 @@ def test_a_size_call_is_the_first_operand_of_not_in_and_not_between(dynamodb_cli
 
 # Measured 2026-12-24 (SELECT): a bare key attribute as the first operand keeps
 # its role, and the later operands are not asked whether they hold the size of
-# a key; a list of one is the exception (`sk IN [size(sk)]`).
+# a key. `sk IN [size(sk)]` is refused (measured 2026-12-16); the head applies
+# that to a list of one holding the size of the same bare key, whichever key
+# (`pk IN [size(pk)]`, not measured). Every other list of one keeps the key's
+# role as on main (not measured, see the rows further down).
 @pytest.mark.parametrize(
     ("condition", "sorts"),
     [
@@ -2006,16 +2013,49 @@ def test_a_bare_key_first_keeps_its_role_before_a_size_of_a_key(dynamodb_client,
         ("sk BETWEEN 'a' AND size(pk)", _SIZE_KEY_REFUSAL + "sk"),
         (
             "sk NOT IN [size(pk.x)]",
-            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk",
+            # The service's text has no colon after Key (#2138, open); this
+            # row pins the head's, which is main's.
+            _PATH_INTO_KEY + "pk",
         ),
+    ],
+)
+def test_the_later_operands_of_a_bare_key_first_in_or_between(dynamodb_client, ctable, pair, condition, message):
+    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}"
+    assert _message(dynamodb_client, statement) == message
+
+
+# Not measured on the service: the head's answers, kept equal to main's (the
+# list of one with another key or a path, a path into a key first) or to the
+# operand count text of `size`.
+@pytest.mark.parametrize(
+    ("condition", "message"),
+    [
         ("a IN [size(sk, 1)]", _SIZE_ARITY),
         ("a BETWEEN size(sk, 1) AND 3", _SIZE_ARITY),
         ("sk IN [size(sk, 1)]", _SIZE_ARITY),
+        ("a IN [size(sk), size(sk, 1)]", _SIZE_ARITY),
+        ("a IN [size(sk, 1), size(sk)]", _SIZE_ARITY),
+        ("size(sk) IN [size(sk, 1)]", _SIZE_ARITY),
+        ("sk.x IN [size(sk)]", _PATH_INTO_KEY + "sk"),
+        ("sk.x IN ['a', size(sk)]", _PATH_INTO_KEY + "sk"),
+        ("sk[0] IN [size(sk)]", _PATH_INTO_KEY + "sk"),
+        ("sk IN [size(sk.x)]", _PATH_INTO_KEY + "sk"),
+        ("sk IN [size(sk[0])]", _PATH_INTO_KEY + "sk"),
+        ("sk IN [size(pk.x)]", _PATH_INTO_KEY + "pk"),
+        # The list of one of the measured shape in an OR is not split.
+        ("(sk IN [size(sk)] OR a = 1)", _SIZE_KEY_REFUSAL + "sk"),
+        ("(a = 1 OR sk IN [size(sk)])", _SIZE_KEY_REFUSAL + "sk"),
     ],
 )
-def test_the_later_operands_of_a_key_first_in_or_between(dynamodb_client, ctable, pair, condition, message):
+def test_the_size_operand_count_and_the_list_of_one_beside_a_key(dynamodb_client, ctable, pair, condition, message):
     statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}"
     assert _message(dynamodb_client, statement) == message
+
+
+@pytest.mark.parametrize("condition", ["sk IN [size(pk)]", "sk IN [size(m)]"])
+def test_a_list_of_one_that_is_not_the_size_of_its_own_key_runs(dynamodb_client, ctable, pair, condition):
+    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}"
+    assert _sorts(dynamodb_client, statement) == []
 
 
 @pytest.mark.parametrize("condition", ["(size(sk.x) IN [1] OR a = 1)", "(a = 1 OR size(sk.x) IN [1])"])

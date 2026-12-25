@@ -95,11 +95,16 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             if let Some(key) = size_of_key(&operands, keys) {
                 return Role::PathAndKey(key);
             }
-            // A list of one is the equality it is split into when it holds a
-            // value, and the service refuses `sk IN [size(sk)]` (measured
-            // 2026-12-24) where `sk IN ['a', size(sk)]` runs.
-            if let [only] = items.as_slice()
-                && let Some(key) = size_of_key(&[only], keys)
+            // The one measured exception to a bare key keeping its role: a
+            // list of one that holds `size` of that same key, bare
+            // (`sk IN [size(sk)]` is refused as a filter on sk, measured
+            // 2026-12-16; `sk IN ['a', size(sk)]` runs). Any other list of
+            // one keeps the role of the key, as on main.
+            if let Some(key) = bare_key(v, keys)
+                && let [Operand::Function(name, args)] = items.as_slice()
+                && name == "size"
+                && let [arg] = args.as_slice()
+                && bare_key(arg, keys) == Some(key)
             {
                 return Role::PathAndKey(key);
             }
@@ -361,9 +366,18 @@ fn mirror(op: CompareOp) -> CompareOp {
 /// than one argument is the operand count refusal of the service, which is
 /// answered before this one (`a IN [size(sk, 1)]`).
 fn size_of_key<'a>(operands: &[&'a Operand], keys: KeyNames<'_>) -> Option<&'a str> {
+    // A path into a key as the first operand keeps the path-into-key text
+    // (measured 2026-12-16: `sk.x IN [1]`), as a bare key keeps its role.
     if operands
         .first()
-        .is_some_and(|v| bare_key(v, keys).is_some())
+        .is_some_and(|v| matches!(v, Operand::Path(p) if keys.is_key(&p.root)))
+    {
+        return None;
+    }
+    // The operand count refusal is answered before the key refusal.
+    if operands
+        .iter()
+        .any(|op| matches!(op, Operand::Function(name, args) if name == "size" && args.len() != 1))
     {
         return None;
     }
