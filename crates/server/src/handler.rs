@@ -512,7 +512,7 @@ async fn serve_request(
             });
         }
     };
-    if operation == "ExecuteStatement" {
+    if matches!(operation, "ExecuteStatement" | "GetRecords") {
         crate::request_parse::mark_integer_members(body, &mut input);
     }
 

@@ -195,6 +195,13 @@ pub(crate) async fn authorize_request(
     // here, before the key info and resource tag lookups below and before the
     // developer-mode return, the cross-account refusal and the ARN shape
     // checks (see `table_name_gate`).
+    //
+    // A GetRecords member of the wrong JSON type is answered before all of
+    // them, the iterator's stream and account included, as the service reads
+    // the body first (#1578).
+    if operation == "GetRecords" {
+        extenddb_engine::check_get_records_member_types(input)?;
+    }
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }

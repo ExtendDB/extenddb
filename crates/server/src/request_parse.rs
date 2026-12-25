@@ -180,17 +180,19 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
 
 /// The members of an `ExecuteStatement` whose JSON type the engine checks in
 /// written order (see `extenddb_engine`'s `check_member_types`) and that a
-/// number can be written for.
-const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
+/// number can be written for, and the `ShardIterator` of a `GetRecords` (see
+/// `extenddb_engine::check_get_records_member_types`).
+const NUMBER_CHECKED_MEMBERS: [&str; 6] = [
     "Statement",
     "NextToken",
     "ConsistentRead",
     "ReturnConsumedCapacity",
     "ReturnValuesOnConditionCheckFailure",
+    "ShardIterator",
 ];
 
 /// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
-/// parsed `ExecuteStatement` `value` that `serde_json` reads as an `f64` but
+/// parsed `ExecuteStatement` or `GetRecords` `value` that `serde_json` reads as an `f64` but
 /// the service reads as an integer: `-0` and an integer past `u64` or below
 /// `i64`. The service names the token's kind in its refusal (`NUMBER_VALUE` or
 /// `DECIMAL_VALUE`, see `extenddb_core::serde_helpers::is_decimal_token`), and
@@ -675,7 +677,7 @@ mod tests {
                 .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
                 .collect::<Vec<_>>()
         };
-        for member in ["NextToken", "ConsistentRead", "Statement"] {
+        for member in ["NextToken", "ConsistentRead", "Statement", "ShardIterator"] {
             for (token, decimal) in [
                 ("1.", true),
                 ("-1.", true),

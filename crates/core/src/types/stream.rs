@@ -252,8 +252,10 @@ pub struct GetRecordsInput {
     /// an array body still needs both elements.
     #[serde(rename = "ShardIterator")]
     pub shard_iterator: Option<String>,
+    /// Any JSON number: the service reads it as an int32
+    /// ([`crate::types::saturated_int32`]), so `5.5` and `1e2` are served.
     #[serde(rename = "Limit", default)]
-    pub limit: Option<i64>,
+    pub limit: Option<serde_json::Number>,
 }
 
 /// `GetRecords` response.

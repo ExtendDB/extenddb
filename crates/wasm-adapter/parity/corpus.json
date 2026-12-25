@@ -5676,7 +5676,7 @@
       "checks": [
         {
           "path": "/Message",
-          "equals": "invalid type: integer `5`, expected a string"
+          "equals": "NUMBER_VALUE cannot be converted to String"
         }
       ]
     },
@@ -5717,7 +5717,7 @@
       "checks": [
         {
           "path": "/Message",
-          "equals": "invalid type: string \"5\", expected i64"
+          "equals": "STRING_VALUE cannot be converted to Integer"
         }
       ]
     },
