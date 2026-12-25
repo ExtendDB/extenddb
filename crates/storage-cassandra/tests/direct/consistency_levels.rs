@@ -48,7 +48,6 @@ mod tests {
     use cdrs_tokio::cluster::session::{SessionBuilder, TcpSessionBuilder};
     use cdrs_tokio::consistency::Consistency;
     use cdrs_tokio::frame::message_error::ErrorType;
-    use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
     use cdrs_tokio::query::QueryValues;
     use cdrs_tokio::retry::FallthroughRetryPolicy;
     use extenddb_storage::error::StorageError;
@@ -77,7 +76,7 @@ mod tests {
             .build()
             .await
             .expect("cluster config");
-        let session = TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster)
+        let session = TcpSessionBuilder::new(cassandra_util::load_balancing(), cluster)
             .with_retry_policy(Box::new(FallthroughRetryPolicy))
             .build()
             .await

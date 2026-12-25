@@ -11,13 +11,12 @@ use std::sync::Arc;
 use cdrs_tokio::authenticators::SaslAuthenticatorProvider;
 use cdrs_tokio::cluster::session::RustlsSessionBuilder;
 use cdrs_tokio::cluster::{NodeAddress, NodeRustlsConfigBuilder};
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use extenddb_storage::error::StorageError;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 
-use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::{CassandraSession, load_balancing};
 use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
 use crate::session::{build_failed, build_session};
 
@@ -207,7 +206,7 @@ pub(crate) async fn create_session(
         .build()
         .await
         .map_err(build_failed)?;
-    let builder = RustlsSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
+    let builder = RustlsSessionBuilder::new(load_balancing(), cluster_config);
     match build_session(builder, config).await {
         Ok(session) => Ok(CassandraSession::Tls(session)),
         Err(StorageError::Connection(text)) => Err(StorageError::Connection(

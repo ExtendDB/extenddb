@@ -12,12 +12,12 @@ use cdrs_tokio::authenticators::{
 };
 use cdrs_tokio::cluster::NodeTcpConfigBuilder;
 use cdrs_tokio::cluster::session::TcpSessionBuilder;
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::query_values;
 
 use extenddb_storage::error::StorageError;
 
 pub use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::load_balancing;
 use crate::config::CassandraStorageConfig;
 use crate::session::{build_failed, build_session};
 
@@ -177,7 +177,7 @@ impl CassandraEngine {
                 Arc::new(NoneAuthenticatorProvider)
             };
 
-        // Round-robin load balancing on both transports; the rest of the
+        // The same load balancing on both transports; the rest of the
         // session settings are the same too (`build_session`).
         match config.tls.as_ref().filter(|tls| tls.enabled) {
             None => {
@@ -187,8 +187,7 @@ impl CassandraEngine {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
                 }
                 let cluster_config = node_builder.build().await.map_err(build_failed)?;
-                let builder =
-                    TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
+                let builder = TcpSessionBuilder::new(load_balancing(), cluster_config);
                 build_session(builder, config)
                     .await
                     .map(CassandraSession::Tcp)
