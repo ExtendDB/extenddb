@@ -149,6 +149,7 @@ async fn refuse_while_deleting(
 /// | Input | Result |
 /// |---|---|
 /// | Does not start with `arn:` | `ValidationException` (ARNs must start with `arn:`) |
+/// | Fewer than five fields | `ValidationException` (the first missing colon or empty field) |
 /// | `DynamoDB` ARN whose resource is not a table | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Non-`DynamoDB`-service ARN whose resource is not a table | `AccessDeniedException` |
 /// | Table ARN naming a backup, export, or import | `ValidationException` (not a `DynamoDB` resource arn) |
@@ -197,12 +198,11 @@ fn validate_arn_shape_and_account<'a>(
         )));
     }
 
-    // A string that is not shaped like an ARN (fewer than the five
-    // colon-separated fields) is denied rather than reported as malformed.
+    // Fewer than five fields: the service names the first missing colon or
+    // empty field (the `arn:` prefix is checked above, so there is a text).
     let Some(fields) = extenddb_core::arn::fields(arn) else {
-        return Err(DynamoDbError::AccessDeniedException(
-            "Access is denied".to_owned(),
-        ));
+        let message = extenddb_core::arn::short_arn_fault(arn).unwrap_or_default();
+        return Err(DynamoDbError::ValidationException(message));
     };
     let resource = fields.resource;
 
@@ -463,6 +463,31 @@ mod tests {
             ),
         ] {
             match validate_arn_shape_and_account(&arn, "444455556666", "us-east-1") {
+                Err(DynamoDbError::ValidationException(m)) => assert_eq!(
+                    m,
+                    format!("One or more parameter values were invalid: {reason}: {arn}")
+                ),
+                other => panic!("{arn}: {other:?}"),
+            }
+        }
+    }
+
+    /// The first half refuses an ARN with fewer than five fields with the
+    /// service's text, not an access denial. The server's gate answers it
+    /// before the engine runs, so no wire test reaches this check.
+    #[test]
+    fn the_first_half_refuses_a_short_arn() {
+        for (arn, reason) in [
+            (
+                "arn:aws:dynamodb:us-east-1",
+                "Fourth colon (region/namespace delimiter) not found",
+            ),
+            (
+                "arn:aws:dynamodb:us-east-1:444455556666",
+                "Fifth colon (namespace/relative-id delimiter) not found",
+            ),
+        ] {
+            match validate_arn_shape_and_account(arn, "444455556666", "us-east-1") {
                 Err(DynamoDbError::ValidationException(m)) => assert_eq!(
                     m,
                     format!("One or more parameter values were invalid: {reason}: {arn}")
