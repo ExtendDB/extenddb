@@ -590,6 +590,7 @@ async fn serve_request(
         let check_start = std::time::Instant::now();
         match extenddb_engine::check_search_vectors_request(
             &input,
+            body,
             &state.storage,
             &account_id,
             &state.limits,

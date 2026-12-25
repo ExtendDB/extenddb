@@ -92,10 +92,18 @@ fn on_small_stack(what: &'static str, expr: String, parse: Parse) -> Result<(), 
     })
 }
 
+/// A group that holds a sum is never an operand of `+`, so nested groups
+/// answer the syntax error at the second `+` at any depth, never the depth
+/// refusal (measured 2026-12-25 at 2, 3, 150, 151 and 400 levels).
 #[test]
-fn update_groups_nest_to_the_limit_and_no_further() {
-    assert!(update(&nested_groups(LIMIT)).is_ok());
-    assert_eq!(message(update(&nested_groups(LIMIT + 1))), UPDATE_TOO_DEEP);
+fn update_groups_answer_the_syntax_error_at_any_depth() {
+    let syntax = |near: &str| {
+        format!("Invalid UpdateExpression: Syntax error; token: \"+\", near: \"{near}\"")
+    };
+    assert_eq!(message(update(&nested_groups(2))), syntax("qty + :v"));
+    for levels in [3, LIMIT, LIMIT + 1] {
+        assert_eq!(message(update(&nested_groups(levels))), syntax("qty + ("));
+    }
 }
 
 #[test]
@@ -119,8 +127,8 @@ fn update_calls_and_groups_count_together() {
 fn update_depth_is_counted_per_action() {
     let two = format!(
         "{}, b = {}",
-        nested_groups(LIMIT),
-        nested_groups(LIMIT).trim_start_matches("SET qty = ")
+        nested_calls(LIMIT),
+        nested_calls(LIMIT).trim_start_matches("SET qty = ")
     );
     assert!(update(&two).is_ok());
 }
@@ -128,12 +136,17 @@ fn update_depth_is_counted_per_action() {
 #[test]
 fn update_far_past_the_limit_is_refused_without_overflowing_the_stack() {
     for (what, expr) in [
-        ("deep update groups", nested_groups(FAR)),
         ("deep update calls", nested_calls(FAR)),
         ("deep update calls and groups", nested_mixed(FAR)),
     ] {
         assert_eq!(message(on_small_stack(what, expr, update)), UPDATE_TOO_DEEP);
     }
+    let groups = message(on_small_stack(
+        "deep update groups",
+        nested_groups(FAR),
+        update,
+    ));
+    assert!(groups.contains("Syntax error"), "{groups}");
 }
 
 #[test]
