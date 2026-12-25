@@ -46,6 +46,15 @@ impl CapacityUnits {
         }
     }
 
+    /// `self` plus `other`, wrapping past `i64::MAX` as the service's
+    /// `CreateTable` sum does (measured 2026-12-25).
+    fn wrapping_add(self, other: Self) -> Self {
+        Self {
+            read: self.read.wrapping_add(other.read),
+            write: self.write.wrapping_add(other.write),
+        }
+    }
+
     fn of(throughput: &ProvisionedThroughput) -> Self {
         Self {
             read: throughput.read_capacity_units,
@@ -105,7 +114,8 @@ impl Unit {
 }
 
 /// What a `CreateTable` request provisions: the table's units plus those of
-/// every global secondary index. `None` for an on-demand table.
+/// every global secondary index, wrapping past `i64::MAX`. `None` for an
+/// on-demand table.
 #[must_use]
 pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
@@ -119,7 +129,7 @@ pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> 
             .flatten()
             .filter_map(|gsi| gsi.provisioned_throughput.as_ref())
             .map(CapacityUnits::of)
-            .fold(table, CapacityUnits::saturating_add),
+            .fold(table, CapacityUnits::wrapping_add),
     )
 }
 
@@ -215,7 +225,10 @@ pub fn update_table_capacity(
 ///
 /// `reserved` is what the account's tables hold already. The account maximum
 /// is checked first, against what the request provisions
-/// ([`create_table_capacity`]), read units before write units. Then the
+/// ([`create_table_capacity`]), read units before write units. Like the
+/// service, the sum of `reserved` and the request wraps past `i64::MAX`, so a
+/// figure that takes it past that bound gets the per-index sentence and not
+/// the account one (measured 2026-12-25). Then the
 /// table's own throughput is checked against the per-table maximum, and then
 /// each index's throughput against the same maximum, with the per-index
 /// sentence. The service does not hold the table and its indexes together to
@@ -238,7 +251,9 @@ pub fn check_create_table_capacity(
     for unit in Unit::BOTH {
         let limit = unit.account_max(limits);
         let (reserved, requested) = (unit.of(reserved), unit.of(requested));
-        if reserved.saturating_add(requested) > limit {
+        // shortcut: read units wrap like write units here, but the service sums
+        // read figures near 2^62 as 64-bit floats; revisit once that is measured.
+        if reserved.wrapping_add(requested) > limit {
             return Err(account_refusal(
                 unit, region, reserved, limit, None, requested,
             ));

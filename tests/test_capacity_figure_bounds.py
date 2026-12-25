@@ -54,19 +54,20 @@ def index_name(action: str, name: str, constraint: str) -> str:
 SHORT = "have length greater than or equal to 3"
 
 
-def index(write) -> dict:
-    """An index created beside the table, at 5 read units and `write`."""
+def index(*writes) -> dict:
+    """Indexes `by-label`, `by-1`, ... created beside the table, at 5 read
+    units and each of `writes`."""
     return {
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
             {"AttributeName": "label", "AttributeType": "S"},
         ],
         "GlobalSecondaryIndexes": [{
-            "IndexName": "by-label",
+            "IndexName": "by-label" if n == 0 else f"by-{n}",
             "KeySchema": [{"AttributeName": "label", "KeyType": "HASH"}],
             "Projection": {"ProjectionType": "ALL"},
             "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": write},
-        }],
+        } for n, write in enumerate(writes)],
     }
 
 
@@ -96,14 +97,29 @@ PER_TABLE = re.escape(
     "maximum for the account in {region}. Per table maximum: {write_max}. "
     + GUIDE
 )
-ACCOUNT = (
-    re.escape(
-        "This request would have caused the WriteCapacityUnits limit to be "
-        "exceeded for the account in {region}. Current WriteCapacityUnits "
-        "reserved by the account: "
+
+
+def account(requested: int) -> str:
+    return (
+        re.escape(
+            "This request would have caused the WriteCapacityUnits limit to be "
+            "exceeded for the account in {region}. Current WriteCapacityUnits "
+            "reserved by the account: "
+        )
+        + r"\d+"
+        + re.escape(f". Limit: {{account_write_max}}. Requested: {requested}. " + GUIDE)
     )
-    + r"\d+"
-    + re.escape(". Limit: {account_write_max}. Requested: 1000000000006. " + GUIDE)
+
+
+ACCOUNT = account(1000000000006)
+# Any index over the maximum; the service names any one of them.
+PER_INDEX = (
+    re.escape("The requested WriteCapacityUnits for index ")
+    + r"by-[a-z0-9]+"
+    + re.escape(
+        f", {MAX}, is above the per index maximum for the account in {{region}}. "
+        "Per table maximum: {write_max}. " + GUIDE
+    )
 )
 
 # (operation, table read, table write, members, error, text pattern). The
@@ -145,6 +161,12 @@ ROWS = [
      minimum(0, "globalSecondaryIndexes.1.member.provisionedThroughput")),
     ("CreateTable", 5, 10**12 + 1, TWO_HASH_KEYS, INVALID, bounds(10**12 + 1)),
     ("UpdateTable", MAX + 1, 0, None, INVALID, minimum(0)),
+    # Measured on 2026-12-25: the sum of the account's units, the table's and
+    # the indexes' wraps past MAX, so the account sentence names the wrapped
+    # sum, or the account check passes and the per-index check answers.
+    ("CreateTable", 5, 5, index(MAX), LIMIT, PER_INDEX),
+    ("CreateTable", 5, 5, index(MAX, MAX, MAX), LIMIT, PER_INDEX),
+    ("CreateTable", 5, 5, index(MAX, MAX, 80000), LIMIT, account(80003)),
 ]
 
 

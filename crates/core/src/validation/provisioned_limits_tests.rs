@@ -608,32 +608,66 @@ fn a_capacity_figure_is_read_and_bounded_as_measured() {
     }
 }
 
-/// A `CreateTable` of a table at 5 read and 5 write units, with indexes at 5
-/// read units and these write figures, on the account of
-/// [`measured_limits`]. The sum of the write units saturates at `i64::MAX`,
-/// so each row gets the account sentence with that sum. None of these rows
-/// was measured except the first: `DynamoDB` reads an index figure of
-/// 9223372036854775808 as 9223372036854775807 and answers the per-index
-/// sentence for it (measured 2026-11-16 and 2026-11-18). The rows that would
-/// tell a sum that wraps from other rules need `CreateTable`, so they were
-/// not sent to the service.
+/// A `CreateTable` of a table at 5 read and `table_write` write units, with
+/// indexes `by-label`, `by-1` and `by-2` at 5 read units and these write
+/// figures, and the service's answer: the account sentence with this
+/// `Requested`, or the per-index sentence for this index and figure. Measured
+/// in us-east-1 on 2026-12-25, each row twice, at the default maxima on an
+/// account that held 130 write units. The sum of the account's units, the
+/// table's and the indexes' wraps past `i64::MAX`. With more than one index
+/// over the maximum the service names any one of them; these rows expect the
+/// first.
 #[test]
-fn the_units_of_a_create_table_are_summed_up_to_i64_max() {
-    let half = 4_611_686_018_427_387_904;
-    for (writes, requested) in [
-        (&[i64::MAX][..], MAX),
-        (&[i64::MAX - 5][..], MAX),
-        (&[i64::MAX - 4][..], MAX),
-        (&[half][..], "4611686018427387909"),
-        (&[half, half][..], MAX),
-    ] {
+fn the_units_of_a_create_table_wrap_past_i64_max() {
+    const GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits and \
+                         how to request higher limits.";
+    const TOP: i64 = i64::MAX;
+    const HALF: i64 = 4_611_686_018_427_387_904;
+    let account = |requested: &str| {
+        format!(
+            "This request would have caused the WriteCapacityUnits limit to be exceeded for the \
+             account in us-east-1. Current WriteCapacityUnits reserved by the account: 130. \
+             Limit: 80000. Requested: {requested}. {GUIDE}"
+        )
+    };
+    let per_index = |index: &str, n: &str| {
+        format!(
+            "The requested WriteCapacityUnits for index {index}, {n}, is above the per index \
+             maximum for the account in us-east-1. Per table maximum: 40000. {GUIDE}"
+        )
+    };
+    #[rustfmt::skip]
+    let rows: Vec<(i64, &[i64], String)> = vec![
+        (5, &[1_000_000_000_001], account("1000000000006")),
+        (5, &[HALF], account("4611686018427387909")),
+        (5, &[TOP - 135], account("9223372036854775677")),
+        (5, &[TOP - 134], per_index("by-label", "9223372036854775673")),
+        (6, &[TOP - 136], account("9223372036854775677")),
+        (6, &[TOP - 135], per_index("by-label", "9223372036854775672")),
+        (5, &[TOP - 5], per_index("by-label", "9223372036854775802")),
+        (5, &[TOP], per_index("by-label", MAX)),
+        (5, &[HALF, HALF], per_index("by-label", "4611686018427387904")),
+        (5, &[HALF, HALF - 6], per_index("by-label", "4611686018427387904")),
+        (5, &[5, TOP], per_index("by-1", MAX)),
+        (5, &[TOP, TOP, 80_000], account("80003")),
+        (5, &[TOP, TOP, 79_868], account("79871")),
+        (5, &[TOP, TOP, 79_867], per_index("by-label", MAX)),
+        (5, &[TOP, TOP, TOP], per_index("by-label", MAX)),
+        (5, &[200_001], account("200006")),
+    ];
+    let limits = LimitsConfig::default();
+    assert_eq!(
+        (limits.per_table_max_wcu, limits.per_account_max_wcu),
+        (40_000, 80_000)
+    );
+    for (table_write, writes, answer) in rows {
         let indexes: Vec<_> = writes
             .iter()
-            .zip(["a", "b"])
+            .zip(["by-label", "by-1", "by-2"])
             .map(|(&w, n)| (n, 5, w))
             .collect();
-        let input = provisioned_table((5, 5), &indexes);
-        let check = check_create_table_capacity(&input, units(0, 152), &measured_limits(), REGION);
-        assert_eq!(refusal(check), account_write(requested), "{indexes:?}");
+        let input = provisioned_table((5, table_write), &indexes);
+        let check = check_create_table_capacity(&input, units(0, 130), &limits, REGION);
+        assert_eq!(refusal(check), answer, "{table_write} {indexes:?}");
     }
 }
