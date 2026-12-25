@@ -323,3 +323,49 @@ fn a_right_nested_parse_keeps_the_grouping_of_a_chain() {
     let balanced = parse("a = :a AND b = :b AND c = :c").unwrap();
     assert!(matches!(&balanced, Expr::And(l, _) if matches!(**l, Expr::And(..))));
 }
+
+#[test]
+fn a_number_where_an_operand_starts_answers_the_syntax_error() {
+    // Measured 2026-11-24 (us-east-1) on FilterExpression, twice each. The
+    // number is the token, or its first digit when it starts with `0`.
+    for (src, token, near) in [
+        ("#v = 1", "1", "= 1"),
+        ("n > 0", "0", "> 0"),
+        ("size(#v) > 0", "0", "> 0"),
+        ("#v = :v AND #v = 1", "1", "= 1"),
+        ("1 = #v", "1", "1 ="),
+        ("1", "1", "1"),
+        ("NOT 1 = #v", "1", "NOT 1 ="),
+        ("(#v = 1)", "1", "= 1)"),
+        ("#v = 1 AND", "1", "= 1 AND"),
+        ("#v = 1abc", "1", "= 1abc"),
+        ("#v BETWEEN 1 AND 2", "1", "BETWEEN 1 AND"),
+        ("#v BETWEEN :v AND 2", "2", "AND 2"),
+        ("#v IN (1)", "1", "(1)"),
+        ("#v IN (:v, 1)", "1", ", 1)"),
+        ("contains(#v, 1)", "1", ", 1)"),
+        ("attribute_exists(1)", "1", "(1)"),
+        ("size(1) > :v", "1", "(1)"),
+        ("#v = 12 AND #v = :v", "12", "= 12 AND"),
+        ("#v = 007", "0", "= 00"),
+        ("#v = 01", "0", "= 01"),
+        ("007 = #v", "0", "00"),
+        ("#v = 1 ", "1", "= 1 "),
+        ("#v = 1\t", "1", "= 1\t"),
+    ] {
+        let err = parse_condition_from(&tokenize(src).unwrap(), src, 150).unwrap_err();
+        let want = format!(
+            "Invalid ConditionExpression: Syntax error; token: \"{token}\", near: \"{near}\""
+        );
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg) if *msg == want),
+            "{src:?}: got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_number_in_brackets_is_still_a_list_index() {
+    assert!(parse("#v[1] = :v").is_ok());
+    assert!(parse("#v[0].a[12] = :v").is_ok());
+}

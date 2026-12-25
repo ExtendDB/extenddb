@@ -838,3 +838,32 @@ fn distinct_key_attributes_accepted_after_duplicate_check() {
             .unwrap_or_else(|err| panic!("expr {expr} should resolve: {err:?}"));
     }
 }
+
+#[test]
+fn a_number_where_an_operand_starts_answers_the_syntax_error() {
+    // Measured 2026-11-24 (us-east-1) on Query, twice each.
+    for (src, token, near) in [
+        ("pk = 1", "1", "= 1"),
+        ("pk = :v AND sk = 1", "1", "= 1"),
+        ("pk = :v AND sk BETWEEN 1 AND 2", "1", "BETWEEN 1 AND"),
+        ("pk = :v AND begins_with(sk, 1)", "1", ", 1)"),
+        ("1 = pk", "1", "1 ="),
+        ("pk = :v AND sk > 1", "1", "> 1"),
+        ("pk = :v AND sk BETWEEN :v AND 2", "2", "AND 2"),
+        ("pk = :v AND 1 = sk", "1", "AND 1 ="),
+        ("1 = 1", "1", "1 ="),
+        ("pk = 1 AND sk = 1", "1", "= 1 AND"),
+        ("pk = 12 AND sk = 3", "12", "= 12 AND"),
+        ("pk = 007", "0", "= 00"),
+        ("007 = pk", "0", "00"),
+        ("pk = :v AND sk = 1  ", "1", "= 1  "),
+    ] {
+        assert_eq!(
+            kce_msg(src),
+            format!(
+                "Invalid KeyConditionExpression: Syntax error; token: \"{token}\", near: \"{near}\""
+            ),
+            "{src:?}"
+        );
+    }
+}

@@ -30,7 +30,7 @@ use super::ast::{CompareOp, Expr};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::semantics::check_condition_call_name;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::{is_number, is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
@@ -371,6 +371,8 @@ fn parse_operand(
             *pos += 1;
             Ok(expr)
         }
+        // A number where an operand is required (`#v = 1`): measured 2026-11-24.
+        token if is_number(token) => Err(syntax_fault(src, tokens, *pos)),
         Token::Ident(name) => {
             // A function call, `size(path)` or any other name, nests one
             // level. Its name is checked by `validate_condition_semantics`.

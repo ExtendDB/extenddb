@@ -76,6 +76,14 @@ pub fn is_operator_or_keyword(token: &Token) -> bool {
     )
 }
 
+/// Whether `token` is a run of digits. Outside the brackets of a list index,
+/// Amazon `DynamoDB` has no number token in a condition or key condition and
+/// answers the syntax error at the number (measured 2026-11-24).
+#[must_use]
+pub fn is_number(token: &Token) -> bool {
+    matches!(token, Token::Ident(s) if s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The byte length a token occupies in the source it was read from. Keywords
 /// are matched case-insensitively by the tokenizer, so their length is the
 /// length of the keyword; every other token's text is reproduced verbatim.
@@ -134,9 +142,40 @@ pub fn syntax_error(
         (Some(t), None) => token_text(t),
     };
     let near = near_window(source, tokens, pos);
+    let (token, near) = leading_zero_number(source, tokens, pos, &spans).unwrap_or((token, near));
     DynamoDbError::ValidationException(format!(
         "Invalid {kind}: {}",
         tokenizer::syntax_error(&token, &near)
+    ))
+}
+
+/// The token and window the service gives a number that starts with `0` and
+/// has more digits. It reads `0` as a number of its own, then the digits after
+/// it as the next number, so `007` is `0`, `0`, `7` and `01` is `0`, `1`. The
+/// window ends with the token after the `0` (measured 2026-11-24: `#v = 007`
+/// answers token "0", near "= 00"; `#v = 01` near "= 01"; `007 = #v` near
+/// "00").
+fn leading_zero_number(
+    source: &str,
+    tokens: &[Token],
+    pos: usize,
+    spans: &Option<Vec<Range<usize>>>,
+) -> Option<(String, String)> {
+    let span = spans.as_ref()?.get(pos)?;
+    let digits = &source[span.clone()];
+    if !is_number(&tokens[pos]) || digits.len() < 2 || !digits.starts_with('0') {
+        return None;
+    }
+    let rest = &digits[1..];
+    let next = if rest.starts_with('0') { 1 } else { rest.len() };
+    let start = if pos == 0 {
+        0
+    } else {
+        spans.as_ref()?[pos - 1].start
+    };
+    Some((
+        "0".to_owned(),
+        source[start..span.start + 1 + next].to_owned(),
     ))
 }
 
@@ -146,7 +185,8 @@ pub fn syntax_error(
 /// whitespace kept (measured 2026-10-25: `  = #v = :v` answers
 /// `near: "  = #v"`). At end of input the window is the last token and the
 /// rest of the source, trailing whitespace kept (measured 2026-11-19:
-/// `SET #v = :v,   ` answers `near: ",   "`).
+/// `SET #v = :v,   ` answers `near: ",   "`). A faulty last token keeps it
+/// too (measured 2026-11-24: `#v = 12   ` answers `near: "= 12   "`).
 fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
     if tokens.is_empty() {
         return String::new();
@@ -161,7 +201,7 @@ fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
         .flatten()
     {
         let start = if pos == 0 { 0 } else { spans[first].start };
-        let end = if pos >= tokens.len() {
+        let end = if pos + 1 >= tokens.len() {
             source.len()
         } else {
             spans[last].end
