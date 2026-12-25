@@ -59,7 +59,7 @@ def rcc_first(request: dict) -> dict:
     return first
 
 
-def search(request: dict):
+def search(request: dict | bytes):
     resp = signed_post("SearchVectors", request)
     if resp.status_code == 400 and message(resp) == SEARCH_NOT_SUPPORTED:
         pytest.skip("target backend does not support SearchVectors")

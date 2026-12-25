@@ -215,9 +215,10 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
 
 /// With the body as received, a missing member's answer ends with the line
 /// and byte column of the closing brace. Each row is the service's answer to
-/// the same bytes (measured on 2026-12-24 in us-east-1, twice each). A body
-/// with a repeated member gets the service's text up to that suffix only; the
-/// service names the repeated member there, which is #1690.
+/// the same bytes (measured on 2026-12-24 in us-east-1, twice each), except
+/// the last row. That row pins ExtendDB's own text for a body with a repeated
+/// member: the service answers ``duplicate field `IndexName` at line 1 column
+/// 56`` there, which is #1690.
 #[tokio::test]
 async fn a_missing_member_names_the_position_of_the_closing_brace() {
     let dir = TempDir::new().unwrap();
