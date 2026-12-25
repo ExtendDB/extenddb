@@ -216,12 +216,6 @@ pub(crate) async fn handle_put_item_with(
     )?;
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
-    // A map or list value over the item size limit follows the key checks and
-    // comes ahead of every condition result (measured 2026-12-24).
-    extenddb_core::expression::check_expression_value_item_sizes(
-        input.expression_attribute_values.iter().flatten(),
-        &ctx.limits,
-    )?;
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage

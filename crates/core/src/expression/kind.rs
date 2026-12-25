@@ -166,6 +166,12 @@ pub fn check_expression_value_item_sizes<'a, K: AsRef<str>>(
     values: impl IntoIterator<Item = (K, &'a AttributeValue)>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
+    // A PartiQL statement's parameters are not `ExpressionAttributeValues`,
+    // and their limits are lifted (see `partiql::translation_limits`). The
+    // service answers a parameter over the item size with another text.
+    if limits.max_expression_values_bytes == usize::MAX {
+        return Ok(());
+    }
     for (placeholder, value) in crate::map_order::hash_map_order(values) {
         let size = match value {
             AttributeValue::M(map) => map

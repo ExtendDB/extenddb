@@ -28,7 +28,7 @@ use extenddb_core::types::{
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, validate_attribute_name_sizes,
-    validate_expression_attribute_name_sizes, validate_item_nesting_depth, validate_item_size,
+    validate_expression_attribute_name_sizes, validate_item_nesting_depth,
 };
 
 /// Handle a `TransactWriteItems` request.
@@ -676,9 +676,9 @@ fn parse_write_expressions(
     // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
     // in the condition also beat an UpdateExpression path of 33 elements and
     // an overlap (measured 2026-11-12, each request twice). The unused names
-    // and values come next. Then, for a Put, comes the item's size. Measured:
-    // an oversize Put with an unused value reports the value. An oversize item
-    // reports its size ahead of the next item's defects. An empty
+    // and values come next. The item's size of a Put is checked in the key
+    // pass (see `key_pass_failure`), after every item is parsed and every
+    // table is known (measured 2026-12-25). An empty
     // ConditionExpression is refused by the condition parse (see
     // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
@@ -723,9 +723,6 @@ fn parse_write_expressions(
             &HashSet::new(),
             &HashSet::new(),
         )?;
-    }
-    if let Some(put) = &twi.put {
-        validate_item_size(&put.item, limits.max_item_size_bytes)?;
     }
     Ok(ParsedExpressions {
         maps,

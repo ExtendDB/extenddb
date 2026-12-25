@@ -103,3 +103,13 @@ fn of_two_refused_values_the_first_in_the_values_order_is_named() {
     let err = check_expression_value_item_sizes(&values, &LimitsConfig::default()).unwrap_err();
     assert!(err.to_string().ends_with("key :b"));
 }
+
+#[test]
+fn a_statement_parameter_is_not_checked() {
+    let limits = LimitsConfig {
+        max_expression_values_bytes: usize::MAX,
+        ..LimitsConfig::default()
+    };
+    let big = map(vec![("x", s(409_600))]);
+    assert!(check_expression_value_item_sizes([(":v0", &big)], &limits).is_ok());
+}

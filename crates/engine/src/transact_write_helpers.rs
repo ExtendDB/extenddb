@@ -378,6 +378,17 @@ impl PreparedOp {
         )
     }
 
+    /// The size of a `Put`'s item, as the top-level `ValidationException` the
+    /// service answers.
+    fn check_put_item_size(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        match self {
+            Self::Put { item, .. } => {
+                extenddb_core::validation::validate_item_size(item, limits.max_item_size_bytes)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// An empty string or binary key value, as the top-level
     /// `ValidationException` the service answers.
     fn validate_key_value_not_empty(&self) -> Result<(), DynamoDbError> {
@@ -412,7 +423,13 @@ pub(crate) fn key_pass_failure(
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
-        op.check_value_item_sizes(limits)?;
+        // The value of the item, then the size of a Put's item, come ahead of
+        // the item's key faults, and behind an earlier item's index key or
+        // vector fault, which a later pass reports (measured 2026-12-25).
+        if check_paths {
+            op.check_value_item_sizes(limits)?;
+            op.check_put_item_size(limits)?;
+        }
         let bad_index_key = check_paths && op.supplies_bad_index_key();
         let bad_vector = check_paths
             && crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();

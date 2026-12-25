@@ -1741,17 +1741,18 @@ pub fn validate_put_item(
     // The attribute-name size check is not here: the service reports it
     // ahead of the table lookup, so the handler runs it before this.
     validate_item_keys(&input.item, key_schema, attr_defs)?;
-
-    let size = item_size_bytes(&input.item);
-    if size > limits.max_item_size_bytes {
-        return Err(DynamoDbError::ValidationException(
-            "Item size has exceeded the maximum allowed size".to_owned(),
-        ));
-    }
-
     validate_key_sizes(&input.item, key_schema, limits)?;
 
-    Ok(())
+    // A map or list value over the item size limit comes after the key
+    // checks and ahead of the item's own size (measured 2026-12-25: a key of
+    // 2049 bytes beside an item over the limit answers the key; a value over
+    // the limit beside an item over the limit answers the value).
+    crate::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        limits,
+    )?;
+
+    validate_item_size(&input.item, limits.max_item_size_bytes)
 }
 
 /// Validate a `GetItem` request.

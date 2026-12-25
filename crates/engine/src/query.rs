@@ -108,27 +108,6 @@ pub async fn handle_query(
         None => (None, false),
     };
 
-    // ConsistentRead is not supported on GSI queries (tenet 1: fidelity).
-    // Measured 2026-08-20: it fires for a vector index too, with the same
-    // wording, and before the vector-index refusal.
-    if input.consistent_read == Some(true)
-        && (vector_index_named
-            || index_info
-                .as_ref()
-                .is_some_and(|idx| idx.index_type == IndexType::Gsi))
-    {
-        return Err(DynamoDbError::ValidationException(
-            "Consistent reads are not supported on global secondary indexes".to_owned(),
-        ));
-    }
-
-    // A map or list value over the item size limit follows the table and index
-    // lookups and the ConsistentRead check (measured 2026-12-24).
-    extenddb_core::expression::check_expression_value_item_sizes(
-        input.expression_attribute_values.iter().flatten(),
-        &ctx.limits,
-    )?;
-
     // For index queries, build a key_info that reflects the index's key schema
     // so the storage layer uses the correct SK column for the index table.
     let query_key_info = if let Some(ref idx) = index_info {
@@ -149,6 +128,45 @@ pub async fn handle_query(
     } else {
         key_info.clone()
     };
+
+    // No key condition at all, and an empty legacy KeyConditions, are refused
+    // ahead of the Select checks, on a table and on every index type
+    // (measured 2026-12-18 and on a vector index 2026-12-23, two sends each).
+    // The empty KeyConditions is refused here, before its desugar below
+    // reports a missing key schema element.
+    refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
+
+    // Validate Select vs ProjectionExpression and index requirements (shared
+    // with Scan so both reject the same combinations identically). The service
+    // reports them ahead of every key condition fault: a missing key schema
+    // element, a missing HASH equality, a wrong-typed value, an entry outside
+    // the key schema, for KeyConditionExpression and legacy KeyConditions
+    // alike (measured 2026-12-18), and ahead of the vector index refusal
+    // (measured 2026-12-23).
+    validate_select(&input)?;
+
+    // A map or list value over the item size limit follows the Select checks
+    // and the absent key condition, and comes ahead of the ConsistentRead
+    // check, the clause count and every key condition fault (measured
+    // 2026-12-25).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
+
+    // ConsistentRead is not supported on GSI queries (tenet 1: fidelity).
+    // Measured 2026-08-20: it fires for a vector index too, with the same
+    // wording, and before the vector-index refusal.
+    if input.consistent_read == Some(true)
+        && (vector_index_named
+            || index_info
+                .as_ref()
+                .is_some_and(|idx| idx.index_type == IndexType::Gsi))
+    {
+        return Err(DynamoDbError::ValidationException(
+            "Consistent reads are not supported on global secondary indexes".to_owned(),
+        ));
+    }
 
     // A key condition with no equality on the HASH attribute of the key schema
     // queried skips the classification below, and `refuse_without_hash_equality`
@@ -183,22 +201,6 @@ pub async fn handle_query(
             ));
         }
     }
-
-    // No key condition at all, and an empty legacy KeyConditions, are refused
-    // ahead of the Select checks, on a table and on every index type
-    // (measured 2026-12-18 and on a vector index 2026-12-23, two sends each).
-    // The empty KeyConditions is refused here, before its desugar below
-    // reports a missing key schema element.
-    refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
-
-    // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Scan so both reject the same combinations identically). The service
-    // reports them ahead of every key condition fault: a missing key schema
-    // element, a missing HASH equality, a wrong-typed value, an entry outside
-    // the key schema, for KeyConditionExpression and legacy KeyConditions
-    // alike (measured 2026-12-18), and ahead of the vector index refusal
-    // (measured 2026-12-23).
-    validate_select(&input)?;
 
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
