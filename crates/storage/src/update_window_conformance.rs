@@ -139,7 +139,77 @@ pub async fn run(
         TableStatus::Active,
         "DeletionProtectionEnabled"
     );
+    decreases(engine, account_id, &format!("{prefix}c"), set_delay).await;
     set_delay("0").await;
+}
+
+/// Decreases of a provisioned table: each request that lowers a unit stamps
+/// `LastDecreaseDateTime` and counts once, one that raises both units keeps
+/// both, and inside a window the latest decrease is not counted yet.
+async fn decreases(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    table: &str,
+    set_delay: SetDelay<'_>,
+) {
+    let units = |read: i64, write: i64| json!({"ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}});
+    set_delay("0").await;
+    create(
+        engine,
+        account_id,
+        table,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}}),
+    )
+    .await;
+    let counts = |desc: &TableDescription| {
+        let pt = &desc.provisioned_throughput;
+        (pt.number_of_decreases_today, pt.last_decrease_date_time)
+    };
+    assert_eq!(
+        counts(&describe(engine, account_id, table).await),
+        (0, None)
+    );
+    let mut last = None;
+    for (i, (read, write)) in [(4, 6), (3, 6), (9, 2)].into_iter().enumerate() {
+        let desc = update(engine, account_id, table, &units(read, write))
+            .await
+            .expect("a decrease");
+        let (count, stamp) = counts(&desc);
+        assert_eq!(
+            (count, stamp.is_some()),
+            (i as i64 + 1, true),
+            "{read}/{write}"
+        );
+        last = stamp;
+    }
+    let mixed = describe(engine, account_id, table).await;
+    assert_eq!(
+        mixed.provisioned_throughput.last_increase_date_time, last,
+        "a request that lowers one unit and raises the other stamps both"
+    );
+    let raised = update(engine, account_id, table, &units(10, 3))
+        .await
+        .expect("a raise");
+    assert_eq!(counts(&raised), (3, last), "a raise keeps both");
+    assert_eq!(
+        counts(&describe(engine, account_id, table).await),
+        (3, last)
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    set_delay("3600").await;
+    let lowered = update(engine, account_id, table, &units(2, 2))
+        .await
+        .expect("a decrease sent with a window of 3600 s");
+    assert_eq!(lowered.table_status, TableStatus::Updating);
+    let (count, stamp) = counts(&lowered);
+    assert_eq!((count, stamp > last), (3, true), "the response");
+    assert_eq!(
+        counts(&describe(engine, account_id, table).await).0,
+        3,
+        "inside the window"
+    );
 }
 
 /// `{"TableName": table}` with `members` added.

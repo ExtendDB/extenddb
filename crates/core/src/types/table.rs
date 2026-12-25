@@ -877,6 +877,11 @@ impl TableDescription {
             // answer after a raise (measured in us-east-1 on 2026-11-19).
             // DescribeTable while DELETING is not measured and answers alike.
             self.provisioned_throughput.last_increase_date_time = None;
+            // After a decrease, DeleteTable's answer has no
+            // `LastDecreaseDateTime` and counts none (measured in us-east-1
+            // on 2026-11-19).
+            self.provisioned_throughput.last_decrease_date_time = None;
+            self.provisioned_throughput.number_of_decreases_today = 0;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
