@@ -515,6 +515,11 @@ async fn serve_request(
     if operation == "ExecuteStatement" {
         crate::request_parse::mark_integer_members(body, &mut input);
     }
+    // The service reads a SearchVectors array body as the object of its
+    // members, so every check from here on reads the members by name.
+    if operation == "SearchVectors" {
+        input = extenddb_engine::search_vectors_array_as_object(input);
+    }
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service

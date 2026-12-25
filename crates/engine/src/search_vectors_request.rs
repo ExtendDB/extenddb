@@ -167,6 +167,37 @@ fn is_missing_member(msg: &str) -> bool {
         .any(|member| msg == format!("missing field `{member}`"))
 }
 
+/// The members of `SearchVectorsInput`, in the order it declares them.
+const MEMBERS: [&str; 9] = [
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "IndexName",
+    "ProjectionExpression",
+    "ReturnConsumedCapacity",
+    "SearchConditionExpression",
+    "SearchVector",
+    "TableName",
+    "TopK",
+];
+
+/// A body that is an array of nine values, as the object that names each
+/// value by its position in [`MEMBERS`], `null`s kept. The service reads such
+/// a body as that object, ahead of its name checks and its authorization
+/// (measured 2026-12-25). Any other body is returned as it is, and an array
+/// of another length gets the read error of [`read`].
+pub(super) fn array_as_object(body: Value) -> Value {
+    match body {
+        Value::Array(values) if values.len() == MEMBERS.len() => Value::Object(
+            MEMBERS
+                .iter()
+                .map(|member| (*member).to_owned())
+                .zip(values)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// The members that `SearchVectorsInput` requires, in the order it declares
 /// them. serde names the first one that is missing.
 const REQUIRED: [&str; 4] = ["IndexName", "SearchVector", "TableName", "TopK"];

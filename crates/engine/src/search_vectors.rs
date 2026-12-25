@@ -83,6 +83,15 @@ pub fn search_vectors_lacks_required_member(body: &Value) -> bool {
     request::lacks_required_member(body)
 }
 
+/// A `SearchVectors` body that is an array of nine values, as the object
+/// that names them in the service's order. The server reads every body
+/// through this, so its name checks, its authorization and the engine read
+/// the same members.
+#[must_use]
+pub fn search_vectors_array_as_object(body: Value) -> Value {
+    request::array_as_object(body)
+}
+
 /// Handle a `SearchVectors` request.
 ///
 /// # Errors
