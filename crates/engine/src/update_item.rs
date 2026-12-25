@@ -264,6 +264,12 @@ pub(crate) async fn handle_update_item_with(
     )?;
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
+    // A map or list value over the item size limit follows the key checks and
+    // comes ahead of every condition result (measured 2026-12-24).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
 
     // Most vector and search-schema validation happens in storage via
     // `expression::apply_update_validated` once the actions are evaluated

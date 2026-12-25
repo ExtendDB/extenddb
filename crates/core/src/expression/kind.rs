@@ -141,6 +141,51 @@ pub fn check_expression_values_size(
     Ok(())
 }
 
+/// Reject an `ExpressionAttributeValues` value of type `M` or `L` whose size
+/// is over `max_item_size_bytes`, naming the placeholder. The service sizes
+/// the value as an item without the 3 bytes of its own container and the
+/// byte each of its own members adds: the names of an `M` plus the sizes of
+/// the members, where a nested `M` or `L` has its 3 bytes and 1 byte for each
+/// of its members. A top-level `S`, `B` or set is not checked (measured 2026-12-24:
+/// `M` and `L` values of 409,600 bytes are served, 409,601 are refused, an
+/// `S` of 420,000 bytes is served). The service checks this after the
+/// expressions, the unused placeholders, the table lookup and the key
+/// checks, and ahead of every condition result and of the size of the
+/// update.
+///
+/// Of several refused values the service named `:b` for `:aa` and `:b`
+/// twice, `:a` for `:z` and `:a` twice, and either of `:a` and `:bz` from one
+/// send to the next (2026-12-24). This names the first in the order the
+/// service checks the values in elsewhere.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` when a value is over the
+/// limit.
+pub fn check_expression_value_item_sizes<'a, K: AsRef<str>>(
+    values: impl IntoIterator<Item = (K, &'a AttributeValue)>,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    for (placeholder, value) in crate::map_order::hash_map_order(values) {
+        let size = match value {
+            AttributeValue::M(map) => map
+                .iter()
+                .map(|(name, member)| name.len() + attribute_value_size(member))
+                .sum::<usize>(),
+            AttributeValue::L(list) => list.iter().map(attribute_value_size).sum(),
+            _ => continue,
+        };
+        if size > limits.max_item_size_bytes {
+            return Err(DynamoDbError::ValidationException(format!(
+                "ExpressionAttributeValues contains invalid value: Item size has \
+                 exceeded the maximum allowed size for key {}",
+                placeholder.as_ref()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reject a condition or filter over `max_resolved_expression_bytes`: the
 /// bytes of its text plus, for each `#name` and `:value` in it, the bytes of
 /// the name or the size of the value it stands for, once per use (measured

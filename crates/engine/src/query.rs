@@ -122,6 +122,13 @@ pub async fn handle_query(
         ));
     }
 
+    // A map or list value over the item size limit follows the table and index
+    // lookups and the ConsistentRead check (measured 2026-12-24).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
+
     // For index queries, build a key_info that reflects the index's key schema
     // so the storage layer uses the correct SK column for the index table.
     let query_key_info = if let Some(ref idx) = index_info {

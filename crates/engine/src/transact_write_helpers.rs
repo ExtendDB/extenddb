@@ -354,6 +354,30 @@ impl PreparedOp {
         }
     }
 
+    /// A map or list value over the item size limit, as the top-level
+    /// `ValidationException` the service answers ahead of every key check of
+    /// the same item. An item with no condition or update expression has no
+    /// expression, and its values are not checked (measured 2026-12-13).
+    fn check_value_item_sizes(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        let (maps, has_expression) = match self {
+            Self::Put {
+                maps, condition, ..
+            }
+            | Self::Delete {
+                maps, condition, ..
+            } => (maps, condition.is_some()),
+            Self::Update { maps, .. } => (maps, true),
+            Self::ConditionCheck { maps, .. } => (maps, true),
+        };
+        if !has_expression {
+            return Ok(());
+        }
+        extenddb_core::expression::check_expression_value_item_sizes(
+            maps.values.iter().map(|(k, v)| (format!(":{k}"), v)),
+            limits,
+        )
+    }
+
     /// An empty string or binary key value, as the top-level
     /// `ValidationException` the service answers.
     fn validate_key_value_not_empty(&self) -> Result<(), DynamoDbError> {
@@ -388,6 +412,7 @@ pub(crate) fn key_pass_failure(
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
+        op.check_value_item_sizes(limits)?;
         let bad_index_key = check_paths && op.supplies_bad_index_key();
         let bad_vector = check_paths
             && crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();

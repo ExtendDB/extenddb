@@ -34,6 +34,8 @@ mod test_timeout;
 mod tokenizer;
 mod update_evaluator;
 mod update_parser;
+#[cfg(test)]
+mod value_item_size_tests;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
 pub(crate) use evaluator::between_bounds_fault;
@@ -49,7 +51,8 @@ pub use key_paths::{
 };
 pub use kind::{
     ExpressionKind, check_expression_size, check_expression_size_with,
-    check_expression_values_size, check_resolved_expression_size,
+    check_expression_value_item_sizes, check_expression_values_size,
+    check_resolved_expression_size,
 };
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
