@@ -18,7 +18,8 @@ async fn body(error: &DynamoDbError) -> String {
 }
 
 /// Each expected body is the one the service sent for that error (us-east-1,
-/// raw bodies, 2026-11-20, each request twice): `__type` first, the other
+/// raw bodies, 2026-11-20 and 2026-12-24 for `AccessDeniedException`, each
+/// request twice): `__type` first, the other
 /// members in the service's order, and the message under the key the service
 /// uses for that error. An `Item` here holds one attribute, because the service
 /// changed the order of the attributes inside an `Item` between two sends of
@@ -38,7 +39,7 @@ async fn the_members_follow_the_service_per_error() {
     };
     let old_item = Item::from([("pk".to_owned(), AttributeValue::S("e1222".to_owned()))]);
     let failed = "The conditional request failed";
-    let rows: [(DynamoDbError, &str); 8] = [
+    let rows: [(DynamoDbError, &str); 9] = [
         (
             cancelled(None),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
@@ -84,6 +85,10 @@ async fn the_members_follow_the_service_per_error() {
                     .to_owned(),
             ),
             r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value null at 'key' failed to satisfy constraint: Member must not be null"}"#,
+        ),
+        (
+            DynamoDbError::AccessDeniedException("Access is denied".to_owned()),
+            r#"{"__type":"com.amazon.coral.service#AccessDeniedException","Message":"Access is denied"}"#,
         ),
     ];
     let mut got = Vec::new();

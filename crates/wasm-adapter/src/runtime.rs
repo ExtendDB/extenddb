@@ -197,7 +197,21 @@ impl Engine {
         let body = extenddb_engine::parse_request(operation, body_json.as_bytes())?.admit()?;
 
         let ctx = self.operation_context();
-        let result = extenddb_engine::dispatch(operation, body, &ctx, SERVER_ADDR).await?;
+        // SearchVectors gets the body bytes too, as the server hands them: a
+        // missing member's answer names its position in them.
+        let result = if operation == "SearchVectors" {
+            let checked = extenddb_engine::check_search_vectors_request(
+                &body,
+                body_json.as_bytes(),
+                &ctx.storage,
+                &ctx.account_id,
+                &ctx.limits,
+            )
+            .await?;
+            extenddb_engine::handle_checked_search_vectors(checked, &ctx).await?
+        } else {
+            extenddb_engine::dispatch(operation, body, &ctx, SERVER_ADDR).await?
+        };
         Ok(result.body)
     }
 

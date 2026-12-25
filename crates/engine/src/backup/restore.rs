@@ -106,7 +106,7 @@ use extenddb_core::backup_format::{
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::metrics::{BackupJobOutcome, QuerySource};
-use extenddb_core::types::{BillingMode, CreateTableInput, TableDescription};
+use extenddb_core::types::{CreateTableInput, TableDescription};
 use extenddb_core::validation::{RestorableKeySchema, RestorableLimits};
 use extenddb_storage::backup_catalog::{
     BackupKey, Heartbeat, JobStatus, RestoreJobRow, RestoreRegistrationRow, RestoreTargetKey,
@@ -299,7 +299,6 @@ where
             "Backup {arn_text} has a manifest whose key schema cannot be checked: {e}"
         ))
     })?;
-    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
     let source = RestoreSource {
         backup_arn: arn_text.clone(),
         source_table_arn: source_table.table_arn.clone(),
@@ -334,7 +333,7 @@ where
             );
             let desc =
                 await_registration(in_flight, &arn_text, target_table_name, account_id).await?;
-            let response = restore_response(desc, &source, on_demand)?;
+            let response = restore_response(desc, &source)?;
             return Ok((target_table_name.to_owned(), response));
         }
     };
@@ -375,7 +374,7 @@ where
             ));
         }
     };
-    let response = restore_response(desc, &source, on_demand)?;
+    let response = restore_response(desc, &source)?;
     Ok((target_table_name.to_owned(), response))
 }
 
