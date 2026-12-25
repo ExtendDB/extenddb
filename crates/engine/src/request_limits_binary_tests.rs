@@ -10,6 +10,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use super::check_request_item_counts;
 
@@ -76,9 +77,19 @@ fn get_tables(key: Value) -> Value {
 }
 
 /// The answer to `body`: the text of a `SerializationException`, or
-/// [`COUNT`] for the count clause.
-fn answer(op: &str, body: &Value) -> String {
-    match check_request_item_counts(op, body, &LimitsConfig::default()) {
+/// [`COUNT`] for the count clause. With `handler`, the answer of the
+/// handler's own request checks, which a build without the server's check
+/// before authorization runs.
+fn answer(op: &str, body: &Value, handler: bool) -> String {
+    let limits = LimitsConfig::default();
+    let result = match (handler, op) {
+        (false, _) => check_request_item_counts(op, body, &limits),
+        (true, "BatchWriteItem") => {
+            crate::batch_write_item::check_request(Cow::Borrowed(body), &limits).map(drop)
+        }
+        (true, _) => crate::batch_get_item::check_request(Cow::Borrowed(body), &limits).map(drop),
+    };
+    match result {
         Err(DynamoDbError::SerializationException(text)) => text,
         Err(DynamoDbError::ValidationException(text))
             if text.contains("Member must have length") =>
@@ -338,6 +349,21 @@ fn a_text_the_service_does_not_decode_comes_ahead_of_the_counts() {
             tables(&[(3, json!([{"PutRequest": null}])), (5, put_b("!"))]),
             SHORT,
         ),
+        // Faults the handler reads first that the service reads after a
+        // refused text.
+        (
+            bw,
+            tables(&[
+                (3, json!([put(item(json!({"x": {"NULL": false}})))])),
+                (5, put_b("!")),
+            ]),
+            SHORT,
+        ),
+        (
+            bw,
+            json!({"ReturnConsumedCapacity": "BAD", "RequestItems": tables(&[(5, put_b("!"))])["RequestItems"]}),
+            SHORT,
+        ),
         // Of two texts without their padding, the first one's text answers.
         (
             bw,
@@ -359,13 +385,20 @@ fn a_text_the_service_does_not_decode_comes_ahead_of_the_counts() {
         .iter()
         .enumerate()
         .filter_map(|(row, (op, body, expected))| {
-            let got = answer(op, body);
+            let got = answer(op, body, false);
             let ok = if *expected == "NUMBER_VALUE" {
                 got.contains("invalid type: integer")
             } else {
                 got == *expected
             };
-            (!ok).then(|| format!("row {row}: {got:?}"))
+            let handler = answer(op, body, true);
+            if !ok {
+                Some(format!("row {row}: {got:?}"))
+            } else if handler != got {
+                Some(format!("row {row}, handler: {handler:?}"))
+            } else {
+                None
+            }
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));

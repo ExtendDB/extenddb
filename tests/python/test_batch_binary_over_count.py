@@ -8,8 +8,8 @@ it does not decode is refused ahead of the count clause. A text without its
 padding, such as YQ, is read, unless a later text is refused, which then gets
 the length text of YQ. After a write request written as [] or as one or two
 nulls, a refused text gets no message, unless a text without its padding came
-ahead of that request: then it gets that text's length text. Measured in us-east-1 on 2026-12-25, each body twice, on
-tables that do not exist.
+ahead of that request: then it gets that text's length text. Measured in
+us-east-1 on 2026-12-25, each body twice, on tables that do not exist.
 """
 
 from __future__ import annotations

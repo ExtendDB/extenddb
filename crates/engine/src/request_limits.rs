@@ -625,7 +625,9 @@ fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<String>
         }
         (Member::Binary, Value::String(text)) => match decode_member(text) {
             Ok(_) => {
-                seen.noted |= !seen.empty_request && decode_padded_base64(text).is_err();
+                // A text the unpadded decoder reads is refused padded only when its
+                // length is not a multiple of 4.
+                seen.noted |= !seen.empty_request && text.len() % 4 != 0;
                 None
             }
             Err(_) if seen.empty_request && !seen.noted => Some(String::new()),
