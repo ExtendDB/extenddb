@@ -4,6 +4,7 @@
 //! The predicates that follow an operand in a condition: `IN`, `BETWEEN`,
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
+use super::limits::TOO_DEEP;
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser, forms};
 use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
 use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
@@ -389,6 +390,17 @@ impl Parser {
                 items
             }
             TokenKind::LParen => {
+                // A query in the parentheses is read for syntax faults and
+                // otherwise refused for its operands (measured 2026-11-16: `a
+                // IN (SELECT a FROM "t")`). The brackets form keeps the
+                // SELECT refusal.
+                if matches!(self.nth_kind(1),
+                    Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT"))
+                {
+                    self.in_query()?;
+                    self.refuse_after_query()?;
+                    return Ok(WhereExpr::In(value, Vec::new()));
+                }
                 self.bump();
                 let mut items = vec![self.in_member()?];
                 while self.eat(&TokenKind::Comma) {
@@ -408,6 +420,114 @@ impl Parser {
         }
         self.count_in_operands(items.len());
         Ok(WhereExpr::In(value, items))
+    }
+
+    /// A query in parentheses after IN, with the current token on its `(`. A
+    /// syntax fault in the query is the answer; a query never closed is
+    /// `Expected RIGHT_PAREN`. Anything else (a clause the query does not
+    /// read such as LIMIT, a refusal of what parsed) is skipped to the closing
+    /// parenthesis and refused with the operands IN takes, ahead of the
+    /// refusals the rest of the statement finds, and the parse reads on so
+    /// that a syntax fault after the query still wins.
+    fn in_query(&mut self) -> PResult<()> {
+        let start = self.pos;
+        let close = self.query_close(start);
+        self.bump();
+        self.bump();
+        // The query's own table, refusals and clause flags are not the
+        // statement's.
+        let found = std::mem::take(&mut self.found);
+        let saved = (
+            self.table.clone(),
+            self.in_where,
+            self.after_where,
+            self.operators,
+            self.operator_refusals,
+        );
+        let read = self.nested(Nest::Group, |p| p.select(false));
+        self.found = found;
+        (
+            self.table,
+            self.in_where,
+            self.after_where,
+            self.operators,
+            self.operator_refusals,
+        ) = saved;
+        if let Err(e) = read
+            && e.is_syntax()
+            && (e.message == TOO_DEEP || self.stopped_at_a_fault(close))
+        {
+            return Err(e);
+        }
+        self.pos = start;
+        if self.skip_parenthesized() {
+            self.defer(IN_OPERANDS);
+            Ok(())
+        } else {
+            Err(ParseError::well_formed("Expected RIGHT_PAREN"))
+        }
+    }
+
+    /// After the query's `)`: a comparison, BETWEEN, LIKE or IN is the IN
+    /// text at once, ahead of the syntax fault the token would be after a
+    /// predicate (measured 2026-12-15: `pk IN (SELECT pk FROM "t") = 1`, `<
+    /// 1`, `BETWEEN 1 AND 2`, `LIKE 'a'`, `IN (1)` and the same in an UPDATE
+    /// WHERE). The operand after a comparison is read, so `= = 1` is
+    /// "Unexpected operator" as on the service. Anything else is left to
+    /// the rest of the statement.
+    /// shortcut: only the operand after a comparison is read, not what follows
+    /// it, which the service may report first; unmeasured.
+    fn refuse_after_query(&mut self) -> PResult<()> {
+        let comparison = matches!(
+            self.peek().kind,
+            TokenKind::Eq
+                | TokenKind::Ne
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+        );
+        if comparison {
+            self.bump();
+            self.operand()?;
+        } else if !["BETWEEN", "LIKE", "IN"].iter().any(|k| self.is_keyword(k)) {
+            return Ok(());
+        }
+        Err(ParseError::new(IN_OPERANDS))
+    }
+
+    /// The index of the parenthesis closing the one at token `start`, or
+    /// none when it is never closed.
+    fn query_close(&self, start: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (i, t) in self.tokens.iter().enumerate().skip(start) {
+            match t.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the read of a query after IN, which closes at token `close`,
+    /// failed where the service also reports a fault: at or before the
+    /// closing parenthesis, or anywhere when the query is never closed.
+    /// shortcut: the query is read as a statement's is, so what it reads less
+    /// than the service does (a `?`, a sign or a group in the select list) is
+    /// not reported as a fault, and the caller answers it as it does a query
+    /// it skips. Upgrade when the select list reads any expression.
+    fn stopped_at_a_fault(&self, close: Option<usize>) -> bool {
+        close.is_none_or(|c| self.pos <= c)
+            && !matches!(
+                self.peek().kind,
+                TokenKind::Param | TokenKind::Minus | TokenKind::LParen
+            )
     }
 
     /// The members of an IN list up to the token that closes it, which is

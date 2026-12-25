@@ -142,11 +142,24 @@ const NAME_BOUNDS: (usize, usize) = (3, 255);
 
 /// The operations that count a table name in UTF-16 code units when they
 /// choose its length clause, so a character above U+FFFF counts twice
-/// (measured 2026-11-14 and 2026-11-18). The gate counts characters for every
-/// other operation. The service counts characters on GetItem and PutItem with
+/// (measured 2026-11-14 and 2026-11-18, and on 2026-12-24 for the time to
+/// live and backup operations). The gate counts characters for every other
+/// operation. The service counts characters on GetItem and PutItem with
 /// their `Key` or `Item`, Query, Scan and TransactWriteItems (measured
-/// 2026-11-18), and on ListTables (measured 2026-11-25).
-const UTF16_LENGTH: [&str; 4] = ["CreateTable", "DeleteTable", "DescribeTable", "UpdateTable"];
+/// 2026-11-18), on ListTables (measured 2026-11-25), and on DeleteItem and
+/// UpdateItem with their `Key` (measured 2026-12-24).
+const UTF16_LENGTH: [&str; 10] = [
+    "CreateTable",
+    "DeleteTable",
+    "DescribeTable",
+    "UpdateTable",
+    "DescribeTimeToLive",
+    "UpdateTimeToLive",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "CreateBackup",
+    "ListBackups",
+];
 
 /// Refuse a table name outside the service's character pattern, in any field
 /// the operation carries one, before the name is used in any lookup. A
@@ -1675,21 +1688,38 @@ mod tests {
         }
     }
 
-    /// Issue #1019 (measured 2026-11-14 and 2026-11-18), with Query and Scan as
-    /// operations that keep the character count. U+1F600 followed by `a` (3
-    /// code units) and 127 U+1F600 followed by `a` (255 code units) sit on the
-    /// two bounds.
+    /// Issues #1019 (measured 2026-11-14 and 2026-11-18) and #1128 (measured
+    /// 2026-12-24), with Query and Scan as operations that keep the character
+    /// count. U+1F600 followed by `a` (3 code units) and 127 U+1F600 followed
+    /// by `a` (255 code units) sit on the two bounds, and 254 `a` followed by
+    /// U+1F600 (255 characters) is one code unit over.
     #[test]
-    fn four_operations_count_a_name_in_utf16_code_units() {
+    fn utf16_operations_count_a_name_in_code_units() {
         let long = Some("Member must have length less than or equal to 255");
-        let utf16 = ["CreateTable", "DescribeTable", "DeleteTable", "UpdateTable"];
+        // Written out rather than read from `UTF16_LENGTH`, so an operation
+        // dropped from the list fails here.
+        let utf16 = [
+            "CreateTable",
+            "DescribeTable",
+            "DeleteTable",
+            "UpdateTable",
+            "DescribeTimeToLive",
+            "UpdateTimeToLive",
+            "DescribeContinuousBackups",
+            "UpdateContinuousBackups",
+            "CreateBackup",
+            "ListBackups",
+        ];
         let (emoji, e_acute) = ("\u{1F600}", "\u{e9}");
         // (operations, name, the clause listed before the pattern clause)
         let rows = [
             (&utf16[..], emoji.repeat(2), None),
             (&utf16[..], format!("{emoji}a"), None),
+            (&utf16[..], format!("a{emoji}"), None),
+            (&utf16[..], format!("{emoji}\u{0}"), None),
             (&utf16[..], format!("{}a", emoji.repeat(127)), None),
             (&utf16[..], emoji.repeat(128), long),
+            (&utf16[..], format!("{}{emoji}", "a".repeat(254)), long),
             (&utf16[..], e_acute.repeat(200), None),
             (&["Query", "Scan"][..], emoji.repeat(128), None),
         ];
