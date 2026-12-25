@@ -44,6 +44,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 mod migrate_legacy;
 mod override_refusals;
 mod restore_response;
+mod table_arn_name;
 mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
@@ -6929,11 +6930,15 @@ async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits(
         create_backup_table_name(&json!({ "TableName": "ab" }), ACCOUNT, REGION, &raised).unwrap(),
         "ab"
     );
+    // The ARN form takes the service's bounds, as the server's ARN gate does.
     let arn_form = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{long}");
-    assert_eq!(
+    let msg = validation_message(
         create_backup_table_name(&json!({ "TableName": arn_form }), ACCOUNT, REGION, &raised)
-            .unwrap(),
-        long
+            .unwrap_err(),
+    );
+    assert!(
+        msg.ends_with("Table name of ARN must have length less than or equal to 255"),
+        "{msg}"
     );
     let fake = fake_with_summaries(vec![]);
     list_backups(

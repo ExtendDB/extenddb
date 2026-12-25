@@ -4724,7 +4724,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with an empty table segment answers the length and pattern clauses",
+      "name": "table ARNs: ListBackups with an empty table segment answers the ARN length clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/"
@@ -4733,12 +4733,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "2 validation errors detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value '' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
         }
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a table segment outside the pattern answers the pattern clause",
+      "name": "table ARNs: ListBackups with a table segment outside the pattern answers the ARN pattern clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/bad!"
@@ -4747,7 +4747,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value 'bad!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/bad!' at 'tableName' failed to satisfy constraint: Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -5917,7 +5917,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a two-character table segment outside the pattern answers both clauses",
+      "name": "table ARNs: ListBackups with a two-character table segment outside the pattern answers the ARN length clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/a!"
@@ -5926,12 +5926,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "2 validation errors detected: Value 'a!' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value 'a!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/a!' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
         }
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a colon in the table segment answers that it is not a table name or ARN",
+      "name": "table ARNs: ListBackups with a colon in the table segment answers the ARN pattern clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/a:b"
@@ -5940,7 +5940,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: TableName is not a valid table name or table ARN"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/a:b' at 'tableName' failed to satisfy constraint: Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },

@@ -71,7 +71,7 @@
 use extenddb_core::arn::{ArnFields, SubResource, fields, parse};
 use extenddb_core::error::DynamoDbError;
 pub(crate) use extenddb_core::validation::table_name_length::MAP_KEYS_ARN;
-use extenddb_core::validation::table_name_length::arn_length_clause;
+use extenddb_core::validation::table_name_length::{ARN_PATTERN_CLAUSE, arn_length_clause};
 
 pub(crate) const PATTERN: &str = "[a-zA-Z0-9_.-]+";
 
@@ -229,9 +229,7 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
         ArnFault::Vendor => "Invalid vendor code",
         ArnFault::Region => "Invalid AWS region",
         ArnFault::Length(clause) => clause,
-        ArnFault::TableSegment => {
-            "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        }
+        ArnFault::TableSegment => ARN_PATTERN_CLAUSE,
         ArnFault::Account => "Invalid subscriber ID",
     }
 }
