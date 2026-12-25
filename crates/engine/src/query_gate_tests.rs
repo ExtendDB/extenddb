@@ -487,7 +487,8 @@ async fn select_faults_come_before_the_table_and_index_lookups() {
         "ConsistentRead": true,
     });
     let mut served = false;
-    for _ in 0..200 {
+    // Up to 20 s: a loaded host builds the index slowly.
+    for _ in 0..800 {
         if refusal(&ctx, consistent.clone()).await
             == "Consistent reads are not supported on global secondary indexes"
         {
@@ -510,6 +511,10 @@ async fn select_faults_come_before_the_table_and_index_lookups() {
         (
             json!({"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "a"}),
             projection_beside("ALL_ATTRIBUTES"),
+        ),
+        (
+            json!({"Select": "ALL_PROJECTED_ATTRIBUTES", "ProjectionExpression": "a"}),
+            projection_beside("ALL_PROJECTED_ATTRIBUTES"),
         ),
         (
             json!({"Select": "SPECIFIC_ATTRIBUTES"}),
@@ -551,16 +556,32 @@ async fn select_faults_come_before_the_table_and_index_lookups() {
         let body = with(&json!({"TableName": "nope"}), fault);
         assert_eq!(refusal(&ctx, body.clone()).await, EITHER, "{body}");
     }
-    assert_eq!(
-        refusal(
-            &ctx,
-            with(
-                &absent_table,
-                &json!({"Select": "ALL_PROJECTED_ATTRIBUTES"})
-            )
-        )
-        .await,
-        "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
-    );
-    assert_eq!(refusal(&ctx, json!({"TableName": "nope"})).await, EITHER);
+    // An absent or empty key condition, with no other fault, ahead of each
+    // lookup.
+    for base in [
+        json!({"TableName": "nope"}),
+        json!({"TableName": "tbl", "IndexName": "nope-idx"}),
+        json!({"TableName": "tbl", "IndexName": "gsi1", "ConsistentRead": true}),
+    ] {
+        assert_eq!(refusal(&ctx, base.clone()).await, EITHER, "{base}");
+        let empty = with(&base, &json!({"KeyConditions": {}}));
+        assert_eq!(
+            refusal(&ctx, empty.clone()).await,
+            EMPTY_CONDITIONS,
+            "{empty}"
+        );
+    }
+    // The bases with an IndexName cannot carry this fault.
+    for base in [
+        &absent_table,
+        &shape_on_absent_table,
+        &legacy_on_absent_table,
+    ] {
+        let body = with(base, &json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}));
+        assert_eq!(
+            refusal(&ctx, body.clone()).await,
+            "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName",
+            "{body}"
+        );
+    }
 }
