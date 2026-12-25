@@ -6,9 +6,10 @@
 //! Three pieces, and the order they run in is the design:
 //!
 //! 1. `UpdateTable` creates the index data table, then commits the catalog row as
-//!    `CREATING`, starts the build in a task of its own and returns. From that
-//!    commit on, every write that reads the catalog maintains the index the way it
-//!    maintains an `ACTIVE` one, inline or through the queue.
+//!    `CREATING` (on one shared database both are in one transaction), starts the
+//!    build in a task of its own and returns. From that commit on, every write that
+//!    reads the catalog maintains the index the way it maintains an `ACTIVE` one,
+//!    inline or through the queue.
 //! 2. The build task, once it holds one of the engine's [`GSI_BUILD_SLOTS`], waits
 //!    [`GRACE_PUBLISH`], takes a [`write_barrier`], and runs [`backfill`], which
 //!    writes the current state of every base item into the index under that

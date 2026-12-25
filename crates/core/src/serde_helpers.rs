@@ -442,10 +442,44 @@ where
     Ok(Some(out))
 }
 
+/// Whether the JSON number token `text`, as written, is a decimal: it has a
+/// fraction or an exponent (`1.0`, `-0.0`, `1e5`, `1E5`, `1e20`). The service
+/// reads any other token, digits with an optional leading `-`, as an integer
+/// however large, `-0` included (measured 2026-12-14, us-east-1). A parsed
+/// `Number` has lost this: `18446744073709551616` and `18446744073709551616.0`
+/// parse to the same `f64`.
+#[must_use]
+pub fn is_decimal_token(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn a_token_is_a_decimal_when_it_has_a_fraction_or_an_exponent() {
+        for text in [
+            "1.0",
+            "-0.0",
+            "1e5",
+            "1E5",
+            "1e20",
+            "18446744073709551616.0",
+        ] {
+            assert!(is_decimal_token(text), "{text}");
+        }
+        for text in [
+            "0",
+            "-0",
+            "1",
+            "18446744073709551616",
+            "-9223372036854775809",
+        ] {
+            assert!(!is_decimal_token(text), "{text}");
+        }
+    }
 
     #[derive(Debug, Deserialize)]
     struct TestNames {
