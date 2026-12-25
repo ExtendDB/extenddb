@@ -39,6 +39,7 @@ mod registration;
 mod repeated_headers;
 mod request_attributes;
 mod request_helpers;
+mod request_items_quote;
 mod request_parse;
 #[cfg(test)]
 mod request_parse_equivalence_tests;
