@@ -772,6 +772,9 @@ def _w(condition):
 
 _LIMIT = _w("pk = 'a' LIMIT 1")
 
+# An EXISTS over a table whose name breaks the name rule.
+_SHORT = "EXISTS(SELECT * FROM \"ab\" WHERE pk = 'a')"
+
 
 @pytest.mark.parametrize(
     "template",
@@ -807,16 +810,26 @@ _LIMIT = _w("pk = 'a' LIMIT 1")
         f"NOT {_LIMIT}",
         f"NOT {_w(f'{_E} AND attribute_exists(1)')}",
         f"EXISTS(SELECT * FROM {_E} WHERE pk = 'a')",
+        _w("sk IN 1"),
+        _w("1 IS MISSING"),
+        f"({_SHORT})",
+        f"NOT {_SHORT}",
+        f"{_SHORT} AND 1 = 1",
+        _w(f"pk = 'a' AND {_SHORT}"),
+        "NOT " + _w("pk = 'a' AND " + _SHORT),
     ],
     ids=["parentheses", "not", "and", "or", "nested", "presence", "parentheses-presence", "not-presence",
          "double-parentheses", "parentheses-not", "and-parentheses", "not-comparison", "parentheses-in",
          "parentheses-or", "and-comparison-exists", "not-plus", "not-step", "not-in-operand", "not-is-missing",
          "nested-then-in", "nested-bracket", "nested-bracket-name", "nested-steps", "nested-bracket-string",
          "nested-group-bracket", "nested-is-missing", "nested-limit", "limit", "not-limit",
-         "nested-then-presence", "nested-source"],
+         "nested-then-presence", "nested-source", "leading-in-operand", "leading-is-missing",
+         "short-name-parentheses", "short-name-not", "short-name-and", "short-name-nested",
+         "short-name-not-nested"],
 )
 def test_an_exists_in_any_position_is_refused_outside_a_transaction(dynamodb_client, stable, template):
-    # Measured 2026-11-30, 2026-12-15 and 2026-12-24 on ExecuteStatement.
+    # Measured 2026-11-18 (#1111), 2026-11-30, 2026-12-15 and 2026-12-24 on
+    # ExecuteStatement; the short-name rows in the review of #1539.
     assert _message(dynamodb_client, template.format(t=stable)) == CHECK
 
 

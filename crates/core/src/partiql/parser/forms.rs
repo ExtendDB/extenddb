@@ -9,6 +9,7 @@
 //!
 //! Every message is the service's (measured 2026-11-02).
 
+use super::limits::Nest;
 use super::{PResult, ParseError, Parser};
 use crate::partiql::ast::{
     BooleanComparison, Operand, Path, SelectStatement, SetAction, SetMembersAction, SetMembersOp,
@@ -251,7 +252,9 @@ impl Parser {
         self.bump();
         self.bump();
         let outer = std::mem::replace(&mut self.in_exists, true);
-        let select = self.select(false);
+        // An EXISTS may hold one in its select list, FROM or WHERE, so each
+        // level counts against the depth budget.
+        let select = self.nested(Nest::Operand, |p| p.select(false));
         self.in_exists = outer;
         let select = select?;
         // Outside a transaction the service reads a LIMIT in an EXISTS, the

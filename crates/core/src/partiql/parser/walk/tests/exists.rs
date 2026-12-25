@@ -121,9 +121,58 @@ fn an_exists_in_any_position_is_refused_outside_a_transaction() {
             format!("EXISTS(SELECT * FROM {e} WHERE pk = 'a')"),
             // The operators inside do not count for the statement.
             format!("NOT {}", w(&format!("a = 1{}", " OR a = 1".repeat(150)))),
+            // The leading form, with a refusal inside that waits behind the
+            // EXISTS (measured 2026-11-18, #1111, and 2026-12-15).
+            w("sk IN 1"),
+            w("1 IS MISSING"),
         ]),
         statement,
     );
+}
+
+#[test]
+fn a_table_name_outside_the_rule_in_an_exists_gets_the_exists_text() {
+    // A 2-character name gets the EXISTS text in the four forms and nested
+    // (measured on the service in the review of #1539): the name rule of the
+    // EXISTS's FROM is not checked for a statement refused by its form.
+    let short = "EXISTS(SELECT * FROM \"ab\" WHERE pk = 'a')";
+    assert_all(
+        &refused([
+            format!("({short})"),
+            format!("(({short}))"),
+            format!("NOT {short}"),
+            format!("{short} AND 1 = 1"),
+            format!("{short} OR 1 = 1"),
+            w(&format!("pk = 'a' AND {short}")),
+            format!("NOT {}", w(&format!("pk = 'a' AND {short}"))),
+        ]),
+        statement,
+    );
+}
+
+#[test]
+fn a_chain_of_nested_exists_at_the_length_limit_parses_on_a_small_stack() {
+    use crate::partiql::parser::limits::MAX_STATEMENT_LENGTH;
+    // In the select list and as the FROM source, each level is read, and
+    // counts against the depth budget, so the parse moves to a thread of its
+    // own past the inline budget.
+    let fill = |open: &str, inner: &str, close: &str| {
+        let times = (MAX_STATEMENT_LENGTH - inner.len()) / (open.len() + close.len());
+        format!("{}{inner}{}", open.repeat(times), close.repeat(times))
+    };
+    for sql in [
+        fill("EXISTS(SELECT ", "*", " FROM \"TestTable\")"),
+        fill("EXISTS(SELECT*FROM ", "\"TestTable\"", ")"),
+    ] {
+        assert!(sql.len() > MAX_STATEMENT_LENGTH - 40);
+        let got = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || statement(&sql))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(got, EXISTS_OUTSIDE_TRANSACTION);
+    }
 }
 
 #[test]
@@ -263,6 +312,12 @@ fn a_construct_the_reading_does_not_cover_keeps_the_answer_of_main() {
         (format!("{e} = true"), "Unexpected token after expression"),
         (format!("size({e})"), "Unexpected term"),
         (format!("1 = {e}"), "Unexpected term"),
+        // The right side of IN after an EXISTS is not read as one (the
+        // service's answer is not measured).
+        (
+            format!("{e} AND a IN {e}"),
+            "Unexpected token after expression",
+        ),
         // An EXISTS outside the WHERE of the EXISTS that holds it.
         (
             w(&format!("pk = 'a' LIMIT {e}")),
@@ -281,8 +336,9 @@ fn a_transaction_keeps_its_answer_for_an_exists() {
     // Each answers as before the reading of an EXISTS in any position: the
     // refusal of a presence operand stops the parse at a comparison after the
     // call, a nested EXISTS is not read, and only an unclosed EXISTS answers
-    // the parenthesis (measured 2026-12-24: the service and `main` answer
-    // the first four with the `attribute_exists` text).
+    // the parenthesis (measured 2026-12-24: the service answers the first
+    // four with the `attribute_exists` text; the third and fourth answer the
+    // texts below on main a0fa9fbad and 1aaeec1c5 too).
     let presence =
         "Operator or function requires a document path; operator or function: attribute_exists";
     let mut rows = vec![

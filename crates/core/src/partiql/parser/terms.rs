@@ -292,7 +292,10 @@ impl Parser {
             return Err(self.trailing_error());
         }
         // The checks of a statement that would run do not apply to one that
-        // is refused by its form.
+        // is refused by its form, the table name rule of an EXISTS's FROM
+        // included (measured: `NOT EXISTS(SELECT * FROM "ab" ...)` answers the
+        // EXISTS text).
+        self.table = None;
         self.forget_findings();
         Err(ParseError::new(match form {
             BareForm::Operator => super::EXISTS_OUTSIDE_TRANSACTION.to_owned(),

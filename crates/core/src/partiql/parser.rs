@@ -199,13 +199,15 @@ fn parse_attempt(
 /// `sets` (see [`written_number_sets`]).
 ///
 /// Outside a transaction a statement is first read as one that holds an
-/// EXISTS in any position (see [`Parser::bare_term`]). That reading answers
-/// the EXISTS refusal, or an EXISTS left unclosed at the end of the statement,
-/// both measured. Any other failure of it stands for a construct this parser
-/// does not read inside the EXISTS, so the statement is read again as `main`
-/// read it, and that answer is the one given: the service's answer for such a
-/// statement is not known (measured 2026-12-24: `main` answered the cases
-/// measured).
+/// EXISTS in any position (see [`Parser::bare_term`]). That reading keeps the
+/// EXISTS refusal, and an EXISTS or a group left unclosed at the end of the
+/// statement (measured for an unclosed EXISTS; a group with no EXISTS of its
+/// own after one, `E AND (1 = 1`, is not measured). Any other failure of it
+/// stands for a construct this parser does not read inside the EXISTS, so the
+/// statement is read again as it was read before this reading, and that
+/// answer is given. It is not always the service's: for `E AND a IN (SELECT
+/// ...) = 1` and `(<<1>> OR [E])` the service answers the EXISTS text
+/// (measured 2026-12-24).
 fn parse_attempt_into(
     input: &str,
     parameters: Option<&[AttributeValue]>,
@@ -308,7 +310,9 @@ fn parse_once(
     // `DELETE FROM "t" t WHERE pk = 'x'` is the alias refusal). See [`walk`]
     // for the order around the operator count.
     let result = p.resolve(result);
-    let kept = p.unclosed || result.is_ok() || !(0..p.tokens.len()).any(|at| p.exists_at(at));
+    // A statement with no EXISTS reads the same both ways: the second reading
+    // would only cost time.
+    let kept = p.unclosed || !(0..p.tokens.len()).any(|at| p.exists_at(at));
     Some((result, kept))
 }
 
