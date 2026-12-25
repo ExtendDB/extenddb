@@ -25,6 +25,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 
 
 @pytest.fixture(scope="class")
@@ -214,3 +215,97 @@ class TestExpressionAttributeValuesEntries:
             ExpressionAttributeValues={":v": {"S": ""}},
         )
         assert resp["Count"] == 0
+
+
+
+KEY_FAULT = 'ExpressionAttributeValues contains invalid key: Syntax error; key: "b"'
+
+# (operation, request members that hold the expression and its values).
+# Query still answers the value fault for a structure fault beside a malformed
+# key, where DynamoDB answers the key fault (#1169, #1432, #1102, #2785), so the
+# key-first tests use the write operations.
+VALUE_OPERATIONS = {
+    "PutItem": lambda values: {
+        "Item": {"pk": {"S": "k"}},
+        "ConditionExpression": "pk = :c",
+        "ExpressionAttributeValues": values,
+    },
+    "UpdateItem": lambda values: {
+        "Key": {"pk": {"S": "k"}},
+        "UpdateExpression": "SET x = :c",
+        "ExpressionAttributeValues": values,
+    },
+    "Query": lambda values: {
+        "KeyConditionExpression": "pk = :c",
+        "ExpressionAttributeValues": values,
+    },
+}
+
+WRITE_OPERATIONS = ["PutItem", "UpdateItem"]
+
+
+def _values_message(dynamodb_client, hash_table, operation, values):
+    body = {"TableName": hash_table, **VALUE_OPERATIONS[operation](values)}
+    status, answer = client_post(dynamodb_client, operation, body)
+    assert status == 400, answer
+    return answer.get("message", answer.get("Message"))
+
+
+class TestValueContentFaultBeforeKey:
+    """A content fault in a value is refused ahead of a malformed key.
+
+    Measured 2026-12-24 (us-east-1), PutItem, UpdateItem and Query, each body
+    sent twice, in both member orders. Any value with no datatype, several,
+    an unknown datatype or a null, at any depth, puts the key fault first.
+    """
+
+    @pytest.mark.parametrize("operation", list(VALUE_OPERATIONS))
+    @pytest.mark.parametrize("key_first", [True, False])
+    @pytest.mark.parametrize(
+        "value, text",
+        [
+            ({"SS": ["a", "a"]}, "contains duplicates"),
+            ({"SS": []}, "may not be empty"),
+            ({"NULL": False}, "Null attribute value types must have the value of true"),
+            ({"M": {"y": {"SS": ["a", "a"]}}}, "contains duplicates"),
+            ({"L": [{"SS": ["a", "a"]}]}, "contains duplicates"),
+        ],
+    )
+    def test_content_fault_first(
+        self, dynamodb_client, hash_table, operation, key_first, value, text
+    ):
+        pairs = [("b", {"S": "p"}), (":c", value)]
+        values = dict(pairs if key_first else reversed(pairs))
+        message = _values_message(dynamodb_client, hash_table, operation, values)
+        assert text in message
+
+    @pytest.mark.parametrize("operation", WRITE_OPERATIONS)
+    @pytest.mark.parametrize(
+        "other",
+        [
+            {},
+            {"M": {"y": {}, "z": {"SS": ["a", "a"]}}},
+            {"L": [{}, {"SS": ["a", "a"]}]},
+            {"S": "a", "N": "1"},
+            {"S": None},
+            None,
+            {"X": "1"},
+            {"M": {"y": {"X": "1"}}},
+            {"M": {"y": None}},
+            {"L": [None]},
+            {"SS": ["a", None]},
+            {"NS": ["1", None]},
+            {"SS": ["a", "a", None]},
+        ],
+    )
+    def test_structure_fault_leaves_key_first(self, dynamodb_client, hash_table, operation, other):
+        values = {"b": {"S": "p"}, ":c": other}
+        assert _values_message(dynamodb_client, hash_table, operation, values) == KEY_FAULT
+
+    @pytest.mark.parametrize("operation", WRITE_OPERATIONS)
+    @pytest.mark.parametrize("second", [{"S": None}, None, {"X": "1"}, {"BOOL": None}])
+    def test_content_fault_beside_a_structure_fault_leaves_key_first(
+        self, dynamodb_client, hash_table, operation, second
+    ):
+        values = {"b": {"S": "p"}, ":c": {"SS": ["a", "a"]}, ":d": second}
+        assert _values_message(dynamodb_client, hash_table, operation, values) == KEY_FAULT
