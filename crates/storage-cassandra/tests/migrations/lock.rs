@@ -82,6 +82,42 @@ async fn the_lock_holds_for_three_ttls_and_a_killed_holder_frees_it_within_one_t
     next.release().await;
 }
 
+/// A release whose first delete loses its connection still removes the row,
+/// instead of leaving it to the TTL. The lock is taken and released through
+/// a proxy that drops the delete and closes its connection.
+#[tokio::test]
+async fn a_release_whose_first_delete_loses_its_connection_still_deletes_the_row() {
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let setup = session().await;
+    let (prefix, _drops) = new_prefix("relretry");
+    let catalog = format!("{prefix}_catalog");
+    keyspace(&setup, &catalog).await;
+    cql(
+        &setup,
+        &format!("CREATE TABLE {catalog}.settings (key text PRIMARY KEY, value text)"),
+    )
+    .await;
+    let proxy =
+        migrations_support::SilencingProxy::in_front_of(helpers::test_contact_point()).await;
+    let lock = MigrationLock::acquire(
+        proxy.session().await,
+        &catalog,
+        LeaseTimes::DEFAULT,
+        TIMEOUT,
+    )
+    .await
+    .expect("take the lock");
+    assert!(lock_row_exists(&setup, &catalog).await);
+    proxy.drop_next_request("DELETE FROM");
+    lock.release().await;
+    assert!(
+        !lock_row_exists(&setup, &catalog).await,
+        "the lock row is left after the release"
+    );
+}
+
 /// Whether the lock row of `catalog` exists, read at `LOCAL_SERIAL`. A read
 /// that fails counts as the row still there.
 async fn lock_row_exists(session: &Arc<CassandraSession>, catalog: &str) -> bool {

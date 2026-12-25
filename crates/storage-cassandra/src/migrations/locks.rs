@@ -39,6 +39,17 @@ use crate::cassandra_util::CassandraSession;
 /// The `settings` key of the lock row.
 pub(crate) const LOCK_KEY: &str = "migration_lock";
 
+/// How long [`MigrationLock::release`] goes on starting new attempts of the
+/// fenced delete of its lock row before it leaves the row to its TTL. It
+/// spans the driver's longest delay (5 s) before it reconnects to a node
+/// whose connection dropped. An attempt that gets no answer takes the 10 s
+/// request bound, so it is the last one.
+const RELEASE_DELETE_BUDGET: Duration = Duration::from_secs(6);
+
+/// The first pause between those attempts. Each later pause doubles, up to
+/// 1 s.
+const RELEASE_DELETE_PAUSE: Duration = Duration::from_millis(100);
+
 /// The times of the lock's lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseTimes {
@@ -397,6 +408,10 @@ impl MigrationLock {
     /// Release the lock: wait for schema agreement, so the next holder
     /// starts on a schema every node has, then delete the row if this lock
     /// still holds it. A second call does nothing.
+    ///
+    /// A retryable error on the delete is retried, since the fenced delete
+    /// (`IF value = ?`) is idempotent; a delete that never lands leaves the
+    /// row to its TTL.
     pub async fn release(&self) {
         self.renewal.abort();
         if self.check().is_err() {
@@ -411,15 +426,27 @@ impl MigrationLock {
             "DELETE FROM {}.settings WHERE key = '{LOCK_KEY}' IF value = ?",
             self.keyspace
         );
-        if let Err(e) = lwt(
-            &self.session,
-            &cql,
-            cdrs_tokio::query_values!(self.token.as_str()),
-            "release the migration lock",
-        )
-        .await
-        {
-            tracing::warn!("{e}; the lock expires within its TTL");
+        let started = Instant::now();
+        let mut pause = RELEASE_DELETE_PAUSE;
+        loop {
+            match lwt(
+                &self.session,
+                &cql,
+                cdrs_tokio::query_values!(self.token.as_str()),
+                "release the migration lock",
+            )
+            .await
+            {
+                Ok(_) => return,
+                Err(e) if !retryable(&e) || started.elapsed() + pause > RELEASE_DELETE_BUDGET => {
+                    tracing::warn!("{e}; the lock expires within its TTL");
+                    return;
+                }
+                Err(_) => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+            }
         }
     }
 }
