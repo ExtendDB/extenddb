@@ -11,23 +11,24 @@ use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
 
-const EMPTY_NAME: &str =
+pub(super) const EMPTY_NAME: &str =
     "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
-const NO_EXPRESSION: &str = "ExpressionAttributeNames can only be specified when using expressions";
-const SELECT: &str = "Value 'NOPE' at 'select' failed to satisfy constraint: Member must satisfy \
+pub(super) const NO_EXPRESSION: &str =
+    "ExpressionAttributeNames can only be specified when using expressions";
+pub(super) const SELECT: &str = "Value 'NOPE' at 'select' failed to satisfy constraint: Member must satisfy \
                       enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, \
                       ALL_PROJECTED_ATTRIBUTES]";
-const RCC: &str = "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: Member \
+pub(super) const RCC: &str = "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: Member \
                    must satisfy enum value set: [INDEXES, TOTAL, NONE]";
-const LIMIT: &str = "Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
-const SEGMENT: &str = "Value '-1' at 'segment' failed to satisfy constraint: Member must have \
+pub(super) const LIMIT: &str = "Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+pub(super) const SEGMENT: &str = "Value '-1' at 'segment' failed to satisfy constraint: Member must have \
                        value greater than or equal to 0";
-const TOTAL: &str = "Value '0' at 'totalSegments' failed to satisfy constraint: Member must have \
+pub(super) const TOTAL: &str = "Value '0' at 'totalSegments' failed to satisfy constraint: Member must have \
                      value greater than or equal to 1";
-const ARN: &str = "arn:aws:dynamodb:us-east-1:111122223333:table/ab";
-const UNREADABLE: &str = r#"{":z": {"S": "a", "X": "1"}}"#;
+pub(super) const ARN: &str = "arn:aws:dynamodb:us-east-1:111122223333:table/ab";
+pub(super) const UNREADABLE: &str = r#"{":z": {"S": "a", "X": "1"}}"#;
 
-fn errors(clauses: &[&str]) -> String {
+pub(super) fn errors(clauses: &[&str]) -> String {
     let count = clauses.len();
     let plural = if count == 1 { "" } else { "s" };
     format!(
@@ -39,7 +40,7 @@ fn errors(clauses: &[&str]) -> String {
 /// A body with `names` and `values` as JSON text, so the members keep the
 /// order written, a filter on `#a` unless `members` names another, and
 /// `members` beside them.
-fn body(names: &str, values: Option<&str>, members: &Value) -> Value {
+pub(super) fn body(names: &str, values: Option<&str>, members: &Value) -> Value {
     let mut body = json!({"TableName": "t", "FilterExpression": "attribute_exists(#a)"});
     if !names.is_empty() {
         body["ExpressionAttributeNames"] = serde_json::from_str(names).expect("names are JSON");
@@ -58,7 +59,7 @@ fn body(names: &str, values: Option<&str>, members: &Value) -> Value {
 }
 
 /// Fail with every row whose answer differs from the expected one.
-fn assert_answers(rows: &[(Value, String)]) {
+pub(super) fn assert_answers(rows: &[(Value, String)]) {
     let failures: Vec<String> = rows
         .iter()
         .filter_map(|(body, expected)| {

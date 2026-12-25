@@ -231,15 +231,15 @@ fn a_null_name_beside_an_unreadable_value_answers_the_empty_name() {
 /// An `ExclusiveStartKey` with an empty AttributeValue beside a null name
 /// answers the starting key text, as `main` does since #1444 and as the
 /// service does (the reviewers of #1617, 2026-12-08), in either member order; the check of a
-/// body without a null name is unchanged. A null name and a number fault in
-/// the values answer the number, which comes first.
+/// body without a null name is unchanged. Beside a number fault in the values
+/// the start key answers too (measured 2026-12-25, each body twice, used or
+/// unused `:n`, on `Query` and `Scan`).
 #[test]
 fn a_null_name_beside_an_invalid_start_key_answers_the_start_key() {
     let empty = "The provided starting key is invalid: Supplied AttributeValue is empty, must \
                  contain exactly one of the supported datatypes";
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
-    let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
     let rows = [
         (
             r##"{"#a": null}"##,
@@ -254,7 +254,7 @@ fn a_null_name_beside_an_invalid_start_key_answers_the_start_key() {
         (
             r##"{"#a": null}"##,
             json!({":n": {"N": "bob"}, "ExclusiveStartKey": {"pk": {}}}),
-            wrapped,
+            empty.to_owned(),
         ),
         (
             r##"{"#a": null}"##,

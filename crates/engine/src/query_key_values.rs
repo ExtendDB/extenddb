@@ -29,7 +29,7 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
+    Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
@@ -329,8 +329,9 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            |_| Vec::new(),
+            |_| (None, None),
             validate_table_arn_names_and_parameter_mix,
+            |_| Ok(()),
         );
     }
 
@@ -367,8 +368,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
 }
 
 /// The checks `unreadable_value_checks` makes after the enums and `Limit`:
-/// the table ARN, names without an expression, then the parameter mix
-/// (measured 2026-12-25, each body twice: beside `{"#a": null}`, a short
+/// the table ARN, names without an expression, the parameter mix, then
+/// values without an expression (measured 2026-12-25, each body twice: beside `{"#a": null}`, a short
 /// table ARN answers ahead of a mix and an invalid names key, and
 /// `KeyConditions` alone answers the names text).
 fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
@@ -383,7 +384,11 @@ fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), Dynamo
             "ProjectionExpression",
         ],
     )?;
-    validate_no_parameter_mix(body)
+    validate_no_parameter_mix(body)?;
+    unreadable::values_without_expression(
+        body,
+        &[ExpressionKind::Filter, ExpressionKind::KeyCondition],
+    )
 }
 
 /// The expression and non-expression parameter mix check.
@@ -731,6 +736,8 @@ mod tests;
 #[cfg(test)]
 mod request_order_tests;
 
+#[cfg(test)]
+mod null_name_order_tests;
 #[cfg(test)]
 mod unreadable_tests;
 
