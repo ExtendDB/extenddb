@@ -8843,7 +8843,20 @@ impl TableEngine for CouchbaseEngine {
         input: CreateTableInput,
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_string();
-        Box::pin(async move { self.create_table_inner(&account_id, input, None).await })
+        Box::pin(async move {
+            let name = input.table_name.clone();
+            let started = std::time::Instant::now();
+            let out = self.create_table_inner(&account_id, input, None).await;
+            // A 503 or 500 leaves no trace otherwise: name the table, the time the
+            // call took and the reason, so a burst of them can be traced.
+            if let Err(e @ (StorageError::Transient(_) | StorageError::Internal(_))) = &out {
+                tracing::warn!(
+                    "CreateTable {name} failed after {} ms: {e}",
+                    started.elapsed().as_millis()
+                );
+            }
+            out
+        })
     }
 
     fn delete_table(
