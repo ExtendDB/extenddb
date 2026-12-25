@@ -133,13 +133,42 @@ def test_transact_write_items_refuses_it_before_the_transaction(
     assert _stored(dynamodb_client, table) == ITEM
 
 
+@pytest.mark.parametrize(
+    "operation", ["execute_statement", "execute_transaction", "batch_execute_statement"]
+)
 @pytest.mark.parametrize("value", ["(n + 1) + 1", "n + (1 + 1)"])
-def test_a_statement_runs_a_sum_in_an_operand_group(dynamodb_client, table, value):
+def test_a_statement_runs_a_sum_in_an_operand_group(dynamodb_client, table, value, operation):
     dynamodb_client.put_item(TableName=table, Item=ITEM)
-    dynamodb_client.execute_statement(
-        Statement=f"UPDATE \"{table}\" SET a = {value} WHERE pk = '{PK}'"
-    )
+    statement = {"Statement": f"UPDATE \"{table}\" SET a = {value} WHERE pk = '{PK}'"}
+    if operation == "execute_statement":
+        dynamodb_client.execute_statement(**statement)
+    elif operation == "execute_transaction":
+        dynamodb_client.execute_transaction(TransactStatements=[statement])
+    else:
+        response = dynamodb_client.batch_execute_statement(Statements=[statement])
+        assert "Error" not in response["Responses"][0]
     assert _stored(dynamodb_client, table)["a"] == {"N": "12"}
+
+
+@pytest.mark.parametrize("value", ["(n + 1) + 1", "n + (1 + 1)"])
+def test_a_statement_with_the_sum_and_a_value_too_deep_meets_the_item_check(
+    dynamodb_client, table, value
+):
+    dynamodb_client.put_item(TableName=table, Item=ITEM)
+    deep: dict = {"S": "leaf"}
+    for _ in range(32):
+        deep = {"M": {"n": deep}}
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client.execute_statement(
+            Statement=f"UPDATE \"{table}\" SET a = {value}, x = ? WHERE pk = '{PK}'",
+            Parameters=[deep],
+        )
+    error = exc_info.value.response["Error"]
+    assert (error["Code"], error["Message"]) == (
+        "ValidationException",
+        "Nesting Levels have exceeded supported limits",
+    )
+    assert _stored(dynamodb_client, table) == ITEM
 
 
 @pytest.mark.parametrize("value, stored", ACCEPTED, ids=[r[0] for r in ACCEPTED])
