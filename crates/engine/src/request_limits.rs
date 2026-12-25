@@ -401,6 +401,36 @@ pub fn check_request_item_counts(
     Ok(())
 }
 
+/// [`check_request_item_counts`] for a request whose tables are in more than
+/// one account, which the server then refuses with the single account text.
+///
+/// A batch within the counts of [`check_batch_counts`] and over its total
+/// gets that text where it would get the total, "Too many items requested for
+/// the <operation> call". Every other fault keeps its answer. For an empty key
+/// value, an item without its key, two type descriptors and a `B` value
+/// without its padding, the service also answers the single account text, and
+/// these faults reach the total here. For other faults of the body, such as an
+/// empty set or a number it cannot read, the service answers the fault in some
+/// requests and the single account text in others (measured 2026-12-25).
+///
+/// # Errors
+///
+/// Returns the error of [`check_request_item_counts`], except as above.
+pub fn check_mixed_account_item_counts(
+    operation: &str,
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let (_, total) = raw_checks(operation, body);
+    match (check_request_item_counts(operation, body, limits), total) {
+        (
+            Err(DynamoDbError::ValidationException(fault)),
+            Err(DynamoDbError::ValidationException(count)),
+        ) if fault == count => Ok(()),
+        (checked, _) => checked,
+    }
+}
+
 /// [`check_batch_counts`] and [`check_batch_total`] of a raw batch `body`,
 /// each on its own: the count of an entry of `RequestItems` is the length of
 /// its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
@@ -699,6 +729,10 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     (seen.empty_request && seen.refused)
         .then_some(DynamoDbError::SerializationException(String::new()))
 }
+
+#[cfg(test)]
+#[path = "request_limits_mixed_tests.rs"]
+mod mixed_tests;
 
 #[cfg(test)]
 mod tests {

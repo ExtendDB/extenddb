@@ -317,6 +317,34 @@ def test_tables_in_more_than_one_account_are_refused(env, table, policy):
             assert _error(call) == MIXED_ACCOUNTS, account
 
 
+@pytest.mark.parametrize("policy", [NO_POLICY, ALLOW_ALL], ids=["no-policy", "admin"])
+def test_a_batch_over_its_total_in_more_than_one_account(env, table, policy):
+    # Measured 2026-12-25, each body twice: within the table and per-table
+    # counts, a batch over its total in more than one account gets the single
+    # account text, and an enum fault comes ahead of it. A batch over its total
+    # in one account that does not exist gets the total.
+    d = _principal(env, policy)["dynamodb"]
+    region = env["region"]
+    own = table["name"]
+    put = {"PutRequest": {"Item": KEY}}
+    keys = [{"pk": {"S": f"k{i}"}} for i in range(51)]
+    for account in (env["known"], env["unknown"]):
+        t = f"arn:aws:dynamodb:{region}:{account}:table/{table['name']}"
+        writes = {own: [put] * 13, t: [put] * 13}
+        assert _error(lambda: d.batch_write_item(RequestItems=writes)) == MIXED_ACCOUNTS, account
+        gets = {own: {"Keys": keys}, t: {"Keys": keys[:50]}}
+        assert _error(lambda: d.batch_get_item(RequestItems=gets)) == MIXED_ACCOUNTS, account
+        code, msg = _error(lambda: d.batch_get_item(RequestItems=gets, ReturnConsumedCapacity="BAD"))
+        assert code == "ValidationException", account
+        assert msg.startswith("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'"), msg
+    t = f"arn:aws:dynamodb:{region}:{env['unknown']}:table/{table['name']}"
+    other = {t: [put] * 13, t + "x": [put] * 13}
+    assert _error(lambda: d.batch_write_item(RequestItems=other)) == (
+        "ValidationException",
+        "Too many items requested for the BatchWriteItem call",
+    )
+
+
 def test_shape_checks_run_before_a_known_accounts_denial(env, table):
     # Measured 2026-11-03: an index or backup ARN in ResourceArn gets the
     # shape ValidationException in an account that exists and "Access is
