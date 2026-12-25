@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The check a request body gets before authentication refuses what the parse
-//! after authentication refuses (#1416).
+//! after authentication refuses (#1416), except the two raw value texts that
+//! `serde_json` refuses from 1.0.157. The check accepts those, so the caller's
+//! authentication answers first.
 //!
 //! `check_request_value` reads a body without a tree. These tests compare it
 //! with `parse_request_value` over mutated bodies, pin the answer of the
@@ -38,7 +40,10 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
     // byte, digit, structural bytes); every result gets the same answer from
     // both. The last seeds carry the raw value key: as the first key, as a
     // later key, nested, with a string, a number and an object for a value,
-    // with a second member, and with a raw value inside a raw value.
+    // and with a second member. Seeds with a raw value inside a raw value, or
+    // with a text that one byte turns into a text with whitespace at an end,
+    // are left out: the parse refuses such a body and the check accepts it.
+    // The next test pins them.
     let raw_seeds: Vec<Vec<u8>> = [
         format!(r#"{{{RAW}:"x"}}"#),
         format!(r#"{{{RAW}:"[1,2]"}}"#),
@@ -47,15 +52,12 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         format!(r#"{{{RAW}:"1","y":2}}"#),
         format!(r#"{{"a":{{{RAW}:"[1]"}}}}"#),
         format!(r#"{{"y":1,{RAW}:"[1]"}}"#),
-        format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
-        format!(r#"{{{RAW}:"[1] x"}}"#),
         format!(r#"{{{RAW}:"\ud800"}}"#),
         format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}},{{{RAW}:"{{}}"}}]"#),
         format!(r#"[{{{RAW}:"[1]"}},{{"a":{{{RAW}:"{{}}"}}}}]"#),
     ]
     .into_iter()
     .map(String::into_bytes)
-    .chain([raw_wrapped(3, b"[1,\"a\\n\"]"), raw_wrapped(3, b"[1,01]")])
     .collect();
     let mut seeds: Vec<&[u8]> = vec![
         br#"{"TableName":"t","Item":{"pk":{"S":"a\u00e9\n"},"n":{"N":"12"},"l":{"L":[{"BOOL":true},{"NULL":true}]}}}"#,
@@ -117,15 +119,11 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         (format!(r"{{{RAW}:1}}"), false),
         (format!(r#"{{{RAW}:"1","y":2}}"#), false),
         (format!(r#"{{"y":1,{RAW}:"[1]"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), true),
         (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
+        (format!(r#"{{{RAW}:"[1] x"}}"#), false),
     ];
     let mut rows = rows;
     rows.extend([
-        (
-            String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
-            true,
-        ),
         (String::from_utf8(raw_wrapped(5, b"[1,01]")).unwrap(), false),
         (
             String::from_utf8(raw_wrapped(5, b"[1,\"\\ud800\"]")).unwrap(),
@@ -160,6 +158,27 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
             "check of {}",
             String::from_utf8_lossy(body)
         );
+    }
+    // `serde_json` refuses these from 1.0.157 and the check accepts them: a
+    // raw value inside a raw value, at any depth of its text, and a text with
+    // whitespace at either end.
+    for body in [
+        format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
+        format!(r#"{{{RAW}:"[1,{{{RAW_IN_STRING}:\"2\"}}]"}}"#),
+        String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
+        format!(r#"{{{RAW}:" [1]"}}"#),
+        format!(r#"{{{RAW}:"\t[1]"}}"#),
+        format!(r#"{{{RAW}:"[1]\n"}}"#),
+        format!(r#"{{{RAW}:"[1]\r"}}"#),
+    ] {
+        let body = body.as_bytes();
+        let depth = nesting_depth(body);
+        let shown = String::from_utf8_lossy(body);
+        assert!(
+            parse_request_value(body, depth).is_err(),
+            "parse of {shown}"
+        );
+        assert!(check_request_value(body, depth).is_ok(), "check of {shown}");
     }
 }
 
@@ -216,12 +235,12 @@ impl extenddb_auth::AuthProvider for AnyCaller {
     }
 }
 
-/// `ListTables` with `body` on `state`: the status and the error type.
-async fn answer(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String) {
+/// `operation` with `body` on `state`: the status and the error type.
+async fn answer(state: &Arc<AppState>, operation: &str, body: &[u8]) -> (StatusCode, String) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
-        HeaderValue::from_static("DynamoDB_20120810.ListTables"),
+        HeaderValue::from_str(&format!("DynamoDB_20120810.{operation}")).unwrap(),
     );
     let response = crate::handler::handle_request(
         State(state.clone()),
@@ -246,18 +265,59 @@ async fn the_raw_value_key_is_refused_before_and_after_authentication() {
     // caller is refused, the answer is the serialization fault, as on a build
     // without the check; where the caller is accepted, the parse after
     // authentication refuses it the same way. A body the parse accepts keeps
-    // the answer of the caller's authentication.
+    // the answer of the caller's authentication, and so does a body the parse
+    // refuses only from `serde_json` 1.0.157, as DynamoDB answers. A known
+    // caller gets the parse's refusal of such a body, where DynamoDB reads the
+    // key as an ordinary member (#2076). The PutItem rows hold the raw values
+    // in an item attribute. The last one nests 100 of them, each text 60
+    // `{"L":[` wrappers around the next: `serde_json` 1.0.150 overflows the
+    // stack on it, and so does any reader that reads each raw value text with
+    // a new deserializer from inside the read of the text that holds it.
     let refused = format!(r#"{{{RAW}:"x"}}"#);
     let accepted = format!(r#"{{{RAW}:"[1]"}}"#);
+    let whitespace = format!(r#"{{{RAW}:" [1]"}}"#);
+    let nested = format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#);
+    let put_whitespace =
+        format!(r#"{{"TableName":"t","Item":{{"pk":{{{RAW}:" {{\"S\":\"k\"}}"}}}}}}"#);
+    let put_nested = put_item_of_raw_values(2);
+    let put_deep = put_item_of_raw_values(100);
     let unknown = server_with(Arc::new(NoCaller)).await;
     let known = server_with(Arc::new(AnyCaller)).await;
-    for (state, body, expected) in [
-        (&unknown, &refused, "SerializationException"),
-        (&known, &refused, "SerializationException"),
-        (&unknown, &accepted, "MissingAuthenticationTokenException"),
+    let (no_token, serialization) = (
+        "MissingAuthenticationTokenException",
+        "SerializationException",
+    );
+    for (state, operation, body, expected) in [
+        (&unknown, "ListTables", &refused, serialization),
+        (&known, "ListTables", &refused, serialization),
+        (&unknown, "ListTables", &accepted, no_token),
+        (&unknown, "ListTables", &whitespace, no_token),
+        (&known, "ListTables", &whitespace, serialization),
+        (&unknown, "ListTables", &nested, no_token),
+        (&known, "ListTables", &nested, serialization),
+        (&unknown, "PutItem", &put_whitespace, no_token),
+        (&known, "PutItem", &put_whitespace, serialization),
+        (&unknown, "PutItem", &put_nested, no_token),
+        (&known, "PutItem", &put_nested, serialization),
+        (&known, "PutItem", &put_deep, serialization),
     ] {
-        let (status, error) = answer(state, body.as_bytes()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(error, expected, "{body}");
+        let (status, error) = answer(state, operation, body.as_bytes()).await;
+        let shown = &body[..body.len().min(200)];
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operation} {shown}");
+        assert_eq!(error, expected, "{operation} {shown}");
     }
+}
+
+/// A PutItem whose attribute `pk` is `levels` raw values, each text 60
+/// `{"L":[` wrappers around the next. Quotes and backslashes are written as
+/// `\u0022` and `\u005c`, so the body grows with the square of `levels`
+/// (`raw_wrapped` doubles it at each level).
+fn put_item_of_raw_values(levels: usize) -> String {
+    let mut value = String::from(r#"{"S":"x"}"#);
+    for _ in 0..levels {
+        let text = format!("{}{value}{}", r#"{"L":["#.repeat(60), "]}".repeat(60));
+        let text = text.replace('\\', r"\u005c").replace('"', r"\u0022");
+        value = format!(r#"{{{RAW}:"{text}"}}"#);
+    }
+    format!(r#"{{"TableName":"t","Item":{{"pk":{value}}}}}"#)
 }
