@@ -53,7 +53,7 @@ pub(super) struct SearchVectorsInput {
 /// else the first missing member in declaration order. A missing member
 /// answers only after every member was read without a type error.
 /// `ReturnConsumedCapacity` is read as text and checked in [`check`], right
-/// after the `TopK` lower bound. A `null` reads as a left-out member. The
+/// after the name checks. A `null` reads as a left-out member. The
 /// review of #1842 measured the service answering the enum error after the
 /// type errors, the `IndexName` length, a `SearchVector` of `[]` or over 4096
 /// elements and a `TopK` below 1, and before a `TopK` above 100, the
@@ -80,31 +80,21 @@ pub(super) async fn check(
     storage: &Arc<dyn StorageEngine>,
     account_id: &str,
     limits: &LimitsConfig,
+    table_arn: &(dyn Fn(&str) -> Result<(), DynamoDbError> + Sync),
 ) -> Result<Checked, DynamoDbError> {
     let input = read(body).map_err(read_error)?;
 
-    crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
-
     // Request-shape validation runs before the table lookup, so a malformed
     // request against a missing table reports the validation error rather than
-    // ResourceNotFound.
+    // ResourceNotFound. The request checks answer ahead of the backend's
+    // vector search refusal.
+    check_member_bounds(&input)?;
+    check_names(&input, table_arn)?;
 
-    crate::check_index_name_length(&input.index_name)?;
+    crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
-    // SearchVector length.
-    check_search_vector_length(&input.search_vector)?;
-
-    // TopK lower bound, with the standard constraint message.
-    if input.top_k < 1 {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'TopK' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1"
-                .to_owned(),
-        ));
-    }
-
-    // ReturnConsumedCapacity, right after the TopK lower bound: the service
-    // answers its enum error after these checks and before the ones below.
+    // ReturnConsumedCapacity, after the name checks: the service answers its
+    // enum error after those checks and before the ones below.
     let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
         None => ReturnConsumedCapacity::default(),
         Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
@@ -150,13 +140,82 @@ pub(super) async fn check(
     })
 }
 
-/// Whether the body lacks a required member. The server calls this ahead of
-/// the table name gate, because the service names the missing member before
-/// it refuses the table or index name. It looks at the keys only, so it does
-/// not read the body.
-pub(super) fn lacks_required_member(body: &Value) -> bool {
-    body.as_object()
-        .is_some_and(|members| REQUIRED.iter().any(|member| !members.contains_key(*member)))
+/// The member bounds: the `IndexName` length, the `SearchVector` length, the
+/// `TableName` length of 1 to 1024 and a `TopK` below 1. The service lists
+/// every one that fails in one message, in that order (measured on
+/// 2026-12-25 in us-east-1, each request twice).
+fn check_member_bounds(input: &SearchVectorsInput) -> Result<(), DynamoDbError> {
+    use extenddb_core::validation::table_name_length::{
+        MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT,
+    };
+    let mut clauses: Vec<String> = Vec::new();
+    clauses.extend(crate::index_name_length::index_name_length_clause(
+        &input.index_name,
+    ));
+    clauses.extend(search_vector_length_clause(&input.search_vector));
+    // shortcut: counted in code points like the bare name; UTF-16 was not measured.
+    let table_length = input.table_name.chars().count();
+    if table_length == 0 || table_length > MEMBER_MAX {
+        let bound = if table_length == 0 {
+            MEMBER_TOO_SHORT
+        } else {
+            MEMBER_TOO_LONG
+        };
+        clauses.push(format!(
+            "Value at 'TableName' failed to satisfy constraint: {bound}"
+        ));
+    }
+    if input.top_k < 1 {
+        clauses.push(
+            "Value at 'TopK' failed to satisfy constraint: \
+             Member must have value greater than or equal to 1"
+                .to_owned(),
+        );
+    }
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&clauses),
+    ))
+}
+
+/// The name checks, after the member bounds and before every other check: a
+/// bare table name of fewer than 3 or more than 255 characters gets that
+/// length clause, a name outside the pattern the pattern clause, a table ARN
+/// the ARN rules of `table_arn`, and then an `IndexName` outside the pattern
+/// the pattern clause. Each answer is one clause with no count in front
+/// (measured on 2026-12-25 in us-east-1, each request twice).
+fn check_names(
+    input: &SearchVectorsInput,
+    table_arn: &(dyn Fn(&str) -> Result<(), DynamoDbError> + Sync),
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::validation::table_name_length::{PATTERN_CLAUSE, TOO_LONG, TOO_SHORT};
+    let name = input.table_name.as_str();
+    let one = |value: &str, location: &str, clause: &str| {
+        DynamoDbError::ValidationException(format!(
+            "Value '{value}' at '{location}' failed to satisfy constraint: {clause}"
+        ))
+    };
+    if name.starts_with("arn:") {
+        table_arn(name)?;
+    } else {
+        match name.chars().count() {
+            ..3 => return Err(one(name, "tableName", TOO_SHORT)),
+            256.. => return Err(one(name, "tableName", TOO_LONG)),
+            _ if !in_pattern(name) => return Err(one(name, "tableName", PATTERN_CLAUSE)),
+            _ => {}
+        }
+    }
+    if !in_pattern(&input.index_name) {
+        return Err(one(&input.index_name, "indexName", PATTERN_CLAUSE));
+    }
+    Ok(())
+}
+
+fn in_pattern(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
 }
 
 fn is_missing_member(msg: &str) -> bool {
@@ -186,25 +245,32 @@ fn read_error(e: serde_json::Error) -> DynamoDbError {
 }
 
 /// Check the length bounds of a `SearchVector` (1..=`MAX_SEARCH_VECTOR_LENGTH`).
+#[cfg(test)]
 pub(super) fn check_search_vector_length(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
-    if values.is_empty() {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'SearchVector' failed to satisfy constraint: \
-             Member must have length greater than or equal to 1"
-                .to_owned(),
-        ));
+    match search_vector_length_clause(values) {
+        None => Ok(()),
+        Some(clause) => Err(DynamoDbError::ValidationException(format!(
+            "1 validation error detected: {clause}"
+        ))),
     }
-    if values.len() > MAX_SEARCH_VECTOR_LENGTH {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'SearchVector' failed to satisfy constraint: \
-             Member must have length less than or equal to {MAX_SEARCH_VECTOR_LENGTH}"
-        )));
-    }
-    Ok(())
+}
+
+/// The clause of a `SearchVector` outside its length bounds, or `None`.
+fn search_vector_length_clause(values: &[AttributeValue]) -> Option<String> {
+    let bound = if values.is_empty() {
+        "greater than or equal to 1".to_owned()
+    } else if values.len() > MAX_SEARCH_VECTOR_LENGTH {
+        format!("less than or equal to {MAX_SEARCH_VECTOR_LENGTH}")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Value at 'SearchVector' failed to satisfy constraint: Member must have length {bound}"
+    ))
 }
 
 /// Convert a `SearchVector` into `f32`. Every element must be a finite
-/// number. The length is checked by [`check_search_vector_length`], which
+/// number. The length is checked by [`check_member_bounds`], which
 /// runs ahead of this.
 pub(super) fn parse_search_vector_elements(
     values: &[AttributeValue],

@@ -41,9 +41,10 @@
 //!   the text of `extenddb_engine::check_index_name_length` and no pattern
 //!   clause, ahead of the `TableName` pattern and ARN checks and after a
 //!   member of the wrong JSON type (measured 2026-12-10). A
-//!   `SearchVectors` request leaves it to the request checks the handler
-//!   runs next, which answer a missing member ahead of it, as the service
-//!   does.
+//!   `SearchVectors` request gets its member bounds and name checks from the
+//!   request checks the handler runs first
+//!   (`extenddb_engine::check_search_vectors_request`), so a request that
+//!   reaches this gate passes them.
 //! - `ListStreams` has its own validator: `TableName must be at least 3
 //!   characters long and at most 255 characters long`, measured for a U+0000
 //!   name, and on 2026-11-04 for a table ARN and for `abc:def`; applied to

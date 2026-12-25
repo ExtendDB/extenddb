@@ -56,10 +56,11 @@ struct SearchVectorsOutput {
 pub struct CheckedSearchVectors(request::Checked);
 
 /// The checks of a `SearchVectors` request that need no table: the body,
-/// the backend's vector search, `IndexName`, `SearchVector`, `TopK`, the
-/// expression maps, the projection and the search condition. The service
-/// makes them before it authorizes the request, so the server calls this
-/// ahead of the IAM decision.
+/// the member bounds, the table and index names, the backend's vector search,
+/// `TopK`, the expression maps, the projection and the search condition. The
+/// service makes them before it authorizes the request, so the server calls
+/// this ahead of the IAM decision. `table_arn` checks a `TableName` that is a
+/// table ARN, in its place among the name checks.
 ///
 /// # Errors
 ///
@@ -69,18 +70,11 @@ pub async fn check_search_vectors_request(
     storage: &std::sync::Arc<dyn extenddb_storage::StorageEngine>,
     account_id: &str,
     limits: &extenddb_core::limits::LimitsConfig,
+    table_arn: &(dyn Fn(&str) -> Result<(), DynamoDbError> + Sync),
 ) -> Result<CheckedSearchVectors, DynamoDbError> {
-    request::check(body, storage, account_id, limits)
+    request::check(body, storage, account_id, limits, table_arn)
         .await
         .map(CheckedSearchVectors)
-}
-
-/// Whether a `SearchVectors` body lacks a required member. The service names
-/// the member before it refuses a table or index name, so the server runs
-/// [`check_search_vectors_request`] for such a body ahead of its name gate.
-#[must_use]
-pub fn search_vectors_lacks_required_member(body: &Value) -> bool {
-    request::lacks_required_member(body)
 }
 
 /// Handle a `SearchVectors` request.
@@ -93,7 +87,11 @@ pub async fn handle_search_vectors(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let checked = request::check(&body, &ctx.storage, &ctx.account_id, &ctx.limits).await?;
+    // The ARN rules are the server's, which checks the ARN before dispatch.
+    let checked = request::check(&body, &ctx.storage, &ctx.account_id, &ctx.limits, &|_| {
+        Ok(())
+    })
+    .await?;
     search(checked, ctx).await
 }
 
@@ -411,6 +409,10 @@ fn search_request_bytes(
 #[cfg(test)]
 #[path = "search_vectors_order_tests.rs"]
 mod order_tests;
+
+#[cfg(test)]
+#[path = "search_vectors_name_tests.rs"]
+mod name_tests;
 
 #[cfg(test)]
 mod tests {

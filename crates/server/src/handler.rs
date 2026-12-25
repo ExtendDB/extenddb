@@ -564,35 +564,33 @@ async fn serve_request(
     }
 
     // A SearchVectors request is checked before it is authorized, as far as
-    // the checks need no table: the body, IndexName, SearchVector, TopK, the
-    // expression maps, the projection and the search condition. They run once
-    // the table name passes `check_table_name_chars`, or at once for a body
-    // that lacks a required member, which the service names before it refuses
-    // a name. Otherwise a table name outside its pattern answers first, from
-    // `authorize_request`, and no length check applies to the table name here
-    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
-    // answers ahead of that pattern check, as the gate passes it on to these
-    // checks. The checked request goes to the engine at dispatch, so the
-    // checks run once. A failure is recorded in the request metrics as an
-    // engine error is: the error, the request count and the latency segments,
-    // the checks' time as the dispatch segment.
+    // the checks need no table: the body, the member bounds, the table and
+    // index names, TopK, the expression maps, the projection and the search
+    // condition. A table ARN gets the gate's ARN rules among the name checks,
+    // as one clause with no count in front, as the service answers it. The
+    // checked request goes to the engine at dispatch, so the checks run once.
+    // A failure is recorded in the request metrics as an engine error is: the
+    // error, the request count and the latency segments, the checks' time as
+    // the dispatch segment.
     let mut checked_search = None;
-    if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(
-            operation,
-            &input,
-            &account_id,
-            &state.region,
-        )
-        .is_ok()
-            || extenddb_engine::search_vectors_lacks_required_member(&input))
-    {
+    if operation == "SearchVectors" {
         let check_start = std::time::Instant::now();
+        let table_arn = |arn: &str| {
+            crate::arn_gate::check_table_name_arn(operation, arn, &account_id, &state.region)
+                .map_err(|e| match e {
+                    DynamoDbError::ValidationException(m) => DynamoDbError::ValidationException(
+                        m.strip_prefix("1 validation error detected: ")
+                            .map_or(m.clone(), str::to_owned),
+                    ),
+                    other => other,
+                })
+        };
         match extenddb_engine::check_search_vectors_request(
             &input,
             &state.storage,
             &account_id,
             &state.limits,
+            &table_arn,
         )
         .await
         {
@@ -988,3 +986,6 @@ mod member_order_tests;
 
 #[cfg(test)]
 mod failed_condition_tests;
+
+#[cfg(test)]
+mod search_vectors_name_tests;
