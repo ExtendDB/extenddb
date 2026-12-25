@@ -33,6 +33,15 @@ pub struct TableThroughputRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub reported_until: Option<f64>,
+    /// Epoch seconds from which a description reports this instant in place
+    /// of `last_increase_date_time`: the end of the `UPDATING` window of a
+    /// raise (#1206).
+    #[serde(
+        rename = "LastIncreaseSettledAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settled_at: Option<f64>,
 }
 
 impl TableThroughputRecord {
@@ -47,7 +56,11 @@ impl TableThroughputRecord {
     /// after it carries one. After a switch from `PAY_PER_REQUEST`, whose
     /// units read as zero, the member is sent only while the table is
     /// `UPDATING` (measured in us-east-1 on 2026-11-14, 2026-11-16 and
-    /// 2026-11-19). A request that raises neither unit keeps the stored
+    /// 2026-11-19). A raise on a `PROVISIONED` table reports the instant of
+    /// the request while the table is `UPDATING` and the end of that window
+    /// once it is `ACTIVE` (measured in us-east-1 on 2026-11-19, 2026-11-20
+    /// and 2026-12-24: 1.0 s to 1.4 s after the request, as the table turns
+    /// `ACTIVE`). A request that raises neither unit keeps the stored
     /// instant and the end of its window: after a raise, the service answers
     /// a request that lowers the units with the instant `DescribeTable`
     /// reported before it, and every later `DescribeTable` reports it too
@@ -64,16 +77,26 @@ impl TableThroughputRecord {
             || requested.write_capacity_units > before.write_capacity_units;
         let now = epoch_seconds_now();
         let stamp = Some((now * 1000.0).round() / 1000.0);
-        let (last_increase_date_time, reported_until) = match (raises, was_provisioned) {
-            (false, _) => (before.last_increase_date_time, before.reported_until),
-            (true, true) => (stamp, None),
-            (true, false) => (stamp, Some(updating_until.unwrap_or(now))),
+        let (last_increase_date_time, reported_until, settled_at) = match (raises, was_provisioned)
+        {
+            (false, _) => (
+                before.last_increase_date_time,
+                before.reported_until,
+                before.settled_at,
+            ),
+            (true, true) => (
+                stamp,
+                None,
+                updating_until.map(|until| (until.max(now) * 1000.0).round() / 1000.0),
+            ),
+            (true, false) => (stamp, Some(updating_until.unwrap_or(now)), None),
         };
         Self {
             read_capacity_units: requested.read_capacity_units,
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
+            settled_at,
         }
     }
 
@@ -86,7 +109,12 @@ impl TableThroughputRecord {
             write_capacity_units: self.write_capacity_units,
             last_increase_date_time: self
                 .last_increase_date_time
-                .filter(|_| self.reported_until.is_none_or(|until| now < until)),
+                .filter(|_| self.reported_until.is_none_or(|until| now < until))
+                .map(|at| {
+                    self.settled_at
+                        .filter(|settled| now >= *settled)
+                        .unwrap_or(at)
+                }),
             ..ProvisionedThroughputDescription::default()
         }
     }
@@ -114,6 +142,7 @@ mod tests {
             write_capacity_units: 7,
             last_increase_date_time: Some(100.0),
             reported_until: Some(105.0),
+            settled_at: None,
         };
         let created: TableThroughputRecord =
             serde_json::from_str(r#"{"ReadCapacityUnits":5,"WriteCapacityUnits":7}"#)
@@ -138,9 +167,11 @@ mod tests {
             write_capacity_units: 11,
             last_increase_date_time: Some(1_794_674_043.024),
             reported_until: None,
+            settled_at: Some(1_794_674_044.024),
         };
         let switched = TableThroughputRecord {
             reported_until: Some(1_794_674_044.024),
+            settled_at: None,
             ..raised
         };
         for stored in [raised, switched] {
@@ -160,5 +191,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A raise on a `PROVISIONED` table reports the instant of the request
+    /// until the end of its `UPDATING` window and that end afterwards. A
+    /// lowering after it keeps both.
+    #[test]
+    fn a_raise_reports_the_window_end_once_active() {
+        let now = epoch_seconds_now();
+        let record = TableThroughputRecord::for_update(
+            None,
+            true,
+            &ProvisionedThroughput {
+                read_capacity_units: 9,
+                write_capacity_units: 11,
+            },
+            Some(now + 2.0),
+        );
+        let stamp = record.last_increase_date_time.expect("the instant");
+        assert_eq!(record.description(now).last_increase_date_time, Some(stamp));
+        let settled = record.settled_at.expect("the window end");
+        assert!((settled - (now + 2.0)).abs() < 1e-3);
+        assert_eq!(
+            record.description(settled).last_increase_date_time,
+            Some(settled)
+        );
+        let lowered = TableThroughputRecord::for_update(
+            Some(record),
+            true,
+            &ProvisionedThroughput {
+                read_capacity_units: 4,
+                write_capacity_units: 6,
+            },
+            Some(now + 4.0),
+        );
+        assert_eq!(
+            lowered.description(settled + 3.0).last_increase_date_time,
+            Some(settled)
+        );
     }
 }

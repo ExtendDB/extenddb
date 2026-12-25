@@ -328,3 +328,17 @@ def test_last_increase_date_time_follows_the_measured_answers(increases, row):
                 assert step["sent"] - CLOCK_SLACK_SECONDS <= at <= time.time(), (at, step)
         reported = step["answers"][-1]["ProvisionedThroughput"].get("LastIncreaseDateTime")
     assert "LastIncreaseDateTime" not in increases[row]["deleted"]["ProvisionedThroughput"]
+
+
+@pytest.mark.parametrize("row", ["raise_twice", "raise_read", "raise_read_lower_write"])
+def test_last_increase_date_time_is_later_once_active(increases, row):
+    """Measured on 2026-12-24: once the table is ACTIVE again, DescribeTable
+    reports an instant after the one the UpdateTable response carried."""
+    for step in increases[row]["steps"]:
+        update, _describe, settled = step["answers"]
+        assert update["TableStatus"] == "UPDATING"
+        assert settled["TableStatus"] == "ACTIVE"
+        assert (
+            settled["ProvisionedThroughput"]["LastIncreaseDateTime"]
+            > update["ProvisionedThroughput"]["LastIncreaseDateTime"]
+        )
