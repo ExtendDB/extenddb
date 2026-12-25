@@ -50,6 +50,12 @@ pub(crate) fn check_request(
     // and the total, which comes last, below. The server runs them before
     // authorization.
     let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
+    // Outside the counts, the answer of the server's check before
+    // authorization, so a build without that check (developer mode, the
+    // WebAssembly build) answers the same.
+    if bounds.is_err() {
+        request_limits::check_request_item_counts("BatchWriteItem", &body, limits)?;
+    }
     // The service reads a B value or a BS member of this operation only with
     // its padding, in a PutRequest item and in a DeleteRequest key. Every
     // other operation reads the padding left out or cut short (measured
