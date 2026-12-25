@@ -1,0 +1,285 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CreateTable, an UpdateTable index Create and an UpdateTable vector index
+Create refuse a `ProjectionType` sent as null or left out with
+`Unknown ProjectionType: null`.
+
+Each row is DynamoDB's answer, measured in us-east-1 on 25 Dec 2026, each
+request twice with the same answer. A member of the wrong JSON type answers
+first. CreateTable answers the member faults, an undefined index key, and
+the LSI count and range key first. It walks the LSIs, then the GSIs, then
+the vector indexes, and for each index answers a repeated name, then the
+projection. UpdateTable answers a switch to PROVISIONED without throughput
+first, then walks the index Creates in order: the key schema rules of each
+Create, then its projection. The rest of the request comes after, on a
+table that does not exist too. No row creates a table or an index. Sent
+signed by hand, so that a null member reaches the server.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+
+from conftest import wait_for_active
+from test_backup_restore_fidelity import _cleanup, _error, _signed
+
+UNKNOWN = "One or more parameter values were invalid: Unknown ProjectionType: null"
+INVALID = "One or more parameter values were invalid: "
+NULL = {"ProjectionType": None}
+KEYS_ATTRS = {"ProjectionType": "KEYS_ONLY", "NonKeyAttributes": ["x"]}
+ALL = {"ProjectionType": "ALL"}
+SET = "failed to satisfy constraint: Member must satisfy enum value set: [ALL, INCLUDE, KEYS_ONLY]"
+KEYS_ONLY_ATTRS = INVALID + "ProjectionType is KEYS_ONLY, but NonKeyAttributes is specified"
+
+
+def gsi(projection: dict, name: str = "gsi1", key: str = "g") -> dict:
+    return {"IndexName": name, "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}],
+            "Projection": projection}
+
+
+def lsi(projection: dict, name: str = "lsi1") -> dict:
+    return {"IndexName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                          {"AttributeName": "l", "KeyType": "RANGE"}],
+            "Projection": projection}
+
+
+def vector(projection: dict, name: str = "by-emb") -> dict:
+    return {"IndexName": name, "VectorAttribute": {"AttributeName": "emb"}, "Dimensions": 3,
+            "DistanceFunction": "COSINE", "Projection": projection}
+
+
+def create_table(**members) -> dict:
+    defs = [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk", "g", "l")]
+    return {"TableName": f"null-pt-{uuid.uuid4().hex[:10]}", "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                          {"AttributeName": "sk", "KeyType": "RANGE"}],
+            "AttributeDefinitions": defs, **members}
+
+
+def answer(operation: str, body: dict) -> tuple[int, tuple[str, str]]:
+    resp = _signed(operation, body)
+    return resp.status_code, _error(resp)
+
+
+CREATE = [
+    ("gsi-null", {"GlobalSecondaryIndexes": [gsi(NULL)]}, UNKNOWN),
+    ("gsi-empty", {"GlobalSecondaryIndexes": [gsi({})]}, UNKNOWN),
+    ("gsi-attributes-only", {"GlobalSecondaryIndexes": [gsi({"NonKeyAttributes": ["n"]})]}, UNKNOWN),
+    ("lsi-null", {"LocalSecondaryIndexes": [lsi(NULL)]}, UNKNOWN),
+    ("lsi-empty", {"LocalSecondaryIndexes": [lsi({})]}, UNKNOWN),
+    ("lsi-attributes-only", {"LocalSecondaryIndexes": [lsi({"NonKeyAttributes": ["n"]})]}, UNKNOWN),
+    ("second-gsi", {"GlobalSecondaryIndexes": [gsi(ALL), gsi({}, "gsi2")]}, UNKNOWN),
+    (
+        "undefined-index-key-first",
+        {"GlobalSecondaryIndexes": [gsi({}, key="zz")]},
+        INVALID + "Some index key attributes are not defined in AttributeDefinitions. "
+        "Keys: [zz], AttributeDefinitions: [sk, pk, l, g]",
+    ),
+    (
+        "billing-mode-first",
+        {"BillingMode": "BOGUS", "GlobalSecondaryIndexes": [gsi(NULL)]},
+        "1 validation error detected: Value 'BOGUS' at 'billingMode' failed to satisfy "
+        "constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]",
+    ),
+    (
+        "gsi-throughput-first",
+        {"BillingMode": "PROVISIONED",
+         "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+         "GlobalSecondaryIndexes": [gsi(NULL)]},
+        INVALID + "ProvisionedThroughput is not specified for index: gsi1",
+    ),
+    (
+        "before-a-repeated-name",
+        {"GlobalSecondaryIndexes": [gsi(NULL), gsi(ALL)]},
+        UNKNOWN,
+    ),
+    (
+        "after-its-repeated-name",
+        {"GlobalSecondaryIndexes": [gsi(NULL)], "LocalSecondaryIndexes": [lsi(ALL, "gsi1")]},
+        INVALID + "Duplicate index name: gsi1",
+    ),
+    (
+        "lsi-before-gsi",
+        {"GlobalSecondaryIndexes": [gsi(KEYS_ATTRS)], "LocalSecondaryIndexes": [lsi({})]},
+        UNKNOWN,
+    ),
+    (
+        "lsi-projection-first",
+        {"GlobalSecondaryIndexes": [gsi({})], "LocalSecondaryIndexes": [lsi(KEYS_ATTRS)]},
+        KEYS_ONLY_ATTRS,
+    ),
+    (
+        "earlier-gsi-projection-first",
+        {"GlobalSecondaryIndexes": [gsi(KEYS_ATTRS), gsi({}, "gsi2")]},
+        KEYS_ONLY_ATTRS,
+    ),
+    (
+        "before-an-unused-definition",
+        {"GlobalSecondaryIndexes": [gsi({})],
+         "AttributeDefinitions": [{"AttributeName": n, "AttributeType": "S"}
+                                  for n in ("pk", "sk", "g", "u")]},
+        UNKNOWN,
+    ),
+    (
+        "before-a-stream-without-a-view-type",
+        {"StreamSpecification": {"StreamEnabled": True}, "GlobalSecondaryIndexes": [gsi(NULL)]},
+        UNKNOWN,
+    ),
+    ("vector-null", {"VectorIndexes": [vector(NULL)]}, UNKNOWN),
+    ("vector-empty", {"VectorIndexes": [vector({})]}, UNKNOWN),
+    (
+        "vector-after-its-member-constraints",
+        {"VectorIndexes": [{**vector(NULL), "Dimensions": 0}]},
+        "1 validation error detected: Value '0' at 'vectorIndexes.1.member.dimensions' failed to "
+        "satisfy constraint: Member must have value greater than or equal to 1",
+    ),
+    ("vector-attributes-only", {"VectorIndexes": [vector({"NonKeyAttributes": ["note"]})]}, UNKNOWN),
+    (
+        "vector-after-a-repeated-name",
+        {"VectorIndexes": [vector(NULL)], "GlobalSecondaryIndexes": [gsi(ALL, "by-emb")]},
+        INVALID + "Duplicate index name: by-emb",
+    ),
+    (
+        "vector-repeated-name",
+        {"VectorIndexes": [vector(ALL), vector(ALL)]},
+        INVALID + "Duplicate index name: by-emb",
+    ),
+    (
+        "vector-named-like-a-gsi",
+        {"VectorIndexes": [vector(ALL)], "GlobalSecondaryIndexes": [gsi(ALL, "by-emb")]},
+        INVALID + "Duplicate index name: by-emb",
+    ),
+    (
+        "vector-after-a-gsi-projection",
+        {"VectorIndexes": [vector({})], "GlobalSecondaryIndexes": [gsi({"ProjectionType": "INCLUDE"})]},
+        INVALID + "ProjectionType is INCLUDE, but NonKeyAttributes is not specified",
+    ),
+    (
+        "vector-outside-the-set-between-sse-and-stream",
+        {"GlobalSecondaryIndexes": [gsi({"ProjectionType": "x"})],
+         "LocalSecondaryIndexes": [lsi({"ProjectionType": "y"})],
+         "VectorIndexes": [vector({"ProjectionType": "z"})],
+         "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"},
+         "StreamSpecification": {"StreamEnabled": True, "StreamViewType": "BOGUS"}},
+        "5 validation errors detected: "
+        + "; ".join([
+            f"Value 'x' at 'globalSecondaryIndexes.1.member.projection.projectionType' {SET}",
+            "Value 'BOGUS' at 'sSESpecification.sSEType' failed to satisfy constraint: Member "
+            "must satisfy enum value set: [AES256, KMS]",
+            f"Value 'z' at 'vectorIndexes.1.member.projection.projectionType' {SET}",
+            "Value 'BOGUS' at 'streamSpecification.streamViewType' failed to satisfy constraint: "
+            "Member must satisfy enum value set: [OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES, "
+            "NEW_IMAGE]",
+            f"Value 'y' at 'localSecondaryIndexes.1.member.projection.projectionType' {SET}",
+        ]),
+    ),
+]
+
+
+@pytest.mark.parametrize(("members", "message"), [r[1:] for r in CREATE], ids=[r[0] for r in CREATE])
+def test_create_table(dynamodb_client, members, message):
+    assert answer("CreateTable", create_table(**members)) == (400, ("ValidationException", message))
+
+
+def index_create(projection: dict, key: str = "g", **extra) -> dict:
+    return {"Create": {**gsi(projection, key=key), **extra}}
+
+
+UPDATE = [
+    ("null", [index_create(NULL)], {}, UNKNOWN),
+    ("empty", [index_create({})], {}, UNKNOWN),
+    ("attributes-only", [index_create({"NonKeyAttributes": ["n"]})], {}, UNKNOWN),
+    ("beside-a-delete", [index_create(NULL), {"Delete": {"IndexName": "gsi9"}}], {}, UNKNOWN),
+    ("two-creates", [index_create(NULL), {"Create": gsi(ALL, "gsi2")}], {}, UNKNOWN),
+    ("before-a-stream", [index_create(NULL)],
+     {"StreamSpecification": {"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"}}, UNKNOWN),
+    ("before-a-stream-without-a-view-type", [index_create(NULL)],
+     {"StreamSpecification": {"StreamEnabled": True}}, UNKNOWN),
+    ("before-a-disable-with-a-view-type", [index_create({})],
+     {"StreamSpecification": {"StreamEnabled": False, "StreamViewType": "KEYS_ONLY"}}, UNKNOWN),
+    ("before-a-later-undefined-index-key",
+     [index_create(NULL), {"Create": gsi(ALL, "gsi2", key="zz")}], {}, UNKNOWN),
+    (
+        "after-an-earlier-undefined-index-key",
+        [{"Create": gsi(ALL, "gsi2", key="zz")}, index_create(NULL)],
+        {},
+        INVALID + "Some index key attributes are not defined in AttributeDefinitions. "
+        "Keys: [zz], AttributeDefinitions: [pk, g]",
+    ),
+    ("vector-create-null", [], {"VectorIndexUpdates": [{"Create": vector(NULL)}]}, UNKNOWN),
+    ("vector-create-empty", [], {"VectorIndexUpdates": [{"Create": vector({})}]}, UNKNOWN),
+    (
+        "vector-create-outside-the-set",
+        [],
+        {"VectorIndexUpdates": [{"Create": vector({"ProjectionType": "x"})}]},
+        "1 validation error detected: Value 'x' at "
+        "'vectorIndexUpdates.1.member.create.projection.projectionType' failed to satisfy "
+        "constraint: Member must satisfy enum value set: [ALL, INCLUDE, KEYS_ONLY]",
+    ),
+    (
+        "undefined-index-key-first",
+        [index_create(NULL, key="zz")],
+        {},
+        INVALID + "Some index key attributes are not defined in AttributeDefinitions. "
+        "Keys: [zz], AttributeDefinitions: [pk, g]",
+    ),
+    (
+        "provisioned-without-throughput-first",
+        [index_create(NULL)],
+        {"BillingMode": "PROVISIONED"},
+        INVALID + "ProvisionedThroughput must be specified when BillingMode is PROVISIONED",
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def existing_table(dynamodb_client):
+    name = f"null-pt-{uuid.uuid4().hex[:10]}"
+    try:
+        dynamodb_client.create_table(
+            TableName=name, BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        )
+        wait_for_active(dynamodb_client, name)
+        yield name
+    finally:
+        _cleanup(dynamodb_client, None, name)
+
+
+@pytest.mark.parametrize("exists", [False, True], ids=["missing-table", "existing-table"])
+@pytest.mark.parametrize(("updates", "extra", "message"), [r[1:] for r in UPDATE],
+                         ids=[r[0] for r in UPDATE])
+def test_update_table_index_create(existing_table, exists, updates, extra, message):
+    table = existing_table if exists else f"null-pt-missing-{uuid.uuid4().hex[:10]}"
+    defs = [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "g")]
+    body = {"TableName": table, "AttributeDefinitions": defs, **extra}
+    if updates:
+        body["GlobalSecondaryIndexUpdates"] = updates
+    assert answer("UpdateTable", body) == (400, ("ValidationException", message))
+
+
+@pytest.mark.parametrize(
+    ("operation", "body"),
+    [
+        ("CreateTable", create_table(GlobalSecondaryIndexes=[gsi(NULL)],
+                                     SSESpecification={"Enabled": 5})),
+        ("CreateTable", create_table(LocalSecondaryIndexes=[lsi(NULL)],
+                                     SSESpecification={"Enabled": 5})),
+        ("CreateTable", create_table(GlobalSecondaryIndexes=[gsi({})], ResourcePolicy=5)),
+        ("UpdateTable", {"TableName": "null-pt-missing-table",
+                         "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+                         "GlobalSecondaryIndexUpdates": [index_create(NULL)],
+                         "SSESpecification": {"Enabled": 5}}),
+    ],
+    ids=["gsi-sse-enabled-number", "lsi-sse-enabled-number", "resource-policy-number",
+         "update-sse-enabled-number"],
+)
+def test_a_member_of_the_wrong_type_comes_first(dynamodb_client, operation, body):
+    """Measured 2026-12-25: SerializationException."""
+    status, (error, _) = answer(operation, body)
+    assert (status, error) == (400, "SerializationException")

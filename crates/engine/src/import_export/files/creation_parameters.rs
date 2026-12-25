@@ -6,7 +6,9 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::CreateTableInput;
-use extenddb_core::validation::{validate_create_table, validate_index_name};
+use extenddb_core::validation::{
+    NullProjectionType, validate_create_table_with_null_projections, validate_index_name,
+};
 
 /// CreateTable's checks on the table an import creates, with the answers
 /// ImportTable gives (measured 2026-12-04 and 2026-12-08): a table name of the
@@ -20,6 +22,7 @@ use extenddb_core::validation::{validate_create_table, validate_index_name};
 pub(super) fn validate_table_creation_parameters(
     input: &CreateTableInput,
     limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     crate::backup_requests::check_restore_table_name(
         &input.table_name,
@@ -35,16 +38,18 @@ pub(super) fn validate_table_creation_parameters(
             ),
         )?;
     }
-    validate_create_table(input, limits).map_err(|e| match e {
-        DynamoDbError::ValidationException(m)
-            if m.trim_start_matches(|c: char| c.is_ascii_digit())
-                .starts_with(" validation error")
-                && !m.ends_with(KEY_SCHEMA_LENGTH) =>
-        {
-            DynamoDbError::ValidationException(prefix_member_locations(&m))
-        }
-        other => other,
-    })
+    validate_create_table_with_null_projections(input, limits, null_projections).map_err(
+        |e| match e {
+            DynamoDbError::ValidationException(m)
+                if m.trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with(" validation error")
+                    && !m.ends_with(KEY_SCHEMA_LENGTH) =>
+            {
+                DynamoDbError::ValidationException(prefix_member_locations(&m))
+            }
+            other => other,
+        },
+    )
 }
 
 /// The end of CreateTable's key schema length clause, which carries the
@@ -67,6 +72,7 @@ mod tests {
         validate_table_creation_parameters(
             &super::super::create_table_input_from_params(&tcp),
             &LimitsConfig::default(),
+            &[],
         )
     }
 
@@ -179,7 +185,7 @@ mod tests {
         ]);
         let tcp = serde_json::from_value(undefined.clone()).expect("parameters");
         let input = super::super::create_table_input_from_params(&tcp);
-        match validate_create_table(&input, &LimitsConfig::default()) {
+        match extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()) {
             Err(DynamoDbError::ValidationException(m)) => assert_eq!(refusal(undefined), m),
             other => panic!("expected ValidationException, got {other:?}"),
         }

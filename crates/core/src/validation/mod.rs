@@ -279,7 +279,22 @@ pub fn validate_create_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_with(input, limits, false)
+    validate_create_table_with(input, limits, false, &[])
+}
+
+/// [`validate_create_table`] for a request whose `null_projections` the
+/// typed read holds with another `ProjectionType` (see
+/// [`validate_create_table_definition`]). ImportTable calls this.
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed check.
+pub fn validate_create_table_with_null_projections(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, false, null_projections)
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
@@ -302,17 +317,18 @@ pub fn validate_recorded_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_with(input, limits, true)
+    validate_create_table_with(input, limits, true, &[])
 }
 
 fn validate_create_table_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     recorded: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
     validate_create_table_constraints(input)?;
-    validate_create_table_definition_with(input, limits, recorded)
+    validate_create_table_definition_with(input, limits, recorded, null_projections)
 }
 
 /// The `CreateTable` checks the service makes before a tag key that reads
@@ -355,15 +371,39 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
 /// and 4 RANGE key schema elements (preview extension). GSIs always allow multi-part
 /// keys regardless of this flag.
 ///
+/// `null_projections` are the indexes whose `ProjectionType` the request
+/// sent as null or left out. The typed read holds another value for them.
+///
 /// # Errors
 ///
 /// `ValidationException` for the first failed check.
 pub fn validate_create_table_definition(
     input: &CreateTableInput,
     limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_definition_with(input, limits, false)
+    validate_create_table_definition_with(input, limits, false, null_projections)
 }
+
+/// An index whose `ProjectionType` a request sent as null or left out, by
+/// its list and its position in the list, from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NullProjectionType {
+    pub list: IndexList,
+    pub position: usize,
+}
+
+/// The index lists of a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexList {
+    Local,
+    Global,
+    Vector,
+}
+
+/// The service's answer to a [`NullProjectionType`].
+pub const UNKNOWN_PROJECTION_TYPE_NULL: &str =
+    "One or more parameter values were invalid: Unknown ProjectionType: null";
 
 /// [`validate_create_table_definition`] for a request, or for a recorded
 /// table, which skips the rules [`validate_recorded_table`] names.
@@ -371,6 +411,7 @@ fn validate_create_table_definition_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     recorded: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     // The keySchema length, then the table's key schema against the
     // definitions and a name defined twice, all before the key schema shape
@@ -424,8 +465,7 @@ fn validate_create_table_definition_with(
     validate_attribute_definitions(input, recorded)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    validate_unique_index_names(input)?;
-    validate_index_projections(input)?;
+    validate_index_names_and_projections(input, null_projections)?;
     // The service answers the faults of the vector indexes, then the budget
     // of projected attributes, then an unused definition (measured
     // 2026-12-17).
@@ -532,6 +572,8 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 
 #[cfg(test)]
 mod empty_index_list_tests;
+#[cfg(test)]
+mod index_projection_order_tests;
 #[cfg(test)]
 mod vector_create_order_tests;
 
@@ -1249,43 +1291,57 @@ fn check_projection(projection: &crate::types::Projection) -> Result<(), DynamoD
     Ok(())
 }
 
-/// Validate that INCLUDE-projection secondary indexes specify `NonKeyAttributes`.
-///
-/// Real `DynamoDB` rejects a GSI or LSI whose `ProjectionType` is `INCLUDE`
-/// without a non-empty `NonKeyAttributes` list, and conversely rejects a
-/// `KEYS_ONLY` or `ALL` projection that carries `NonKeyAttributes`.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` for any such index.
-fn validate_index_projections(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
-            check_projection(&gsi.projection)?;
+/// A repeated index name, then the projection, of each LSI, then of each GSI,
+/// then of each vector index (measured 2026-12-25: an LSI's projection fault
+/// answers before a GSI's, and a GSI's repeated name before its own null
+/// `ProjectionType`). A null or missing `ProjectionType` is the first fault
+/// of its projection.
+fn validate_index_names_and_projections(
+    input: &CreateTableInput,
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    let gsis = input.global_secondary_indexes.iter().flatten();
+    let vectors = input.vector_indexes.iter().flatten();
+    let indexes = lsis
+        .map(|lsi| (IndexList::Local, &lsi.index_name, Some(&lsi.projection)))
+        .enumerate()
+        .chain(
+            gsis.map(|gsi| (IndexList::Global, &gsi.index_name, Some(&gsi.projection)))
+                .enumerate(),
+        )
+        .chain(
+            vectors
+                .map(|vi| (IndexList::Vector, &vi.index_name, vi.projection.as_ref()))
+                .enumerate(),
+        );
+    let mut names = std::collections::HashSet::new();
+    for (position, (list, name, projection)) in indexes {
+        if !names.insert(name) {
+            return Err(duplicate_index_name(name));
         }
-    }
-    if let Some(lsis) = &input.local_secondary_indexes {
-        for lsi in lsis {
-            check_projection(&lsi.projection)?;
-        }
-    }
-    // Vector indexes were omitted from this function, so a vector index could
-    // declare ProjectionType INCLUDE with no NonKeyAttributes and be accepted,
-    // where the service refuses it with the message `check` already produces.
-    // The rules are not vector-specific, so the fix is to iterate them here
-    // rather than to restate the rules somewhere else.
-    //
-    // `projection` is optional on a vector index specification and its absence is
-    // a separate fault reported by `validate_one_vector_index`, so it is skipped
-    // here rather than being reported twice with different wording.
-    if let Some(vis) = &input.vector_indexes {
-        for vi in vis {
-            if let Some(projection) = &vi.projection {
-                check_projection(projection)?;
+        if null_projections.contains(&NullProjectionType { list, position }) {
+            // The member constraints of the vector indexes come first
+            // (measured 2026-12-25: `Dimensions` 0 beside a null
+            // `ProjectionType` answers the dimensions clause).
+            if list == IndexList::Vector {
+                vector_members::validate_vector_index_member_constraints(input)?;
             }
+            return Err(DynamoDbError::ValidationException(
+                UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
+            ));
+        }
+        if let Some(projection) = projection {
+            check_projection(projection)?;
         }
     }
     Ok(())
+}
+
+fn duplicate_index_name(name: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: Duplicate index name: {name}"
+    ))
 }
 
 /// Validate the `StreamSpecification`: a disabled stream must not also specify a
@@ -3573,7 +3629,7 @@ mod tests {
             non_key_attributes: None,
         });
         input.vector_indexes = Some(vec![spec]);
-        let err = validate_index_projections(&input)
+        let err = validate_index_names_and_projections(&input, &[])
             .expect_err("INCLUDE without NonKeyAttributes must be refused");
         assert_eq!(
             format!("{err}"),
@@ -3586,7 +3642,7 @@ mod tests {
         let mut spec = vi_spec("vidx");
         spec.projection = None;
         input.vector_indexes = Some(vec![spec]);
-        validate_index_projections(&input)
+        validate_index_names_and_projections(&input, &[])
             .expect("an absent projection is validate_one_vector_index's fault to report");
     }
 

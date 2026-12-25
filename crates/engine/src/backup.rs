@@ -1359,10 +1359,20 @@ where
 {
     // 1. The overrides, parsed and shape-checked: no storage I/O, so a
     // malformed request is refused before a missing backup can take
-    // precedence over the request's own error.
-    let overrides = parse_restore_table_overrides(body)?;
-    validate_override_shape(&overrides)?;
-    let index_overrides = overrides::IndexOverrides::parse(body)?;
+    // precedence over the request's own error. An enum value outside its set
+    // is answered in step 3, so the parse reads a valid value in its place.
+    let mut checked = body.clone();
+    let enum_faults = crate::nested_enums::EnumFaults::restore_overrides(&mut checked)?;
+    let body = &checked;
+    // With a record, the parse's faults wait behind it: the record answers
+    // first, and the service skips a null override entry the parse refuses
+    // (measured 2026-12-25: `[null, entry]` answers the entry's clause).
+    let mut overrides = parse_restore_table_overrides(body);
+    let mut index_overrides = overrides::IndexOverrides::parse(body);
+    if enum_faults.is_empty() {
+        overrides = Ok(overrides?);
+        index_overrides = Ok(index_overrides?);
+    }
 
     // 2. The ARN's account and shape before the target name, its partition,
     // service, region and id after (measured on DynamoDB on 21 Nov and
@@ -1379,7 +1389,12 @@ where
         "targetTableName",
         table_name_bounds(limits),
     )?;
+    enum_faults.check()?;
+    let (overrides, index_overrides) = (overrides?, index_overrides?);
     let backup_arn = BackupArnSpellings::new(&backup_arn?, region);
+    // A PROVISIONED override without throughput answers after the member
+    // faults and the backup ARN checks (measured 2026-12-25).
+    validate_override_shape(&overrides)?;
     index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is

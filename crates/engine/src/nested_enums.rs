@@ -25,6 +25,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, validation_errors};
+use extenddb_core::validation::{IndexList, NullProjectionType};
 
 /// The values of `ProjectionType`, in the service's order.
 const PROJECTION_TYPES: &[&str] = &["ALL", "INCLUDE", "KEYS_ONLY"];
@@ -34,6 +35,12 @@ const STREAM_VIEW_TYPES: &[&str] = &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAG
 
 /// The values of `SSEType`, in the service's order.
 const SSE_TYPES: &[&str] = &["AES256", "KMS"];
+
+/// The values of `BillingMode`, in the service's order.
+const BILLING_MODES: &[&str] = &["PROVISIONED", "PAY_PER_REQUEST"];
+
+/// The values of `InputFormat`, in the service's order.
+const INPUT_FORMATS: &[&str] = &["CSV", "ION", "DYNAMODB_JSON"];
 
 /// The values of `TableClass`, in the service's order.
 const TABLE_CLASSES: &[&str] = &["STANDARD", "STANDARD_INFREQUENT_ACCESS"];
@@ -62,6 +69,10 @@ enum Shape {
     Structure(&'static [(&'static str, Shape)]),
     /// A JSON array of objects.
     List(&'static [(&'static str, Shape)]),
+    /// A JSON array of objects and nulls, the nulls skipped: a restore's
+    /// index override lists (measured 2026-12-25: `[null, entry]` answers
+    /// the faults of the entry).
+    Entries(&'static [(&'static str, Shape)]),
     /// A JSON string that holds one of a set of values.
     Enum,
     /// A JSON string.
@@ -75,7 +86,7 @@ enum Shape {
     Flag,
 }
 
-use Shape::{Enum, Flag, List, Number, Structure, Text, Texts};
+use Shape::{Entries, Enum, Flag, List, Number, Structure, Text, Texts};
 
 /// A structure whose one member is an index name.
 const NAMED: Shape = Structure(&[("IndexName", Text)]);
@@ -105,6 +116,8 @@ const PROVISIONED_OVERRIDE: Shape = Structure(&[("ReadCapacityUnits", Number)]);
 
 const KEY_SCHEMA: Shape = List(&[("AttributeName", Text), ("KeyType", Enum)]);
 
+const ATTRIBUTE_DEFINITION: &[(&str, Shape)] = &[("AttributeName", Text), ("AttributeType", Enum)];
+
 const PROJECTION: Shape = Structure(&[("NonKeyAttributes", Texts), ("ProjectionType", Enum)]);
 
 /// A `GlobalSecondaryIndexes` element, or the `Create` action of a
@@ -117,6 +130,19 @@ const INDEX: &[(&str, Shape)] = &[
     ("ProvisionedThroughput", PROVISIONED),
     ("WarmThroughput", WARM),
 ];
+
+/// A `LocalSecondaryIndexes` element.
+const LOCAL_INDEX: &[(&str, Shape)] = &[
+    ("IndexName", Text),
+    ("KeySchema", KEY_SCHEMA),
+    ("Projection", PROJECTION),
+];
+
+const SSE: Shape = Structure(&[
+    ("Enabled", Flag),
+    ("KMSMasterKeyId", Text),
+    ("SSEType", Enum),
+]);
 
 /// A `VectorIndexes` element, or the `Create` action of a
 /// `VectorIndexUpdates` element.
@@ -154,23 +180,13 @@ const REPLICA: Shape = Structure(&[
 /// model, but the service reads it as an enum in both bodies (measured
 /// 2026-12-07). The typed read takes `SSESpecification` as any JSON value.
 const TABLE: &[(&str, Shape)] = &[
-    (
-        "AttributeDefinitions",
-        List(&[("AttributeName", Text), ("AttributeType", Enum)]),
-    ),
+    ("AttributeDefinitions", List(ATTRIBUTE_DEFINITION)),
     ("BillingMode", Enum),
     ("DeletionProtectionEnabled", Flag),
     ("GlobalTableSettingsReplicationMode", Enum),
     ("OnDemandThroughput", ON_DEMAND),
     ("ProvisionedThroughput", PROVISIONED),
-    (
-        "SSESpecification",
-        Structure(&[
-            ("Enabled", Flag),
-            ("KMSMasterKeyId", Text),
-            ("SSEType", Enum),
-        ]),
-    ),
+    ("SSESpecification", SSE),
     (
         "StreamSpecification",
         Structure(&[("StreamEnabled", Flag), ("StreamViewType", Enum)]),
@@ -186,14 +202,7 @@ const CREATE_TABLE: &[(&str, Shape)] = &[
     ("GlobalSecondaryIndexes", List(INDEX)),
     ("GlobalTableSourceArn", Text),
     ("KeySchema", KEY_SCHEMA),
-    (
-        "LocalSecondaryIndexes",
-        List(&[
-            ("IndexName", Text),
-            ("KeySchema", KEY_SCHEMA),
-            ("Projection", PROJECTION),
-        ]),
-    ),
+    ("LocalSecondaryIndexes", List(LOCAL_INDEX)),
     ("ResourcePolicy", Text),
     ("Tags", List(&[("Key", Text), ("Value", Text)])),
     ("VectorIndexes", List(VECTOR_INDEX)),
@@ -244,36 +253,48 @@ const UPDATE_TABLE: &[(&str, Shape)] = &[
 /// Each member outside its set or over its length: the value sent, the
 /// member's path and the constraint it fails.
 #[derive(Default)]
-pub(crate) struct EnumFaults(Vec<(String, String, String)>);
+pub(crate) struct EnumFaults(Vec<(String, String, String)>, Vec<NullProjectionType>);
 
 impl EnumFaults {
     pub(crate) fn create_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexes", false);
         faults.sse_specification(body);
+        faults.projections(body, "VectorIndexes", false);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
-        faults.member_types(body, CREATE_TABLE)
+        faults.null_projections_of(body, "LocalSecondaryIndexes", false);
+        faults.null_projections_of(body, "GlobalSecondaryIndexes", false);
+        faults.null_projections_of(body, "VectorIndexes", false);
+        faults.member_types(body, &[TABLE, CREATE_TABLE])
     }
 
     pub(crate) fn update_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexUpdates", true);
         faults.stream_view_type(body);
-        faults.member_types(body, UPDATE_TABLE)
+        faults.projections(body, "VectorIndexUpdates", true);
+        faults.null_projections_of(body, "GlobalSecondaryIndexUpdates", true);
+        faults.null_projections_of(body, "VectorIndexUpdates", true);
+        faults.member_types(body, &[TABLE, UPDATE_TABLE])
     }
 
     /// The record, or, when it replaced a value or the body holds a
     /// [`table_class_fault`], the `SerializationException` of a member of the
     /// wrong JSON type (see [`wrong_type`]), which the service answers first
     /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
-    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
-    /// not hold.
-    fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() && table_class_fault(body).is_none() {
+    /// 2026-12-19, and beside a null `ProjectionType` on 2026-12-25).
+    /// `model` holds the members of the body.
+    fn member_types(self, body: &Value, model: &[&[(&str, Shape)]]) -> Result<Self, DynamoDbError> {
+        if self.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
         }
-        wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
+        wrong_type(body, model).map_or(Ok(self), Err)
+    }
+
+    /// Whether the record holds no fault and no null `ProjectionType`.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty()
     }
 
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
@@ -290,6 +311,49 @@ impl EnumFaults {
             .collect();
         let message = validation_errors(&faults);
         Err(DynamoDbError::ValidationException(message))
+    }
+
+    /// The indexes whose `ProjectionType` the body sent as null or left out,
+    /// which the service refuses with
+    /// [`extenddb_core::validation::UNKNOWN_PROJECTION_TYPE_NULL`] after the
+    /// member faults (measured 2026-12-25). An index without a `Projection` is
+    /// left to the typed read. The member then holds a value that passes the
+    /// projection checks, so that the read and the checks before that answer
+    /// go on.
+    pub(crate) fn null_projections(&self) -> &[NullProjectionType] {
+        &self.1
+    }
+
+    fn null_projections_of(&mut self, body: &mut Value, member: &str, create: bool) {
+        let list = match member {
+            "LocalSecondaryIndexes" => IndexList::Local,
+            "VectorIndexes" | "VectorIndexUpdates" => IndexList::Vector,
+            _ => IndexList::Global,
+        };
+        let elements = body.get_mut(member).and_then(Value::as_array_mut);
+        for (position, element) in elements.into_iter().flatten().enumerate() {
+            let element = if create {
+                element.get_mut("Create")
+            } else {
+                Some(element)
+            };
+            let Some(projection) = element
+                .and_then(|e| e.get_mut("Projection"))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            if !projection.get("ProjectionType").is_none_or(Value::is_null) {
+                continue;
+            }
+            let attributes = projection
+                .get("NonKeyAttributes")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let stand_in = if attributes { "INCLUDE" } else { "KEYS_ONLY" };
+            projection.insert("ProjectionType".to_owned(), Value::from(stand_in));
+            self.1.push(NullProjectionType { list, position });
+        }
     }
 
     /// The `Projection.ProjectionType` of each element of the list `member`,
@@ -382,10 +446,23 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
             (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
                 .iter()
                 .find_map(|element| wrong_type(element, &[inner])),
+            (&Entries(inner), Value::Array(list))
+                if list.iter().all(|e| e.is_object() || e.is_null()) =>
+            {
+                list.iter()
+                    .find_map(|element| wrong_type(element, &[inner]))
+            }
             _ => Some(crate::serialization_exception(name.clone())),
         }
     })
 }
+
+#[path = "nested_enums_restore_import.rs"]
+mod restore_import;
+
+#[cfg(test)]
+#[path = "nested_enums_index_tests.rs"]
+mod index_tests;
 
 // The row test takes its context from `partiql::test_context`, so it runs
 // only with the `partiql` feature, which is on by default.

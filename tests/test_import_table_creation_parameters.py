@@ -27,6 +27,11 @@ PK_HASH = [{"AttributeName": "pk", "KeyType": "HASH"}]
 THROUGHPUT = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
 LENGTH = "TableName must be at least 3 characters long and at most 255 characters long"
 INVALID = "One or more parameter values were invalid: "
+UNKNOWN = INVALID + "Unknown ProjectionType: null"
+PT_AT = "'tableCreationParameters.globalSecondaryIndexes.{}.member.projection.projectionType'"
+PT_SET = (
+    "failed to satisfy constraint: Member must satisfy enum value set: [ALL, INCLUDE, KEYS_ONLY]"
+)
 
 
 def gsi(name: str = "gsi1", **extra) -> dict:
@@ -175,6 +180,88 @@ MEASURED = [
         {"AttributeDefinitions": [{"AttributeName": "x", "AttributeType": "S"}]},
         INVALID + "Some index key attributes are not defined in AttributeDefinitions. "
         "Keys: [pk], AttributeDefinitions: [x]",
+    ),
+    # A ProjectionType outside its set names the member path, each GSI in
+    # order, then the BillingMode (measured 2026-12-25).
+    *[
+        (
+            f"projection-type-{tag}",
+            None,
+            {"AttributeDefinitions": G_DEFS,
+             "GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": value})]},
+            f"1 validation error detected: Value '{value}' at "
+            f"{PT_AT.format(1)} {PT_SET}",
+        )
+        for tag, value in (("lower-case", "all"), ("empty", ""), ("every", "EVERY_ATTRIBUTE"))
+    ],
+    (
+        "projection-types-of-two-indexes",
+        None,
+        {"AttributeDefinitions": G_DEFS,
+         "GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"}),
+                                    gsi("gsi2", Projection={"ProjectionType": "y"})]},
+        f"2 validation errors detected: Value 'x' at {PT_AT.format(1)} {PT_SET}; "
+        f"Value 'y' at {PT_AT.format(2)} {PT_SET}",
+    ),
+    (
+        "null-projection-type",
+        None,
+        {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": None})]},
+        UNKNOWN,
+    ),
+    (
+        "missing-projection-type",
+        None,
+        {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(Projection={})]},
+        UNKNOWN,
+    ),
+    (
+        "null-projection-type-after-billing-mode",
+        None,
+        {"AttributeDefinitions": G_DEFS, "BillingMode": "BOGUS",
+         "GlobalSecondaryIndexes": [gsi(Projection={})]},
+        "1 validation error detected: Value 'BOGUS' at 'tableCreationParameters.billingMode' "
+        "failed to satisfy constraint: Member must satisfy enum value set: "
+        "[PROVISIONED, PAY_PER_REQUEST]",
+    ),
+    (
+        "null-projection-type-after-an-undefined-index-key",
+        None,
+        {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(
+            KeySchema=[{"AttributeName": "zz", "KeyType": "HASH"}], Projection={})]},
+        INVALID + "Some index key attributes are not defined in AttributeDefinitions. "
+        "Keys: [zz], AttributeDefinitions: [pk, g]",
+    ),
+    (
+        "null-projection-type-before-an-unused-definition",
+        None,
+        {"AttributeDefinitions": G_DEFS + [{"AttributeName": "u", "AttributeType": "S"}],
+         "GlobalSecondaryIndexes": [gsi(Projection={})]},
+        UNKNOWN,
+    ),
+    (
+        "null-projection-type-before-a-repeated-name",
+        None,
+        {"AttributeDefinitions": G_DEFS,
+         "GlobalSecondaryIndexes": [gsi(Projection={}), gsi()]},
+        UNKNOWN,
+    ),
+    (
+        "earlier-include-before-null-projection-type",
+        None,
+        {"AttributeDefinitions": G_DEFS,
+         "GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "INCLUDE"}),
+                                    gsi("gsi2", Projection={})]},
+        INVALID + "ProjectionType is INCLUDE, but NonKeyAttributes is not specified",
+    ),
+    (
+        "projection-type-then-billing-mode",
+        None,
+        {"AttributeDefinitions": G_DEFS, "BillingMode": "BOGUS",
+         "GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"})]},
+        f"2 validation errors detected: Value 'x' at {PT_AT.format(1)} {PT_SET}; "
+        "Value 'BOGUS' at 'tableCreationParameters.billingMode' failed to satisfy "
+        "constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]",
     ),
 ]
 
@@ -330,3 +417,82 @@ def test_the_parameters_are_checked_before_the_source():
     assert refusal(parameters("ab"), path="/nonexistent/path/data.json") == (
         f"ValidationException: {LENGTH} (HTTP 400)"
     )
+
+
+def test_a_bad_input_format_comes_after_the_parameters():
+    """Measured 2026-12-25: the GSI clause, then `inputFormat`."""
+    source = import_source(json.dumps({"Item": {"pk": {"S": "a"}}}) + "\n")
+    params = parameters(fresh_name(), AttributeDefinitions=G_DEFS,
+                        GlobalSecondaryIndexes=[gsi(Projection={"ProjectionType": "x"})])
+    try:
+        got = answer("ImportTable", {"FileSource": {"Path": source}, "InputFormat": "BOGUS",
+                                     "TableCreationParameters": params})
+    finally:
+        discard(source)
+    assert got == (
+        f"ValidationException: 2 validation errors detected: Value 'x' at {PT_AT.format(1)} "
+        f"{PT_SET}; Value 'BOGUS' at 'inputFormat' failed to satisfy constraint: Member must "
+        "satisfy enum value set: [CSV, ION, DYNAMODB_JSON] (HTTP 400)"
+    )
+
+
+def test_every_enum_member_of_the_body_joins_the_message():
+    """Measured 2026-12-25: the GSIs, then billingMode, sSEType, each
+    attributeType and keyType, then inputCompressionType and inputFormat."""
+    source = import_source(json.dumps({"Item": {"pk": {"S": "a"}}}) + "\n")
+    params = parameters(
+        fresh_name(),
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "Q"},
+                              {"AttributeName": "g", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "BOGUS"}],
+        BillingMode="BOGUS",
+        SSESpecification={"Enabled": True, "SSEType": "BOGUS"},
+        GlobalSecondaryIndexes=[gsi(Projection={"ProjectionType": "x"})],
+    )
+    try:
+        got = answer("ImportTable", {"FileSource": {"Path": source}, "InputFormat": "BOGUS",
+                                     "InputCompressionType": "BOGUS",
+                                     "TableCreationParameters": params})
+    finally:
+        discard(source)
+    at = "failed to satisfy constraint: Member must satisfy enum value set:"
+    t = "tableCreationParameters"
+    clauses = [
+        f"Value 'x' at {PT_AT.format(1)} {PT_SET}",
+        f"Value 'BOGUS' at '{t}.billingMode' {at} [PROVISIONED, PAY_PER_REQUEST]",
+        f"Value 'BOGUS' at '{t}.sSESpecification.sSEType' {at} [AES256, KMS]",
+        f"Value 'Q' at '{t}.attributeDefinitions.1.member.attributeType' {at} [B, N, S]",
+        f"Value 'BOGUS' at '{t}.keySchema.1.member.keyType' {at} [HASH, RANGE]",
+        f"Value 'BOGUS' at 'inputCompressionType' {at} [ZSTD, NONE, GZIP]",
+        f"Value 'BOGUS' at 'inputFormat' {at} [CSV, ION, DYNAMODB_JSON]",
+    ]
+    assert got == f"ValidationException: 7 validation errors detected: {'; '.join(clauses)} (HTTP 400)"
+
+
+@pytest.mark.parametrize(
+    ("members", "extra"),
+    [
+        ({"GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"})],
+          "SSESpecification": {"Enabled": 5}}, {}),
+        ({"BillingMode": "BOGUS", "GlobalSecondaryIndexes": [gsi()],
+          "SSESpecification": {"Enabled": 5}}, {}),
+        ({"GlobalSecondaryIndexes": [gsi(Projection={})], "SSESpecification": {"Enabled": 5}}, {}),
+        ({"GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"}), "zz"]}, {}),
+        (None, {"InputFormat": "BOGUS", "TableCreationParameters": "x"}),
+    ],
+    ids=["projection-type", "billing-mode", "null-projection-type", "index-string",
+         "parameters-string"],
+)
+def test_a_member_of_the_wrong_type_comes_first(members, extra):
+    """Measured 2026-12-25: SerializationException beside each record."""
+    source = import_source(json.dumps({"Item": {"pk": {"S": "a"}}}) + "\n")
+    body = {"FileSource": {"Path": source}, "InputFormat": "DYNAMODB_JSON"}
+    if members is not None:
+        body["TableCreationParameters"] = parameters(fresh_name(), AttributeDefinitions=G_DEFS,
+                                                     **members)
+    body.update(extra)
+    try:
+        got = answer("ImportTable", body)
+    finally:
+        discard(source)
+    assert got.startswith("SerializationException: ")
