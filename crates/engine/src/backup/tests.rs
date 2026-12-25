@@ -43,6 +43,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod restore_response;
 mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
@@ -6602,7 +6603,7 @@ fn the_response_carries_no_vector_index_status() {
         source_table_arn: source_arn(),
         backup_creation_date_time: CREATED,
     };
-    let out = restore_response(desc, &source, true).unwrap();
+    let out = restore_response(desc, &source).unwrap();
     assert_eq!(
         out["TableDescription"]["VectorIndexes"],
         json!([{
@@ -6636,26 +6637,14 @@ async fn the_response_matches_the_service_shape() {
             .get("LastUpdateToPayPerRequestDateTime")
             .is_none()
     );
-    assert!(
-        td["TableThroughputModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
-    assert_eq!(
-        td["TableThroughputModeSummary"]["TableThroughputMode"],
-        "PROVISIONED"
-    );
-    // Omitted by the service here; the backend's description carries both.
+    // Omitted by the service here; the backend's description carries them.
+    assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
     assert!(td.get("DeletionProtectionEnabled").is_none(), "{td}");
     let pt = td["ProvisionedThroughput"].as_object().unwrap();
-    assert!(!pt.contains_key("NumberOfDecreasesToday"), "{pt:?}");
+    assert_eq!(pt["NumberOfDecreasesToday"], 0, "{pt:?}");
     assert_eq!(pt["ReadCapacityUnits"], 9);
     let backend = serde_json::to_value(described(&fake.restores()[0])).unwrap();
     assert_eq!(backend["DeletionProtectionEnabled"], false);
-    assert_eq!(
-        backend["ProvisionedThroughput"]["NumberOfDecreasesToday"],
-        0
-    );
 }
 
 #[tokio::test]

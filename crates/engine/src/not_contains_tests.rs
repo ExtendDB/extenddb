@@ -98,7 +98,8 @@ fn not_contains(value: AttributeValue) -> Condition {
 }
 
 fn filter_selects(filter: &HashMap<String, Condition>, item: &Item) -> bool {
-    let (expr, maps) = desugar_filter(filter, ConditionalOperator::And).expect("desugar");
+    let (expr, maps) =
+        desugar_filter(filter, ConditionalOperator::And, "scanFilter").expect("desugar");
     evaluate_condition(&expr, item, &maps).expect("evaluate")
 }
 
