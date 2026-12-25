@@ -1,5 +1,47 @@
 # Changelog
 
+## [1.4.0](https://github.com/ExtendDB/extenddb/compare/v1.3.0...v1.4.0) (2026-12-25)
+
+
+### Bug fixes
+
+* answer DynamoDB's GSI status and refusal text for a CREATING table ([#2552](https://github.com/ExtendDB/extenddb/issues/2552)) ([c4acc1a](https://github.com/ExtendDB/extenddb/commit/c4acc1a6bd1e25c3359ea243de6d8a8eca35475d))
+* **authz:** deny a new table name that reads as a sub-resource path ([#2667](https://github.com/ExtendDB/extenddb/issues/2667)) ([cb3a13c](https://github.com/ExtendDB/extenddb/commit/cb3a13c85f3ffeb837ab51bec6bbe5faad10f799))
+* **batch:** answer a B text DynamoDB cannot decode ahead of the counts ([#2928](https://github.com/ExtendDB/extenddb/issues/2928)) ([561338b](https://github.com/ExtendDB/extenddb/commit/561338b623d97cac02a2774a65649eeb509c29db))
+* **core:** list the valid types of a PartiQL attribute_type refusal as the service does ([#2713](https://github.com/ExtendDB/extenddb/issues/2713)) ([720fb07](https://github.com/ExtendDB/extenddb/commit/720fb07af7d37f015fa4461b8a6778e04c931f5c))
+* **core:** refuse a sum in parentheses as an operand of a sum ([#2891](https://github.com/ExtendDB/extenddb/issues/2891)) ([e474dea](https://github.com/ExtendDB/extenddb/commit/e474dea91bc047f0e9e1f89d5a542c4b9002f3ef))
+* **core:** refuse a tag key named twice in one tag request ([#2824](https://github.com/ExtendDB/extenddb/issues/2824)) ([aaf3e56](https://github.com/ExtendDB/extenddb/commit/aaf3e56c79e2854ad127f3c1f5a8598f917c1f3b))
+* **core:** send AccessDeniedException as DynamoDB sends it ([#2861](https://github.com/ExtendDB/extenddb/issues/2861)) ([d99b4f8](https://github.com/ExtendDB/extenddb/commit/d99b4f844fedd10d724024d94fdf58b160f3d787))
+* **core:** send ExpiredTokenException in the coral.service namespace ([#2564](https://github.com/ExtendDB/extenddb/issues/2564)) ([53bae22](https://github.com/ExtendDB/extenddb/commit/53bae2213119b9560aaeb545a1f912add61e314a))
+* **core:** send PutItem item number refusals with the prefix ([#2729](https://github.com/ExtendDB/extenddb/issues/2729)) ([acf3178](https://github.com/ExtendDB/extenddb/commit/acf3178d323a611ad356b82f63c0626603915b54))
+* **engine:** answer a bad table name in a backup TableName ARN as DynamoDB does ([#2919](https://github.com/ExtendDB/extenddb/issues/2919)) ([9251392](https://github.com/ExtendDB/extenddb/commit/9251392ec0f839b834fff167d5aa47675b6f89fd))
+* **engine:** answer batches with an empty write request as DynamoDB does ([#2588](https://github.com/ExtendDB/extenddb/issues/2588)) ([249ec01](https://github.com/ExtendDB/extenddb/commit/249ec0123d3be8e49f08c8790f932cb558834d2e))
+* **engine:** charge a batch UPDATE refused for a number overflow ([#2560](https://github.com/ExtendDB/extenddb/issues/2560)) ([f038b36](https://github.com/ExtendDB/extenddb/commit/f038b36a7d7a38782ef99951a3ac034093d60b4b))
+* **engine:** check the Expected count ahead of the ConditionalOperator value set ([#2559](https://github.com/ExtendDB/extenddb/issues/2559)) ([a89dcd7](https://github.com/ExtendDB/extenddb/commit/a89dcd75eeb066163828495795f6266c2659ebb0))
+* **engine:** count vector indexes in the GSI limit and apply it to UpdateTable ([#2567](https://github.com/ExtendDB/extenddb/issues/2567)) ([06ef7d1](https://github.com/ExtendDB/extenddb/commit/06ef7d1b6ed3f4d1b344e1173c3dac7adeb2db24))
+* **engine:** keep the item that takes a Query or Scan page past 1 MB ([#2519](https://github.com/ExtendDB/extenddb/issues/2519)) ([be7722c](https://github.com/ExtendDB/extenddb/commit/be7722c2edf0911eb346768857edf749b447fc15))
+* **engine:** name an unknown legacy ComparisonOperator with the enum text of its member ([#2854](https://github.com/ExtendDB/extenddb/issues/2854)) ([bd700c1](https://github.com/ExtendDB/extenddb/commit/bd700c1daa740c9d81bfd58ea1a9f2fb9bd2d67b))
+* **engine:** name the position of a missing SearchVectors member ([#2888](https://github.com/ExtendDB/extenddb/issues/2888)) ([bd2b833](https://github.com/ExtendDB/extenddb/commit/bd2b8337e256f8f6df6b25a3d94b6ac043523239))
+* **engine:** refuse the TableClass and SSESpecification DynamoDB refuses ([#1114](https://github.com/ExtendDB/extenddb/issues/1114)) ([7c10db4](https://github.com/ExtendDB/extenddb/commit/7c10db40cf6854e065930264606a3546db518d14))
+* **engine:** report Query Select faults ahead of every key condition fault ([#2515](https://github.com/ExtendDB/extenddb/issues/2515)) ([9fdb688](https://github.com/ExtendDB/extenddb/commit/9fdb688b81f5711daeb23151d89e959ec87637d5))
+* **engine:** return part of a BatchGetItem of large items and name the rest in UnprocessedKeys ([#2321](https://github.com/ExtendDB/extenddb/issues/2321)) ([b5953be](https://github.com/ExtendDB/extenddb/commit/b5953be279e0753e1744925b2fa945d4aa946d6f))
+* **management:** check the caller before reading the request body ([#2176](https://github.com/ExtendDB/extenddb/issues/2176)) ([11d0ef7](https://github.com/ExtendDB/extenddb/commit/11d0ef7ff6c1cbbee65f3d9619548b9f789963c5))
+* **mongodb:** read the catalog at majority in restore and DeleteBackup ([#2625](https://github.com/ExtendDB/extenddb/issues/2625)) ([9ecc342](https://github.com/ExtendDB/extenddb/commit/9ecc342255e1a6bcda9ac162b8840add88f2b3ae))
+* **partiql:** check ExecuteStatement member types in written order ([#2228](https://github.com/ExtendDB/extenddb/issues/2228)) ([c4a164a](https://github.com/ExtendDB/extenddb/commit/c4a164a9c6235e24fe0c1806e1b449eacc26dc76))
+* **partiql:** refuse a query after IN for its operands ([#2229](https://github.com/ExtendDB/extenddb/issues/2229)) ([8e2f1e5](https://github.com/ExtendDB/extenddb/commit/8e2f1e524e0ab7a25b443827f9d4eabc16e8227c))
+* **restore:** report the target's billing mode in the restore response ([#2874](https://github.com/ExtendDB/extenddb/issues/2874)) ([730b524](https://github.com/ExtendDB/extenddb/commit/730b524d609ba326c216a7642e76edf122534125))
+* **server:** count a table name in UTF-16 code units on six more operations ([#2788](https://github.com/ExtendDB/extenddb/issues/2788)) ([a0fa9fb](https://github.com/ExtendDB/extenddb/commit/a0fa9fbadecc93905783aa818afd23e04baf679d))
+* **server:** count the write units of a write whose condition fails ([#2556](https://github.com/ExtendDB/extenddb/issues/2556)) ([05fd6b4](https://github.com/ExtendDB/extenddb/commit/05fd6b424b238b840068a2dacc3e418186fbaa2d))
+* **server:** quote the whole RequestItems value in a map key refusal as DynamoDB does ([#2777](https://github.com/ExtendDB/extenddb/issues/2777)) ([542aead](https://github.com/ExtendDB/extenddb/commit/542aead5d65a22abfff14ecefc19d6074c2f11db))
+* **storage-mongodb:** end the warm throughput window when the table is ACTIVE ([#2617](https://github.com/ExtendDB/extenddb/issues/2617)) ([8d03b87](https://github.com/ExtendDB/extenddb/commit/8d03b879257dcdfb8dca514de02f4ea533c29145))
+* **storage-mongodb:** hide the option values of a shown connection string that may hold a secret ([#2086](https://github.com/ExtendDB/extenddb/issues/2086)) ([653744e](https://github.com/ExtendDB/extenddb/commit/653744e0cb9f1c1158114630cb9019ef18c46a80))
+* **storage-mongodb:** sweep expired items when the TTL worker starts ([#2644](https://github.com/ExtendDB/extenddb/issues/2644)) ([bb559c0](https://github.com/ExtendDB/extenddb/commit/bb559c00cf8bf6a0133a40531dabf3b2d14ec035))
+* **storage-postgres:** answer DeleteTable that loses a catalog race to the TTL index build ([#2679](https://github.com/ExtendDB/extenddb/issues/2679)) ([f2e529e](https://github.com/ExtendDB/extenddb/commit/f2e529eb198a5406a40723b021da9fd79b5cb5e9))
+* **storage-postgres:** run UpdateTable's GSI data work on the catalog connection ([#1652](https://github.com/ExtendDB/extenddb/issues/1652)) ([94bc2f8](https://github.com/ExtendDB/extenddb/commit/94bc2f8aa2eef3f6c6a98669332b15895869ed74))
+* **streams:** answer a missing StreamArn or ShardIterator as DynamoDB Streams does ([#2661](https://github.com/ExtendDB/extenddb/issues/2661)) ([f27fc97](https://github.com/ExtendDB/extenddb/commit/f27fc971523e5b978cf63c314b8d8d55fbc7124c))
+* **streams:** compute the SizeBytes of a stream record when GetRecords answers ([#2669](https://github.com/ExtendDB/extenddb/issues/2669)) ([28b979c](https://github.com/ExtendDB/extenddb/commit/28b979c7e34aa64f5e1cc5eec289f015c6b9de9e))
+* **validation:** send the validation-error prefix on every Select rule ([#2670](https://github.com/ExtendDB/extenddb/issues/2670)) ([35bc093](https://github.com/ExtendDB/extenddb/commit/35bc0930516efc3dfa183da5d9c6b444bad6bbbd))
+
 ## [1.3.0](https://github.com/ExtendDB/extenddb/compare/v1.2.0...v1.3.0) (2026-12-20)
 
 
