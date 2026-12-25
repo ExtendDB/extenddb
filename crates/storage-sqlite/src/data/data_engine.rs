@@ -151,6 +151,10 @@ impl DataEngine for SqliteEngine {
         })
     }
 
+    fn update_item_checks_legacy_index_keys(&self) -> bool {
+        true
+    }
+
     fn update_item(
         &self,
         key_info: &TableKeyInfo,

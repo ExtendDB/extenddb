@@ -5,6 +5,7 @@ pub mod index_budget;
 mod key_attribute_names;
 mod key_definitions;
 mod key_size;
+mod legacy_index_key;
 pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
@@ -24,6 +25,7 @@ pub use key_definitions::{
     validate_keys_defined, validate_unique_attribute_definitions,
 };
 pub use key_size::validate_query_key_sizes;
+pub use legacy_index_key::validate_legacy_index_key_not_empty;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
