@@ -13,7 +13,11 @@ one item, ``pk`` ``key-paths``, ``sk`` ``1``, ``lsi1sk`` ``g``, ``lsi2sk``
 and no index. The table ``VEC`` has the same key, the global secondary index
 ``zz-gsi`` (``aaa``) and the vector index ``aa-vix`` on ``emb`` (4
 dimensions), with ``Country`` (S) HASH and ``Price`` (N) INLINE_FILTER in its
-search schema. Its rows skip on a backend without vector indexes.
+search schema. Its rows skip on a backend without vector indexes. The table
+``KO`` has the same key, the global secondary index ``kgi`` (``gk``, ``gs``)
+and the local secondary index ``kli`` (``lk``), both ``KEYS_ONLY``. It holds
+the item of ``T``'s key with ``gk`` ``g``, ``gs`` ``s``, ``lk`` ``l`` and
+``note``, and the item ``pk`` ``b``, ``sk`` ``1`` with ``note`` alone.
 
 Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12,
 2026-12-13 or 2026-12-14 in us-east-1, each request twice with the same
@@ -36,11 +40,31 @@ the same request show which one is reported. A value of
 ExpressionAttributeValues 33 wrappers deep is refused ahead of the table
 lookup and of every path.
 
+A PartiQL statement, measured on 2026-12-15, refuses a path into a key of any
+index with ``IndexKey: <name>``, and a path into a key of the table with
+``Key: <name>``, the sort key first. In a SELECT, a WHERE path into a key of
+the table or index read names ``Key <name>``, with no colon, and comes first.
+Such a path after another attribute that a comparison, BETWEEN, IN,
+begins_with or contains tests, as in ``pk = sk.leaf`` or ``note IN
+[lsi1sk.leaf]``, names ``Key: <name>`` for a key of the table and
+``IndexKey: <name>`` for a key of an index. A disjunct held back for the
+filter refusal of a key gets that refusal on the page that visits it, also
+when it holds a path into a key. The filter refusal of a key
+compared with another attribute, an invalid NextToken and the refusals of an
+index that does not project an attribute come before the refusals of the
+projection and of the rest of the WHERE. In an UPDATE, a SET or REMOVE of a
+path into a key of the table is a key update, and an index key value of the
+wrong type comes before a target path into the key of another index, except
+where DynamoDB checks that index first (#2280). Of two paths into keys of
+different indexes DynamoDB names one in an order that the file does not
+cover.
+
 Dual-target against Amazon DynamoDB and extenddb.
 """
 
 from __future__ import annotations
 
+import os
 from contextlib import ExitStack
 
 import pytest
@@ -72,9 +96,10 @@ TYPE_MISMATCH = (
 T = "{table}"
 PLAIN = "{plain}"
 VEC = "{vector}"
+KO = "{keys_only}"
 ABSENT = "{absent}"
 # The fixture of each table placeholder; a row asks only for the tables it names.
-TABLES = {T: "table", PLAIN: "plain_table", VEC: "vector_table"}
+TABLES = {T: "table", PLAIN: "plain_table", VEC: "vector_table", KO: "keys_only_table"}
 KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "1"}}
 OTHER_KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "2"}}
 HASH_ONLY = {"pk": {"S": "key-paths"}}
@@ -189,6 +214,47 @@ def transact_get(*gets: dict) -> tuple:
 
 def transact_write(*members: tuple) -> tuple:
     return ("transact_write_items", {"TransactItems": [{kind: {"TableName": T, **m}} for kind, m in members]})
+
+
+QT = f'"{T}"'
+W = "pk = 'key-paths' AND sk = '1'"
+# The PartiQL refusal of a WHERE path into a key of the table or index read.
+PARTIQL_KEY = SCALAR.replace("Key: ", "Key ")
+FILTER_KEY = "Filter Expression can only contain non-primary key attributes: Primary key attribute: "
+MISSING_ITEM_UPDATE = f"UPDATE {QT} SET note = 'y' WHERE pk = 'key-paths' AND sk = '2'"
+GZ_TYPE = TYPE_MISMATCH.replace("lsi1sk", "gz").replace("gsi1", "z-gsi")
+QKO = f'"{KO}"'
+# The second item of KO, and the pages of a read of KO that holds back a
+# disjunct on the filter refusal of sk and reads B_ITEM by its other disjunct.
+B_ITEM = {"pk": {"S": "b"}, "sk": {"S": "1"}, "note": ITEM["note"]}
+HELD_BACK = ("pages", [[B_ITEM], error(FILTER_KEY + "sk")])
+NOT_PROJECTED = "One or more parameter values were invalid: Global secondary index kgi does not project "
+NOT_FILTERED = "One or more parameter values were invalid: Secondary index {} does not project one or more filter attributes: "
+# DynamoDB checks the index keys of an UPDATE one index at a time, in an order
+# that #2280 describes. ExtendDB checks the type of an index key value before
+# a target path into the key of another index.
+INDEX_ORDER = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#2280: the type of an index key value before a target path into another index key",
+    raises=AssertionError,
+    strict=True,
+)
+
+
+def statement(text: str) -> tuple:
+    return ("execute_statement", {"Statement": text})
+
+
+def batch(text: str) -> tuple:
+    return ("batch_execute_statement", {"Statements": [{"Statement": text}]})
+
+
+def batch_refused(message: str) -> tuple:
+    return ("ok", {"Responses": [{"Error": {"Code": "ValidationError", "Message": message}, "TableName": T}]})
+
+
+def transaction(*texts: str) -> tuple:
+    return ("execute_transaction", {"TransactStatements": [{"Statement": t} for t in texts]})
 
 
 PATH_CHECK = ("ConditionCheck", {"Key": OTHER_KEY, "ConditionExpression": "attribute_exists(pk.leaf)"})
@@ -514,6 +580,440 @@ ROWS = [
                  id="query-filter-read-key-not-this-refusal"),
     pytest.param("execute_statement", {"Statement": f"SELECT * FROM \"{T}\".\"gsi1\" WHERE pk.leaf = 'x'"},
                  refused("pk"), id="partiql-select-index-table-key"),
+    # PartiQL, measured on 2026-12-15. An UPDATE target or a SET value that
+    # is a path into an index key, and a WHERE condition on such a path,
+    # name an IndexKey. A SET value path into a key of the table names a Key.
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk.leaf = 'x' WHERE {W}"), index_refused("lsi1sk"),
+                 id="partiql-update-set-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} REMOVE lsi1sk.leaf WHERE {W}"), index_refused("lsi1sk"),
+                 id="partiql-update-remove-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi2sk[0] = 'x' WHERE {W}"), index_refused("lsi2sk"),
+                 id="partiql-update-set-index-key-element"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = lsi1sk.leaf WHERE {W}"), index_refused("lsi1sk"),
+                 id="partiql-update-value-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = pk.leaf WHERE {W}"), refused("pk"),
+                 id="partiql-update-value-table-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = sk.leaf WHERE {W}"), refused("sk"),
+                 id="partiql-update-value-sort-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = 'x' WHERE {W} AND lsi1sk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-update-where-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = 'x' WHERE {W} AND NOT lsi1sk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-update-where-not-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = 'x' WHERE {W} AND note = lsi2sk.leaf"),
+                 index_refused("lsi2sk"), id="partiql-update-where-path-index-key"),
+    pytest.param(*statement(f"DELETE FROM {QT} WHERE {W} AND lsi2sk.leaf = 'x'"), index_refused("lsi2sk"),
+                 id="partiql-delete-where-index-key"),
+    # A SET or REMOVE of a path into a key of the table is a key update.
+    pytest.param(*statement(f"UPDATE {QT} SET pk.leaf = 'x' WHERE {W}"), error(KEY_UPDATE),
+                 id="partiql-update-set-table-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET sk.leaf = 'x' WHERE {W}"), error(KEY_UPDATE.replace("pk", "sk")),
+                 id="partiql-update-set-sort-key"),
+    pytest.param(*statement(f"UPDATE {QT} REMOVE pk.leaf WHERE {W}"), error(KEY_UPDATE),
+                 id="partiql-update-remove-table-key"),
+    pytest.param(*statement(f"UPDATE {QT} REMOVE sk[0] WHERE {W}"), error(KEY_UPDATE.replace("pk", "sk")),
+                 id="partiql-update-remove-sort-key"),
+    # The order of the UPDATE and DELETE refusals: a key update, an index
+    # key value of the wrong type, a target, a SET value, a condition on a
+    # table key, a condition on an index key. DynamoDB checks the index keys
+    # one index at a time, so a target path into the key of an index it
+    # checks first comes before the type (#2280). A value test of a path
+    # into a table key in the WHERE comes first.
+    pytest.param(*statement(f"UPDATE {QT} SET pk = 'y', lsi1sk.leaf = 'x' WHERE {W}"), error(KEY_UPDATE),
+                 id="partiql-order-key-update-then-target"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1, lsi2sk.leaf = 'x' WHERE {W}"),
+                 index_refused("lsi2sk"), marks=INDEX_ORDER, id="partiql-order-target-then-index-key-type"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1, gz.leaf = 'x' WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-target"),
+    pytest.param(*statement(f"UPDATE {QT} SET gz.leaf = 'x', lsi1sk = 1 WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-after-target"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1 REMOVE gz.leaf WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-remove"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1, gb.leaf = 'x' WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-target-b-gsi"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1, la.leaf = 'x' WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-target-a-lsi"),
+    pytest.param(*statement(f"UPDATE {QT} SET gz = 1, la.leaf = 'x' WHERE {W}"), error(GZ_TYPE),
+                 id="partiql-order-z-gsi-key-type-then-target-a-lsi"),
+    pytest.param(*statement(f"UPDATE {QT} SET gz = 1, gb.leaf = 'x' WHERE {W}"), error(GZ_TYPE),
+                 id="partiql-order-z-gsi-key-type-then-target-b-gsi"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1, note = lsi2sk.leaf WHERE {W}"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-value"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk = 1 WHERE {W} AND lsi2sk.leaf = 'x'"), error(TYPE_MISMATCH),
+                 id="partiql-order-index-key-type-then-where"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = sk.leaf, lsi1sk.leaf = 'x' WHERE {W}"),
+                 index_refused("lsi1sk"), id="partiql-order-target-then-value"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk.leaf = 'x' WHERE {W} AND lsi2sk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-order-target-then-where"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi1sk.leaf = 'x' WHERE {W} AND NOT pk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-order-target-then-where-table-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = lsi1sk.leaf WHERE {W} AND lsi2sk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-order-value-then-where"),
+    pytest.param(*statement(f"UPDATE {QT} SET note = lsi2sk.leaf WHERE {W} AND NOT pk.leaf = 'x'"),
+                 index_refused("lsi2sk"), id="partiql-order-value-then-where-table-key"),
+    pytest.param(*statement(f"DELETE FROM {QT} WHERE {W} AND lsi2sk.leaf = 'x' AND NOT pk.leaf = 'x'"),
+                 refused("pk"), id="partiql-delete-order-where-table-key-then-index-key"),
+    pytest.param(*statement(f"UPDATE {QT} SET lsi2sk.leaf = 'x' WHERE {W} AND pk.leaf = 'x'"),
+                 error(PARTIQL_KEY + "pk"), id="partiql-order-value-test-first"),
+    # A SELECT WHERE path into a key of the table or index it reads names a
+    # Key with no colon, anywhere in the WHERE; then the projection, then the
+    # WHERE again for the other keys: a key of the table as a Key, the sort
+    # key first, and a key of an index as an IndexKey.
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk.leaf = 'x'"), error(PARTIQL_KEY + "lsi1sk"),
+                 id="partiql-select-index-scan-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note = 'x' OR lsi1sk.leaf = 'x'"),
+                 error(PARTIQL_KEY + "lsi1sk"), id="partiql-select-index-scan-or-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi2\" WHERE lsi2sk.leaf = 'x'"), error(PARTIQL_KEY + "lsi2sk"),
+                 id="partiql-select-index-scan-index-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE lsi1sk.leaf = 'x'"), error(PARTIQL_KEY + "lsi1sk"),
+                 id="partiql-select-local-index-scan-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk.leaf = 'x'"), error(PARTIQL_KEY + "pk"),
+                 id="partiql-select-local-index-scan-partition-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE sk.leaf = 'x'"), refused("sk"),
+                 id="partiql-select-local-index-scan-table-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE sk.leaf = 'x'"), refused("sk"),
+                 id="partiql-select-index-scan-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND pk.leaf = 'x'"), refused("pk"),
+                 id="partiql-select-index-query-table-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE lsi1sk.leaf = 'x'"), index_refused("lsi1sk"),
+                 id="partiql-select-scan-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND lsi1sk.leaf = 'x'"),
+                 index_refused("lsi1sk"), id="partiql-select-query-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note = lsi2sk.leaf"), index_refused("lsi2sk"),
+                 id="partiql-select-index-scan-path-other-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.leaf FROM {QT}.\"gsi1\""), index_refused("lsi1sk"),
+                 id="partiql-projection-index-key"),
+    pytest.param(*statement(f"SELECT lsi2sk.leaf FROM {QT}.\"gsi1\""), index_refused("lsi2sk"),
+                 id="partiql-projection-other-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.leaf FROM {QT}"), index_refused("lsi1sk"),
+                 id="partiql-projection-table-read-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.leaf FROM {QT} WHERE {W}"), index_refused("lsi1sk"),
+                 id="partiql-projection-item-read-index-key"),
+    pytest.param(*statement(f"SELECT pk.leaf FROM {QT} WHERE pk = 'key-paths'"), refused("pk"),
+                 id="partiql-projection-table-key"),
+    pytest.param(*statement(f"SELECT sk.leaf FROM {QT}"), refused("sk"), id="partiql-projection-sort-key"),
+    pytest.param(*statement(f"SELECT sk[0] FROM {QT}"), refused("sk"), id="partiql-projection-sort-key-element"),
+    pytest.param(*statement(f"SELECT pk.leaf FROM {QT}.\"gsi1\""), refused("pk"),
+                 id="partiql-projection-index-read-table-key"),
+    pytest.param(*statement(f"SELECT pk.leaf FROM {QT}.\"lsi1\""), refused("pk"),
+                 id="partiql-projection-local-index-read-partition-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.leaf FROM {QT}.\"gsi1\" WHERE lsi1sk.leaf = 'x'"),
+                 error(PARTIQL_KEY + "lsi1sk"), id="partiql-order-where-read-key-then-projection"),
+    pytest.param(*statement(f"SELECT pk.leaf FROM {QT} WHERE sk.leaf = 'x'"), error(PARTIQL_KEY + "sk"),
+                 id="partiql-order-where-table-key-then-projection"),
+    pytest.param(*statement(f"SELECT sk.a, pk.b FROM {QT}"), refused("sk"), id="partiql-order-projection-sk-pk"),
+    pytest.param(*statement(f"SELECT pk.b, sk.a FROM {QT}"), refused("sk"), id="partiql-order-projection-pk-sk"),
+    pytest.param(*statement(f"SELECT lsi1sk.a, sk.b FROM {QT}"), refused("sk"),
+                 id="partiql-order-projection-index-key-table-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.a, pk.b FROM {QT}.\"gsi1\""), refused("pk"),
+                 id="partiql-order-projection-read-key-table-key"),
+    pytest.param(*statement(f"SELECT pk.b, lsi1sk.a FROM {QT}.\"gsi1\""), refused("pk"),
+                 id="partiql-order-projection-table-key-read-key"),
+    pytest.param(*statement(f"SELECT pk.a FROM {QT}.\"gsi1\" WHERE lsi2sk.leaf = 'x'"), refused("pk"),
+                 id="partiql-order-projection-table-key-then-where"),
+    pytest.param(*statement(f"SELECT lsi2sk.a FROM {QT}.\"gsi1\" WHERE pk.leaf = 'x'"), index_refused("lsi2sk"),
+                 id="partiql-order-projection-index-key-then-where"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE pk.leaf = 'x' AND sk.leaf = 'x'"), refused("sk"),
+                 id="partiql-order-where-pk-sk"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE sk.leaf = 'x' AND pk.leaf = 'x'"), refused("sk"),
+                 id="partiql-order-where-sk-pk"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE lsi1sk.leaf = 'x' AND sk.leaf = 'x'"),
+                 error(PARTIQL_KEY + "sk"), id="partiql-order-where-read-key-then-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE pk.leaf = 'x' AND lsi1sk.leaf = 'x'"),
+                 error(PARTIQL_KEY + "lsi1sk"), id="partiql-order-where-read-key-then-table-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi2sk.leaf = 'x' AND pk.leaf = 'x'"),
+                 refused("pk"), id="partiql-order-where-table-key-then-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.a FROM {QT} WHERE pk = 1"),
+                 error("Key attribute's data type should match its data type in table's schema: Key pk"),
+                 id="partiql-order-key-type-then-projection"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = sk.leaf"), refused("sk"),
+                 id="partiql-select-key-compared-with-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = sk.leaf AND lsi1sk.leaf = 'x'"), refused("sk"),
+                 id="partiql-order-key-compared-with-path-then-index-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND NOT (sk.q = 1 AND note = 1) "
+                            "AND lsi1sk.leaf = 'x'"),
+                 error(FILTER_KEY + "sk"), id="partiql-order-filter-key-then-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.a FROM {QT} WHERE pk = 'key-paths' AND NOT (sk.q = 1 AND note = 1)"),
+                 error(FILTER_KEY + "sk"), id="partiql-order-filter-key-under-not-then-projection"),
+    pytest.param(*statement(f"SELECT lsi1sk.a FROM {QT} WHERE pk = 'key-paths' AND sk = note"),
+                 error(FILTER_KEY + "sk"), id="partiql-order-filter-key-then-projection"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND sk = lsi1sk.leaf"),
+                 error(FILTER_KEY + "sk"), id="partiql-order-filter-key-then-where-index-key"),
+    pytest.param("execute_statement", {"Statement": f"SELECT lsi1sk.a FROM {QT}", "NextToken": "bogus"},
+                 error("Invalid NextToken"), id="partiql-order-next-token-then-projection"),
+    pytest.param(*statement(f'SELECT Country.leaf FROM "{VEC}"'), index_refused("Country"),
+                 id="partiql-projection-vector-index-key"),
+    pytest.param(*statement(f"SELECT * FROM \"{VEC}\" WHERE Country.leaf = 'x'"), index_refused("Country"),
+                 id="partiql-select-vector-index-key"),
+    pytest.param(*statement(f"SELECT lsi1sk.a FROM {QT} ORDER BY note"),
+                 error("Must have WHERE clause in the statement when using ORDER BY clause."),
+                 id="partiql-order-order-by-then-projection"),
+    pytest.param(*statement(f"SELECT pk.a FROM {QT} WHERE pk = 'key-paths' ORDER BY note"),
+                 error("Attribute note in ORDER BY clause must be part of the primary key"),
+                 id="partiql-order-order-by-term-then-projection"),
+    # BatchExecuteStatement and ExecuteTransaction members.
+    pytest.param(*batch(f"UPDATE {QT} SET lsi1sk.leaf = 'x' WHERE {W}"), batch_refused(INDEX_KEY + "lsi1sk"),
+                 id="partiql-batch-update-set-index-key"),
+    pytest.param(*batch(f"UPDATE {QT} SET note = 'x' WHERE {W} AND lsi1sk.leaf = 'x'"),
+                 batch_refused(INDEX_KEY + "lsi1sk"), id="partiql-batch-update-where-index-key"),
+    pytest.param(*batch(f"DELETE FROM {QT} WHERE {W} AND lsi2sk.leaf = 'x'"), batch_refused(INDEX_KEY + "lsi2sk"),
+                 id="partiql-batch-delete-where-index-key"),
+    pytest.param(*transaction(f"UPDATE {QT} SET lsi1sk.leaf = 'x' WHERE {W}"), cancelled(INDEX_KEY + "lsi1sk"),
+                 id="partiql-transaction-update-set-index-key"),
+    pytest.param(*transaction(f"UPDATE {QT} SET note = 'x' WHERE {W} AND lsi1sk.leaf = 'x'"),
+                 cancelled(INDEX_KEY + "lsi1sk"), id="partiql-transaction-update-where-index-key"),
+    pytest.param(*transaction(f"DELETE FROM {QT} WHERE {W} AND lsi2sk.leaf = 'x'"), cancelled(INDEX_KEY + "lsi2sk"),
+                 id="partiql-transaction-delete-where-index-key"),
+    pytest.param(*transaction(f"UPDATE {QT} SET note = lsi1sk.leaf WHERE {W}", MISSING_ITEM_UPDATE),
+                 cancelled(INDEX_KEY + "lsi1sk", None), id="partiql-transaction-update-value-index-key"),
+    pytest.param(*transaction(f"UPDATE {QT} SET lsi1sk = 1, lsi2sk.leaf = 'x' WHERE {W}", MISSING_ITEM_UPDATE),
+                 cancelled(INDEX_KEY + "lsi2sk", None), marks=INDEX_ORDER,
+                 id="partiql-transaction-order-target-then-index-key-type"),
+    pytest.param(*transaction(f"UPDATE {QT} SET lsi1sk = 1, gz.leaf = 'x' WHERE {W}", MISSING_ITEM_UPDATE),
+                 cancelled(TYPE_MISMATCH, None), id="partiql-transaction-order-index-key-type-then-target"),
+    pytest.param(*transaction(f"UPDATE {QT} SET gz = 1, la.leaf = 'x' WHERE {W}", MISSING_ITEM_UPDATE),
+                 cancelled(GZ_TYPE, None), id="partiql-transaction-order-z-gsi-key-type-then-target"),
+    pytest.param(*batch(f"UPDATE {QT} SET lsi1sk = 1, gz.leaf = 'x' WHERE {W}"), batch_refused(TYPE_MISMATCH),
+                 id="partiql-batch-order-index-key-type-then-target"),
+    pytest.param(*batch(f"UPDATE {QT} SET gz = 1, gb.leaf = 'x' WHERE {W}"), batch_refused(GZ_TYPE),
+                 id="partiql-batch-order-z-gsi-key-type-then-target"),
+    pytest.param(*transaction(f"UPDATE {QT} SET note = sk.leaf, lsi1sk.leaf = 'x' WHERE {W}", MISSING_ITEM_UPDATE),
+                 cancelled(INDEX_KEY + "lsi1sk", None), id="partiql-transaction-order-target-then-value"),
+    pytest.param(*transaction(f"EXISTS(SELECT * FROM {QT} WHERE {W} AND lsi1sk.leaf = 'x')", MISSING_ITEM_UPDATE),
+                 cancelled(INDEX_KEY + "lsi1sk", None), id="partiql-transaction-exists-index-key"),
+    pytest.param(*transaction(f"EXISTS(SELECT * FROM {QT} WHERE {W} AND NOT lsi2sk.leaf = 'x')",
+                              MISSING_ITEM_UPDATE),
+                 cancelled(INDEX_KEY + "lsi2sk", None), id="partiql-transaction-exists-not-index-key"),
+    pytest.param(*transaction(f"EXISTS(SELECT * FROM {QT} WHERE {W} AND lsi2sk.leaf = 'x' AND NOT pk.leaf = 'x')",
+                              MISSING_ITEM_UPDATE),
+                 cancelled(SCALAR + "pk", None), id="partiql-transaction-exists-table-key-then-index-key"),
+    # A read of an index that projects its keys alone refuses an attribute
+    # that it does not project before a path into a key, in the projection
+    # and in the filter of a read by key. A scan of the index has only the
+    # projection refusal, and so has a read whose key of the index is
+    # compared with a path into a key of the table by an operator that makes
+    # no key condition.
+    pytest.param(*statement(f'SELECT lk.leaf FROM {QKO}."kgi"'), error(NOT_PROJECTED + "[lk]"),
+                 id="partiql-keys-only-projection-then-projection-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kgi\" WHERE gk = 'g' AND lk.leaf = 'x'"),
+                 error(NOT_FILTERED.format("kgi") + "[lk]"), id="partiql-keys-only-filter-then-where-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kli\" WHERE pk = 'key-paths' AND lk = 'l' AND gs.leaf = 'x'"),
+                 error(NOT_FILTERED.format("kli") + "[gs]"), id="partiql-keys-only-local-filter-then-where-path"),
+    pytest.param(*statement(f"SELECT note FROM {QKO}.\"kgi\" WHERE gk = 'g' AND pk.leaf = 'x'"),
+                 error(NOT_PROJECTED + "[note]"), id="partiql-keys-only-projection-then-where-table-key"),
+    pytest.param(*statement(f"SELECT note FROM {QKO}.\"kgi\" WHERE lk.leaf = 'x'"), error(NOT_PROJECTED + "[note]"),
+                 id="partiql-keys-only-scan-projection-then-where-path"),
+    pytest.param(*statement(f"SELECT note FROM {QKO}.\"kgi\" WHERE gk = 'g' AND gk < pk.x"),
+                 error(NOT_PROJECTED + "[note]"), id="partiql-keys-only-projection-then-key-compared-with-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kgi\" WHERE lk.leaf = 'x'"), index_refused("lk"),
+                 id="partiql-keys-only-scan-where-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kgi\" WHERE gk = 'g' OR lk.leaf = 'x'"), index_refused("lk"),
+                 id="partiql-keys-only-or-scan-where-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kgi\" WHERE gk = 'g' AND gk < pk.x AND note = 1"), refused("pk"),
+                 id="partiql-keys-only-key-compared-with-path-then-filter"),
+    # A WHERE path into a key of the index read comes before the projection
+    # refusal. A local index reads the projection from the table.
+    pytest.param(*statement(f"SELECT note FROM {QKO}.\"kgi\" WHERE gk = 'g' AND gs.x = 1"),
+                 error(PARTIQL_KEY + "gs"), id="partiql-keys-only-where-read-key-then-projection"),
+    pytest.param(*statement(f"SELECT * FROM {QKO}.\"kli\" WHERE pk = lk.x"), index_refused("lk"),
+                 id="partiql-keys-only-local-key-compared-with-index-key-path"),
+    pytest.param(*statement(f"SELECT note FROM {QKO}.\"kli\" WHERE pk = lk.x"), index_refused("lk"),
+                 id="partiql-keys-only-local-projection-key-compared-with-index-key-path"),
+    # A read by key of an index whose key is compared with a path into a key
+    # of the table gets the filter refusal of the index key when the
+    # operator makes a key condition, and the refusal of the path otherwise.
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND lsi1sk = sk.x"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-key-equal-to-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi2\" WHERE lsi1sk = 'g' AND lsi2sk BETWEEN pk.a AND 'z'"),
+                 error(FILTER_KEY + "lsi2sk"), id="partiql-index-sort-key-between-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND lsi1sk = sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-sort-key-equal-to-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND begins_with(lsi1sk, sk.a)"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-sort-key-begins-with-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND pk = sk.leaf"),
+                 error(FILTER_KEY + "pk"), id="partiql-local-index-partition-key-equal-to-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND lsi1sk < sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-sort-key-below-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND lsi1sk > sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-sort-key-above-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND lsi1sk >= sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-sort-key-from-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND lsi1sk BETWEEN sk.a AND 'z'"),
+                 refused("sk"), id="partiql-index-partition-key-between-table-key-path"),
+    # On a read of an index, an attribute compared with a path into a key of
+    # the index names an IndexKey; in a read by key it gets the filter
+    # refusal of the key. A path into the key on the left names a Key.
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE gz = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-other-index-key-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE pk = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-table-key-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note < lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-attribute-below-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-local-index-key-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi2\" WHERE lsi1sk = lsi2sk.leaf"), index_refused("lsi2sk"),
+                 id="partiql-index-key-equal-to-index-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk.leaf = note"), error(PARTIQL_KEY + "lsi1sk"),
+                 id="partiql-index-key-path-equal-to-attribute"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND note = lsi1sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE note = sk.leaf"), refused("sk"),
+                 id="partiql-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND note = sk.leaf"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-attribute-equal-to-sort-key-path"),
+    # BETWEEN, IN, begins_with and contains that test another attribute, with
+    # a path into a key after it, get the same refusals.
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE note BETWEEN sk.leaf AND 'z'"), refused("sk"),
+                 id="partiql-attribute-between-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE note IN [sk.leaf]"), refused("sk"),
+                 id="partiql-attribute-in-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE begins_with(note, sk.leaf)"), refused("sk"),
+                 id="partiql-attribute-begins-with-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE contains(note, sk.leaf)"), refused("sk"),
+                 id="partiql-attribute-contains-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note BETWEEN lsi1sk.leaf AND 'z'"),
+                 index_refused("lsi1sk"), id="partiql-index-attribute-between-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note IN [lsi1sk.leaf]"), index_refused("lsi1sk"),
+                 id="partiql-index-attribute-in-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE begins_with(note, lsi1sk.leaf)"),
+                 index_refused("lsi1sk"), id="partiql-index-attribute-begins-with-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE contains(note, lsi1sk.leaf)"),
+                 index_refused("lsi1sk"), id="partiql-index-attribute-contains-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND note BETWEEN sk.leaf AND 'z'"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-attribute-between-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND note IN [sk.leaf]"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-attribute-in-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND begins_with(note, sk.leaf)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-attribute-begins-with-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND contains(note, sk.leaf)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-attribute-contains-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND note IN [lsi1sk.leaf]"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-attribute-in-index-key-path"),
+    # Under a NOT, or compared with false, each gets the refusal it gets
+    # without it (measured 2026-12-19), and so does a key attribute after
+    # the attribute in a read by key.
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT note = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT note IN [lsi1sk.leaf]"), index_refused("lsi1sk"),
+                 id="partiql-index-not-attribute-in-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT begins_with(note, lsi1sk.leaf)"),
+                 index_refused("lsi1sk"), id="partiql-index-not-attribute-begins-with-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT contains(note, lsi1sk.leaf)"),
+                 index_refused("lsi1sk"), id="partiql-index-not-attribute-contains-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT note BETWEEN lsi1sk.leaf AND 'z'"),
+                 index_refused("lsi1sk"), id="partiql-index-not-attribute-between-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE note = 'a' OR NOT note = lsi1sk.leaf"),
+                 index_refused("lsi1sk"), id="partiql-index-or-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE NOT note = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-local-index-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi2\" WHERE NOT note = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-not-attribute-equal-to-index-partition-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi2\" WHERE NOT note = lsi2sk.leaf"), index_refused("lsi2sk"),
+                 id="partiql-index-not-attribute-equal-to-index-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"z-gsi\" WHERE NOT note = gz.leaf"), index_refused("gz"),
+                 id="partiql-other-index-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE NOT lsi1sk.leaf = note"), error(PARTIQL_KEY + "lsi1sk"),
+                 id="partiql-index-not-key-path-equal-to-attribute"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND NOT note = lsi1sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND NOT note = lsi1sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-local-index-query-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note = sk.leaf"), refused("sk"),
+                 id="partiql-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note <> sk.leaf"), refused("sk"),
+                 id="partiql-not-attribute-other-than-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT NOT note = sk.leaf"), refused("sk"),
+                 id="partiql-not-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note < sk.leaf"), refused("sk"),
+                 id="partiql-not-attribute-below-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note >= sk.leaf"), refused("sk"),
+                 id="partiql-not-attribute-from-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note BETWEEN sk.leaf AND 'z'"), refused("sk"),
+                 id="partiql-not-attribute-between-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note IN [sk.leaf]"), refused("sk"),
+                 id="partiql-not-attribute-in-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT begins_with(note, sk.leaf)"), refused("sk"),
+                 id="partiql-not-attribute-begins-with-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT contains(note, sk.leaf)"), refused("sk"),
+                 id="partiql-not-attribute-contains-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE (note = sk.leaf) = false"), refused("sk"),
+                 id="partiql-attribute-equal-to-sort-key-path-is-false"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE note = 'a' OR NOT note = sk.leaf"), refused("sk"),
+                 id="partiql-or-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT note = pk.leaf"), refused("pk"),
+                 id="partiql-not-attribute-equal-to-partition-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE NOT sk.leaf = note"), error(PARTIQL_KEY + "sk"),
+                 id="partiql-not-sort-key-path-equal-to-attribute"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND NOT note = sk.leaf"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND NOT note = sk"), error(FILTER_KEY + "sk"),
+                 id="partiql-query-not-attribute-equal-to-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND NOT note IN [sk]"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-not-attribute-in-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND NOT contains(note, sk)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-not-attribute-contains-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (note = 'a' OR NOT note = sk)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-attribute-equal-to-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND NOT note = lsi1sk"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-not-attribute-equal-to-index-key"),
+    # The other refusals of a WHERE with such a comparison: an ORDER BY term,
+    # a scan, every disjunct refused, keys compared with paths into keys, and
+    # a read of an index with a path into a key of the table.
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE note = sk.leaf ORDER BY note"),
+                 error("Attribute note in ORDER BY clause must be part of the primary key"),
+                 id="partiql-order-order-by-term-then-attribute-equal-to-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND sk <> 'a' AND note = sk.leaf"),
+                 refused("sk"), id="partiql-scan-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND sk <> b "
+                            "AND (note = sk.leaf OR NOT (sk = c AND n = 1))"),
+                 refused("sk"), id="partiql-scan-or-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk IN ['key-paths', 'b'] AND note = sk.leaf"),
+                 error(FILTER_KEY + "sk"), id="partiql-disjuncts-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE sk = pk.x AND pk = sk.y"), refused("sk"),
+                 id="partiql-keys-compared-with-key-paths"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE sk.x = lsi1sk.leaf"), refused("sk"),
+                 id="partiql-index-table-key-path-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND sk.x = lsi1sk.leaf"),
+                 error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-table-key-path-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = lsi1sk.leaf"), index_refused("lsi1sk"),
+                 id="partiql-index-key-equal-to-its-own-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = lsi1sk.leaf AND note = sk.x"), refused("sk"),
+                 id="partiql-local-index-key-paths-table-key-first"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND note = sk.leaf"), refused("sk"),
+                 id="partiql-index-query-attribute-equal-to-table-key-path"),
+    # A read by key of an index refuses a projection path before a WHERE path
+    # into a key of the table.
+    pytest.param(*statement(f"SELECT lsi2sk.leaf FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND sk.leaf = 'x'"),
+                 index_refused("lsi2sk"), id="partiql-index-query-projection-then-where-sort-key"),
+    pytest.param(*statement(f"SELECT gz.leaf FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND pk.leaf = 'x'"),
+                 index_refused("gz"), id="partiql-index-query-projection-then-where-partition-key"),
+    pytest.param(*statement(f"SELECT pk.leaf FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND sk.leaf = 'x'"),
+                 refused("pk"), id="partiql-index-query-projection-table-key-then-where-sort-key"),
+    pytest.param(*statement(f"SELECT lsi2sk.leaf FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' AND sk.leaf = 'x'"),
+                 index_refused("lsi2sk"), id="partiql-local-index-query-projection-then-where-sort-key"),
+    pytest.param(*statement(f"SELECT gb.leaf FROM {QT}.\"gsi2\" WHERE lsi1sk = 'g' AND lsi2sk = 'h' AND sk.leaf = 'x'"),
+                 index_refused("gb"), id="partiql-index-item-query-projection-then-where-sort-key"),
+    pytest.param(*statement(f"SELECT lsi2sk.leaf FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND lsi1sk < sk.x"),
+                 index_refused("lsi2sk"), id="partiql-index-query-projection-then-key-compared-with-path"),
+    # A path into a key as the argument of a function.
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE size(lsi1sk.leaf) > 1"), index_refused("lsi1sk"),
+                 id="partiql-where-function-of-index-key-path"),
+    # A disjunct held back for the filter refusal of a key gets it on the page
+    # that visits it, after the page of the other disjunct, also when it holds
+    # a path into a key.
+    pytest.param(*statement(f"SELECT * FROM {QKO} WHERE (pk = 'key-paths' AND sk = pk.x) OR pk = 'b'"), HELD_BACK,
+                 id="partiql-held-back-key-compared-with-table-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO} WHERE (pk = 'key-paths' AND sk = lk.leaf) OR pk = 'b'"), HELD_BACK,
+                 id="partiql-held-back-key-compared-with-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO} WHERE (pk = 'key-paths' AND NOT (sk.q = 1 AND n = 1)) OR pk = 'b'"),
+                 HELD_BACK, id="partiql-held-back-not-over-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QKO} WHERE (pk = 'key-paths' AND sk = note) OR pk = 'b'"), HELD_BACK,
+                 id="partiql-held-back-key-compared-with-attribute"),
+    # A disjunct that is read keeps the check of its paths.
+    pytest.param(*statement(f"SELECT * FROM {QKO} WHERE (pk = 'b' AND sk = note) "
+                            "OR (pk = 'key-paths' AND note = lk.leaf)"),
+                 index_refused("lk"), id="partiql-held-back-beside-read-index-key-path"),
 ]
 
 
@@ -582,6 +1082,22 @@ def vector_table(dynamodb_client):
 
 
 @pytest.fixture(scope="module")
+def keys_only_table(dynamodb_client):
+    keys_only = {"Projection": {"ProjectionType": "KEYS_ONLY"}}
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=_attributes(**dict.fromkeys(("pk", "sk", "gk", "gs", "lk"), "S")),
+        key_schema=_keys("pk", "sk"),
+        LocalSecondaryIndexes=[{**_index("kli", "pk", "lk"), **keys_only}],
+        GlobalSecondaryIndexes=[{**_index("kgi", "gk", "gs"), **keys_only}],
+    ) as name:
+        item = {**KEY, "gk": {"S": "g"}, "gs": {"S": "s"}, "lk": {"S": "l"}, "note": ITEM["note"]}
+        for each in (item, B_ITEM):
+            dynamodb_client.put_item(TableName=name, Item=each)
+        yield name
+
+
+@pytest.fixture(scope="module")
 def table(dynamodb_client):
     with scoped_table(
         dynamodb_client,
@@ -601,10 +1117,29 @@ def test_document_path_into_key_attribute(request, dynamodb_client, operation, r
     text = repr(request_shape)
     names = {p: request.getfixturevalue(f) for p, f in TABLES.items() if p in text}
     request_shape = _fill(request_shape, names)
+    expected = tuple(_fill(list(expected), names))
     # BatchGetItem reads its tables in hash map order, so each of its rows is
     # sent 20 times.
     for _ in range(20 if operation == "batch_get_item" else 1):
         _check(dynamodb_client, operation, request_shape, expected)
+
+
+def _pages(dynamodb_client, request_shape: dict) -> list:
+    """The Items of each page of a statement, up to three pages, and the
+    error that ends them, in the form `error` gives."""
+    pages, token = [], {}
+    for _ in range(3):
+        try:
+            response = dynamodb_client.execute_statement(**request_shape, **token)
+        except ClientError as raised:
+            err = raised.response
+            assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
+            return [*pages, ("error", err["Error"]["Code"], err["Error"]["Message"])]
+        pages.append(response["Items"])
+        if "NextToken" not in response:
+            break
+        token = {"NextToken": response["NextToken"]}
+    return pages
 
 
 def _check(dynamodb_client, operation: str, request_shape: dict, expected: tuple) -> None:
@@ -616,6 +1151,9 @@ def _check(dynamodb_client, operation: str, request_shape: dict, expected: tuple
     if kind == "ok":
         response = getattr(dynamodb_client, operation)(**request_shape)
         assert {k: response.get(k) for k in expected[1]} == expected[1]
+        return
+    if kind == "pages":
+        assert _pages(dynamodb_client, request_shape) == expected[1]
         return
     if kind == "other":
         try:

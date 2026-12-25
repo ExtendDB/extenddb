@@ -13,13 +13,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::refuse_statement_path_into_key;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{
-    CompareOp, InsertStatement, Operand, SelectStatement, WhereExpr,
+    CompareOp, InsertStatement, Operand, Path, SelectStatement, WhereExpr,
 };
 use extenddb_core::partiql::plan::{
-    CONDITION_KEY_REFUSAL, KeyEquality, KeyNames, SortCondition, WhereAnalysis, condition_key_path,
-    key_equality, path_tested_against_values, same_value,
+    KeyEquality, KeyNames, SortCondition, WhereAnalysis, key_equality, path_tested_against_values,
+    same_value, where_path_roots,
 };
 use extenddb_core::types::{
     AttributeValue, CancellationReason, IndexInfo, KeySchemaElement, KeyType, ScalarAttributeType,
@@ -432,30 +433,46 @@ fn pinned_key(
 
 /// The refusal of a write, or of an `EXISTS` check, whose WHERE pins its
 /// item and whose other conditions read a path into a key attribute in a
-/// way [`where_key`] does not refuse, naming the attribute
-/// `plan::condition_key_path` gives; `None` otherwise. The service makes
+/// way [`where_key`] does not refuse; `None` otherwise. It names a key of
+/// the table, the sort key when a path goes into it (measured 2026-11-05:
+/// `NOT pk.c = 1 AND NOT sk.d = 1`, either way round, and `pk.c = sk.d`
+/// name sk; `pk.c = 1 OR sk = 'b'` names pk). The service makes
 /// this check after the key's types, the refusal of a SET of a key
 /// attribute and the refusal of a secondary index key given a value of the
 /// wrong type, whether or not the item exists. A batch member's error names
 /// its table, and the member counts as a write but not in the check for two
 /// statements on one item; a transaction member has it as its cancellation
-/// reason (measured 2026-11-05).
+/// reason (measured 2026-11-05). A path into a key of a secondary index of
+/// `key_info` comes after a path into a key of the table (see
+/// `refuse_statement_path_into_key`; measured 2026-12-15 on UPDATE, DELETE
+/// and EXISTS: `lsi2sk.leaf = 'x' AND NOT pk.leaf = 'x'` names `Key: pk`).
 pub(super) fn condition_key_refusal(
     where_clause: &WhereExpr,
-    pk: &str,
-    sk: Option<&str>,
+    key_info: &TableKeyInfo,
     params: &[AttributeValue],
 ) -> Option<String> {
+    let (Some(pk), sk) = key_names(&key_info.key_schema) else {
+        return None;
+    };
     let WhereKey::Pinned { residual, .. } = where_key(where_clause, pk, sk, params) else {
         return None;
     };
-    let keys = KeyNames {
-        partition: pk,
-        sort: sk,
-        table: None,
-        global: false,
-    };
-    condition_key_path(&residual, keys).map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
+    statement_path_refusal(&where_path_roots(residual.iter().copied()), key_info)
+}
+
+/// The attribute that each of `paths` starts at, for the paths that go on
+/// into a map member or a list element, in order.
+pub(super) fn deep_roots<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    let deep = paths.into_iter().filter(|path| !path.steps.is_empty());
+    deep.map(|path| path.root.clone()).collect()
+}
+
+/// The refusal of a path of a statement into a key attribute among `roots`
+/// (see `refuse_statement_path_into_key`), or `None`.
+pub(super) fn statement_path_refusal(roots: &[String], key_info: &TableKeyInfo) -> Option<String> {
+    refuse_statement_path_into_key(roots, key_info)
+        .err()
+        .map(|error| error.message().to_owned())
 }
 
 /// A canonical string identity for an item: its table and wire-form key. Two

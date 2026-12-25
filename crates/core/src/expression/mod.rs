@@ -45,7 +45,8 @@ pub use key_condition::{
 };
 pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
-    refuse_read_path_into_key, refuse_write_path_into_key, update_operand_paths, update_paths,
+    refuse_read_path_into_key, refuse_statement_path_into_key, refuse_write_path_into_key,
+    update_operand_paths, update_paths,
 };
 pub use kind::{
     ExpressionKind, check_expression_size, check_expression_size_with,
