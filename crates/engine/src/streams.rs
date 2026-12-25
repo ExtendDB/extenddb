@@ -788,13 +788,14 @@ pub async fn handle_get_records(
     // shard; this read has no windows, so it drops the member on the page
     // that reaches the end.
     let at_end = exhausted
-        && closed_shard_has_no_more(
-            ctx,
+        && closed_shard::has_no_more(
+            ctx.storage.as_ref(),
+            &ctx.account_id,
             stream_arn,
             &it.shard_id,
             last_seq.as_deref().or(after_sequence.as_deref()),
         )
-        .await?;
+        .await;
 
     // Build next iterator, carrying the same stream ARN and a fresh timestamp
     // so the 15-minute window resets.
@@ -826,33 +827,6 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
-}
-
-/// Whether the shard is closed and holds no record after `after`. A closed shard
-/// whose read came up short is read once more: a record written between that
-/// read and the check keeps the next iterator. A shard the store does not
-/// resolve counts as open, and the read answers its error.
-async fn closed_shard_has_no_more(
-    ctx: &OperationContext,
-    stream_arn: &str,
-    shard_id: &str,
-    after: Option<&str>,
-) -> Result<bool, DynamoDbError> {
-    let closed = matches!(
-        ctx.storage
-            .validate_shard(&ctx.account_id, stream_arn, shard_id)
-            .await,
-        Ok(Some(_))
-    );
-    if !closed {
-        return Ok(false);
-    }
-    let (more, _) = ctx
-        .storage
-        .get_stream_records(&ctx.account_id, stream_arn, shard_id, after, 1)
-        .await
-        .map_err(storage_to_dynamo)?;
-    Ok(more.is_empty())
 }
 
 /// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
@@ -985,6 +959,7 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
     }
 }
 
+mod closed_shard;
 mod describe_filter;
 mod get_records_iterator;
 pub use get_records_iterator::get_records_iterator_fault;
@@ -998,3 +973,6 @@ mod describe_limit_tests;
 
 #[cfg(all(test, feature = "partiql"))]
 mod missing_member_tests;
+
+#[cfg(test)]
+mod closed_shard_tests;
