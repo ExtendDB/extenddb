@@ -89,6 +89,12 @@ pub(crate) fn check_request(
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
     let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
+    // Outside the counts, the answer of the server's check before
+    // authorization, so a build without that check (developer mode, the
+    // WebAssembly build) answers the same.
+    if bounds.is_err() {
+        request_limits::check_request_item_counts("BatchGetItem", &body, limits)?;
+    }
     // Over the total, the deserializer's refusal answers as
     // `request_limits::over_total` says. The keys are read again here,
     // because the read below moves an owned body. Within the total the
