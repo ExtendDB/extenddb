@@ -373,6 +373,72 @@ fn a_group_in_a_function_operand_holds_one_operand() {
 }
 
 #[test]
+fn a_group_that_holds_a_sum_is_no_operand_of_a_sum() {
+    // Measured 2026-12-25 (us-east-1), twice each, probe rows first.
+    let rows = [
+        ("U1", "SET a = s + (z + :v)", "+", "z + :v"),
+        ("U2", "SET a = (z + :v) + s", "+", ") + s"),
+        ("U3", "SET a = (:v + :v) + :v", "+", ") + :v"),
+        ("U4", "SET a = :v - (:v + :v)", "+", ":v + :v"),
+        ("U5", "SET a = n - (:v - :v)", "-", ":v - :v"),
+        ("U6", "SET a = (n - :v) - :v", "-", ") - :v"),
+        ("U7", "SET a = (n + :v) - :v", "-", ") - :v"),
+        ("U8", "SET a = n + (:v - :v)", "-", ":v - :v"),
+        ("U9", "SET a = ((n) + :v) + :v", "+", ") + :v"),
+        ("U10", "SET a = (n) + ((:v) + :v)", "+", ") + :v"),
+        ("U11", "SET a = (n + :v) + (n + :v)", "+", ") + ("),
+        ("U12", "SET a = n + (:v + :v) + :v", "+", ":v + :v"),
+        ("U13", "SET a = (#n + :v) + :v", "+", ") + :v"),
+        (
+            "U14",
+            "SET a = if_not_exists(n, :v) + (n + :v)",
+            "+",
+            "n + :v",
+        ),
+        (
+            "U15",
+            "SET a = (if_not_exists(n, :v) + :v) + :v",
+            "+",
+            ") + :v",
+        ),
+        ("U17", "SET a = (n + :v) + :undef", "+", ") + :undef"),
+        ("U18", "SET a = (n + :v) + :v, b = :zz", "+", ") + :v"),
+        ("U19", "SET a = (out + :v) + :v", "+", ") + :v"),
+        ("U21", "SET a = n + (:v + :v) REMOVE b", "+", ":v + :v"),
+        ("U22", "SET b = :v, a = n + (:v + :v)", "+", ":v + :v"),
+        ("U25", "SET a = (n + :v) +", "+", ") +"),
+        ("U26", "SET a = (n + :v) + :v :v", "+", ") + :v"),
+        ("Dgr2", "SET a = (:v) + ((:v) + (:v))", "+", ") + ("),
+    ];
+    for (case, src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{case}");
+    }
+    for src in [
+        "SET a = (n - :v)",
+        "SET a = (n) + :v",
+        "SET a = n + (:v)",
+        "SET a = ((:v) + :v)",
+        "SET a = (:v) + (:v)",
+        "SET a = (if_not_exists(n, :v)) + :v",
+        "SET a = n + (if_not_exists(n, :v))",
+    ] {
+        assert!(parse(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn a_translated_update_keeps_a_sum_in_an_operand_group() {
+    // The service runs both in a PartiQL statement (measured 2026-12-25).
+    for src in ["SET #a = (#n + :v) + :v", "SET #a = #n + (:v + :v)"] {
+        let tokens = tokenize(src).unwrap();
+        assert!(
+            parse_translated_update(&tokens, src, DEFAULT_MAX_DEPTH).is_ok(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn a_translated_update_keeps_a_sum_in_a_function_operand_group() {
     let src = "SET #a = if_not_exists(#q, ((#a + :v) + :v))";
     let tokens = tokenize(src).unwrap();
