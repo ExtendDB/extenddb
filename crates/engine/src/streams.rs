@@ -749,6 +749,7 @@ pub async fn handle_get_records(
     let mut records: Vec<StreamRecord> = Vec::new();
     let mut last_seq: Option<String> = None;
     let mut batch = 16_i64;
+    let mut exhausted = false;
     loop {
         let read = i64::try_from(records.len()).unwrap_or(limit);
         let want = batch.min(limit - read);
@@ -771,28 +772,46 @@ pub async fn handle_get_records(
             last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());
             break;
         }
-        if got < want || read + got >= limit {
+        if got < want {
+            exhausted = true;
+            break;
+        }
+        if read + got >= limit {
             break;
         }
         batch = batch.saturating_mul(2);
     }
 
+    // A closed shard whose last record this read has returned gets no next
+    // iterator, as the service answers (measured 2026-12-24). The service
+    // also keeps the member on a page that stops at a time window inside the
+    // shard; this read has no windows, so it drops the member on the page
+    // that reaches the end.
+    let at_end = exhausted
+        && closed_shard_has_no_more(
+            ctx,
+            stream_arn,
+            &it.shard_id,
+            last_seq.as_deref().or(after_sequence.as_deref()),
+        )
+        .await?;
+
     // Build next iterator, carrying the same stream ARN and a fresh timestamp
     // so the 15-minute window resets.
-    let next_iterator = {
+    let next_iterator = (!at_end).then(|| {
         let next_seq = last_seq.unwrap_or_else(|| it.sequence.clone());
         let now = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Some(encode_shard_iterator(
+        encode_shard_iterator(
             &it.shard_id,
             "AFTER_SEQUENCE_NUMBER",
             &next_seq,
             now,
             stream_arn,
-        ))
-    };
+        )
+    });
 
     // The iterator above keeps the stored number. The records leave in the
     // form a client sees.
@@ -807,6 +826,33 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
+}
+
+/// Whether the shard is closed and holds no record after `after`. A closed shard
+/// whose read came up short is read once more: a record written between that
+/// read and the check keeps the next iterator. A shard the store does not
+/// resolve counts as open, and the read answers its error.
+async fn closed_shard_has_no_more(
+    ctx: &OperationContext,
+    stream_arn: &str,
+    shard_id: &str,
+    after: Option<&str>,
+) -> Result<bool, DynamoDbError> {
+    let closed = matches!(
+        ctx.storage
+            .validate_shard(&ctx.account_id, stream_arn, shard_id)
+            .await,
+        Ok(Some(_))
+    );
+    if !closed {
+        return Ok(false);
+    }
+    let (more, _) = ctx
+        .storage
+        .get_stream_records(&ctx.account_id, stream_arn, shard_id, after, 1)
+        .await
+        .map_err(storage_to_dynamo)?;
+    Ok(more.is_empty())
 }
 
 /// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
