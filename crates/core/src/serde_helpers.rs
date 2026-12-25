@@ -65,9 +65,10 @@ enum MapKind {
     Names,
     /// `ExpressionAttributeValues`. A value the attribute value model cannot
     /// read is refused first, and so is a value with an unpadded `B` that the
-    /// model refuses (see [`check_types`]). Then a malformed key comes ahead
-    /// of an empty value. A JSON null is not such a value: an empty value
-    /// beside it is refused.
+    /// model refuses (see [`check_types`]). Then, when every value has a clean
+    /// shape (see [`is_clean_shape`]), a value content fault comes ahead of a
+    /// malformed key. Otherwise a malformed key comes ahead of an empty value.
+    /// A JSON null is not such a value: an empty value beside it is refused.
     Values,
 }
 
@@ -90,7 +91,8 @@ enum MapKind {
 /// the other fault's, where the service gives its base64 text (#2173).
 ///
 /// Then come the keys and the values, the values first in
-/// `ExpressionAttributeNames`. Both are visited in the order a Java `HashMap`
+/// `ExpressionAttributeNames`, and in `ExpressionAttributeValues` when every
+/// value has a clean shape. Both are visited in the order a Java `HashMap`
 /// of the map yields them (see [`crate::map_order::hash_map_order`]). The
 /// service checks the values of `ExpressionAttributeValues` in that order.
 /// For the keys and the names the order is `ExtendDB`'s choice.
@@ -124,6 +126,21 @@ where
             check_value(key, value).map_err(de::Error::custom)?;
         }
     }
+    // A value with no structure fault is read before the keys are checked,
+    // so its content fault (a duplicate set member, an empty set, `NULL`
+    // false) is refused ahead of a malformed key. A structure fault in any
+    // value, at any depth, puts the key check first (measured 2026-12-24).
+    let read_first = kind == MapKind::Values && members.iter().all(|(_, v)| is_clean_shape(v));
+    if read_first {
+        let mut read = Vec::with_capacity(members.len());
+        for (key, value) in members {
+            read.push((key, convert(value).map_err(de::Error::custom)?));
+        }
+        for (key, _) in &read {
+            validate_placeholder_key(key, prefix, field_name).map_err(de::Error::custom)?;
+        }
+        return Ok(Some(read.into_iter().collect()));
+    }
     for (key, _) in &members {
         validate_placeholder_key(key, prefix, field_name).map_err(de::Error::custom)?;
     }
@@ -136,6 +153,28 @@ where
         out.insert(key, converted);
     }
     Ok(Some(out))
+}
+
+/// Whether an attribute value, and each value nested in its `L` or `M`, is
+/// one known descriptor with a payload that is not null, and no set has a
+/// null member. The service refuses any other shape (no datatype, several,
+/// an unknown descriptor, a null) after the keys of
+/// `ExpressionAttributeValues` (measured 2026-12-24).
+fn is_clean_shape(value: &Value) -> bool {
+    let Value::Object(members) = value else {
+        return false;
+    };
+    let mut typed = typed_members(members);
+    let (Some((tag, payload)), None) = (typed.next(), typed.next()) else {
+        return false;
+    };
+    members.len() == 1
+        && match payload {
+            Value::Object(entries) if tag == "M" => entries.values().all(is_clean_shape),
+            Value::Array(items) if tag == "L" => items.iter().all(is_clean_shape),
+            Value::Array(items) => items.iter().all(|item| !item.is_null()),
+            _ => true,
+        }
 }
 
 /// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure. This
@@ -648,6 +687,64 @@ mod tests {
             ),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn values_content_fault_comes_before_a_malformed_key() {
+        // Measured 2026-12-24 (us-east-1), PutItem, UpdateItem, Scan and
+        // Query, each twice, both member orders: a content fault is refused
+        // ahead of the key, unless a value has no datatype or several.
+        let content = [
+            (r#"{"SS":["a","a"]}"#, "contains duplicates"),
+            (r#"{"SS":[]}"#, "may not be empty"),
+            (r#"{"NULL":false}"#, "Null attribute value types"),
+            (r#"{"M":{"y":{"SS":["a","a"]}}}"#, "contains duplicates"),
+        ];
+        for (value, text) in content {
+            for json in [
+                format!(r#"{{"values":{{"b":{{"S":"p"}},":c":{value}}}}}"#),
+                format!(r#"{{"values":{{":c":{value},"b":{{"S":"p"}}}}}}"#),
+            ] {
+                let msg = values_err(&json);
+                assert!(msg.contains(text), "{json}: {msg}");
+            }
+        }
+        let content_in_list = r#"{"b":{"S":"p"},":c":{"L":[{"SS":["a","a"]}]}}"#;
+        assert!(values_err(&format!(r#"{{"values":{content_in_list}}}"#)).contains("duplicates"));
+        let structure = [
+            r#"{"b":{"S":"p"},":c":{"SS":["a","a"]},":d":{}}"#,
+            r#"{"b":{"S":"p"},":c":{"M":{"y":{},"z":{"SS":["a","a"]}}}}"#,
+            r#"{"b":{"S":"p"},":c":{"L":[{},{"SS":["a","a"]}]}}"#,
+            r#"{"b":{"S":"p"},":c":{"S":"a","N":"1"}}"#,
+            r#"{"b":{"S":"p"},":c":{"SS":["a","a"],"X":"1"}}"#,
+            r#"{"b":{"S":"p"},":c":{"S":null}}"#,
+            r#"{"b":{"S":"p"},":c":null}"#,
+            r#"{"b":{"S":"p"},":c":{"X":"1"}}"#,
+            r#"{"b":{"S":"p"},":c":{"M":{"y":{"X":"1"}}}}"#,
+            r#"{"b":{"S":"p"},":c":{"M":{"y":null}}}"#,
+            r#"{"b":{"S":"p"},":c":{"L":[null]}}"#,
+            r#"{"b":{"S":"p"},":c":{"SS":["a",null]}}"#,
+            r#"{"b":{"S":"p"},":c":{"NS":["1",null]}}"#,
+            r#"{"b":{"S":"p"},":c":{"SS":["a","a",null]}}"#,
+            r#"{"b":{"S":"p"},":c":{"SS":["a","a"]},":d":{"S":null}}"#,
+            r#"{"b":{"S":"p"},":c":{"SS":["a","a"]},":d":{"BOOL":null}}"#,
+        ];
+        for values in structure {
+            let msg = values_err(&format!(r#"{{"values":{values}}}"#));
+            assert!(
+                msg.contains("invalid key: Syntax error; key: \"b\""),
+                "{values}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_malformed_key_named_is_the_same_each_time() {
+        let json = r#"{"values":{"b1":{"S":"x"},"b2":{"S":"x"},"b3":{"S":"x"},"b4":{"S":"x"},":c":{"S":"x"}}}"#;
+        let first = values_err(json);
+        for _ in 0..50 {
+            assert_eq!(values_err(json), first);
+        }
     }
 
     #[test]
