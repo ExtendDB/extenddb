@@ -520,13 +520,19 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// The checks a parsed statement gets before its target is resolved, in
 /// this order: the table name rule, a projected call (`COUNT(*)`), the
 /// literals of the condition (number literals against the item number
-/// rules, empty bags, number sets with two equal members), the operand types
-/// of ordering comparisons and the bounds of a BETWEEN, a `set_add` or
-/// `set_delete` whose first argument is not its target (see the parser's
-/// `walk`), the values an INSERT or an UPDATE writes (the same literal
-/// checks, and the calls of a SET value), update paths that overlap or
-/// conflict, then the operator count of the SET values, which a `?` with no
-/// parameter comes ahead of. `source` is the statement's text.
+/// rules, empty bags, number sets with two equal members), the projection
+/// list of a SELECT (see `select::check_projection`; measured 2026-12-19:
+/// `SELECT a, a FROM "t" WHERE begins_with(a, 1)` names `a`, on a table that
+/// exists and on one that does not), the operand types of its condition
+/// function calls and ordering comparisons and the bounds of a BETWEEN, in
+/// the order the condition is written (see
+/// `operand_types`), a `set_add` or `set_delete` whose first argument is not
+/// its target (see the parser's `walk`; measured 2026-12-16: `begins_with(z,
+/// 1)` in the condition comes first), the values an INSERT or an UPDATE
+/// writes (the same literal checks, and the calls of a SET value), update
+/// paths that overlap or conflict, then the operator count of the SET
+/// values, which a `?` with no parameter comes ahead of. `source` is the
+/// statement's text.
 /// The first three come in that order on all three operations (measured
 /// 2026-11-02), except that `ExecuteStatement` reports a projected call once
 /// the target is resolved; the condition's literals come ahead of the
@@ -550,6 +556,9 @@ pub(crate) fn check_statement(
         return Err(message.clone());
     }
     check_condition_values_in(stmt, source)?;
+    if let Statement::Select(select) = stmt {
+        select::check_projection(select)?;
+    }
     check_ordering_operands(stmt, params)?;
     if let Statement::Update(update) = stmt
         && let Some(refusal) = &update.set_call_refusal
@@ -1378,6 +1387,73 @@ mod tests {
                 .map_err(|e| e.message)
                 .and_then(|statement| check_statement(&statement, &params, &sql));
             assert_eq!(got, want, "{} ... {}", &sql[..40], &sql[sql.len() - 60..]);
+        }
+    }
+
+    /// Statements whose first fault is a condition function call or comes
+    /// before one, and the answer of the parse and these checks, which come
+    /// before the table lookup (measured 2026-12-08 for the repeat in
+    /// `attribute_type`, 2026-12-13 for the other repeats, 2026-12-16 for the
+    /// `set_add`, 2026-12-18 for the comparison and the key value, and
+    /// 2026-12-19 for the projection list and a repeat after a call in one
+    /// predicate).
+    #[test]
+    fn a_call_is_checked_with_the_condition_in_written_order() {
+        const BEGINS_WITH: &str = "Incorrect operand type for operator or function; operator \
+                                   or function: begins_with, operand type: N";
+        let repeat = |operator: &str, path: &str| {
+            format!(
+                "The first operand must be distinct from the remaining operands for this \
+                 operator or function; operator: {operator}, first operand: {path}"
+            )
+        };
+        for (sql, expected) in [
+            (
+                "UPDATE \"tbl\" SET x = set_add(z, <<'a'>>) WHERE pk='pq-between' AND sk='1' \
+                 AND begins_with(z, 1)",
+                BEGINS_WITH.to_owned(),
+            ),
+            (
+                "SELECT * FROM \"tbl\" WHERE pk = 'w' AND begins_with(1, c) AND d = d",
+                BEGINS_WITH.to_owned(),
+            ),
+            (
+                "SELECT * FROM \"tbl\" WHERE pk = 'k' AND b = contains(a, a) AND begins_with(c, 1)",
+                repeat("contains", "[a]"),
+            ),
+            (
+                "SELECT * FROM \"tbl\" WHERE pk = 'k' AND attribute_type(a, a)",
+                repeat("attribute_type", "[a]"),
+            ),
+            (
+                "UPDATE \"tbl\" SET q = 1 WHERE pk = 'alice' AND sk = 'bob' AND size(true) < [1]",
+                "Incorrect operand type for operator or function; operator or function: size, \
+                 operand type: BOOL"
+                    .to_owned(),
+            ),
+            (
+                "UPDATE \"tbl\" SET c = 1 WHERE pk = 1 AND begins_with(1, s)",
+                BEGINS_WITH.to_owned(),
+            ),
+            (
+                "SELECT * FROM \"tbl\" WHERE c IN [begins_with(1, c), contains(a, a)]",
+                BEGINS_WITH.to_owned(),
+            ),
+            (
+                "SELECT a, a FROM \"tbl\" WHERE begins_with(a, 1)",
+                "Duplicate identifiers in select clause: a".to_owned(),
+            ),
+            (
+                "SELECT m.k, m FROM \"tbl\" WHERE size(1) = 1",
+                "Two document paths overlap with each other; must remove or rewrite one of \
+                 these paths; path one: [m], path two: [m, k]"
+                    .to_owned(),
+            ),
+        ] {
+            let got = parse_for_execute_statement(sql, &[])
+                .map_err(|e| e.message)
+                .and_then(|statement| check_statement(&statement, &[], sql));
+            assert_eq!(got, Err(expected), "{sql}");
         }
     }
 

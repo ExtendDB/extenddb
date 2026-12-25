@@ -13,7 +13,9 @@ SELECT, in an UPDATE or DELETE condition, in BatchExecuteStatement and in
 ExecuteTransaction, also in an ``EXISTS(SELECT ...)`` member. ``<``, ``>=``
 and ``BETWEEN`` refuse the call as a BOOL operand. The call gets the checks of
 a condition first: its operand count, its document path, a repeated first
-operand and its operand types.
+operand and its operand types. A call refused for an operand type or a type
+name is refused before the table is read, in the order the condition is
+written, and ahead of the operand types of the comparison that takes it.
 
 In a SELECT the service reads ``begins_with`` of the sort key as the sort key
 condition wherever it stands, and the items it returns are not the ones the
@@ -23,8 +25,9 @@ expression.
 
 Dual-target: identical assertions run against real DynamoDB and against an
 ExtendDB server (selected by EXTENDDB_TEST_ENDPOINT, see conftest). The
-service gave every expected value in us-east-1 on 2026-12-12 and 2026-12-13.
-The client, the tables and the helpers come from ``test_partiql_forms``.
+service gave every expected value in us-east-1 on 2026-12-12, 2026-12-13,
+2026-12-18 and 2026-12-19. The client, the tables and the helpers come from
+``test_partiql_forms``.
 """
 
 from __future__ import annotations
@@ -364,6 +367,11 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
             BEGINS_WITH_N,
         ),
+        # Measured 2026-12-13: so is a number as the first operand.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(1, c) AND d = d",
+            BEGINS_WITH_N,
+        ),
         # Measured 2026-12-18 (#1209).
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(1) = 1 AND d = d",
@@ -674,6 +682,10 @@ TXN_MEMBERS = {
         ),
         ([("UPDATE", "(begins_with(1, c) OR size(size(s)) = 1)", None)], BEGINS_WITH_N),
         ([("DELETE", "begins_with(1, c) AND size(1) = 1 AND d = d", None)], BEGINS_WITH_N),
+        # Two calls in one predicate are refused in written order too
+        # (measured 2026-12-18).
+        (["c IN [begins_with(1, c), size(1)]"], BEGINS_WITH_N),
+        (["size(1) = begins_with(1, c)"], OPERAND_TYPE.format("size", "N")),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
@@ -694,6 +706,97 @@ def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
     )
     for item in items:
         assert _get(dynamodb_client, htable, item["pk"]["S"]) == item
+
+
+# A call refused for the type of an operand is refused before the table is
+# read: on a name no table carries (measured 2026-12-12), and ahead of the
+# operand types of the comparison that takes it and of a later comparison
+# (measured 2026-12-18). Each row is (statement, parameters, message). It runs
+# on "{t}", a table keyed on pk (S) and sk (S), and on a name no table carries
+# (measured 2026-12-19).
+KEY_AB = "pk = 'alice' AND sk = 'bob'"
+CALLS_BEFORE_THE_TABLE = [
+    ("SELECT * FROM \"{t}\" WHERE pk = begins_with(a, 1)", None, BEGINS_WITH_N),
+    # The calls among the operands of a call come first (measured 2026-12-18).
+    (
+        "SELECT * FROM \"{t}\" WHERE begins_with(1, size(1))",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(true) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "BOOL"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND [1] < size(1)",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(size(s)) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) < ?",
+        [{"L": [{"N": "1"}]}],
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) = 1 AND b < true",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND begins_with(1, s) AND s < [1]",
+        None,
+        BEGINS_WITH_N,
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND begins_with(z, 1) AND b < true",
+        None,
+        BEGINS_WITH_N,
+    ),
+    (
+        f"SELECT * FROM \"{{t}}\" WHERE {KEY_AB} AND [1] < size(1)",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"SELECT * FROM \"{{t}}\" WHERE {KEY_AB} AND begins_with(z, 1) AND b < true",
+        None,
+        BEGINS_WITH_N,
+    ),
+]
+
+
+@pytest.mark.parametrize("absent", [False, True], ids=["table", "absent-table"])
+@pytest.mark.parametrize(("statement", "parameters", "message"), CALLS_BEFORE_THE_TABLE)
+def test_a_call_is_refused_before_the_table_is_read(
+    dynamodb_client, ctable, statement, parameters, message, absent
+):
+    statement = statement.format(t=f"{ctable}-none" if absent else ctable)
+    assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
+
+
+# So is a type name of attribute_type (measured 2026-12-12). The valid types
+# are compared as a set: ExtendDB lists them in another order (#1040).
+def test_a_type_name_is_refused_before_the_table_is_read(dynamodb_client, ctable):
+    statement = f"SELECT * FROM \"{ctable}-none\" WHERE pk = attribute_type(a, 'X')"
+    code, message = _refusal(dynamodb_client, statement)
+    text, _, types = message.partition("{")
+    expected, _, expected_types = TYPE_NAME_X.partition("{")
+    assert (code, text, set(types.rstrip("}").split(","))) == (
+        "ValidationException",
+        expected,
+        set(expected_types.rstrip("}").split(",")),
+    )
 
 
 @pytest.fixture(scope="module")
