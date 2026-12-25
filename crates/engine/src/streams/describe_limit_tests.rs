@@ -26,12 +26,21 @@
 //!
 //! On 2026-12-25, each request twice, on that stream and on a missing one:
 //! an `ExclusiveStartShardId` of 66, 78 or 1000 characters, or of 66 U+1F600,
-//! got [`LONG_START`] whatever the `Limit` above 0, beside a `ShardFilter` or
-//! not; with Limit 0 it got [`LONG_START_AND_BELOW_ONE`]. One of 65
+//! got [`LONG_START`] with no `Limit` or a `Limit` of 1 or 101, beside a
+//! valid `ShardFilter` or none; with Limit 0 it got
+//! [`LONG_START_AND_BELOW_ONE`]. Beside a `ShardFilter` `ShardId` of 5
+//! characters it got [`LONG_START_AND_SHORT_FILTER_ID`]. An empty or absent
+//! `StreamArn` got `Invalid StreamArn` first. One of 65
 //! characters, 65 U+1F600 or 33 U+1F600 (66 UTF-16 units) was looked up: 200
 //! on the stream, `ResourceNotFoundException` on the missing one. The bound
 //! counts characters. With a `ShardFilter` of `Type` "x" and a 66-character
 //! `ShardId` and Limit 0 it got [`LONG_START_FILTER_AND_BELOW_ONE`].
+//!
+//! A stream from before v0.1.14 on a table whose name is over 40 characters
+//! has shard ids over 65 characters, and DescribeStream returns them as
+//! `LastEvaluatedShardId`. Such an id is looked up and passes when it is a
+//! shard of the stream ([`super::start_over_max`]); DynamoDB has no shard id
+//! that long, so it has no answer to compare.
 //!
 //! The tests run the handler on the engine's test context over a migrated
 //! in-memory engine, so a request that reaches storage for a missing stream
@@ -42,6 +51,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_storage::BoxedFuture as BoxFuture;
+use extenddb_storage::error::StorageError;
+use extenddb_storage::{StreamEngine, StreamListResult, StreamRecordsResult};
 
 use super::handle_describe_stream;
 use crate::OperationContext;
@@ -79,6 +91,11 @@ const LONG_START_FILTER_AND_BELOW_ONE: &str = "4 validation errors detected: Val
      have length less than or equal to 65; Value at 'shardFilter.type' failed to satisfy \
      constraint: Member must satisfy enum value set: [CHILD_SHARDS]; Value at 'limit' failed \
      to satisfy constraint: Member must have value greater than or equal to 1";
+
+const LONG_START_AND_SHORT_FILTER_ID: &str = "2 validation errors detected: Value at \
+     'exclusiveStartShardId' failed to satisfy constraint: Member must have length less than \
+     or equal to 65; Value at 'shardFilter.shardId' failed to satisfy constraint: Member must \
+     have length greater than or equal to 28";
 
 /// The answer a row expects.
 enum Answer {
@@ -218,6 +235,11 @@ async fn a_long_start_id_is_refused_before_the_shard_filter_checks() {
                        "ShardFilter": {"Type": "x", "ShardId": ID_66}}),
                 LONG_START_FILTER_AND_BELOW_ONE,
             ),
+            (
+                json!({"StreamArn": arn, "ExclusiveStartShardId": ID_66, "Limit": 1,
+                       "ShardFilter": {"Type": "CHILD_SHARDS", "ShardId": "short"}}),
+                LONG_START_AND_SHORT_FILTER_ID,
+            ),
         ];
         for (body, expected) in rows {
             let row = body.to_string();
@@ -227,4 +249,131 @@ async fn a_long_start_id_is_refused_before_the_shard_filter_checks() {
             }
         }
     }
+    // The StreamArn comes first (measured 2026-12-25, each twice).
+    for body in [
+        json!({"ExclusiveStartShardId": ID_66}),
+        json!({"StreamArn": "", "ExclusiveStartShardId": ID_66}),
+        json!({"ExclusiveStartShardId": ID_66, "Limit": 0}),
+    ] {
+        let row = body.to_string();
+        match handle_describe_stream(body, &ctx).await {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, "Invalid StreamArn", "{row}");
+            }
+            other => panic!("{row}: got {other:?}"),
+        }
+    }
+}
+
+/// A stream whose one shard has the id `known`, and whose lookups are counted.
+struct OneShard {
+    known: String,
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamEngine for OneShard {
+    fn write_stream_record(
+        &self,
+        _: &str,
+        _: &extenddb_core::types::StreamRecord,
+        _: &str,
+        _: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        unreachable!()
+    }
+    fn get_stream_records(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> BoxFuture<'_, StreamRecordsResult> {
+        unreachable!()
+    }
+    fn describe_stream(
+        &self,
+        _: &str,
+        _: &extenddb_core::types::DescribeStreamInput,
+    ) -> BoxFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>> {
+        unreachable!()
+    }
+    fn list_streams(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+        _: Option<&str>,
+    ) -> BoxFuture<'_, StreamListResult> {
+        unreachable!()
+    }
+    fn cleanup_expired_stream_records(&self, _: i64) -> BoxFuture<'_, Result<u64, StorageError>> {
+        unreachable!()
+    }
+    fn assign_shard(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> BoxFuture<'_, Result<String, StorageError>> {
+        unreachable!()
+    }
+    fn next_sequence_number(&self, _: &str) -> BoxFuture<'_, Result<String, StorageError>> {
+        unreachable!()
+    }
+    fn validate_shard(
+        &self,
+        _: &str,
+        _: &str,
+        shard_id: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let found = shard_id == self.known;
+        Box::pin(async move {
+            if found {
+                Ok(None)
+            } else {
+                Err(extenddb_storage::util::shard_does_not_exist())
+            }
+        })
+    }
+    fn latest_sequence_number(
+        &self,
+        _: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        unreachable!()
+    }
+    fn first_sequence_number_at_or_after(
+        &self,
+        _: &str,
+        _: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        unreachable!()
+    }
+}
+
+/// A shard id as a release before v0.1.14 wrote it, on a table named with
+/// 50 characters, is 75 characters long and is a page start the stream gave
+/// out. It passes; another id of that length gets the clause, and an id within
+/// the maximum is never looked up.
+#[tokio::test]
+async fn a_long_start_id_that_is_a_shard_of_the_stream_passes() {
+    let legacy = format!("shardId-{}-{:016}", "t".repeat(50), 0);
+    assert_eq!(legacy.chars().count(), 75);
+    let other = format!("shardId-{}-{:016}", "t".repeat(50), 1);
+    let streams = OneShard {
+        known: legacy.clone(),
+        lookups: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let check = |start: String| {
+        let streams = &streams;
+        async move { super::start_over_max(streams, "000000000000", MISSING, &start).await }
+    };
+    assert!(!check(legacy).await);
+    assert!(check(other).await);
+    assert_eq!(streams.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(!check(ID_65.to_owned()).await);
+    assert!(!check(VALID_ID.to_owned()).await);
+    assert_eq!(streams.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
