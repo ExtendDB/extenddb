@@ -875,6 +875,10 @@ const NE_UNSUPPORTED: &str =
 const EXPECTED_COMPARISON_OPERATOR: &str =
     "Invalid KeyConditionExpression: expected comparison operator";
 
+// The three number guards below are a second layer: the engine runs the
+// condition grammar over a key condition first (`parse_key_condition_expr`),
+// which gives the same answer on the wire. They keep this parser right when
+// it is called alone.
 fn parse_key_operand(
     tokens: &[Token],
     src: &Source<'_>,

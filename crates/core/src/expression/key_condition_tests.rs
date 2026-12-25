@@ -858,6 +858,10 @@ fn a_number_where_an_operand_starts_answers_the_syntax_error() {
         ("pk = :v AND :v > 1", "1", "> 1"),
         ("pk = :v AND begins_with(1, :v)", "1", "(1,"),
         ("pk = 007", "0", "= 00"),
+        ("pk = 012", "0", "= 012"),
+        ("pk = :v AND sk = 0123", "0", "= 0123"),
+        ("0123 = pk", "0", "0123"),
+        ("pk = 0 ", "0", "= 0 "),
         ("007 = pk", "0", "00"),
         ("pk = :v AND sk = 1  ", "1", "= 1  "),
     ] {

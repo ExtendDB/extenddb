@@ -46,6 +46,10 @@ CONDITIONS = [
     ("call-first", "attribute_exists(1)", "1", "(1)"),
     ("two-digits", "#v = 12 AND #v = :v", "12", "= 12 AND"),
     ("leading-zero", "#v = 007", "0", "= 00"),
+    ("leading-zero-digits", "#v = 012", "0", "= 012"),
+    ("leading-zero-long", "#v = 0123", "0", "= 0123"),
+    ("zero-trailing-space", "#v = 0 ", "0", "= 0 "),
+    ("zero-left", "0 = #v", "0", "0 ="),
     ("leading-zero-left", "007 = #v", "0", "00"),
     ("trailing-space", "#v = 1 ", "1", "= 1 "),
     ("letters-after", "#v = 1abc", "1", "= 1abc"),
@@ -58,6 +62,12 @@ KEY_CONDITIONS = [
     ("key-begins-with", "pk = :v AND begins_with(sk, 1)", "1", ", 1)"),
     ("key-left", "1 = pk", "1", "1 ="),
     ("key-leading-zero", "pk = 007", "0", "= 00"),
+    ("key-leading-zero-digits", "pk = :v AND sk = 0123", "0", "= 0123"),
+    ("key-zero-trailing-space", "pk = 0 ", "0", "= 0 "),
+    ("key-ne", "pk <> 1", "1", "<> 1"),
+    ("key-sort-ne", "pk = :v AND sk <> 1", "1", "<> 1"),
+    ("key-contains", "pk = :v AND contains(sk, 1)", "1", ", 1)"),
+    ("key-attribute-exists", "pk = :v AND attribute_exists(1)", "1", "(1)"),
 ]
 
 
@@ -74,9 +84,17 @@ def test_number_in_a_condition(dynamodb_client, case, expression, token, near):
     names = {"ExpressionAttributeNames": NAMES, "ExpressionAttributeValues": VALUES}
     assert _refused(dynamodb_client.scan, FilterExpression=expression, **names) == (
         "ValidationException", _syntax("FilterExpression", token, near))
+    assert _refused(dynamodb_client.query, KeyConditionExpression="pk = :v",
+                    FilterExpression=expression, **names) == (
+        "ValidationException", _syntax("FilterExpression", token, near))
+    counted = ("ValidationException", COUNT + _syntax("ConditionExpression", token, near))
     assert _refused(dynamodb_client.put_item, Item={"pk": {"S": "p"}},
-                    ConditionExpression=expression, **names) == (
-        "ValidationException", COUNT + _syntax("ConditionExpression", token, near))
+                    ConditionExpression=expression, **names) == counted
+    assert _refused(dynamodb_client.delete_item, Key={"pk": {"S": "p"}},
+                    ConditionExpression=expression, **names) == counted
+    assert _refused(dynamodb_client.update_item, Key={"pk": {"S": "p"}},
+                    UpdateExpression="SET #v = :v", ConditionExpression=expression,
+                    **names) == counted
 
 
 @pytest.mark.parametrize(("case", "expression", "token", "near"), KEY_CONDITIONS,
