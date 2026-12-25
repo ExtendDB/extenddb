@@ -121,6 +121,11 @@ pub(crate) async fn handle_update_item_with(
         ],
     )?;
 
+    // The numbers of AttributeUpdates values, then their nesting depth, come
+    // ahead of the table lookup, the Expected numbers, the key schema checks
+    // and the ConditionalOperator count (measured 2026-12-25).
+    extenddb_core::validation::number::operations::update_item_attribute_updates(&input)?;
+
     // Desugar legacy AttributeUpdates into UpdateExpression if present.
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
         if let Some(attr_updates) = &input.attribute_updates {

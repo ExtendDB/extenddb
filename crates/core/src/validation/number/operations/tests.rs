@@ -854,3 +854,67 @@ fn import_row_accepts_what_the_service_imports() {
     let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
     assert_eq!(import_row(&import_item(&zero)), Ok(()));
 }
+
+fn update_with_attribute_updates(updates: Value) -> UpdateItemInput {
+    serde_json::from_value(json!({
+        "TableName": "t",
+        "Key": {"pk": {"S": "a"}},
+        "AttributeUpdates": updates,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn update_item_attribute_updates_answer_the_number_with_the_prefix() {
+    // Measured 2026-12-25 on a table that exists and on one that does not,
+    // each request twice.
+    for (value, want) in [
+        (json!({"N": "bob"}), format!("{NUMERIC}: bob")),
+        (json!({"N": ""}), format!("{NUMERIC}: ")),
+        (json!({"N": "1e126"}), OVERFLOW.to_owned()),
+        (json!({"NS": ["1", "bob"]}), format!("{NUMERIC}: bob")),
+        (json!({"L": [{"N": "bob"}]}), format!("{NUMERIC}: bob")),
+        (json!({"M": {"x": {"N": "1e126"}}}), OVERFLOW.to_owned()),
+    ] {
+        let input =
+            update_with_attribute_updates(json!({"b": {"Action": "PUT", "Value": value.clone()}}));
+        assert_eq!(
+            refused(update_item_attribute_updates(&input)),
+            format!("1 validation error detected: {want}"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn update_item_attribute_updates_check_the_number_ahead_of_the_depth() {
+    // A value of 32 wrappers is refused and one of 31 is not (measured
+    // 2026-12-25). Beside a number in the same value, the number is reported.
+    let nested = |levels: usize| json!({"b": {"Action": "PUT", "Value": deep_list(levels)}});
+    update_item_attribute_updates(&update_with_attribute_updates(nested(31))).unwrap();
+    update_item_attribute_updates(&update_with_attribute_updates(
+        json!({"b": {"Action": "PUT"}}),
+    ))
+    .unwrap();
+    assert_eq!(
+        refused(update_item_attribute_updates(
+            &update_with_attribute_updates(nested(32))
+        )),
+        "1 validation error detected: Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit"
+    );
+    let mut value = deep_list(33);
+    value = json!({"L": [value, {"N": "bob"}]});
+    let input = update_with_attribute_updates(json!({"b": {"Action": "PUT", "Value": value}}));
+    assert_eq!(
+        refused(update_item_attribute_updates(&input)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
+}
+
+fn deep_list(levels: usize) -> Value {
+    let mut value = json!({"S": "leaf"});
+    for _ in 0..levels {
+        value = json!({"L": [value]});
+    }
+    value
+}

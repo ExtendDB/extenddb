@@ -320,6 +320,53 @@ pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> 
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
+/// Refuse the `ExpressionAttributeValues` of a single-item write that the
+/// body read stopped on, for a key the service refuses after it reads the
+/// values: a value of 33 wrappers or more, then a number it cannot read,
+/// each with the prefix. A key fault comes after both (measured 2026-12-25,
+/// `PutItem`, `DeleteItem` and `UpdateItem`, each request twice, on a table
+/// that exists and on one that does not).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn single_write_values(values: &HashMap<String, AttributeValue>) -> Result<(), DynamoDbError> {
+    values_nesting_then_numbers(Some(values)).map_err(single_write)
+}
+
+/// Refuse `UpdateItem` `AttributeUpdates` values holding a number the service
+/// cannot read or nested as deep as an item may not, with the prefix.
+///
+/// Measured 2026-12-25 (us-east-1, each request twice, on a table that
+/// exists and on one that does not): the answers are the same on both. A
+/// number comes ahead of the nesting depth of its own value and ahead of the
+/// `Expected` numbers, the key schema checks and the `ConditionalOperator`
+/// count. A value of 32 wrappers is refused and one of 31 is not. The order
+/// between two values is not fixed on the service (the same request gave
+/// both answers), so the numbers of all values come first, then the depths,
+/// each in name order.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn update_item_attribute_updates(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
+    let Some(updates) = &input.attribute_updates else {
+        return Ok(());
+    };
+    let mut names: Vec<&String> = updates.keys().collect();
+    names.sort();
+    let values = || {
+        names
+            .iter()
+            .filter_map(|name| updates[*name].value.as_ref())
+    };
+    values()
+        .try_for_each(|value| attribute_numbers(EmptyText::WithColon, value))
+        .map_err(single_write)?;
+    crate::validation::validate_attribute_values_nesting_depth(values())
+        .map_err(|err| single_write(message(err)))
+}
+
 /// Why `ImportTable` refuses a row holding a number the service cannot read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportRowFault {
