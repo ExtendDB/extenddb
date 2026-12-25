@@ -6892,7 +6892,7 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
 /// limits (`CreateBackup` and `ListBackups` agree with `CreateTable`);
 /// `BackupName` keeps the model's 3 to 255.
 #[tokio::test]
-async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits() {
+async fn name_lengths_are_counted_in_characters_and_plain_table_names_take_the_limits() {
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
     // Two characters, four bytes: too short, and not in the pattern (two
     // clauses, not one).

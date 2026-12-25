@@ -154,7 +154,8 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
     // wrong JSON type, is answered after a `Limit` of the wrong JSON type and
     // before the `limit` and `backupType` clauses (measured on DynamoDB in
     // us-east-1 on 25 Dec 2026 with `Limit` 0, 101 and "x" and `BackupType`
-    // `BAD`, twice each).
+    // `BAD`, twice each). This is the engine's order. Over HTTP the server's
+    // table name gate answers a name it refuses before this code runs (#2925).
     let table_name = match body.get("TableName") {
         None | Some(Value::Null) => None,
         Some(Value::String(_)) => Some(create_backup_table_name(body, account_id, region, limits)?),
