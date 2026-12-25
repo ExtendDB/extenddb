@@ -43,6 +43,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod restore_response;
 mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
@@ -4356,10 +4357,13 @@ fn described(request: &RestoreRequest) -> TableDescription {
         key_schema: input.key_schema.clone(),
         attribute_definitions: input.attribute_definitions.clone(),
         table_status: TableStatus::Creating,
-        billing_mode_summary: Some(BillingModeSummary {
-            billing_mode: input.billing_mode.unwrap_or(BillingMode::Provisioned),
-            last_update_to_pay_per_request_date_time: Some(1.0),
-        }),
+        // As the backends describe a new table: a summary only when on demand.
+        billing_mode_summary: (input.billing_mode == Some(BillingMode::PayPerRequest)).then_some(
+            BillingModeSummary {
+                billing_mode: BillingMode::PayPerRequest,
+                last_update_to_pay_per_request_date_time: Some(1.0),
+            },
+        ),
         provisioned_throughput: ProvisionedThroughputDescription {
             read_capacity_units: 9,
             write_capacity_units: 9,
@@ -6602,7 +6606,7 @@ fn the_response_carries_no_vector_index_status() {
         source_table_arn: source_arn(),
         backup_creation_date_time: CREATED,
     };
-    let out = restore_response(desc, &source, true).unwrap();
+    let out = restore_response(desc, &source).unwrap();
     assert_eq!(
         out["TableDescription"]["VectorIndexes"],
         json!([{
@@ -6631,31 +6635,18 @@ async fn the_response_matches_the_service_shape() {
     let gsi = td["GlobalSecondaryIndexes"][0].as_object().unwrap();
     assert!(!gsi.contains_key("IndexStatus"), "{gsi:?}");
     assert!(gsi.contains_key("IndexName"));
-    assert!(
-        td["BillingModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
-    assert!(
-        td["TableThroughputModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
     assert_eq!(
-        td["TableThroughputModeSummary"]["TableThroughputMode"],
-        "PROVISIONED"
+        td["BillingModeSummary"],
+        json!({ "BillingMode": "PROVISIONED" })
     );
-    // Omitted by the service here; the backend's description carries both.
+    // Omitted by the service here; the backend's description carries them.
+    assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
     assert!(td.get("DeletionProtectionEnabled").is_none(), "{td}");
     let pt = td["ProvisionedThroughput"].as_object().unwrap();
-    assert!(!pt.contains_key("NumberOfDecreasesToday"), "{pt:?}");
+    assert_eq!(pt["NumberOfDecreasesToday"], 0, "{pt:?}");
     assert_eq!(pt["ReadCapacityUnits"], 9);
     let backend = serde_json::to_value(described(&fake.restores()[0])).unwrap();
     assert_eq!(backend["DeletionProtectionEnabled"], false);
-    assert_eq!(
-        backend["ProvisionedThroughput"]["NumberOfDecreasesToday"],
-        0
-    );
 }
 
 #[tokio::test]

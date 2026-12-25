@@ -24,9 +24,9 @@ use extenddb_core::backup_format::{
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
-    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
-    StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, BillingModeSummary, GlobalSecondaryIndexInfo,
+    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
+    SseDescription, StreamSpecification, TableDescription, TableStatus,
 };
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
@@ -1447,7 +1447,6 @@ where
     // rules `validate_recorded_table` names, which earlier releases did not
     // apply, so a table CreateTable or UpdateTable accepted restores.
     extenddb_core::validation::validate_recorded_table(&input, limits)?;
-    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above
     // needs no slot, and the request holds nothing while it waits for one.
@@ -1489,7 +1488,7 @@ where
         Err(e) => return Err(restore_storage_err_to_dynamo(e)),
     };
 
-    let response = restore_response(desc, &RestoreSource::from(&source), on_demand)?;
+    let response = restore_response(desc, &RestoreSource::from(&source))?;
     Ok((target_table_name.to_owned(), response))
 }
 
@@ -1635,15 +1634,26 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
 /// GSI and each vector index (the vector index measured on 2026-12-12), and
-/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
-/// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
-/// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
-/// ground-truth runs of 2026-08-24).
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`
+/// and `TableThroughputModeSummary` (all measured on DynamoDB;
+/// `SourceBackupArn` and `RestoreInProgress` also by the ground-truth runs of
+/// 2026-08-24). It sends `BillingModeSummary` with the target's mode in both
+/// modes. A PROVISIONED target carries `NumberOfDecreasesToday` 0 in the
+/// `ProvisionedThroughput` of the table and of each GSI; an on-demand target
+/// carries it in neither (measured in us-east-1 on 2026-12-24, two restores
+/// each of a PROVISIONED and an on-demand backup, with and without a
+/// `BillingModeOverride`).
 fn restore_response(
     mut desc: TableDescription,
     source: &RestoreSource,
-    on_demand: bool,
 ) -> Result<Value, DynamoDbError> {
+    // The mode is the target's as the backend describes it (every backend
+    // gives an on-demand table a PAY_PER_REQUEST summary), not the request's:
+    // a retry that meets a registration in flight may carry another override.
+    let on_demand = desc
+        .billing_mode_summary
+        .as_ref()
+        .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
     desc.table_status = TableStatus::Creating;
     if on_demand {
         // Backends may retain catalog capacity fields while creating an
@@ -1659,9 +1669,15 @@ fn restore_response(
         restore_date_time: source.backup_creation_date_time,
         restore_in_progress: true,
     });
-    if let Some(summary) = desc.billing_mode_summary.as_mut() {
-        summary.last_update_to_pay_per_request_date_time = None;
-    }
+    // Backends describe a PROVISIONED table with no summary.
+    desc.billing_mode_summary = Some(BillingModeSummary {
+        billing_mode: if on_demand {
+            BillingMode::PayPerRequest
+        } else {
+            BillingMode::Provisioned
+        },
+        last_update_to_pay_per_request_date_time: None,
+    });
 
     // The readiness invariant is applied on every path that hands a
     // description to a client: a legacy restore's target has no vector
@@ -1673,21 +1689,28 @@ fn restore_response(
     desc.prepare_for_response();
 
     let mut out = serialize_output(&json!({ "TableDescription": desc }))?;
-    // Members the service omits from this response (measured on DynamoDB):
-    // the table's DeletionProtectionEnabled and its ProvisionedThroughput's
-    // NumberOfDecreasesToday. DescribeTable reports both. A GSI's
-    // NumberOfDecreasesToday is kept; what the service sends there was not
-    // measured.
+    // Members the service omits from this response.
     if let Some(td) = out
         .get_mut("TableDescription")
         .and_then(Value::as_object_mut)
     {
         td.remove("DeletionProtectionEnabled");
-        if let Some(pt) = td
-            .get_mut("ProvisionedThroughput")
-            .and_then(Value::as_object_mut)
-        {
-            pt.remove("NumberOfDecreasesToday");
+        td.remove("TableThroughputModeSummary");
+        if on_demand {
+            let strip = |pt: Option<&mut Value>| {
+                if let Some(pt) = pt.and_then(Value::as_object_mut) {
+                    pt.remove("NumberOfDecreasesToday");
+                }
+            };
+            strip(td.get_mut("ProvisionedThroughput"));
+            for gsi in td
+                .get_mut("GlobalSecondaryIndexes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                strip(gsi.get_mut("ProvisionedThroughput"));
+            }
         }
     }
     crate::describe_table::remove_index_status(
