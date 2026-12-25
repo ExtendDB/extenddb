@@ -103,6 +103,13 @@ pub(crate) fn check_request(
     })?;
     bounds?;
 
+    // An empty table name comes ahead of the projections, the duplicate keys
+    // and the numbers below (measured 2026-12-24).
+    extenddb_core::validation::table_name_length::check_request_items_member_bound(
+        input.request_items.keys(),
+        limits.max_table_name_length,
+    )?;
+
     // Reject mixing expression and non-expression parameters anywhere in the
     // request. The check is request-wide: ProjectionExpression on one table and
     // AttributesToGet on another is still a mix, matching Amazon DynamoDB.

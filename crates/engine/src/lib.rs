@@ -39,7 +39,9 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
+mod serialization_fault;
 pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
