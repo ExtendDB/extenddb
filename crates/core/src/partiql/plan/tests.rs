@@ -416,13 +416,30 @@ fn disjuncts_are_read_in_order_until_the_first_scan() {
         ),
         ("pk = 'a' AND (b = c OR sk <> a)", vec!["a +1"], false),
         ("pk = 'a' AND (b = c OR pk < a)", vec!["a +1"], false),
-        // An OR that also tests a key attribute under a NOT is a scan.
-        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec![], false),
+        // So does a key attribute under a NOT, and the OR stays in the filter.
+        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec!["a +1"], true),
+        // A negated sort key outside a NOT splits it, and makes a scan
+        // (measured 2026-12-20: `pk = 'P' AND (sk <> '1' OR x = 0)` runs).
+        ("pk = 'a' AND (sk <> 's0' OR x = 0)", vec![], false),
         // An OR with no key attribute on either side is one condition.
         ("pk = 'a' AND (x = 1 OR y = 2)", vec!["a +1"], true),
+        // A negated sort key outside an OR kept whole makes its disjunct a
+        // scan.
+        ("pk = 'P' OR pk = 'P' AND NOT sk = '1'", vec!["P +0"], false),
     ] {
         let reads: Vec<String> = reads.into_iter().map(str::to_owned).collect();
         assert_eq!(reading(condition, KEYS), (reads, keyed), "{condition}");
+    }
+    // In the first disjunct, a negated sort key makes the statement a scan.
+    for condition in [
+        "pk = 'P' AND NOT sk = '1' OR pk = 'P' AND sk = '2'",
+        "pk = 'P' AND sk <> '1' OR pk = 'P' AND sk = '2'",
+        "pk = 'P' AND NOT begins_with(sk, 'x') OR pk = 'P' AND sk = '2'",
+        "pk = 'P' AND NOT sk IN ['1', '3'] OR pk = 'P' AND sk = '2'",
+        "pk = 'P' AND NOT sk > '5' OR pk = 'P' AND sk = '2'",
+        "pk = 'P' AND NOT (sk = '1') OR pk = 'P' AND sk = '2'",
+    ] {
+        assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
 }
 
@@ -445,7 +462,7 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
     let refusal = |condition: &str, keys: KeyNames<'_>| {
         let w = where_of(&select(condition));
         let analysis = WhereAnalysis::new(&w, keys, &literal);
-        let filter = analysis.shared_filter().unwrap();
+        let filter = analysis.shared_filter().expect(condition);
         scalar_key_refusal(&filter, keys).or_else(|| filter_key_refusal(&filter, keys))
     };
     let path = |key: &str| {
@@ -460,6 +477,11 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
              are not allowed: Key {key}"
         ))
     };
+    // Nine ORs `(NOT sk = 's<i>' OR x = <i>)` beside `pk = 'a'`.
+    let nine: Vec<String> = (0..9)
+        .map(|i| format!("(NOT sk = 's{i}' OR x = {i})"))
+        .collect();
+    let nine = format!("pk = 'a' AND {}", nine.join(" AND "));
     for (condition, want) in [
         ("pk = 'a' AND sk = a", path("sk")),
         ("pk = 'a' AND a = sk", path("sk")),
@@ -504,6 +526,21 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         // Naming both keys, it names the sort key.
         ("pk = 'a' AND NOT (sk.q = 1 AND pk = b)", path("sk")),
         ("pk = 'a' AND NOT (pk = b AND sk.q = 1)", path("sk")),
+        // An OR that tests a key attribute only under a NOT.
+        ("pk = 'a' AND (NOT sk = 's0' OR x = 0)", path("sk")),
+        (
+            "pk = 'a' AND (NOT sk = 's0' OR x = 0) AND (NOT sk = 's1' OR x = 1)",
+            path("sk"),
+        ),
+        (nine.as_str(), path("sk")),
+        ("pk = 'a' AND (x = 0 OR NOT sk = 's0')", path("sk")),
+        ("pk = 'a' AND (NOT sk > 's0' OR x = 0)", path("sk")),
+        (
+            "pk = 'a' AND (NOT begins_with(sk, 's') OR x = 0)",
+            path("sk"),
+        ),
+        ("pk = 'a' AND (NOT sk = 's0' OR NOT sk = 's1')", path("sk")),
+        ("pk = 'a' AND (NOT pk = 'b' OR x = 0)", path("pk")),
     ] {
         assert_eq!(refusal(condition, KEYS), want, "{condition}");
     }
@@ -550,6 +587,77 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("gk = 'g' AND contains(size(pk), gs)", GLOBAL, path("gs")),
         ("gk = 'g' AND contains(size(a), gs)", GLOBAL, path("gs")),
         ("pk = 'a' AND lsk <> sk.x", LOCAL, path("lsk")),
+        // ORs that test a key attribute under a NOT (measured 2026-12-20).
+        (
+            "pk = 'a' AND (NOT pk = 'v' OR x = 0) AND (NOT sk = 'w' OR x = 0)",
+            KEYS,
+            path("sk"),
+        ),
+        (
+            "pk = 'a' AND (NOT sk = 'w' OR x = 0) AND (NOT pk = 'v' OR x = 0)",
+            KEYS,
+            path("sk"),
+        ),
+        (
+            "pk = 'a' AND (NOT pk = 'v' OR NOT sk = 'w')",
+            KEYS,
+            path("sk"),
+        ),
+        ("pk = 'a' AND (NOT sk = 's0' OR a = sk)", KEYS, path("sk")),
+        ("pk = 'a' AND (a = sk OR NOT sk = 's0')", KEYS, path("sk")),
+        (
+            "pk = 'a' AND (x = 1 OR NOT (sk = 's0' AND x = 0))",
+            KEYS,
+            path("sk"),
+        ),
+        (
+            "pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)",
+            KEYS,
+            path("sk"),
+        ),
+        ("pk = 'a' AND (NOT lsk = 'l1' OR x = 0)", LOCAL, path("lsk")),
+        (
+            "pk = 'a' AND (NOT pk = 'v' OR x = 0) AND (NOT lsk = 'w' OR x = 0)",
+            LOCAL,
+            path("lsk"),
+        ),
+        ("gk = 'g' AND (NOT gs = 's1' OR x = 0)", GLOBAL, path("gs")),
+        (
+            "gk = 'g' AND (NOT gs = 's1' OR NOT gk = 'h')",
+            GLOBAL,
+            path("gk"),
+        ),
+        (
+            "gk = 'g' AND (NOT gk = 'h' OR NOT gs = 's1')",
+            GLOBAL,
+            path("gk"),
+        ),
+        (
+            "gk = 'g' AND (NOT gs = 'w' OR x = 0) AND (NOT gk = 'v' OR x = 0)",
+            GLOBAL,
+            path("gk"),
+        ),
+        (
+            "pk = 'a' AND (NOT gs = 's1' OR NOT pk = 'q')",
+            PK_GLOBAL,
+            path("pk"),
+        ),
+        // With a path into the key, the refusal of the path.
+        (
+            "pk = 'a' AND (NOT sk = 's0' OR sk.q = 1)",
+            KEYS,
+            scalar("sk"),
+        ),
+        (
+            "pk = 'a' AND (NOT lsk = 'l1' OR lsk.q = 1)",
+            LOCAL,
+            scalar("lsk"),
+        ),
+        (
+            "gk = 'g' AND (NOT gs = 's1' OR gs.q = 1)",
+            GLOBAL,
+            scalar("gs"),
+        ),
     ] {
         assert_eq!(refusal(condition, keys), want, "{condition}");
     }

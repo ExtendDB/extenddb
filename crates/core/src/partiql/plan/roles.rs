@@ -24,7 +24,8 @@ pub(super) enum Role<'a> {
     /// filter before, and `dynamodb:LeadingKeys` still does (see
     /// `WhereAnalysis::scan_partitions`).
     OnKeyAndPath,
-    /// A key attribute compared with something that is not a value.
+    /// A key attribute compared with something that is not a value, or a
+    /// NOT or an OR that stays in the filter and names one (see [`role`]).
     KeyAndPath(&'a str),
     /// A condition on another attribute with a key attribute after it (`a =
     /// sk`, `a IN [sk]`, `contains(a, sk)`), which stays in the filter and
@@ -129,26 +130,25 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
                 role(inner, keys)
             }
         }
-        // An OR with one condition anywhere in it that tests another attribute
-        // with a key attribute after it, and nothing that splits it, is kept
-        // whole by `split` and stays in the disjunct's filter. The refusal
-        // names the key as for a NOT over an AND or an OR, or is the refusal
-        // of a path into a key when the OR reads one (measured 2026-12-12:
-        // beside `pk = 'p'`, `(a = b OR samesk = sk)` names sk and `(a = b OR
-        // samepk = pk)` names pk; `gk = 'g' AND (gs.x = 's1' OR samegs = gs)`
-        // on an index gets the refusal of a path into gs). An OR that also
-        // holds a `Role::OnKey` condition is read as before, and its disjunct
-        // is a scan. `split` keeps such an OR whole only when that condition
-        // is under a NOT: any other predicate on a key attribute splits it
-        // (measured 2026-12-12: `pk = 'p' AND (NOT begins_with(sk, 1) OR
-        // samesk = sk)` gets the operand type refusal of begins_with, and `pk
-        // = 'p' AND (samesk = sk OR pk < samesk)` returns p/r1 and p/r2). An
-        // OR compared with true or false still reaches this arm whole, through
-        // `first_path_into_key`, which asks the role of the comparison as one
-        // condition. Such an OR that holds `sk <> a`, `a = sk` and `sk.x = 1`
-        // gets the refusal of a path into sk here, where DynamoDB names sk in
-        // the filter (measured 2026-12-13: `pk = 'p' AND (sk <> a OR sk.x = 1
-        // OR a = sk) = true`).
+        // An OR that `split` keeps whole stays in the disjunct's filter when it
+        // holds, anywhere in it, a condition that tests another attribute with
+        // a key attribute after it, or a key attribute under a NOT (see
+        // [`kept_whole`]). The refusal names the key as for a NOT over an AND
+        // or an OR, or is the refusal of a path into a key when the OR reads
+        // one (measured 2026-12-12: beside `pk = 'p'`, `(a = b OR samesk = sk)`
+        // names sk and `(a = b OR samepk = pk)` names pk; `gk = 'g' AND (gs.x =
+        // 's1' OR samegs = gs)` on an index gets the refusal of a path into
+        // gs; measured 2026-11-14 and 2026-11-18: beside `pk = 'a'`, `(NOT sk =
+        // 's0' OR x = 0)` names sk and `(NOT pk = 'b' OR x = 0)` names pk).
+        // `split` keeps an OR whole only when its predicates on a key
+        // attribute are under a NOT: any other one splits it (measured
+        // 2026-12-12: `pk = 'p' AND (samesk = sk OR pk < samesk)` returns p/r1
+        // and p/r2). An OR compared with true or false still reaches this arm
+        // whole, through `first_path_into_key`, which asks the role of the
+        // comparison as one condition. Such an OR that holds `sk <> a`, `a =
+        // sk` and `sk.x = 1` gets the refusal of a path into sk here, where
+        // DynamoDB names sk in the filter (measured 2026-12-13: `pk = 'p' AND
+        // (sk <> a OR sk.x = 1 OR a = sk) = true`).
         WhereExpr::Or(..) => match named_key(expr, keys) {
             Some(key) if kept_whole(expr, keys) => {
                 path_into_key(expr, keys).map_or(Role::KeyAndPath(key), Role::IntoKey)
@@ -159,13 +159,13 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
     }
 }
 
-/// What `pick` takes from the role of the first condition of `expr`, in
+/// What `pick` takes from the first condition of `expr` and its role, in
 /// statement order, that it takes anything from. The walk goes through AND
 /// and OR only, with its own stack, and asks each other condition its role.
 pub(super) fn first_role<'a, T>(
     expr: &'a WhereExpr,
     keys: KeyNames<'_>,
-    mut pick: impl FnMut(Role<'a>) -> Option<T>,
+    mut pick: impl FnMut(&'a WhereExpr, Role<'a>) -> Option<T>,
 ) -> Option<T> {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
@@ -175,7 +175,7 @@ pub(super) fn first_role<'a, T>(
                 pending.push(a);
             }
             condition => {
-                if let Some(key) = pick(role(condition, keys)) {
+                if let Some(key) = pick(condition, role(condition, keys)) {
                     return Some(key);
                 }
             }
@@ -185,17 +185,37 @@ pub(super) fn first_role<'a, T>(
 }
 
 /// Whether an OR holds, through AND and OR, a condition with a key attribute
-/// after another attribute (`Role::PathAndKey`) and no `Role::OnKey`
-/// condition. One walk asks each condition its role once: an OR nested
-/// in it as `(...) = true` is asked again at each level, and two walks would
-/// double the cost with each level.
+/// after another attribute (`Role::PathAndKey`) or a negated condition that
+/// names a key attribute, and no other `Role::OnKey` condition. One walk
+/// asks each condition its role once: an OR nested in it as `(...) = true`
+/// is asked again at each level, and two walks would double the cost with
+/// each level.
 fn kept_whole(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
-    let mut path_and_key = false;
-    let on_key = first_role(expr, keys, |role| {
-        path_and_key |= matches!(role, Role::PathAndKey(_));
-        matches!(role, Role::OnKey).then_some(())
+    let mut in_filter = false;
+    let on_key = first_role(expr, keys, |condition, role| {
+        match role {
+            Role::PathAndKey(_) => in_filter = true,
+            Role::Filter => {}
+            _ if read_as_not(condition, keys) => in_filter = true,
+            Role::OnKey => return Some(()),
+            _ => {}
+        }
+        None
     });
-    path_and_key && on_key.is_none()
+    in_filter && on_key.is_none()
+}
+
+/// Whether `split` reads a condition as a NOT, which splits no OR: under
+/// comparisons with a boolean that keep it, a NOT, or a comparison with a
+/// boolean that negates a condition other than a key condition (measured
+/// 2026-12-20: `pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)` names sk in
+/// the filter refusal).
+fn read_as_not(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    match expr.without_kept_comparisons() {
+        WhereExpr::Not(_) => true,
+        WhereExpr::ComparedWithBoolean(inner, _) => !is_key_condition(inner, keys),
+        _ => false,
+    }
 }
 
 /// Whether a condition is a key condition, or an AND of key conditions: an
@@ -433,10 +453,11 @@ fn operand_key<'a>(op: &'a Operand, keys: KeyNames<'_>) -> Option<&'a str> {
     }
 }
 
-/// The key attribute the filter refusal of a NOT over an AND or an OR names,
-/// of those it names itself or as the root of a path (see
-/// [`KeyNames::named`]; measured 2026-11-02: `pk = 'a' AND NOT (sk.q = 1 AND
-/// pk = b)` and `pk = 'a' AND NOT (pk = b AND sk.q = 1)` name sk).
+/// The key attribute the filter refusal of a NOT over an AND or an OR, or of
+/// an OR kept whole (see [`role`]), names, of those it names itself or as
+/// the root of a path (see [`KeyNames::named`]; measured 2026-11-02: `pk =
+/// 'a' AND NOT (sk.q = 1 AND pk = b)` and `pk = 'a' AND NOT (pk = b AND sk.q
+/// = 1)` name sk).
 fn named_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     let mut named = Vec::new();
     for leaf in leaves(expr) {

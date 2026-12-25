@@ -32,6 +32,7 @@ fn refusal(tail: &str) -> Option<String> {
         KEYS,
         &info,
         true,
+        &LimitsConfig::default(),
         &[],
         &value_of,
     )

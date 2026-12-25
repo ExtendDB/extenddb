@@ -22,16 +22,17 @@ that is a scan ends the reading. What follows from that, pinned here:
   * the filter of a read by key may not compare a key attribute with another
     path or read a path into one (refused at once, ahead of the key type and
     overlap refusals, beside other disjuncts and when another makes a scan),
-    and a NOT over an AND or an OR stays in that filter, while an IN with a
-    path in its list makes a scan;
+    and a NOT over an AND or an OR stays in that filter, as does an OR that
+    tests a key attribute only under a NOT, while an IN with a path in its
+    list makes a scan;
   * a path into a key attribute is refused wherever it is in the WHERE of a
     table read, in a scan too;
   * a key attribute compared with another attribute by an operator that
     would make no key condition with a value (`pk < a`, `sk <> a`) makes a
     scan, and a key attribute after another attribute (`a = sk`) stays in the
     filter without splitting an OR, unless the OR also holds another
-    predicate on a key attribute, such as `pk < a` or a key attribute under a
-    NOT (measured 2026-12-12);
+    predicate on a key attribute outside a NOT, such as `pk < a` (measured
+    2026-12-12);
   * the filter refusal names one key for the whole filter, whatever the
     term order: the sort key on a table or a local index, the partition key
     on a global index (measured 2026-12-13);
@@ -43,7 +44,8 @@ that is a scan ends the reading. What follows from that, pinned here:
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
 assertions are identical on both. Every expected value was measured on the
-service (2026-11-02).
+service (2026-11-02; the rows of an OR that tests a key attribute only under
+a NOT from 2026-11-12 to 2026-11-19 and on 2026-12-20).
 """
 
 from __future__ import annotations
@@ -78,10 +80,23 @@ RANGE_SIZE = (
     "One or more parameter values were invalid: Aggregated size of all range keys has "
     "exceeded the size limit of 1024 bytes"
 )
-BEGINS_WITH_NUMBER = (
+BEGINS_WITH_TYPE = (
     "Incorrect operand type for operator or function; operator or function: begins_with, "
+    "operand type: {}"
+)
+BEGINS_WITH_NUMBER = BEGINS_WITH_TYPE.format("N")
+SIZE_OPERANDS = (
+    "Incorrect number of operands for operator or function; operator or function: size, "
+    "number of operands: 2"
+)
+ATTRIBUTE_TYPE_NUMBER = (
+    "Incorrect operand type for operator or function; operator or function: attribute_type, "
     "operand type: N"
 )
+TYPE_NAME_Q = (
+    "Invalid attribute type name found; type: Q, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+)
+VALID_TYPES = ", valid types: "
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
 TABLE_KEY_PATH = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
@@ -103,6 +118,17 @@ OR_COMPARED_WITH_BOOL = pytest.mark.xfail(
     bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
     reason="#2169: the refusal of a path into sk, or the items, not the filter refusal",
     raises=(AssertionError, pytest.fail.Exception),
+    strict=True,
+)
+# ExtendDB serves an OR that holds an OR or an AND compared with true, with
+# sk under a NOT or after another attribute in that inner condition. The
+# service names sk in the filter. ExtendDB takes the comparison with true as
+# one condition of the outer OR, and reads it as a predicate on the key
+# (#2169).
+TRUE_COMPARISON_IN_AN_OR = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#2169: an OR or AND compared with true in an OR: the items, not the filter refusal",
+    raises=pytest.fail.Exception,
     strict=True,
 )
 KEY_SCHEMA_MISMATCH = {
@@ -624,6 +650,10 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
 # ---- key attributes in the filter of a read by key ---------------------------
 
 
+def _pairs(n):
+    return " AND ".join(f"(NOT sk = 's{i}' OR x = {i})" for i in range(n))
+
+
 @pytest.mark.parametrize(
     ("table", "condition", "message"),
     [
@@ -673,8 +703,8 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
         # Such an OR that reads a path into a key gets the refusal of the path.
         ("gtable.gix", "g = 1 AND (gs.x = 's1' OR a = gs)", SCALAR_KEY.format("gs")),
-        # Such an OR that also holds another predicate on a key attribute, here
-        # one under a NOT, makes a scan, whose filter is checked first.
+        # Such an OR that also holds a key attribute under a NOT stays in the
+        # filter, and a fault of the filter comes first.
         ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
         # Measured 2026-12-13. One key for the whole filter, whatever the term
         # order: the sort key on a table and a local index, the partition key
@@ -769,6 +799,72 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("ctable", "pk = 'a' AND NOT (sk.q = 1 AND n = 1)", FILTER_KEY.format("sk")),
         ("ctable", "pk = 'a' AND NOT (sk.q = 1 AND pk = b)", FILTER_KEY.format("sk")),
         ("ctable", "pk = 'a' AND NOT (pk = b AND sk.q = 1)", FILTER_KEY.format("sk")),
+        # An OR that tests a key attribute only under a NOT.
+        ("ctable", f"pk = 'a' AND {_pairs(1)}", FILTER_KEY.format("sk")),
+        ("ctable", f"pk = 'a' AND {_pairs(2)}", FILTER_KEY.format("sk")),
+        ("ctable", f"pk = 'a' AND {_pairs(9)}", FILTER_KEY.format("sk")),
+        ("ctable", "pk = 'a' AND (x = 0 OR NOT sk = 's0')", FILTER_KEY.format("sk")),
+        ("ctable", "pk = 'a' AND (NOT sk > 's0' OR x = 0)", FILTER_KEY.format("sk")),
+        ("ctable", "pk = 'a' AND (NOT begins_with(sk, 's') OR x = 0)", FILTER_KEY.format("sk")),
+        ("ctable", "pk = 'a' AND (NOT sk = 's0' OR NOT sk = 's1')", FILTER_KEY.format("sk")),
+        ("ctable", "pk = 'a' AND (NOT pk = 'b' OR x = 0)", FILTER_KEY.format("pk")),
+        # Measured 2026-12-20. One key for the whole filter, as above, with
+        # several such ORs, both keys in one, and beside a key after another
+        # attribute.
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT pk = 'v' OR a = 'x') AND (NOT sk = 'w' OR a = 'x')",
+            FILTER_KEY.format("sk"),
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'w' OR a = 'x') AND (NOT pk = 'v' OR a = 'x')",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable", "pk = 'p' AND (NOT pk = 'v' OR NOT sk = 'w')", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR a = sk)", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND (a = sk OR NOT sk = 'r1')", FILTER_KEY.format("sk")),
+        (
+            "ixtable",
+            "pk = 'p' AND (a = 'y' OR NOT (sk = 'r1' AND a = 'x'))",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable", "pk = 'p' AND (a = 'y' OR (NOT sk = 'r1') = true)", FILTER_KEY.format("sk")),
+        # The same key in an OR or an AND compared with true.
+        *[
+            pytest.param("ixtable", f"pk = 'p' AND (a = 'y' OR {inner} = true)",
+                         FILTER_KEY.format("sk"), marks=TRUE_COMPARISON_IN_AN_OR)
+            for inner in (
+                "(b = 'z' OR NOT sk = 'r1')",
+                "(b = 'z' AND NOT sk = 'r1')",
+                "(b = 'z' OR a = sk)",
+            )
+        ],
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY sk",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable.lix", "pk = 'p' AND (NOT lsk = 'l1' OR a = 'x')", FILTER_KEY.format("lsk")),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (NOT pk = 'v' OR a = 'x') AND (NOT lsk = 'w' OR a = 'x')",
+            FILTER_KEY.format("lsk"),
+        ),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR a = 'x')", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR NOT gk = 'h')", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gk = 'h' OR NOT gs = 's1')", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "(NOT gs = 's1' OR NOT gk = 'h') AND gk = 'g'", FILTER_KEY.format("gk")),
+        (
+            "ixtable.gix",
+            "gk = 'g' AND (NOT gs = 'w' OR a = 'x') AND (NOT gk = 'v' OR a = 'x')",
+            FILTER_KEY.format("gk"),
+        ),
+        ("ixtable.pgix", "pk = 'p' AND (NOT gs = 's1' OR NOT pk = 'q')", FILTER_KEY.format("pk")),
+        # With a path into the key, the refusal of the path.
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR sk.q = 1)", SCALAR_KEY.format("sk")),
+        ("ixtable.lix", "pk = 'p' AND (NOT lsk = 'l1' OR lsk.q = 1)", SCALAR_KEY.format("lsk")),
+        ("ixtable.gix", "gk = 'g' AND (NOT gs = 's1' OR gs.q = 1)", SCALAR_KEY.format("gs")),
     ],
 )
 def test_a_keyed_filter_naming_a_key_attribute_is_refused(
@@ -1014,6 +1110,148 @@ def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(
     assert _message(dynamodb_client, statement) == OVERLAP
 
 
+# Measured 2026-12-20. A fault that the compile of the filter finds comes
+# ahead of the key refusals of the filter, and ahead of the checks of the
+# keys, in a statement of several disjuncts too.
+@pytest.mark.parametrize(
+    ("table", "condition", "parameters", "message"),
+    [
+        ("ixtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x')", None, BEGINS_WITH_NUMBER),
+        *[
+            (
+                "ixtable",
+                "pk = 'p' AND (NOT begins_with(sk, ?) OR a = 'x')",
+                [value],
+                BEGINS_WITH_TYPE.format(code),
+            )
+            for value, code in [
+                ({"N": "1"}, "N"),
+                ({"BOOL": True}, "BOOL"),
+                ({"M": {"k": {"S": "v"}}}, "M"),
+            ]
+        ],
+        ("ixtable", "pk = 1 AND (NOT begins_with(sk, 1) OR a = 'x')", None, BEGINS_WITH_NUMBER),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x') ORDER BY a",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x') OR pk = 'p' AND sk = 'r1'",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            f"pk IN {_listed('v0', 'v', 51)} AND (NOT begins_with(sk, 1) OR a = 'x')",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            "(pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x')) OR pk = 'q'",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR size(a, b) = 1)", None, SIZE_OPERANDS),
+        ("ixtable", "pk = 1 AND (NOT sk = 'r1' OR size(a, b) = 1)", None, SIZE_OPERANDS),
+        (
+            "ixtable",
+            f"pk = '{'z' * 2049}' AND (NOT sk = 'r1' OR size(a, b) = 1)",
+            None,
+            SIZE_OPERANDS,
+        ),
+        (
+            "ixtable",
+            "pk = 'q' OR (pk = 'p' AND (NOT sk = 'r1' OR size(a, b) = 1))",
+            None,
+            SIZE_OPERANDS,
+        ),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (NOT begins_with(lsk, 1) OR lsk.q = 1)",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        # The other key refusals of a filter.
+        ("ixtable", "pk = 'p' AND sk = samesk AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+        ("ixtable", "pk = 'p' AND sk = samesk AND size(a, b) = 1", None, SIZE_OPERANDS),
+        ("ixtable", "pk = 'p' AND sk.q = 1 AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+        ("ixtable", "pk = 'p' AND sk = samesk AND attribute_type(a, 'Q')", None, TYPE_NAME_Q),
+        ("ixtable", "pk = 'p' AND sk.q = 1 AND attribute_type(a, 'Q')", None, TYPE_NAME_Q),
+        (
+            "ixtable",
+            "pk = 'p' AND sk = samesk AND attribute_type(a, 1)",
+            None,
+            ATTRIBUTE_TYPE_NUMBER,
+        ),
+        # An OR with a key attribute under a NOT leaves its disjunct read by
+        # key, which gets the checks of its keys first.
+        ("ixtable", "pk = 1 AND (NOT sk = 'r1' OR a = 'x')", None, KEY_TYPE.format("pk")),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY a",
+            None,
+            "Attribute a in ORDER BY clause must be part of the primary key",
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') OR pk = 'p' AND sk = 'r2'",
+            None,
+            OVERLAP,
+        ),
+        (
+            "ixtable",
+            f"pk IN {_listed('v0', 'v', 51)} AND (NOT sk = 'r1' OR a = 'x')",
+            None,
+            "Too many decomposed read operations for a given query.",
+        ),
+    ],
+)
+def test_the_refusals_ahead_of_the_key_refusals_of_a_filter(
+    dynamodb_client, request, table, condition, parameters, message
+):
+    kwargs = {"Parameters": parameters} if parameters else {}
+    statement = f"SELECT * FROM {_target(request, table)} WHERE {condition}"
+    answer = _message(dynamodb_client, statement, **kwargs)
+    # ExtendDB lists the valid types of the type name refusal in another
+    # order (#1040), so the comparison stops at the list.
+    assert answer.partition(VALID_TYPES)[0] == message.partition(VALID_TYPES)[0]
+
+
+@pytest.fixture(scope="module")
+def otable(dynamodb_client):
+    """A table keyed on string pk and sk, holding P/1, P/2, P/6 and P/x."""
+    with _keyed_table(dynamodb_client, "S") as name:
+        for sk in ["1", "2", "6", "x"]:
+            dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "P"}, "sk": {"S": sk}})
+        yield name
+
+
+@pytest.mark.parametrize(
+    ("condition", "rows"),
+    [
+        # Measured 2026-11-12 (the statements run) and 2026-11-19 (these items
+        # on this fixture).
+        ("pk = 'P' AND NOT sk = '1' OR pk = 'P' AND sk = '2'", ["2", "6", "x"]),
+        ("pk = 'P' AND sk <> '1' OR pk = 'P' AND sk = '2'", ["2", "6", "x"]),
+        ("pk = 'P' AND NOT begins_with(sk, 'x') OR pk = 'P' AND sk = '2'", ["1", "2", "6"]),
+        ("pk = 'P' AND NOT sk IN ['1', '3'] OR pk = 'P' AND sk = '2'", ["2", "6", "x"]),
+        ("pk = 'P' AND NOT sk > '5' OR pk = 'P' AND sk = '2'", ["1", "2"]),
+        ("pk = 'P' AND NOT (sk = '1') OR pk = 'P' AND sk = '2'", ["2", "6", "x"]),
+        ("pk = 'P' OR pk = 'P' AND NOT sk = '1'", ["1", "2", "6", "x"]),
+        # Measured 2026-12-20. Outside a NOT it splits the OR.
+        ("pk = 'P' AND (sk <> '1' OR x = 0)", ["2", "6", "x"]),
+    ],
+)
+def test_a_negated_sort_key_outside_an_or_kept_whole_runs(
+    dynamodb_client, otable, condition, rows
+):
+    assert _sort_keys(dynamodb_client, otable, condition) == rows
+
+
 @pytest.mark.parametrize(
     ("written", "condition", "extra"),
     [
@@ -1155,6 +1393,47 @@ def test_several_disjuncts_return_the_other_items_before_the_size_check(
     )
     assert [i["pk"] for i in response["Items"]] == [{"S": "a"}]
     assert "NextToken" in response
+
+
+BIG_Z = "z" * 2049
+
+
+# Measured 2026-12-20. A key attribute in the filter of a disjunct is refused
+# ahead of its key value sizes: at once, and on the page that visits it.
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"pk = '{BIG_Z}' AND (NOT sk = 'r1' OR a = 'x')",
+        f"pk = 'p' AND sk = '{'z' * 1025}' AND (NOT sk = 'r1' OR a = 'x')",
+        f"pk = '{BIG_Z}' AND sk = samesk",
+        f"pk = 'p' AND sk = '{'z' * 1025}' AND samesk = sk",
+        f"(pk = '{BIG_Z}' AND sk = samesk) OR (pk = '{'y' * 2049}' AND sk = samesk)",
+    ],
+    ids=["hash-negated-key", "range-negated-key", "hash", "range", "every-disjunct"],
+)
+def test_a_key_attribute_in_the_filter_comes_before_the_key_sizes(
+    dynamodb_client, ixtable, condition
+):
+    statement = f'SELECT * FROM "{ixtable}" WHERE {condition}'
+    assert _message(dynamodb_client, statement) == FILTER_KEY.format("sk")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"(pk = '{BIG_Z}' AND sk = samesk) OR pk = 'q'",
+        f"(pk = '{BIG_Z}' AND (NOT sk = 'r1' OR a = 'x')) OR pk = 'q'",
+    ],
+    ids=["key-and-path", "negated-key"],
+)
+def test_a_disjunct_past_the_size_limit_held_back_gets_the_filter_refusal(
+    dynamodb_client, ixtable, condition
+):
+    statement = f'SELECT * FROM "{ixtable}" WHERE {condition}'
+    first = dynamodb_client.execute_statement(Statement=statement)
+    assert [(i["pk"]["S"], i["sk"]["S"]) for i in first["Items"]] == [("q", "r1")]
+    later = _message(dynamodb_client, statement, NextToken=first["NextToken"])
+    assert later == FILTER_KEY.format("sk")
 
 
 @pytest.mark.parametrize(
