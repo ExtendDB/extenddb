@@ -23,7 +23,8 @@
 //!   stored valid number holds the normalized string. It keeps an invalid
 //!   number as written, and whether that reaches a backend depends on the
 //!   operation. `PutItem` refuses it: its validation runs the item number
-//!   check (`validate_item_numbers`) before a backend stores the item.
+//!   check (`number::operations::put_item_item`) before a backend stores the
+//!   item.
 //!   `BatchWriteItem` and `TransactWriteItems` do not, and store an invalid
 //!   `N` key value as written (`1E126`, `abc` and `1E-131` are stored and
 //!   returned by `Scan` as written; #618). `UpdateItem` on an absent item,

@@ -101,6 +101,49 @@ async fn lsi_read_that_reaches_back_carries_the_clients_consistent_read() {
     }
 }
 
+/// A `ConsistentRead` string that reads as a boolean reaches the storage read
+/// as that boolean (measured 2026-12-17: 1.0 RCU for `"true"`, `"TRUE"`,
+/// `"yes"`, `"1"`, 0.5 for `"false"`, `"0"`, `"no"`). A wire row sees only
+/// that the statement ran, so this test pins the reading.
+#[tokio::test]
+async fn a_consistent_read_string_reaches_the_read_as_its_boolean() {
+    for (sent, expected) in [
+        ("true", true),
+        ("TRUE", true),
+        ("t", true),
+        ("yes", true),
+        ("y", true),
+        ("1", true),
+        ("false", false),
+        ("0", false),
+        ("no", false),
+        ("n", false),
+        ("f", false),
+    ] {
+        let storage = recording::storage();
+        storage
+            .read_pages
+            .lock()
+            .unwrap()
+            .push_back((vec![events_row("evt-1")], None));
+        let ctx = partiql_context(&storage);
+        let body = json!({
+            "Statement": format!("SELECT payload FROM \"{EVENTS}\".\"{LSI}\" WHERE pk = 'device-1'"),
+            "ConsistentRead": sent,
+        });
+        let _ = ctx
+            .execute_statement(body)
+            .await
+            .unwrap_or_else(|e| panic!("{sent:?} failed before storage: {e:?}"));
+        let reads = storage.reads();
+        assert_eq!(
+            reads[0].opts.consistent_read, expected,
+            "ConsistentRead {sent:?} reached the index read as {}",
+            reads[0].opts.consistent_read
+        );
+    }
+}
+
 /// An `UPDATE` whose `SET` value nests past the item limit is evaluated
 /// against the stored item before anything is written; that read is
 /// consistent whatever the client sent, because a write condition is

@@ -126,6 +126,7 @@ fn refuses_a_filter_condition(body: &Value) -> bool {
     body.get("QueryFilter")
         .and_then(|filter| HashMap::<String, Condition>::deserialize(filter).ok())
         .is_some_and(|filter| {
-            !filter.is_empty() && desugar_filter(&filter, ConditionalOperator::default()).is_err()
+            !filter.is_empty()
+                && desugar_filter(&filter, ConditionalOperator::default(), "queryFilter").is_err()
         })
 }
