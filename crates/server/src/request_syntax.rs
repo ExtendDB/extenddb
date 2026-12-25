@@ -112,7 +112,7 @@ impl Scan<'_> {
 /// be any byte from `0` to `g` ([`Scan::skip_string`]). Bytes after the value
 /// are not read. The closers of the open containers sit on a heap stack, one
 /// byte per level, so the loop never recurses.
-pub(crate) fn skip_value(body: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn skip_value(body: &[u8]) -> Result<usize, &'static str> {
     let mut scan = Scan { body, at: 0 };
     let mut open: Vec<u8> = Vec::new();
     'value: loop {
@@ -149,7 +149,7 @@ pub(crate) fn skip_value(body: &[u8]) -> Result<(), &'static str> {
         // next member, or the outermost container closes.
         loop {
             let Some(&closer) = open.last() else {
-                return Ok(());
+                return Ok(scan.at);
             };
             match scan.token() {
                 Some(b',') => {
