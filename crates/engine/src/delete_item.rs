@@ -49,7 +49,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
-    let input: DeleteItemInput = crate::read_single_item_write(body)?;
+    let input: DeleteItemInput = crate::read_single_item_write(body, &["Key"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
