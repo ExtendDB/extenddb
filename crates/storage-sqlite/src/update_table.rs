@@ -379,13 +379,12 @@ impl SqliteEngine {
             };
             update_col(&mut tx, account_id, &input.table_name, "billing_mode", s).await?;
         }
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                stored_throughput,
-                stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.as_deref().map(timestamp_epoch_seconds),
-            );
+        if let Some(record) = TableThroughputRecord::for_request(
+            &input,
+            stored_throughput,
+            stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
+            updating_until.as_deref().map(timestamp_epoch_seconds),
+        ) {
             let j = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             update_col(

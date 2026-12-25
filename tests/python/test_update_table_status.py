@@ -273,6 +273,16 @@ INCREASES = {
 }
 # The service's clock and this host's can differ by this much.
 CLOCK_SLACK_SECONDS = 5.0
+def _delete_once_active(ddb, name):
+    """Delete the table once DescribeTable reports it ACTIVE, since
+    DeleteTable refuses a table that is UPDATING. A caller whose credentials
+    refuse the DeleteTable still finishes the run."""
+    try:
+        wait_for_active(ddb, name, timeout=600)
+        ddb.delete_table(TableName=name)
+        wait_for_deleted(ddb, name)
+    except (ClientError, TimeoutError):
+        pass
 
 
 @pytest.fixture(scope="module")
@@ -284,8 +294,8 @@ def increases(dynamodb_client):
     try:
         for row, (before, changes) in INCREASES.items():
             name = unique_name("t1035")
-            names.append(name)
             ddb.create_table(TableName=name, **KEY, **before)
+            names.append(name)
             wait_for_active(ddb, name)
             steps = []
             for members, _expected in changes:
@@ -298,14 +308,11 @@ def increases(dynamodb_client):
             deleted = ddb.delete_table(TableName=name)["TableDescription"]
             answers[row] = {"steps": steps, "deleted": deleted}
             wait_for_deleted(ddb, name)
+            names.remove(name)
         yield answers
     finally:
         for name in names:
-            try:
-                ddb.delete_table(TableName=name)
-                wait_for_deleted(ddb, name)
-            except ClientError:
-                pass
+            _delete_once_active(ddb, name)
 
 
 @pytest.mark.parametrize("row", list(INCREASES))
@@ -328,3 +335,104 @@ def test_last_increase_date_time_follows_the_measured_answers(increases, row):
                 assert step["sent"] - CLOCK_SLACK_SECONDS <= at <= time.time(), (at, step)
         reported = step["answers"][-1]["ProvisionedThroughput"].get("LastIncreaseDateTime")
     assert "LastIncreaseDateTime" not in increases[row]["deleted"]["ProvisionedThroughput"]
+
+
+# BillingModeSummary around capacity changes, measured on 18 and 19 Dec 2026:
+# the table before, then each UpdateTable's members and the summary that the
+# service sent in the UpdateTable response, a DescribeTable right after and a
+# DescribeTable once ACTIVE. None is no summary. Otherwise the summary has the
+# BillingMode given, and its LastUpdateToPayPerRequestDateTime is CREATED, the
+# table's CreationDateTime, or SWITCHED, the time that the last switch to
+# PAY_PER_REQUEST applied, after that request and before the next one. ANY is
+# not checked: after a switch to PAY_PER_REQUEST the service reports the time
+# of the switch once the table is ACTIVE, and ExtendDB reports the
+# CreationDateTime (#2521).
+CREATED, SWITCHED, ANY = "created", "switched", "any"
+SUMMARIES = {
+    "switch_then_raise": (
+        ON_DEMAND,
+        [(_provisioned(1, 1), ("PROVISIONED", CREATED)), (_units(2, 2), ("PROVISIONED", CREATED))],
+    ),
+    "raise": (_provisioned(1, 1), [(_units(2, 2), None)]),
+    "provisioned_round_trip": (
+        PROVISIONED_5,
+        [(ON_DEMAND, ("PAY_PER_REQUEST", ANY)), (_provisioned(1, 1), ("PROVISIONED", SWITCHED))],
+    ),
+    "on_demand_round_trip": (
+        ON_DEMAND,
+        [
+            (_provisioned(1, 1), ("PROVISIONED", CREATED)),
+            (ON_DEMAND, ("PAY_PER_REQUEST", ANY)),
+            (_provisioned(1, 1), ("PROVISIONED", SWITCHED)),
+        ],
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def summaries(dynamodb_client):
+    """Run every row of SUMMARIES once and record the table before the first
+    UpdateTable, then the time each UpdateTable was sent and its answers."""
+    ddb = dynamodb_client
+    names = {}
+    try:
+        for row, (before, _changes) in SUMMARIES.items():
+            name = unique_name("t1082")
+            ddb.create_table(TableName=name, **KEY, **before)
+            names[row] = name
+        answers = {}
+        for row, (_before, changes) in SUMMARIES.items():
+            name = names[row]
+            wait_for_active(ddb, name)
+            steps = []
+            answers[row] = {"before": ddb.describe_table(TableName=name)["Table"], "steps": steps}
+            for members, _expected in changes:
+                sent = time.time()
+                update = ddb.update_table(TableName=name, **members)["TableDescription"]
+                describe = ddb.describe_table(TableName=name)["Table"]
+                # A switch of BillingMode took up to 391 s on DynamoDB
+                # (measured 2026-12-18).
+                wait_for_active(ddb, name, timeout=600)
+                settled = ddb.describe_table(TableName=name)["Table"]
+                steps.append({"sent": sent, "answers": [update, describe, settled]})
+        yield answers
+    finally:
+        for name in names.values():
+            _delete_once_active(ddb, name)
+
+
+@pytest.mark.parametrize("row", list(SUMMARIES))
+def test_billing_mode_summary_follows_the_measured_answers(summaries, row):
+    """A table created on demand reports its CreationDateTime as
+    LastUpdateToPayPerRequestDateTime, and a table created PROVISIONED has no
+    summary. Each answer of a step carries the summary of its row. A SWITCHED
+    time is later than the CreationDateTime and lies from the request that
+    last switched the table to PAY_PER_REQUEST to the request of the step,
+    within the clock slack."""
+    before = summaries[row]["before"]
+    created = before["CreationDateTime"]
+    if SUMMARIES[row][0] == ON_DEMAND:
+        assert before["BillingModeSummary"] == {
+            "BillingMode": "PAY_PER_REQUEST",
+            "LastUpdateToPayPerRequestDateTime": created,
+        }, before
+    else:
+        assert "BillingModeSummary" not in before, before
+    switched = None
+    for (members, expected), step in zip(SUMMARIES[row][1], summaries[row]["steps"]):
+        for answer in step["answers"]:
+            summary = answer.get("BillingModeSummary")
+            if expected is None:
+                assert summary is None, answer
+                continue
+            mode, at = expected
+            assert summary is not None and summary["BillingMode"] == mode, answer
+            reported = summary.get("LastUpdateToPayPerRequestDateTime")
+            if at == CREATED:
+                assert reported == created, answer
+            elif at == SWITCHED:
+                assert reported is not None and reported > created, answer
+                low, high = switched - CLOCK_SLACK_SECONDS, step["sent"] + CLOCK_SLACK_SECONDS
+                assert low <= reported.timestamp() <= high, (reported, switched, step["sent"])
+        if members == ON_DEMAND:
+            switched = step["sent"]

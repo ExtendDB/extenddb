@@ -210,15 +210,13 @@ impl CassandraEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let stored_pt: Option<String> =
-                row.get_by_name("provisioned_throughput").ok().flatten();
-            let record = TableThroughputRecord::for_update(
-                stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
-                stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
-            );
+        let stored_pt: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
+        if let Some(record) = TableThroughputRecord::for_request(
+            &input,
+            stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
+            stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
+            updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
+        ) {
             let pt_json = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());

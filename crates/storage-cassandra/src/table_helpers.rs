@@ -7,13 +7,12 @@ use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use cdrs_tokio::types::{IntoRustByName, rows::Row};
 use extenddb_core::types::{
-    BillingMode, BillingModeSummary, GsiDescription, LsiDescription,
-    ProvisionedThroughputDescription, RestoreSummary, SseDescription, SseType, TableDescription,
-    TableStatus,
+    GsiDescription, LsiDescription, ProvisionedThroughputDescription, RestoreSummary,
+    SseDescription, SseType, TableDescription, TableStatus,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+    billing_mode_summary, index_arn, parse_warm_throughput_record, reported_status, stream_arn,
     table_throughput_description,
 };
 
@@ -115,12 +114,11 @@ impl CassandraEngine {
             .map_err(|e| StorageError::Internal(format!("Parse billing_mode: {e}")))?;
 
         let pt_str: Option<String> = table_row.get_r_by_name("provisioned_throughput").ok();
-        let provisioned_throughput = table_throughput_description(
-            pt_str
-                .map(|s| serde_json::from_str(&s))
-                .transpose()
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-        );
+        let throughput = pt_str
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let provisioned_throughput = table_throughput_description(throughput);
 
         let stream_spec_str: Option<String> = table_row.get_r_by_name("stream_specification").ok();
         let stream_specification = stream_spec_str
@@ -273,14 +271,11 @@ impl CassandraEngine {
             }
         }
 
-        let billing_mode_summary = if billing_mode_str == "PAY_PER_REQUEST" {
-            Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: Some(creation_epoch),
-            })
-        } else {
-            None
-        };
+        let billing_mode_summary = billing_mode_summary(
+            billing_mode_str == "PAY_PER_REQUEST",
+            throughput.as_ref(),
+            creation_epoch,
+        );
 
         let latest_stream_arn = stream_label
             .as_ref()
