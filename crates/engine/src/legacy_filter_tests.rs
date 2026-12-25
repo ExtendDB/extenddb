@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use super::*;
 
 fn msg(op: &str, values: &[AttributeValue]) -> Option<String> {
-    match validate_legacy_condition(op, values) {
+    match validate_legacy_condition(op, values, "scanFilter.x") {
         Ok(()) => None,
         Err(DynamoDbError::ValidationException(m)) => Some(m),
         Err(other) => panic!("unexpected error {other:?}"),
@@ -116,14 +116,16 @@ fn value_counts() {
         msg("BETWEEN", &[s.clone(), s.clone(), s.clone()]),
         count("BETWEEN")
     );
-    assert_eq!(
-        msg("FOO", std::slice::from_ref(&s)),
-        refusal("Invalid comparison operator")
-    );
-    assert_eq!(
-        msg("eq", std::slice::from_ref(&s)),
-        refusal("Invalid comparison operator")
-    );
+    for op in ["FOO", "eq", " EQ", ""] {
+        assert_eq!(
+            msg(op, std::slice::from_ref(&s)),
+            Some(format!(
+                "Value '{op}' at 'scanFilter.x.member.comparisonOperator' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, \
+                 NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+            ))
+        );
+    }
 }
 
 #[test]
@@ -185,7 +187,7 @@ fn desugar_filter_refuses_before_desugaring() {
             attribute_value_list: vec![AttributeValue::N("1".to_owned())],
         },
     );
-    let err = desugar_filter(&filter, ConditionalOperator::And).unwrap_err();
+    let err = desugar_filter(&filter, ConditionalOperator::And, "scanFilter").unwrap_err();
     assert!(
         matches!(&err, DynamoDbError::ValidationException(m) if Some(m.clone()) == type_refusal("BEGINS_WITH", "N")),
         "{err:?}"
@@ -325,7 +327,7 @@ fn filter_answer(conditions: &[(&str, Condition)]) -> Option<String> {
         .iter()
         .map(|(name, c)| ((*name).to_owned(), c.clone()))
         .collect();
-    match desugar_filter(&filter, ConditionalOperator::And) {
+    match desugar_filter(&filter, ConditionalOperator::And, "scanFilter") {
         Ok(_) => None,
         Err(DynamoDbError::ValidationException(m)) => Some(m),
         Err(other) => panic!("unexpected error {other:?}"),
