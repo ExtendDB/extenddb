@@ -256,32 +256,6 @@ impl SqliteEngine {
             .map(|s| crate::table_helpers::parse_json(s, "provisioned_throughput"))
             .transpose()?;
 
-        // No-op rejection: same PROVISIONED throughput.
-        if matches!(input.billing_mode, Some(BillingMode::Provisioned))
-            && let Some(ref pt) = input.provisioned_throughput
-        {
-            let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
-                || stored_billing_mode.is_none();
-            let cur = stored_throughput.unwrap_or_default();
-            if is_prov
-                && cur.read_capacity_units == pt.read_capacity_units
-                && cur.write_capacity_units == pt.write_capacity_units
-            {
-                return Err(StorageError::NoOpUpdate(format!(
-                    "The provisioned throughput for the table will not change. \
-                     The requested value equals the current value. \
-                     Current ReadCapacityUnits provisioned for the table: {}. \
-                     Requested ReadCapacityUnits: {}. \
-                     Current WriteCapacityUnits provisioned for the table: {}. \
-                     Requested WriteCapacityUnits: {}.",
-                    cur.read_capacity_units,
-                    pt.read_capacity_units,
-                    cur.write_capacity_units,
-                    pt.write_capacity_units
-                )));
-            }
-        }
-
         // Decided under the write lock, so of capacity changes sent at the
         // same moment the first opens the window and the others are refused.
         let stored = StoredCapacity {
@@ -292,9 +266,31 @@ impl SqliteEngine {
         };
         let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
             .is_some_and(|at| at > time::OffsetDateTime::now_utc());
-        if in_window && changes_capacity(&input, &stored) {
+        if in_window
+            && (changes_capacity(&input, &stored) || input.provisioned_throughput.is_some())
+        {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // No-op rejection: same PROVISIONED throughput. After the window check,
+        // because inside the window the stored units are those of the change that
+        // opened it.
+        if !matches!(input.billing_mode, Some(BillingMode::PayPerRequest))
+            && let Some(ref pt) = input.provisioned_throughput
+        {
+            let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
+                || stored_billing_mode.is_none();
+            let cur = stored_throughput.unwrap_or_default();
+            if is_prov
+                && cur.read_capacity_units == pt.read_capacity_units
+                && cur.write_capacity_units == pt.write_capacity_units
+            {
+                return Err(StorageError::throughput_unchanged(
+                    (cur.read_capacity_units, cur.write_capacity_units),
+                    (pt.read_capacity_units, pt.write_capacity_units),
+                ));
+            }
+        }
+
         // Counted under the write lock, so of class changes sent at the same
         // moment no more than the limit apply.
         let class_updates = if input.table_class.is_some() {
