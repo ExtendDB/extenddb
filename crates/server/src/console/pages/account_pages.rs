@@ -6,8 +6,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -16,8 +15,11 @@ use crate::console::ConsoleState;
 use crate::console::html;
 use crate::management::CallerIdentity;
 
-use super::account_scope::require_account_session;
-use super::{CsrfOnly, SessionData, is_admin, op_error_message, require_csrf, require_session};
+use super::account_scope::{require_account_form, require_account_session};
+use super::{
+    CsrfOnly, SessionData, is_admin, op_error_message, require_csrf, require_session,
+    require_session_form,
+};
 
 /// GET /console/: the dashboard with quick links. An admin session also sees
 /// the deployment's account and admin counts.
@@ -209,12 +211,13 @@ pub struct CreateAccountForm {
 pub async fn create_account(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
-    Form(form): Form<CreateAccountForm>,
+    request: Request,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_session_form::<CreateAccountForm>(&headers, &state, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if !is_admin(&session.identity) {
         return Redirect::to("/console").into_response();
     }
@@ -409,12 +412,13 @@ pub async fn delete_account(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path(account_id): Path<String>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
-    let session = match require_account_session(&headers, &state, &account_id).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_account_form::<CsrfOnly>(&headers, &state, &account_id, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if !is_admin(&session.identity) {
         return Redirect::to("/console").into_response();
     }
