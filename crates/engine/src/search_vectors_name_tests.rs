@@ -50,9 +50,11 @@ fn table_clause(name: &str, clause: &str) -> String {
 }
 
 /// The later faults the name checks answer ahead of.
-fn later_faults() -> [Value; 7] {
+fn later_faults() -> [Value; 9] {
     [
         json!({}),
+        json!({"ProjectionExpression": "a,,b"}),
+        json!({"ExpressionAttributeValues": {":v": {"S": "x"}}}),
         json!({"TopK": 101}),
         json!({"SearchVector": [{"S": "x"}]}),
         json!({"ReturnConsumedCapacity": "BAD"}),
@@ -79,6 +81,13 @@ async fn a_bare_table_name_gets_one_clause_ahead_of_the_later_checks() {
         ("bad name".to_owned(), PATTERN),
         // 200 characters in 400 bytes: the length counts characters.
         (e200, PATTERN),
+        // 600 characters in 1200 bytes: inside the member bound, over 255.
+        ("\u{e9}".repeat(600), long),
+        // Only a lower-case `arn:` starts the ARN rules.
+        (
+            "ARN:aws:dynamodb:us-east-1:111122223333:table/ab".to_owned(),
+            PATTERN,
+        ),
     ];
     for (name, clause) in rows {
         for later in later_faults() {
@@ -99,7 +108,7 @@ async fn an_index_name_outside_the_pattern_answers_after_the_table_name() {
     let ctx = catalog_context(&dir).await;
     let index = "Value 'bad idx' at 'indexName' failed to satisfy constraint: \
                  Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
-    for later in &later_faults()[..6] {
+    for later in &later_faults()[..8] {
         let mut fault = later.clone();
         fault["IndexName"] = json!("bad idx");
         assert_eq!(message(&ctx, &fault).await, index, "{fault}");
@@ -185,5 +194,64 @@ async fn the_member_bounds_are_listed_together_ahead_of_the_names() {
     ];
     for (fault, expected) in rows {
         assert_eq!(message(&ctx, &fault).await, expected, "{fault}");
+    }
+}
+
+/// Names inside the bounds and the pattern, and a name that starts with
+/// `arn:`, which goes to the ARN rules (none here), reach the table lookup.
+/// Measured on DynamoDB on 2026-12-25: `abc` and 255 `a` answer
+/// ResourceNotFoundException.
+#[tokio::test]
+async fn names_inside_the_bounds_reach_the_table_lookup() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    for name in ["abc".to_owned(), "a".repeat(255), "arn:x:y".to_owned()] {
+        let fault = json!({"TableName": name});
+        match crate::handle_search_vectors(body(&fault), &ctx).await {
+            Err(DynamoDbError::ResourceNotFoundException(_)) => {}
+            Err(other) => panic!("{fault}: {other:?}"),
+            Ok(_) => panic!("{fault}: the request was answered"),
+        }
+    }
+}
+
+/// A backend without vector search refuses the request only after the member
+/// bounds and the name checks, which the service makes for every request.
+#[tokio::test]
+async fn the_request_checks_answer_ahead_of_a_backend_without_vector_search() {
+    let storage: std::sync::Arc<dyn extenddb_storage::StorageEngine> =
+        std::sync::Arc::new(crate::backup::tests::Fake::default());
+    assert!(storage.as_vector_search().is_none());
+    let limits = extenddb_core::limits::LimitsConfig::default();
+    let top_k = "1 validation error detected: Value at 'TopK' failed to satisfy constraint: \
+                 Member must have value greater than or equal to 1";
+    let index = "Value 'bad idx' at 'indexName' failed to satisfy constraint: \
+                 Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+    let rows = [
+        (json!({"TopK": 0}), top_k.to_owned()),
+        (
+            json!({"TableName": "ab"}),
+            table_clause("ab", "Member must have length greater than or equal to 3"),
+        ),
+        (json!({"IndexName": "bad idx"}), index.to_owned()),
+        (
+            json!({}),
+            "SearchVectors is not supported by this storage backend".to_owned(),
+        ),
+    ];
+    for (fault, expected) in rows {
+        let answer = crate::check_search_vectors_request(
+            &body(&fault),
+            &storage,
+            "123456789012",
+            &limits,
+            &|_| Ok(()),
+        )
+        .await;
+        match answer {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected, "{fault}"),
+            Err(other) => panic!("{fault}: {other:?}"),
+            Ok(_) => panic!("{fault}: the request passed"),
+        }
     }
 }

@@ -153,7 +153,7 @@ fn check_member_bounds(input: &SearchVectorsInput) -> Result<(), DynamoDbError> 
         &input.index_name,
     ));
     clauses.extend(search_vector_length_clause(&input.search_vector));
-    // shortcut: counted in code points like the bare name; UTF-16 was not measured.
+    // Code points: 513 U+1F600 (1026 UTF-16 units) passes it on DynamoDB.
     let table_length = input.table_name.chars().count();
     if table_length == 0 || table_length > MEMBER_MAX {
         let bound = if table_length == 0 {

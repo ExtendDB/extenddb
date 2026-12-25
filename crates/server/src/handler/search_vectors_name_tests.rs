@@ -87,3 +87,37 @@ async fn names_that_pass_reach_the_table_lookup() {
          Member must have length greater than or equal to 3"
     );
 }
+
+/// A table ARN that passes the ARN rules goes on to the index name checks,
+/// and a value that starts with `arn:` but has no ARN shape gets the ARN
+/// frame (measured on DynamoDB on 2026-12-25).
+#[tokio::test]
+async fn an_arn_that_passes_goes_on_to_the_index_name() {
+    let (state, account) = build_state().await;
+    let arn = format!("arn:aws:dynamodb:us-east-1:{account}:table/abc");
+    let rows = [
+        (
+            search(&arn, &json!({"IndexName": "bad idx"})),
+            "Value 'bad idx' at 'indexName' failed to satisfy constraint: \
+             Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ),
+        (
+            search(&arn, &json!({"IndexName": "ab"})),
+            "1 validation error detected: Value at 'IndexName' failed to satisfy constraint: \
+             Member must have length greater than or equal to 3",
+        ),
+        (
+            search("arn:x:y", &json!({})),
+            "Value 'arn:x:y' at 'tableName' failed to satisfy constraint: Valid ARN format is \
+             'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
+             where Resource name must have length less than or equal to 255, Resource name \
+             must have length greater than or equal to 3, Resource name must satisfy regular \
+             expression pattern: [a-zA-Z0-9_.-]+",
+        ),
+    ];
+    for (request, expected) in rows {
+        let (status, body) = call(&state, "SearchVectors", request.clone()).await;
+        assert_eq!(status, 400, "{request}: {body}");
+        assert_eq!(body["message"], expected, "{request}");
+    }
+}
