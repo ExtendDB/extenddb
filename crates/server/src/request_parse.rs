@@ -176,6 +176,7 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
         de.end()?;
         Ok(value)
     })
+    .map_err(|refusal| invalid_utf8_refusal(body).unwrap_or(refusal))
 }
 
 /// The members of an `ExecuteStatement` whose JSON type the engine checks in
@@ -252,7 +253,13 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
     if body.is_empty() {
         Ok(())
     } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
-        check_request_value(body, depth)
+        check_request_value(body, depth).or_else(|refusal| {
+            if string_content_fault(body) {
+                check_request_syntax(body)
+            } else {
+                Err(refusal)
+            }
+        })
     } else {
         check_request_syntax(body)
     }
@@ -305,6 +312,7 @@ pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), Dynam
             de.end()?;
         }
     })
+    .map_err(|refusal| invalid_utf8_refusal(body).unwrap_or(refusal))
 }
 
 /// The raw value texts found while a JSON text is read, each still to be read
@@ -554,7 +562,58 @@ fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
 /// `SerializationException` of [`serialization_refusal`], as from
 /// [`parse_request_value`].
 pub(crate) fn check_request_syntax(body: &[u8]) -> Result<(), DynamoDbError> {
-    crate::request_syntax::skip_value(body).map_err(|_| serialization_refusal())
+    crate::request_syntax::skip_value(body)
+        .map(|_| ())
+        .map_err(|_| serialization_refusal())
+}
+
+/// Whether `serde_json` refuses `body` for a fault in the content of a string
+/// only: an invalid UTF-8 byte or a lone surrogate escape. The service passes
+/// both before authentication (measured 2026-12-24, us-east-1: unsigned, each
+/// is a `MissingAuthenticationTokenException` at 0, 10, 60 and 200 wrappers).
+/// Builds no tree.
+fn string_content_fault(body: &[u8]) -> bool {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    // `Skip` reads each string through `deserialize_any`, which checks its
+    // bytes; `IgnoredAny` would skip them unread.
+    let texts = RefCell::new(Vec::new());
+    serde::de::DeserializeSeed::deserialize(Skip(&texts), &mut de)
+        .err()
+        .is_some_and(|e| {
+            let text = e.to_string();
+            [
+                "invalid unicode code point",
+                "lone leading surrogate in hex escape",
+                "unexpected end of hex escape",
+            ]
+            .iter()
+            .any(|fault| text.starts_with(fault))
+        })
+}
+
+/// The refusal the service sends, after authentication, for a body that
+/// passes the syntax check and holds an invalid UTF-8 byte: `malformed input
+/// around byte N` (measured 2026-12-24, us-east-1, 32 byte sequences, 2 sends
+/// each). The service reads only the first value of the body. N is the offset
+/// of the first bad byte when it is a continuation byte or one of F8 to FF,
+/// that offset plus 2 for a lead byte C0 to EF, and plus 3 for F0 to F7.
+/// `None` when the first value holds no such byte.
+// shortcut: the service decodes only the members it reads and accepts the
+// bytes ED A0 to ED BF in a string; this refuses a bad byte in any member and
+// those bytes, until the follow-up issue lands.
+fn invalid_utf8_refusal(body: &[u8]) -> Option<DynamoDbError> {
+    let end = crate::request_syntax::skip_value(body).ok()?;
+    let at = std::str::from_utf8(&body[..end]).err()?.valid_up_to();
+    let around = at
+        + match body[at] {
+            0xC0..=0xEF => 2,
+            0xF0..=0xF7 => 3,
+            _ => 0,
+        };
+    Some(DynamoDbError::SerializationException(format!(
+        "malformed input around byte {around}"
+    )))
 }
 
 /// The refusal for a body with a JSON syntax fault or nested past
@@ -1044,5 +1103,120 @@ mod tests {
             assert!(depth > UNAUTHENTICATED_PARSE_DEPTH, "{} bytes", body.len());
             assert!(check_request_syntax(body).is_ok(), "{} bytes", body.len());
         }
+    }
+
+    /// A GetItem body whose first string holds `leaf`, `wrappers` maps deep.
+    fn body_with_string(wrappers: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut inner = br#"{"S":""#.to_vec();
+        inner.extend_from_slice(leaf);
+        inner.extend_from_slice(br#""}"#);
+        for _ in 0..wrappers {
+            inner = [br#"{"M":{"k":"#.as_slice(), &inner, b"}}"].concat();
+        }
+        [
+            br#"{"TableName":"t","Key":{"pk":{"S":"a"},"d":"#.as_slice(),
+            &inner,
+            b"}}",
+        ]
+        .concat()
+    }
+
+    /// Measured 2026-12-24, us-east-1, 2 sends per row: unsigned, a string
+    /// with an invalid UTF-8 byte or a lone surrogate escape is a
+    /// `MissingAuthenticationTokenException` at 0, 10, 60 and 200 wrappers.
+    /// A syntax fault, even after such a string, and a bad byte outside a
+    /// string are refused with no message.
+    #[test]
+    fn a_string_content_fault_passes_before_authentication() {
+        let leaves: [&[u8]; 8] = [
+            b"le\xffaf",
+            b"le\xc0\x80af",
+            b"le\xe2\x82af",
+            br"le\ud800af",
+            br"le\ud800",
+            br"le\udc00af",
+            br"le\ud800\u0041",
+            br"le\ud83d\ude00af",
+        ];
+        for wrappers in [0, 10, 60, 200] {
+            for leaf in leaves {
+                let body = body_with_string(wrappers, leaf);
+                let depth = nesting_depth(&body);
+                assert!(
+                    check_before_authentication(&body, depth).is_ok(),
+                    "{wrappers} wrappers, {leaf:?}"
+                );
+            }
+        }
+        let faults: [&[u8]; 3] = [
+            b"{\"TableName\":\"t\xff\",,}",
+            b"{\"TableName\":\"t\",\xff\"Key\":{}}",
+            b"{\"TableName\":\"t\xff\",\"Key\":{},}",
+        ];
+        for body in faults {
+            let depth = nesting_depth(body);
+            assert!(
+                matches!(
+                    check_before_authentication(body, depth),
+                    Err(DynamoDbError::SerializationException(m)) if m.is_empty()
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    /// Measured 2026-12-24, us-east-1, 2 sends per row, signed: the text of
+    /// the refusal of an invalid UTF-8 byte in a string. The string starts at
+    /// byte 64 in these rows (`xx` first), so the bad sequence starts at 66.
+    #[test]
+    fn an_invalid_utf8_byte_names_the_offset_the_service_names() {
+        let rows: [(&[u8], usize); 14] = [
+            (b"\x80", 0),
+            (b"\xbf", 0),
+            (b"\xc0", 2),
+            (b"\xc2\x41", 2),
+            (b"\xe0\x80\x80", 2),
+            (b"\xe2\x82", 2),
+            (b"\xed\xa0", 2),
+            (b"\xf0", 3),
+            (b"\xf0\x90\x80", 3),
+            (b"\xf4\x90\x80\x80", 3),
+            (b"\xf5", 3),
+            (b"\xf8", 0),
+            (b"\xff", 0),
+            (b"\xff\xff", 0),
+        ];
+        for (sequence, offset) in rows {
+            let body = body_with_string(0, &[b"xx", sequence, b"abcd"].concat());
+            let start = body.iter().position(|&b| b == b'x').unwrap() + 2;
+            let depth = nesting_depth(&body);
+            match parse_request_value(&body, depth) {
+                Err(DynamoDbError::SerializationException(m)) => {
+                    assert_eq!(
+                        m,
+                        format!("malformed input around byte {}", start + offset),
+                        "{sequence:?}"
+                    );
+                }
+                answer => panic!("{sequence:?}: {answer:?}"),
+            }
+        }
+        // The first bad byte is named, a valid multi-byte character before it
+        // counts its bytes, and a bad byte after the first value is not read.
+        let bad = b"{\"a\":\"\xc3\xa9\xe2\x82\xac\xff\"}".to_vec();
+        let nul = 11;
+        let depth = nesting_depth(&bad);
+        assert!(matches!(
+            parse_request_value(&bad, depth),
+            Err(DynamoDbError::SerializationException(m)) if m == format!("malformed input around byte {nul}")
+        ));
+        let after = [br#"{"a":"b"}"#.as_slice(), b"\xff"].concat();
+        assert!(invalid_utf8_refusal(&after).is_none());
+        // A syntax fault keeps the empty text, ahead of the bad byte.
+        let both = b"{\"a\":\"\xff\",}".to_vec();
+        assert!(matches!(
+            parse_request_value(&both, nesting_depth(&both)),
+            Err(DynamoDbError::SerializationException(m)) if m.is_empty()
+        ));
     }
 }
