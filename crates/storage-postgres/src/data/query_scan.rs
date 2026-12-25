@@ -3,12 +3,12 @@
 
 //! `query` and `scan` implementations for the `PostgreSQL` backend.
 
-use extenddb_core::expression::{ExpressionMaps, KeyCondition};
+use extenddb_core::expression::{CompareOp, ExpressionMaps, KeyCondition, SortKeyCondition};
 use extenddb_core::types::{Item, ScalarAttributeType, TableKeyInfo};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{encode_netstring_composite, sk_column, sk_column_n, sk_info};
 
-use super::key_text::{parse_sk, pk_to_text};
+use super::key_text::{holds_nul, parse_sk, pk_to_text, read_no_row};
 
 use super::query::{
     PaginationBinds, build_key, build_sk_sql, execute_query_sql, execute_scan_sql,
@@ -114,6 +114,33 @@ fn order_by_columns(
     cols
 }
 
+/// Whether the key condition asks for a key value that holds U+0000 by
+/// equality or as a `begins_with` prefix. No row holds such a key
+/// (`key_text`), so the Query matches nothing.
+fn matches_no_stored_key(
+    key_condition: &KeyCondition,
+    maps: &ExpressionMaps,
+) -> Result<bool, StorageError> {
+    let mut values = vec![&key_condition.pk_value];
+    values.extend(key_condition.extra_pk_conditions.iter().map(|(_, v)| v));
+    values.extend(key_condition.extra_sk_conditions.iter().map(|(_, v)| v));
+    match &key_condition.sk_condition {
+        Some(SortKeyCondition::Compare {
+            op: CompareOp::Eq,
+            value,
+            ..
+        }) => values.push(value),
+        Some(SortKeyCondition::BeginsWith { prefix, .. }) => values.push(prefix),
+        _ => {}
+    }
+    for value in values {
+        if holds_nul(&resolve_expr_to_av(value, maps)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl PostgresEngine {
     /// Implementation of `DataEngine::query`.
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +164,11 @@ impl PostgresEngine {
         } else {
             data_table_name(&key_info.table_id)
         };
+
+        if matches_no_stored_key(key_condition, maps)? {
+            read_no_row(&ddb_table, &self.data_pool).await?;
+            return Ok((Vec::new(), None));
+        }
 
         // Resolve partition key value(s) — for multi-part keys, encode
         // all HASH attribute values into a single composite PK text using

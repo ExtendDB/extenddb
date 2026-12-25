@@ -16,7 +16,8 @@ The PostgreSQL backend's key columns cannot hold NUL. It stores NUL in values,
 attribute names and map keys, and refuses a key value that holds NUL with a
 ValidationException (see docs/differences-from-dynamodb.md): the tests that
 put NUL in a key skip there, and ``test_postgresql_refuses_nul_in_a_key_value``
-pins that answer.
+pins that answer. A read, a delete or a condition check of such a key finds no
+item there, as on the service (test_nul_key_reads.py).
 
 U+0001 is included because a storage encoding that handles NUL has to leave the
 next code point alone as well.
@@ -414,7 +415,8 @@ def test_a_long_key_holding_u0001_is_stored(dynamodb_client):
 
 
 # Requests whose key value holds NUL, each answered by the PostgreSQL backend
-# with NUL_IN_KEY, and none of which stores an item.
+# with NUL_IN_KEY, and none of which stores an item. A read, a delete or a
+# condition check of such a key finds no item (test_nul_key_reads.py).
 NUL_KEY = {"pk": {"S": f"a{NUL}"}, "sk": {"S": "s"}}
 REFUSED = [
     ("PutItem, partition key", "put_item", lambda t: dict(TableName=t, Item=NUL_KEY)),
@@ -438,17 +440,6 @@ REFUSED = [
             ExpressionAttributeValues={":g": {"S": f"g{NUL}"}},
         ),
     ),
-    ("GetItem", "get_item", lambda t: dict(TableName=t, Key=NUL_KEY)),
-    ("DeleteItem", "delete_item", lambda t: dict(TableName=t, Key=NUL_KEY)),
-    (
-        "Query, partition key",
-        "query",
-        lambda t: dict(
-            TableName=t,
-            KeyConditionExpression="pk = :p",
-            ExpressionAttributeValues={":p": NUL_KEY["pk"]},
-        ),
-    ),
     (
         "Query, sort key bound",
         "query",
@@ -459,30 +450,57 @@ REFUSED = [
         ),
     ),
     (
-        "Query, GSI key",
-        "query",
-        lambda t: dict(
-            TableName=t,
-            IndexName="gsi1",
-            KeyConditionExpression="g = :g",
-            ExpressionAttributeValues={":g": {"S": f"g{NUL}"}},
-        ),
-    ),
-    (
         "BatchWriteItem",
         "batch_write_item",
         lambda t: dict(RequestItems={t: [{"PutRequest": {"Item": NUL_KEY}}]}),
     ),
-    ("BatchGetItem", "batch_get_item", lambda t: dict(RequestItems={t: {"Keys": [NUL_KEY]}})),
     (
         "TransactWriteItems",
         "transact_write_items",
         lambda t: dict(TransactItems=[{"Put": {"TableName": t, "Item": NUL_KEY}}]),
     ),
     (
-        "TransactGetItems",
-        "transact_get_items",
-        lambda t: dict(TransactItems=[{"Get": {"TableName": t, "Key": NUL_KEY}}]),
+        "TransactWriteItems, Update",
+        "transact_write_items",
+        lambda t: dict(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": t,
+                        "Key": NUL_KEY,
+                        "UpdateExpression": "SET v = :v",
+                        "ExpressionAttributeValues": {":v": {"S": "1"}},
+                    }
+                }
+            ]
+        ),
+    ),
+    *[
+        (
+            f"Query, sort key bound {op}",
+            "query",
+            lambda t, op=op: dict(
+                TableName=t,
+                KeyConditionExpression=f"pk = :p AND sk {op} :s",
+                ExpressionAttributeValues={":p": {"S": "p"}, ":s": {"S": f"s{NUL}"}},
+            ),
+        )
+        for op in ("<", "<=", ">", ">=")
+    ],
+    (
+        "Query, ExclusiveStartKey",
+        "query",
+        lambda t: dict(
+            TableName=t,
+            KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues={":p": {"S": "p"}},
+            ExclusiveStartKey={"pk": {"S": "p"}, "sk": {"S": f"s{NUL}"}},
+        ),
+    ),
+    (
+        "Scan, ExclusiveStartKey",
+        "scan",
+        lambda t: dict(TableName=t, ExclusiveStartKey={"pk": {"S": "p"}, "sk": {"S": f"s{NUL}"}}),
     ),
 ]
 
