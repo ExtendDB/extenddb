@@ -86,3 +86,6 @@ extenddb-storage-mongodb = { path = ".", features = ["snapshot-test-hooks", "tes
 # The DELETING-window rows call the engine's tag and TTL handlers over a
 # MongoEngine (crates/storage-mongodb/src/deleting_window_tests.rs).
 extenddb-engine = { path = "../engine" }
+# The `_id` test of crates/storage-mongodb/src/authorization_store.rs reads
+# the line that `unreadable` logs.
+tracing-subscriber = { workspace = true }
