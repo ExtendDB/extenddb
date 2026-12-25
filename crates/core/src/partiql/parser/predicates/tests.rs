@@ -121,6 +121,125 @@ fn malformed_not_forms_get_the_messages_of_their_predicates() {
     for (condition, expected) in [
         ("a NOT IN 1", IN_OPERANDS.to_owned()),
         ("a NOT IN []", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT a FROM \"t\")", IN_OPERANDS.to_owned()),
+        (
+            "a NOT IN (select a FROM \"t\" WHERE (b = 1))",
+            IN_OPERANDS.to_owned(),
+        ),
+        ("a IN (SELECT a FROM \"t\"", wf("Expected RIGHT_PAREN")),
+        (
+            "a IN (SELECT a FROM \"t\" WHERE (b = 1)",
+            wf("Expected RIGHT_PAREN"),
+        ),
+        ("a IN (SELECT a FROM \"t\" LIMIT 1)", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT)", wf("Unexpected term")),
+        ("a IN (SELECT , 1)", wf("Unexpected term")),
+        ("a IN (SELECT ] )", wf("Unexpected term")),
+        ("a IN (SELECT", wf("Unexpected term")),
+        (
+            "a IN (SELECT FROM)",
+            wf(
+                "Expected identifier or an expression but found unexpected keyword 'from' in a select list.",
+            ),
+        ),
+        ("a IN (SELECT pk)", wf("Expected FROM after SELECT list")),
+        (
+            "a IN (SELECT pk \"T\")",
+            wf("Expected FROM after SELECT list"),
+        ),
+        ("a IN (SELECT 1 1)", wf("Expected FROM after SELECT list")),
+        ("a IN (SELECT pk FROM)", wf("Unexpected term")),
+        ("a IN (SELECT pk FROM \"t\" WHERE)", wf("Unexpected term")),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE sk = = 1)",
+            wf("Unexpected operator"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE b = <<1)",
+            wf("Expected RIGHT_DOUBLE_ANGLE_BRACKET"),
+        ),
+        ("a IN (SELECT ? FROM \"t\")", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT 1e999 FROM \"t\")", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT -0.0 FROM \"t\")", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT pk FROM , 1)", wf("Unexpected term")),
+        ("a IN (SELECT (pk", wf("Expected RIGHT_PAREN")),
+        // A fault in a group of the query, closed or not (measured
+        // 2026-12-15).
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE (b = = 1))",
+            wf("Unexpected operator"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE (b = = 1)",
+            wf("Unexpected operator"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE (b = 1 AND))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE b IN (SELECT))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE b IN (SELECT pk FROM))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE b IN (1,))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE begins_with(a,))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE NOT (b = ))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE a = 1 OR (c = ))",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\" WHERE b = (1",
+            wf("Expected RIGHT_PAREN"),
+        ),
+        // A comparison, BETWEEN, LIKE or IN after the query is the IN text
+        // (measured 2026-12-15), and `= = 1` reads the operand.
+        ("a IN (SELECT pk FROM \"t\") = 1", IN_OPERANDS.to_owned()),
+        ("a IN (SELECT pk FROM \"t\") < 1", IN_OPERANDS.to_owned()),
+        ("a in (select pk from \"t\") <> 1", IN_OPERANDS.to_owned()),
+        (
+            "a IN (SELECT pk FROM \"t\") BETWEEN 1 AND 2",
+            IN_OPERANDS.to_owned(),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\") LIKE 'a'",
+            IN_OPERANDS.to_owned(),
+        ),
+        ("a IN (SELECT pk FROM \"t\") IN (1)", IN_OPERANDS.to_owned()),
+        (
+            "a IN (SELECT pk FROM \"t\") = = 1",
+            wf("Unexpected operator"),
+        ),
+        // A fault after the query still wins over the refusal of the query.
+        (
+            "a IN (SELECT pk FROM \"t\") AND b = = 1",
+            wf("Unexpected operator"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\") AND",
+            wf("Missing right-hand side expression of infix operator"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\") ORDER BY",
+            wf("Unexpected term"),
+        ),
+        (
+            "a IN (SELECT pk FROM \"t\") )",
+            wf("Unexpected token after expression"),
+        ),
         ("a IN ()", wf("Unexpected term")),
         ("a NOT IN ()", wf("Unexpected term")),
         ("a IN (1,)", wf("Unexpected term")),
@@ -415,4 +534,57 @@ fn positions_after_a_not_form_are_unchanged() {
         err("SELECT * FROM \"t\" WHERE a NOT BETWEEN 1 AND 2 AND\nfoo(b) = 1"),
         "Unrecognized function: foo at 2:1:3"
     );
+}
+
+#[test]
+fn a_deep_query_after_in_that_is_never_closed_follows_what_is_after_the_group() {
+    let open = "(".repeat(400);
+    for (tail, expected) in [
+        ("", wf("Unexpected term")),
+        ("1", wf("Expected RIGHT_PAREN")),
+    ] {
+        let sql =
+            format!("SELECT * FROM \"t\" WHERE a IN (SELECT pk FROM \"t\" WHERE b = {open}{tail}");
+        assert_eq!(err(&sql), expected, "{tail}");
+    }
+}
+
+#[test]
+fn what_the_query_after_in_holds_does_not_replace_the_refusals_of_the_statement() {
+    let request = |sql: &str| {
+        crate::partiql::parser::parse_for_execute_statement(sql, &[])
+            .unwrap_err()
+            .message
+    };
+    for inner in [
+        "SELECT pk FROM \"tbl\" x",
+        "SELECT pk FROM \"a b\"",
+        "SELECT pk FROM \"\"",
+        "SELECT pk FROM \"tbl\".\"i\"",
+        "SELECT pk FROM \"tbl\" WHERE foo(b)",
+        "SELECT pk FROM \"tbl\" WHERE b",
+        "SELECT pk FROM \"tbl\" WHERE b = -'x'",
+        "SELECT pk FROM \"tbl\" WHERE b = 1e999",
+    ] {
+        let sql = format!("SELECT * FROM \"tbl\" WHERE pk IN ({inner})");
+        assert_eq!(request(&sql), IN_OPERANDS, "{inner}");
+        let sql = format!("UPDATE \"tbl\" SET a = 1 WHERE pk IN ({inner})");
+        assert_eq!(request(&sql), IN_OPERANDS, "{inner}");
+    }
+    // The table is the statement's own, and the name rule is checked on it.
+    assert_eq!(
+        request("SELECT * FROM \"a b\" WHERE pk IN (SELECT pk FROM \"tbl\")"),
+        crate::partiql::from_path::NAME_RULE
+    );
+    // The select list's own refusal is the statement's, as the engine reports
+    // it ahead of the condition.
+    match crate::partiql::parse("SELECT foo(a) FROM \"tbl\" WHERE pk IN (SELECT pk FROM \"tbl\")")
+        .unwrap()
+    {
+        Statement::Select(s) => assert_eq!(
+            s.projection_error.as_deref(),
+            Some("Unexpected path component at 1:8:3")
+        ),
+        other => panic!("expected select, got {other:?}"),
+    }
 }
