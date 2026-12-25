@@ -94,8 +94,10 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
+    // The desugared names hold a `.`, which a request placeholder cannot, so no
+    // value of the request replaces one of them in the map the filter reads.
     let mut values = HashMap::new();
-    let pk_placeholder = "_kc_pk".to_owned();
+    let pk_placeholder = "kc.pk".to_owned();
     values.insert(
         pk_placeholder.clone(),
         hash_cond.attribute_value_list[0].clone(),
@@ -288,7 +290,7 @@ fn desugar_sk_condition(
     let path = vec![PathElement::Attribute(range_name.to_owned())];
     match cond.comparison_operator.as_str() {
         "EQ" | "LE" | "LT" | "GE" | "GT" => {
-            let placeholder = "_kc_sk".to_owned();
+            let placeholder = "kc.sk".to_owned();
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             let op = match cond.comparison_operator.as_str() {
                 "EQ" => CompareOp::Eq,
@@ -305,8 +307,8 @@ fn desugar_sk_condition(
             })
         }
         "BETWEEN" => {
-            let lo_placeholder = "_kc_sk_lo".to_owned();
-            let hi_placeholder = "_kc_sk_hi".to_owned();
+            let lo_placeholder = "kc.sk_lo".to_owned();
+            let hi_placeholder = "kc.sk_hi".to_owned();
             values.insert(lo_placeholder.clone(), cond.attribute_value_list[0].clone());
             values.insert(hi_placeholder.clone(), cond.attribute_value_list[1].clone());
             Ok(SortKeyCondition::Between {
@@ -316,7 +318,7 @@ fn desugar_sk_condition(
             })
         }
         "BEGINS_WITH" => {
-            let placeholder = "_kc_sk".to_owned();
+            let placeholder = "kc.sk".to_owned();
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             Ok(SortKeyCondition::BeginsWith {
                 path,
@@ -363,7 +365,7 @@ fn desugar_multipart_key_conditions(
                     "Query key condition must have exactly one value for EQ".to_owned(),
                 ));
             }
-            let placeholder = format!("_kc_eq{i}");
+            let placeholder = format!("kc.eq{i}");
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             equalities.push((
                 vec![PathElement::Attribute(attr.clone())],
@@ -373,8 +375,8 @@ fn desugar_multipart_key_conditions(
             let mut own_values = HashMap::new();
             let sk = desugar_sk_condition(cond, attr, &mut own_values)?;
             // Rename this condition's placeholders so two non-equalities
-            // cannot collide on `_kc_sk`.
-            let sk = rename_placeholders(sk, &own_values, &format!("_kc_ne{i}_"), &mut values);
+            // cannot collide on `kc.sk`.
+            let sk = rename_placeholders(sk, &own_values, &format!("kc.ne{i}_"), &mut values);
             non_equalities.push((attr.clone(), sk));
         }
     }
