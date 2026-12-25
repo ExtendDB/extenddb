@@ -40,6 +40,7 @@ fn message(faults: &EnumFaults) -> Option<String> {
     }
 }
 
+#[cfg(feature = "backup")]
 #[test]
 fn restore_overrides_list_billing_then_lsi_then_gsi() {
     const G: &str = "globalSecondaryIndexOverride";
@@ -92,6 +93,7 @@ fn restore_overrides_list_billing_then_lsi_then_gsi() {
 
 /// The parse that follows reads no value outside its set, and no
 /// PROVISIONED billing mode in place of a bad one.
+#[cfg(feature = "backup")]
 #[test]
 fn restore_overrides_leave_values_the_parse_reads() {
     let mut body = json!({"BillingModeOverride": "BOGUS",
@@ -215,13 +217,16 @@ fn null_or_missing_projection_types_are_recorded_with_a_stand_in() {
     let faults = EnumFaults::update_table(&mut vector_update).expect("no member of the wrong type");
     assert_eq!(faults.null_projections(), [at(IndexList::Vector, 0)]);
 
-    let mut restore = json!({"GlobalSecondaryIndexOverride": [gsi(json!({}))]});
-    assert!(
-        EnumFaults::restore_overrides(&mut restore)
-            .expect("no member of the wrong type")
-            .null_projections()
-            .is_empty()
-    );
+    #[cfg(feature = "backup")]
+    {
+        let mut restore = json!({"GlobalSecondaryIndexOverride": [gsi(json!({}))]});
+        assert!(
+            EnumFaults::restore_overrides(&mut restore)
+                .expect("no member of the wrong type")
+                .null_projections()
+                .is_empty()
+        );
+    }
 }
 
 /// A member of the wrong JSON type answers first, before a record that
@@ -243,12 +248,15 @@ fn a_member_of_the_wrong_type_answers_before_the_record() {
     let mut update = json!({"GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": "idx",
                             "Projection": {}}}], "SSESpecification": {"Enabled": 5}});
     assert!(wrong(EnumFaults::update_table(&mut update)));
-    let mut restore = json!({"GlobalSecondaryIndexOverride": [index("x")],
-                             "SSESpecificationOverride": {"Enabled": 5}});
-    assert!(wrong(EnumFaults::restore_overrides(&mut restore)));
-    let mut restore = json!({"BillingModeOverride": "BOGUS",
-                             "ProvisionedThroughputOverride": "zz"});
-    assert!(wrong(EnumFaults::restore_overrides(&mut restore)));
+    #[cfg(feature = "backup")]
+    {
+        let mut restore = json!({"GlobalSecondaryIndexOverride": [index("x")],
+                                 "SSESpecificationOverride": {"Enabled": 5}});
+        assert!(wrong(EnumFaults::restore_overrides(&mut restore)));
+        let mut restore = json!({"BillingModeOverride": "BOGUS",
+                                 "ProvisionedThroughputOverride": "zz"});
+        assert!(wrong(EnumFaults::restore_overrides(&mut restore)));
+    }
     let mut import = json!({"TableCreationParameters": {"GlobalSecondaryIndexes": [index("x")],
                             "SSESpecification": {"Enabled": 5}}});
     assert!(wrong(EnumFaults::import_table(&mut import)));
@@ -263,10 +271,10 @@ fn a_member_of_the_wrong_type_answers_before_the_record() {
 }
 
 /// The restore lists a throughput below 1, write first, before the billing
-/// and projection clauses; the import lists each enum member of its body
-/// (measured 2026-12-25).
+/// and projection clauses (measured 2026-12-25).
+#[cfg(feature = "backup")]
 #[test]
-fn restore_throughput_and_import_members_join_the_record() {
+fn restore_throughput_joins_the_record() {
     let mut restore = json!({
         "BillingModeOverride": "BOGUS",
         "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0},
@@ -309,7 +317,11 @@ fn restore_throughput_and_import_members_join_the_record() {
             )
         ))
     );
+}
 
+/// The import lists each enum member of its body (measured 2026-12-25).
+#[test]
+fn import_members_join_the_record() {
     let mut import = json!({
         "InputFormat": "BOGUS",
         "InputCompressionType": "BOGUS",

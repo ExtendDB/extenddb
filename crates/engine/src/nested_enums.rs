@@ -36,12 +36,6 @@ const STREAM_VIEW_TYPES: &[&str] = &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAG
 /// The values of `SSEType`, in the service's order.
 const SSE_TYPES: &[&str] = &["AES256", "KMS"];
 
-/// The values of `BillingMode`, in the service's order.
-const BILLING_MODES: &[&str] = &["PROVISIONED", "PAY_PER_REQUEST"];
-
-/// The values of `InputFormat`, in the service's order.
-const INPUT_FORMATS: &[&str] = &["CSV", "ION", "DYNAMODB_JSON"];
-
 /// The values of `TableClass`, in the service's order.
 const TABLE_CLASSES: &[&str] = &["STANDARD", "STANDARD_INFREQUENT_ACCESS"];
 
@@ -72,6 +66,7 @@ enum Shape {
     /// A JSON array of objects and nulls, the nulls skipped: a restore's
     /// index override lists (measured 2026-12-25: `[null, entry]` answers
     /// the faults of the entry).
+    #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
     Entries(&'static [(&'static str, Shape)]),
     /// A JSON string that holds one of a set of values.
     Enum,
@@ -86,7 +81,7 @@ enum Shape {
     Flag,
 }
 
-use Shape::{Entries, Enum, Flag, List, Number, Structure, Text, Texts};
+use Shape::{Enum, Flag, List, Number, Structure, Text, Texts};
 
 /// A structure whose one member is an index name.
 const NAMED: Shape = Structure(&[("IndexName", Text)]);
@@ -446,7 +441,8 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
             (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
                 .iter()
                 .find_map(|element| wrong_type(element, &[inner])),
-            (&Entries(inner), Value::Array(list))
+            #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
+            (&Shape::Entries(inner), Value::Array(list))
                 if list.iter().all(|e| e.is_object() || e.is_null()) =>
             {
                 list.iter()
@@ -457,6 +453,7 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "nested_enums_restore_import.rs"]
 mod restore_import;
 

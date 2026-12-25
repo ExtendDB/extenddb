@@ -24,6 +24,7 @@ import uuid
 import pytest
 
 from conftest import wait_for_active
+from search_vectors_wire import INDEX_NOT_SUPPORTED, expect_vectors
 from test_backup_restore_fidelity import _cleanup, _error, _signed
 
 UNKNOWN = "One or more parameter values were invalid: Unknown ProjectionType: null"
@@ -260,7 +261,15 @@ def test_update_table_index_create(existing_table, exists, updates, extra, messa
     body = {"TableName": table, "AttributeDefinitions": defs, **extra}
     if updates:
         body["GlobalSecondaryIndexUpdates"] = updates
-    assert answer("UpdateTable", body) == (400, ("ValidationException", message))
+    got = answer("UpdateTable", body)
+    # A backend without vector indexes refuses a vector index change first.
+    if (
+        "VectorIndexUpdates" in extra
+        and got == (400, ("ValidationException", INDEX_NOT_SUPPORTED))
+        and expect_vectors() is not True
+    ):
+        pytest.skip("the target backend does not support vector indexes")
+    assert got == (400, ("ValidationException", message))
 
 
 @pytest.mark.parametrize(

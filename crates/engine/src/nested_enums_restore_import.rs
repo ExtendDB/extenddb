@@ -9,11 +9,19 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 
+#[cfg(feature = "backup")]
+use super::LOCAL_INDEX;
 use super::{
-    ATTRIBUTE_DEFINITION, BILLING_MODES, EnumFaults, INDEX, INPUT_FORMATS, KEY_SCHEMA, LOCAL_INDEX,
-    ON_DEMAND, PROVISIONED, SSE, SSE_TYPES, Shape,
+    ATTRIBUTE_DEFINITION, EnumFaults, INDEX, KEY_SCHEMA, ON_DEMAND, PROVISIONED, SSE, SSE_TYPES,
+    Shape,
 };
-use Shape::{Entries, Enum, List, Structure, Text};
+use Shape::{Enum, List, Structure, Text};
+
+/// The values of `BillingMode`, in the service's order.
+const BILLING_MODES: &[&str] = &["PROVISIONED", "PAY_PER_REQUEST"];
+
+/// The values of `InputFormat`, in the service's order.
+const INPUT_FORMATS: &[&str] = &["CSV", "ION", "DYNAMODB_JSON"];
 
 /// The values of `InputCompressionType`, in the service's order.
 const INPUT_COMPRESSION_TYPES: &[&str] = &["ZSTD", "NONE", "GZIP"];
@@ -24,14 +32,16 @@ const KEY_TYPES: &[&str] = &["HASH", "RANGE"];
 /// The values of `AttributeType`, in the service's order.
 const ATTRIBUTE_TYPES: &[&str] = &["B", "N", "S"];
 
+#[cfg(feature = "backup")]
 const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
 
 /// The members of a `RestoreTableFromBackup` body.
+#[cfg(feature = "backup")]
 const RESTORE: &[(&str, Shape)] = &[
     ("BackupArn", Text),
     ("BillingModeOverride", Enum),
-    ("GlobalSecondaryIndexOverride", Entries(INDEX)),
-    ("LocalSecondaryIndexOverride", Entries(LOCAL_INDEX)),
+    ("GlobalSecondaryIndexOverride", Shape::Entries(INDEX)),
+    ("LocalSecondaryIndexOverride", Shape::Entries(LOCAL_INDEX)),
     ("OnDemandThroughputOverride", ON_DEMAND),
     ("ProvisionedThroughputOverride", PROVISIONED),
     ("SSESpecificationOverride", SSE),
@@ -67,6 +77,7 @@ impl EnumFaults {
     /// after the checks of the target name and the shape of the backup ARN,
     /// and before the rest of the backup ARN checks. A member of the wrong
     /// JSON type answers first.
+    #[cfg(feature = "backup")]
     pub(crate) fn restore_overrides(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         for member in ["WriteCapacityUnits", "ReadCapacityUnits"] {
