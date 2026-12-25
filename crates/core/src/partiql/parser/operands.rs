@@ -11,6 +11,9 @@ use crate::partiql::ast::{ArithOp, Operand, Path, PathStep};
 use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
 use crate::types::AttributeValue;
 
+/// The path that stands for an EXISTS read as an operand.
+const EXISTS_STAND_IN: &str = "EXISTS";
+
 /// The syntax error of a SET or REMOVE target whose brackets hold a path or
 /// a parameter (measured 2026-11-06).
 const NOT_A_SIMPLE_PATH: &str = "Invalid path component for simple path";
@@ -707,6 +710,13 @@ impl Parser {
 
     /// An operand that does not start with a sign, at the span `at`.
     fn unsigned_atom(&mut self, at: &str) -> PResult<Operand> {
+        // Outside a transaction an EXISTS is read where the service reads one:
+        // as the first operand of a bare term (see `bare_term`) and inside
+        // another EXISTS.
+        let first = std::mem::take(&mut self.exists_operand);
+        if self.outside_transaction && (first || self.in_exists) && self.at_exists_statement() {
+            return self.exists_operand_read(first);
+        }
         match self.peek().kind.clone() {
             TokenKind::LParen => self.operand_in_parentheses(),
             // A backtick literal parses and is refused at its position, by
@@ -803,6 +813,23 @@ impl Parser {
             TokenKind::QuotedIdent(_) => Ok(Operand::Path(self.path()?)),
             _ => Err(self.term_error()),
         }
+    }
+
+    /// A nested `EXISTS(SELECT ...)` as an operand: read in full, so a syntax
+    /// error in it comes first, and then stood for by a path of its own, which
+    /// takes the steps and the operators a path takes (measured 2026-12-24:
+    /// `E[a]`, `E.a[0]`, `E['a']`, `E IS MISSING` answer the EXISTS text).
+    fn exists_operand_read(&mut self, bare: bool) -> PResult<Operand> {
+        if bare {
+            self.bare_exists()?;
+        } else {
+            self.exists_statement()?;
+        }
+        let stand_in = Path {
+            root: EXISTS_STAND_IN.to_owned(),
+            steps: Vec::new(),
+        };
+        Ok(Operand::Path(self.path_steps(stand_in)?))
     }
 
     /// Path steps after a literal: the statement parses, and the path is

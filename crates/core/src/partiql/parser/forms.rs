@@ -9,6 +9,7 @@
 //!
 //! Every message is the service's (measured 2026-11-02).
 
+use super::limits::Nest;
 use super::{PResult, ParseError, Parser};
 use crate::partiql::ast::{
     BooleanComparison, Operand, Path, SelectStatement, SetAction, SetMembersAction, SetMembersOp,
@@ -229,12 +230,20 @@ impl Parser {
 
     /// Whether the statement is `EXISTS(SELECT ...)`.
     pub(super) fn at_exists_statement(&self) -> bool {
-        self.is_keyword("EXISTS")
-            && self.at_call()
-            && matches!(
-                self.tokens.get(self.pos + 2).map(|t| &t.kind),
-                Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT")
-            )
+        self.exists_ahead(0)
+    }
+
+    /// Whether `EXISTS(SELECT` starts `offset` tokens ahead.
+    pub(super) fn exists_ahead(&self, offset: usize) -> bool {
+        self.exists_at(self.pos + offset)
+    }
+
+    /// Whether `EXISTS(SELECT` starts at token `at`.
+    pub(super) fn exists_at(&self, at: usize) -> bool {
+        let kind = |n: usize| self.tokens.get(at + n).map(|t| &t.kind);
+        matches!(kind(0), Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("EXISTS"))
+            && matches!(kind(1), Some(TokenKind::LParen))
+            && matches!(kind(2), Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT"))
     }
 
     /// `EXISTS(SELECT ...)`, with the current token on `EXISTS`.
@@ -242,8 +251,29 @@ impl Parser {
         self.bump();
         self.bump();
         self.bump();
-        let select = self.select(false)?;
+        let outer = std::mem::replace(&mut self.in_exists, true);
+        // An EXISTS may hold one in its select list, FROM or WHERE, so each
+        // level counts against the depth budget.
+        let select = self.nested(Nest::Operand, |p| p.select(false));
+        self.in_exists = outer;
+        let select = select?;
+        // Outside a transaction the service reads a LIMIT in an EXISTS, the
+        // statement's own included, and answers the EXISTS text (measured
+        // 2026-12-15 nested and 2026-12-24). A transaction keeps its answer:
+        // the service answers `Unsupported clause: LIMIT`, which is not read
+        // here.
+        if self.outside_transaction && self.eat_keyword("LIMIT") {
+            self.operand()?;
+        }
         if !self.eat(&TokenKind::RParen) {
+            // An EXISTS left unclosed at the end of the statement answers the
+            // parenthesis (measured 2026-12-15, nested, after NOT, in
+            // parentheses and as the statement). Anything else after the query
+            // keeps its answer.
+            if matches!(self.peek().kind, TokenKind::Eof) {
+                self.unclosed = true;
+                return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+            }
             return Err(ParseError::well_formed("Expected ) to close function call"));
         }
         Ok(select)
