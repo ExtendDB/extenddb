@@ -330,20 +330,18 @@ pub(crate) async fn handle_update_item_with(
         return Err(refusal);
     }
 
-    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
-    // ExpressionAttributeValue, condition-only placeholders included: a
-    // 32-level value referenced solely by a ConditionExpression answers the
-    // nesting ValidationException rather than evaluating the condition.
-    // An earlier measurement had condition-only values exempt, and some
-    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
-    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
-    // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally. A value of 33 wrappers or more is refused ahead of
-    // the table lookup (`update_item_values`). Beside a path into a key
-    // attribute, a value of 32 wrappers answers the path (measured
+    // A value of 32 wrappers that a SET names is refused with a shorter text
+    // than a value of 33 wrappers or more gets ahead of the table lookup
+    // (`update_item_values`), as the service refuses one that a SET stores.
+    // The service serves an `if_not_exists` operand that the item does not
+    // take, which this check refuses (#813). A value of 32 wrappers that only
+    // the condition reads is served (measured 2026-12-19). Beside a path into
+    // a key attribute, a value of 32 wrappers answers the path (measured
     // 2026-12-14).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
+    if crate::transact_write_helpers::set_values_past_the_item_limit(&actions, &maps) {
+        return Err(DynamoDbError::ValidationException(
+            crate::transact_write_helpers::STORED_VALUE_NESTING_MESSAGE.to_owned(),
+        ));
     }
 
     let return_old = matches!(

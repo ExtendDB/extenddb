@@ -135,8 +135,8 @@ pub(crate) async fn handle_put_item_with(
     // A value of 33 wrappers or more and the numbers of the
     // ExpressionAttributeValues follow the mixed-parameter check and precede
     // the other expression checks and the table lookup (measured 2026-10-27
-    // and 2026-12-14). A value of 32 wrappers is checked after a condition
-    // path into a key attribute, below.
+    // and 2026-12-14). A value of 32 wrappers that only the condition reads is
+    // served (measured 2026-12-19).
     extenddb_core::validation::number::operations::put_item_values(&input)?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
@@ -219,9 +219,7 @@ pub(crate) async fn handle_put_item_with(
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
-    // layer runs, and before a value of 32 wrappers in the
-    // ExpressionAttributeValues (measured 2026-12-12, 2026-12-13 and
-    // 2026-12-14).
+    // layer runs (measured 2026-12-12 and 2026-12-13).
     if let Some(ref condition) = condition
         && let Err(refusal) =
             refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)
@@ -238,20 +236,6 @@ pub(crate) async fn handle_put_item_with(
         )?;
         return Err(refusal);
     }
-
-    // The nesting-depth limit applies to every ExpressionAttributeValue on the
-    // single-item write paths, condition-only placeholders included: measured
-    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
-    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
-    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
-    // NOT get this check: the same 32-level condition-only value is accepted
-    // inside a transaction on every sub-op shape (also measured).
-    extenddb_core::validation::number::operations::single_write_values_nesting(
-        input
-            .expression_attribute_values
-            .iter()
-            .flat_map(std::collections::HashMap::values),
-    )?;
 
     if strict_vector_bound {
         extenddb_core::validation::validate_vector_write_strict(

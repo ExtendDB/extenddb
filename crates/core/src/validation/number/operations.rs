@@ -130,22 +130,6 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
-/// value nested as deep as an item may not, whether or not an expression
-/// reads the value. The handlers run this after a condition path into a key
-/// attribute: beside such a path, a value of 32 wrappers answers the path
-/// (measured 2026-12-14).
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` with the service's text.
-pub fn single_write_values_nesting<'a>(
-    values: impl IntoIterator<Item = &'a AttributeValue>,
-) -> Result<(), DynamoDbError> {
-    crate::validation::validate_attribute_values_nesting_depth(values)
-        .map_err(|err| single_write(message(err)))
-}
-
 /// Refuse a `Value` or an `AttributeValueList` member of a legacy `Expected`
 /// map of `PutItem`, `DeleteItem` or `UpdateItem` holding a number the
 /// service cannot read, nested ones included.
