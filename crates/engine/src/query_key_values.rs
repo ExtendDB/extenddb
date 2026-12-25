@@ -43,8 +43,9 @@ mod condition_values;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
-use unreadable::has_null_name;
-pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+pub(crate) use unreadable::{
+    has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks,
+};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -328,7 +329,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            validate_no_parameter_mix,
+            |_| Vec::new(),
+            validate_table_arn_names_and_parameter_mix,
         );
     }
 
@@ -362,6 +364,26 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_expression_attribute_value_numbers(values)?;
     }
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
+}
+
+/// The checks `unreadable_value_checks` makes after the enums and `Limit`:
+/// the table ARN, names without an expression, then the parameter mix
+/// (measured 2026-12-25, each body twice: beside `{"#a": null}`, a short
+/// table ARN answers ahead of a mix and an invalid names key, and
+/// `KeyConditions` alone answers the names text).
+fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
+    }
+    unreadable::names_without_expression(
+        body,
+        &[
+            "KeyConditionExpression",
+            "FilterExpression",
+            "ProjectionExpression",
+        ],
+    )?;
+    validate_no_parameter_mix(body)
 }
 
 /// The expression and non-expression parameter mix check.

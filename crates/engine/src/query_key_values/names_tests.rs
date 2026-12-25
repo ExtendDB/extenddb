@@ -524,3 +524,102 @@ fn a_null_name_beside_an_invalid_select_answers_the_select_ahead_of_a_set_or_a_k
         (with_names(body, names, members), select.clone())
     }));
 }
+
+/// Beside a null name or a value the service cannot read, the table ARN comes
+/// after the enums and `Limit` and ahead of a mix and the names keys, and a
+/// names map in a request with no expression (`KeyConditions`) answers the
+/// names text ahead of the keys and the values (measured 2026-12-25 in
+/// us-east-1, each body twice).
+#[test]
+fn a_null_name_answers_the_table_arn_and_names_without_an_expression_in_the_service_order() {
+    let arn = "arn:aws:dynamodb:us-east-1:111122223333:table/ab";
+    let arn_text = format!(
+        "1 validation error detected: Value '{arn}' at 'tableName' failed to satisfy \
+         constraint: Table name of ARN must have length greater than or equal to 3"
+    );
+    let no_expression =
+        "ExpressionAttributeNames can only be specified when using expressions".to_owned();
+    let key_conditions =
+        json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+    let legacy = || {
+        let mut body = json!({"TableName": "t", "KeyConditions": key_conditions.clone()});
+        body["ExpressionAttributeValues"] = json!({});
+        body
+    };
+    let rows = [
+        (
+            body_with(
+                json!({":p": {"S": "x"}}),
+                json!({"TableName": arn, "AttributesToGet": ["a"]}),
+            ),
+            Some(r##"{"#a": null}"##),
+            json!({}),
+            arn_text.clone(),
+        ),
+        (
+            body_with(json!({":p": {"S": "x"}}), json!({"TableName": arn})),
+            Some(r##"{"#a": null, "#b-c": "x"}"##),
+            json!({}),
+            arn_text.clone(),
+        ),
+        (
+            body_with(json!({":p": {"S": "x"}}), json!({"TableName": arn})),
+            Some(r##"{"#a": null}"##),
+            json!({"Select": "bad"}),
+            one_error(SELECT_BAD),
+        ),
+        (
+            body_with(json!({":p": {"S": "x"}}), json!({"TableName": arn})),
+            Some(r##"{"#a": null}"##),
+            json!({"Limit": 0}),
+            one_error(LIMIT_ZERO),
+        ),
+        (
+            body_with(
+                json!({":p": {"S": "x"}, ":z": {"S": "a", "X": "1"}}),
+                json!({"TableName": arn}),
+            ),
+            None,
+            json!({}),
+            arn_text.clone(),
+        ),
+        (
+            legacy(),
+            Some(r##"{"#a": null}"##),
+            json!({}),
+            no_expression.clone(),
+        ),
+        (
+            legacy(),
+            Some(r##"{"#a": null}"##),
+            json!({":n": {"N": "bob"}}),
+            no_expression.clone(),
+        ),
+        (
+            legacy(),
+            Some(r##"{"#a": null, "#b-c": "x"}"##),
+            json!({}),
+            no_expression.clone(),
+        ),
+        (
+            legacy(),
+            Some(r##"{"#a": null}"##),
+            json!({"Select": "bad"}),
+            one_error(SELECT_BAD),
+        ),
+    ];
+    assert_answers(
+        rows.into_iter()
+            .map(|(mut body, names, members, expected)| {
+                if body["ExpressionAttributeValues"] == json!({}) {
+                    body.as_object_mut()
+                        .expect("object")
+                        .remove("ExpressionAttributeValues");
+                }
+                match names {
+                    Some(names) => (with_names(body, names, &members), expected),
+                    None => (body, expected),
+                }
+            }),
+    );
+}

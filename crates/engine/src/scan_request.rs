@@ -32,11 +32,12 @@
 //!
 //! A body whose `ExpressionAttributeValues` holds a value the service cannot
 //! read as one type (a null, no type descriptor, an unknown one, more than
-//! one, a null payload) takes another order on the service. An invalid
-//! `Select` and `ReturnConsumedCapacity` are reported together, with the
-//! range faults in an older form, then the table ARN, the mix, the names and
-//! the values. Here the range checks above come first, then
-//! `unreadable_value_checks`.
+//! one, a null payload), or whose `ExpressionAttributeNames` holds a null
+//! name, takes another order on the service. An invalid `Select` and
+//! `ReturnConsumedCapacity` and the range faults are reported together, each
+//! naming its value, then the table ARN, names without an expression, the
+//! mix, the names keys, the values and last the null name as an empty name;
+//! see `unreadable_value_checks`.
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -55,9 +56,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::query_key_values::{
-    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, non_empty, present,
+    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, has_null_name, non_empty, present,
     readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
-    unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
+    unreadable::names_without_expression, unreadable_value_checks,
+    validate_expression_attribute_value_numbers, validate_names,
 };
 
 /// The `Scan` checks that run on the raw request body, in the order the
@@ -87,16 +89,18 @@ pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
-    validate_ranges(body)?;
-
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            segment_violations,
+            validate_table_arn_names_and_parameter_mix,
+        );
     }
+    validate_ranges(body)?;
 
     validate_table_arn(body)?;
     crate::validate_enum_fields(
@@ -146,11 +150,43 @@ fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
     }
 }
 
-/// The checks `unreadable_value_checks` makes after the enums: the table ARN,
-/// then the parameter mix.
-fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+/// The checks `unreadable_value_checks` makes after the enums and the ranges:
+/// the table ARN, names without an expression, then the parameter mix.
+fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
     validate_table_arn(body)?;
+    names_without_expression(body, &["FilterExpression", "ProjectionExpression"])?;
     validate_parameter_mix(body)
+}
+
+/// The `TotalSegments` and `Segment` range clauses `unreadable_value_checks`
+/// reports with the enums and `Limit`, in that order, each naming its value
+/// (measured 2026-12-25, each body twice, beside `{"#a": null}` or
+/// `{"S": "a", "X": "1"}`: `TotalSegments` 0 beside `Segment` -1 answers
+/// `2 validation errors detected: Value '0' at 'totalSegments' ...; Value
+/// '-1' at 'segment' ...`, and `Segment` -1 beside `Limit` 0 lists the
+/// segment clause first).
+fn segment_violations(body: &Value) -> Vec<String> {
+    let get = |field: &str| body.get(field).and_then(Value::as_i64);
+    let clause = |value: i64, name: &str, bound: &str| {
+        format!(
+            "Value '{value}' at '{name}' failed to satisfy constraint: Member must have value {bound}"
+        )
+    };
+    let total = get("TotalSegments").and_then(|total| match total {
+        ..1 => Some(clause(total, "totalSegments", "greater than or equal to 1")),
+        1_000_001.. => Some(clause(
+            total,
+            "totalSegments",
+            "less than or equal to 1000000",
+        )),
+        _ => None,
+    });
+    let segment = get("Segment").and_then(|segment| match segment {
+        ..0 => Some(clause(segment, "segment", "greater than or equal to 0")),
+        1_000_000.. => Some(clause(segment, "segment", "less than or equal to 999999")),
+        _ => None,
+    });
+    total.into_iter().chain(segment).collect()
 }
 
 /// The expression and non-expression parameter mix check.
@@ -233,5 +269,7 @@ fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod null_name_tests;
 #[cfg(test)]
 mod tests;
