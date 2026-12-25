@@ -66,36 +66,26 @@ pub(crate) fn warm_record_bson_for_create(
 /// it between the read and the conditional write.
 const MERGE_ATTEMPTS: usize = 32;
 
-/// Merge `spec` into the `warm_throughput` field of the document `filter`
-/// selects, starting from `current`, the field as read. The write is
+/// Set `field` of the document `filter` selects to `merged` of the field as
+/// stored, starting from `current`, the field as read. The write is
 /// conditional on the field still holding what was read; when another
 /// `UpdateTable` wrote it first, the document is read again and the merge
 /// retried, so two requests that set different sides both keep their side.
-/// `units` is the request's `ProvisionedThroughput` (see
-/// `WarmThroughputRecord::apply_update`).
-async fn merge_warm_throughput(
+pub(crate) async fn merge_field(
     coll: &Collection<Document>,
     filter: &Document,
+    field: &str,
     mut current: Bson,
-    (spec, units): (&WarmThroughput, Option<&ProvisionedThroughput>),
-    (updating_until, now): (f64, f64),
+    merged: impl Fn(&Bson) -> Result<Bson, StorageError>,
     not_found: impl Fn() -> StorageError,
 ) -> Result<(), StorageError> {
     for _ in 0..MERGE_ATTEMPTS {
-        let record = WarmThroughputRecord::apply_update(
-            warm_record_from_bson(Some(&current)),
-            spec,
-            units,
-            updating_until,
-            now,
-        );
         let mut guarded = filter.clone();
-        guarded.insert("warm_throughput", current.clone());
+        guarded.insert(field, current.clone());
+        let mut set = Document::new();
+        set.insert(field, merged(&current)?);
         let result = coll
-            .update_one(
-                guarded,
-                doc! { "$set": { "warm_throughput": warm_record_bson(Some(&record))? } },
-            )
+            .update_one(guarded, doc! { "$set": set })
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         if result.matched_count > 0 {
@@ -106,11 +96,28 @@ async fn merge_warm_throughput(
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(&not_found)?;
-        current = doc.get("warm_throughput").cloned().unwrap_or(Bson::Null);
+        current = doc.get(field).cloned().unwrap_or(Bson::Null);
     }
-    Err(StorageError::Internal(
-        "warm throughput: the record changed on every attempt to merge the request".to_owned(),
-    ))
+    Err(StorageError::Internal(format!(
+        "{field}: the stored value changed on every attempt to merge the request"
+    )))
+}
+
+/// `spec` merged over the `warm_throughput` field `current`. `units` is the
+/// request's `ProvisionedThroughput` (see `WarmThroughputRecord::apply_update`).
+fn merged_warm_throughput(
+    current: &Bson,
+    (spec, units): (&WarmThroughput, Option<&ProvisionedThroughput>),
+    (updating_until, now): (f64, f64),
+) -> Result<Bson, StorageError> {
+    let record = WarmThroughputRecord::apply_update(
+        warm_record_from_bson(Some(current)),
+        spec,
+        units,
+        updating_until,
+        now,
+    );
+    warm_record_bson(Some(&record))
 }
 
 impl MongoEngine {
@@ -118,7 +125,7 @@ impl MongoEngine {
     /// `GlobalSecondaryIndexUpdates.Update.WarmThroughput`, merged over what
     /// is stored. Each merge is a conditional write on the value it read,
     /// retried when another request wrote first (see
-    /// `merge_warm_throughput`). The engine has already validated the values
+    /// `merge_field`). The engine has already validated the values
     /// against the current ones.
     ///
     /// `status_until` is the end of the `UPDATING` window that the request
@@ -154,15 +161,21 @@ impl MongoEngine {
             .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
         if let Some(spec) = &input.warm_throughput {
-            merge_warm_throughput(
+            merge_field(
                 &tables_coll,
                 &table_filter,
+                "warm_throughput",
                 table_doc
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                (spec, input.provisioned_throughput.as_ref()),
-                (status_until.unwrap_or(updating_until), now),
+                |current| {
+                    merged_warm_throughput(
+                        current,
+                        (spec, input.provisioned_throughput.as_ref()),
+                        (status_until.unwrap_or(updating_until), now),
+                    )
+                },
                 || StorageError::TableNotFound(input.table_name.clone()),
             )
             .await?;
@@ -185,15 +198,15 @@ impl MongoEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?
                 .ok_or_else(|| StorageError::IndexNotFound(index_name.clone()))?;
-            merge_warm_throughput(
+            merge_field(
                 &indexes_coll,
                 &filter,
+                "warm_throughput",
                 index_doc
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                (spec, None),
-                (updating_until, now),
+                |current| merged_warm_throughput(current, (spec, None), (updating_until, now)),
                 || StorageError::IndexNotFound(index_name.clone()),
             )
             .await?;
