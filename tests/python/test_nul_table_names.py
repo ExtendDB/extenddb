@@ -552,6 +552,43 @@ LENGTH_ROWS = [
         ("requestItems", "ab"),
         id="BatchWriteItem-short-before-attribute-name",
     ),
+    # Measured on 2026-12-15: a BatchGetItem name of a bad length comes ahead
+    # of the parameter, projection, duplicate key, NULL key and number checks,
+    # also for a name over 1024 characters and for a fault in another table.
+    *(
+        pytest.param(
+            lambda c, t, ka=ka: c.batch_get_item(RequestItems={"ab": ka}),
+            ("requestItems", "ab"),
+            id=f"BatchGetItem-short-before-{fault}",
+        )
+        for fault, ka in [
+            ("null-key", {"Keys": [{"pk": {"NULL": True}}]}),
+            ("null-false-key", {"Keys": [{"pk": {"NULL": False}}]}),
+            ("duplicate-keys", {"Keys": [_pk("a"), _pk("a")]}),
+            ("number", {"Keys": [{"pk": {"N": "abc"}}]}),
+            ("parameter-mix", {"Keys": [_pk("a")], "ProjectionExpression": "pk",
+                               "AttributesToGet": ["pk"]}),
+            ("undefined-name", {"Keys": [_pk("a")], "ProjectionExpression": "#x"}),
+            ("projection-syntax", {"Keys": [_pk("a")], "ProjectionExpression": "a b"}),
+            ("unused-name", {"Keys": [_pk("a")], "ProjectionExpression": "pk",
+                             "ExpressionAttributeNames": {"#u": "u"}}),
+            ("overlapping-paths", {"Keys": [_pk("a")], "ProjectionExpression": "a, a.b"}),
+            ("names-without-expression", {"Keys": [_pk("a")],
+                                          "ExpressionAttributeNames": {"#u": "u"}}),
+        ]
+    ),
+    pytest.param(
+        lambda c, t: c.batch_get_item(RequestItems={A1025: {"Keys": [_pk("a"), _pk("a")]}}),
+        _over(f"RequestItems.{A1025}"),
+        id="BatchGetItem-over-1024-before-duplicate-keys",
+    ),
+    pytest.param(
+        lambda c, t: c.batch_get_item(
+            RequestItems={"ab": {"Keys": [_pk("a")]}, "abc": {"Keys": [_pk("a"), _pk("a")]}}
+        ),
+        ("requestItems", "ab"),
+        id="BatchGetItem-short-before-duplicate-keys-of-another-table",
+    ),
 ]
 
 
