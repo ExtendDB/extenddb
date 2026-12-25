@@ -57,12 +57,27 @@ pub async fn handle_describe_stream(
     // found the stream (measured in us-east-1; the answers are quoted in
     // streams/describe_limit_tests.rs).
     let mut clauses = Vec::new();
-    if let Some(start) = &input.exclusive_start_shard_id
-        && start.chars().count() < SHARD_ID_MIN_LEN
-    {
+    let start_len = input
+        .exclusive_start_shard_id
+        .as_deref()
+        .map(|s| s.chars().count());
+    if start_len.is_some_and(|n| n < SHARD_ID_MIN_LEN) {
         clauses.push(clause(
             "exclusiveStartShardId",
             "have length greater than or equal to 28",
+        ));
+    } else if let Some(start) = input.exclusive_start_shard_id.as_deref()
+        && start_over_max(
+            ctx.storage.as_ref(),
+            &ctx.account_id,
+            &input.stream_arn,
+            start,
+        )
+        .await
+    {
+        clauses.push(clause(
+            "exclusiveStartShardId",
+            "have length less than or equal to 65",
         ));
     }
     clauses.extend(describe_filter::clauses(filter.as_ref()));
@@ -455,6 +470,25 @@ fn shard_lookup_error(shard_len: usize, err: StorageError) -> DynamoDbError {
         ));
     }
     storage_to_dynamo(err)
+}
+
+/// Whether a `DescribeStream` `ExclusiveStartShardId` gets the 65 character
+/// maximum clause. The service has no shard that long and refuses the id
+/// before any lookup. A stream from before v0.1.14 on a table whose name is
+/// over 40 characters has such shards and returns them as
+/// `LastEvaluatedShardId`, so a long id that is a shard of the stream passes,
+/// as in [`shard_lookup_error`]. Only an id over the maximum is looked up.
+pub(crate) async fn start_over_max(
+    streams: &dyn extenddb_storage::StreamEngine,
+    account_id: &str,
+    stream_arn: &str,
+    start: &str,
+) -> bool {
+    start.chars().count() > SHARD_ID_MAX_LEN
+        && streams
+            .validate_shard(account_id, stream_arn, start)
+            .await
+            .is_err()
 }
 
 /// Shard iterator expiration: 15 minutes (900 seconds), matching real `DynamoDB`.
