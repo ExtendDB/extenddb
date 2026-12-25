@@ -1,18 +1,15 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""A tag key repeated within one TagResource request reads its last value.
+"""A tag key repeated within one TagResource request is refused, and nothing
+is stored.
 
-ExtendDB accepts a request that names a tag key twice and stores the last value
-on SQLite, PostgreSQL and MongoDB: TagResource walks the list in request order
-and upserts each key. Cassandra was not run; it writes one INSERT per tag, and
-the order of two writes to one key was not checked.
-Authorization reads the same value, so a Deny on `aws:RequestTag/<key>` applies
-when the last value is the one it names and does not apply when only an earlier
-value is. The hosted service refuses a repeated key with `ValidationException`
-("Duplicate Tag Keys provided as input"), measured on 2026-10-27, and ExtendDB
-does not; that difference is outside these tests, which pin that authorization
-and the engine read one value.
+The service answers `ValidationException` ("Duplicate Tag Keys provided as
+input: Duplicate Tag Key found <key>"), measured 2026-12-24 in us-east-1, each
+request twice. Here the caller holds a Deny on `aws:RequestTag/env` = `prod`
+that neither value matches, so authorization allows the request and the
+refusal comes from the tag checks. The wire answers on an allowed caller are in
+test_tag_duplicate_keys.py.
 
 Prerequisites:
   - extenddb running with `auth.provider = "builtin"` on EXTENDDB_TEST_ENDPOINT
@@ -39,13 +36,13 @@ from management_helpers import ManagementClient
 from test_tag_request_conditions import (
     ALLOW_ALL,
     _deny,
-    _error_code,
     _make_client,
     _require_auth_env,
     _user_with_key,
 )
 
 DENY_PROD = {"StringEquals": {"aws:RequestTag/env": "prod"}}
+DUP_ENV = "Duplicate Tag Keys provided as input: Duplicate Tag Key found env"
 
 
 @pytest.fixture(scope="module")
@@ -74,7 +71,7 @@ def account_id(mgmt) -> str:
 
 
 class TestRepeatedTagKey:
-    """Authorization reads the value TagResource stores for a repeated key."""
+    """A repeated tag key that no Deny matches is refused, and nothing is stored."""
 
     @pytest.fixture(autouse=True)
     def setup(self, auth_env, mgmt, account_id, region):
@@ -115,20 +112,12 @@ class TestRepeatedTagKey:
         resp = self.admin_client.list_tags_of_resource(ResourceArn=self.arn)
         return {t["Key"]: t["Value"] for t in resp.get("Tags", [])}
 
-    def test_deny_on_an_earlier_value_does_not_apply(self):
-        client = self._restricted(_deny(DENY_PROD))
-        client.tag_resource(
-            ResourceArn=self.arn,
-            Tags=[{"Key": "env", "Value": "prod"}, {"Key": "env", "Value": "dev"}],
-        )
-        assert self._stored_tags() == {"env": "dev"}
-
-    def test_deny_on_the_last_value_applies(self):
+    def test_a_repeat_is_refused_and_nothing_is_stored(self):
         client = self._restricted(_deny(DENY_PROD))
         with pytest.raises(ClientError) as exc:
             client.tag_resource(
                 ResourceArn=self.arn,
-                Tags=[{"Key": "env", "Value": "dev"}, {"Key": "env", "Value": "prod"}],
+                Tags=[{"Key": "env", "Value": "dev"}, {"Key": "env", "Value": "staging"}],
             )
-        assert _error_code(exc.value) == "AccessDeniedException", exc.value.response
+        assert exc.value.response["Error"] == {"Code": "ValidationException", "Message": DUP_ENV}
         assert self._stored_tags() == {}
