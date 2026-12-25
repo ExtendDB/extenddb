@@ -83,7 +83,16 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
             String::from_utf8_lossy(body)
         );
         if let (Err(a), Err(b)) = (&parsed, &checked_value) {
-            assert_eq!(a.to_string(), b.to_string());
+            // After authentication an invalid UTF-8 byte names its offset; the
+            // check before authentication never sends a text.
+            if a.to_string().contains("malformed input around byte") {
+                assert!(
+                    matches!(b, DynamoDbError::SerializationException(m) if m.is_empty()),
+                    "{b:?}"
+                );
+            } else {
+                assert_eq!(a.to_string(), b.to_string());
+            }
             refused += 1;
         }
         checked += 1;
