@@ -292,6 +292,7 @@ fn catalog_options(target: &Target) -> Result<PgConnectOptions, MigrationError> 
     // `serve` loads its configuration before any subscriber is set, so its
     // catalog check is where it can first log this warning.
     crate::unread_parameters::warn_once(&target.location, crate::unread_parameters::CONFIGURED);
+    crate::pgpass_lines::warn_once(&target.location);
     target.location.parse::<PgConnectOptions>().map_err(|e| {
         MigrationError::Refused(format!(
             "the catalog connection string is not a PostgreSQL URL: {e}"

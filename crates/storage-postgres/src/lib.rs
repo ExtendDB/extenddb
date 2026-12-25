@@ -27,6 +27,7 @@ pub mod migrations;
 mod operations;
 mod password_hash_store;
 mod pg_util;
+mod pgpass_lines;
 mod redact;
 mod restore_engine;
 #[cfg(test)]
@@ -176,6 +177,7 @@ pub fn backend() -> extenddb_storage::Backend {
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         settings_store: |connection_string| {
+            pgpass_lines::warn_once(connection_string);
             let connection_string = connection_string.to_string();
             Box::pin(async move {
                 let pool = pool_options()
@@ -193,6 +195,7 @@ pub fn backend() -> extenddb_storage::Backend {
             })
         },
         management_store: |connection_string| {
+            pgpass_lines::warn_once(connection_string);
             let connection_string = connection_string.to_string();
             Box::pin(async move {
                 let pool = pool_options()
