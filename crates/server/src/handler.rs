@@ -502,7 +502,7 @@ async fn serve_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(body, depth) {
+    let mut input: Value = match crate::request_parse::parse_request_value(body, depth) {
         Ok(input) => input,
         Err(error) => {
             return Err(Refused {
@@ -512,6 +512,9 @@ async fn serve_request(
             });
         }
     };
+    if operation == "ExecuteStatement" {
+        crate::request_parse::mark_integer_members(body, &mut input);
+    }
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
@@ -587,6 +590,7 @@ async fn serve_request(
         let check_start = std::time::Instant::now();
         match extenddb_engine::check_search_vectors_request(
             &input,
+            body,
             &state.storage,
             &account_id,
             &state.limits,

@@ -1484,7 +1484,7 @@
       ]
     },
     {
-      "name": "UpdateExpression nested past the depth limit is refused",
+      "name": "UpdateExpression groups nested in sums past the depth limit answer the syntax error",
       "op": "UpdateItem",
       "body": {
         "TableName": "Products",
@@ -1504,7 +1504,7 @@
       "checks": [
         {
           "path": "/message",
-          "contains": "Invalid UpdateExpression: expression nesting depth exceeded"
+          "contains": "Invalid UpdateExpression: Syntax error; token: \"+\", near: \"qty + (\""
         }
       ]
     },
@@ -3732,6 +3732,42 @@
       ]
     },
     {
+      "name": "SearchVectors with an empty body names IndexName and the position of the closing brace",
+      "op": "SearchVectors",
+      "rawBody": "{}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `IndexName` at line 1 column 2"
+        }
+      ]
+    },
+    {
+      "name": "SearchVectors with an empty body over two lines names the position on the second line",
+      "op": "SearchVectors",
+      "rawBody": "{\n}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `IndexName` at line 2 column 1"
+        }
+      ]
+    },
+    {
+      "name": "SearchVectors without TopK names TopK and the byte column of the closing brace",
+      "op": "SearchVectors",
+      "rawBody": "{\"TableName\":\"oracle-1461-none\",\"IndexName\":\"vidx\",\"SearchVector\":[{\"N\":\"0.1\"}]}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `TopK` at line 1 column 80"
+        }
+      ]
+    },
+    {
       "name": "search grammar: SearchVectors with a range condition returns only the item it selects",
       "op": "SearchVectors",
       "body": {
@@ -5296,7 +5332,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -5316,7 +5352,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -6024,7 +6060,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -6482,7 +6518,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]

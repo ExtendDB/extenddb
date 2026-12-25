@@ -1,0 +1,5 @@
+### An unknown legacy ComparisonOperator gets the enum value set text
+
+**What changed** (#2799). An unknown `ComparisonOperator` in a Scan `ScanFilter`, a Query `QueryFilter` or a Query `KeyConditions` entry got `One or more parameter values were invalid: Invalid comparison operator`. It now gets `ValidationException` with `Value '<operator>' at '<field>.<name>.member.comparisonOperator' failed to satisfy constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]`, with no `1 validation error detected: ` prefix, as DynamoDB answers (measured in us-east-1 on 2026-12-24). `<field>` is `scanFilter`, `queryFilter` or `keyConditions`, and `<name>` is the attribute name as the request writes it. The refusal still comes before the table lookup and after the number check of the entry's values. An `Expected` entry on PutItem, UpdateItem and DeleteItem is unchanged.
+
+**Who is affected.** A client, a test or an alarm that matches the old text. No catalog migration or configuration change is required.
