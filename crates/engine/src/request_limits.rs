@@ -49,8 +49,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
-    is_base64_refusal, read_request,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
+    decode_padded_base64, is_base64_refusal, read_request,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -354,8 +354,9 @@ pub(crate) fn check_batch_total(
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
 /// handlers run on the parsed request. A batch outside the counts of
-/// [`check_batch_counts`] that holds a value of another JSON type gets a
-/// `SerializationException` instead, as `type_fault` says. A batch within
+/// [`check_batch_counts`] that holds a value of another JSON type or a `B`
+/// text the service does not decode gets a `SerializationException` instead,
+/// as `type_fault` says. A batch within
 /// those counts and over its total gets the handler's request checks, which
 /// end with [`check_batch_total`], so it is refused with the first fault the
 /// handler finds in the body. A body whose top-level container is missing or
@@ -524,6 +525,8 @@ pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -
 enum Member {
     /// A string.
     Text,
+    /// A `B` text or a `BS` member: a string that [`decode_member`] reads.
+    Binary,
     /// A boolean.
     Flag,
     /// An array of the inner member.
@@ -556,15 +559,19 @@ struct Seen {
     /// members with a value other than null, or a string where a boolean
     /// goes.
     refused: bool,
+    /// A `Binary` text ahead of the first `empty_request` that is read
+    /// without its padding and refused with it, whose refusal
+    /// [`decode_member`] keeps for a later refused text.
+    noted: bool,
 }
 
 static ATTRIBUTE_VALUE: Member = Member::Union(&[
     ("S", Member::Text),
     ("N", Member::Text),
-    ("B", Member::Text),
+    ("B", Member::Binary),
     ("SS", Member::List(&Member::Text)),
     ("NS", Member::List(&Member::Text)),
-    ("BS", Member::List(&Member::Text)),
+    ("BS", Member::List(&Member::Binary)),
     ("M", Member::Map(&ATTRIBUTE_VALUE)),
     ("L", Member::List(&ATTRIBUTE_VALUE)),
     ("NULL", Member::Flag),
@@ -604,14 +611,26 @@ static BATCH_WRITE: Member = Member::Struct(&[
 ]);
 
 /// serde's error for the first value in `value` of another JSON type than
-/// `member`, in the order the body holds its members. A null is an absent
-/// member, and a string that [`reads_as_boolean`] is a boolean. With no such
-/// error, `seen` holds what the body holds of [`Seen`].
-fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_json::Error> {
+/// `member`, or the refusal of [`decode_member`] for a `Binary` text, in the
+/// order the body holds its members. A null is an absent member, and a string
+/// that [`reads_as_boolean`] is a boolean. With no such error, `seen` holds
+/// what the body holds of [`Seen`]. A refused text after a write request
+/// written as `[]` or as one or two nulls has no message, unless a text
+/// ahead of that request was noted (measured 2026-12-25, each body twice).
+/// A write request written as `{}` or `{"PutRequest": null}` keeps the text.
+fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<String> {
     match (member, value) {
         (_, Value::Null) | (Member::Text, Value::String(_)) | (Member::Flag, Value::Bool(_)) => {
             None
         }
+        (Member::Binary, Value::String(text)) => match decode_member(text) {
+            Ok(_) => {
+                seen.noted |= !seen.empty_request && decode_padded_base64(text).is_err();
+                None
+            }
+            Err(_) if seen.empty_request && !seen.noted => Some(String::new()),
+            Err(refusal) => Some(refusal),
+        },
         (Member::Flag, Value::String(text)) if reads_as_boolean(text) => {
             seen.refused = true;
             None
@@ -651,11 +670,17 @@ fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_j
                 .iter()
                 .find_map(|(name, v)| other_type(v, named(name)?, seen))
         }
-        (Member::Text, _) => String::deserialize(value).err(),
-        (Member::Flag, _) => bool::deserialize(value).err(),
-        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
+        (Member::Text | Member::Binary, _) => {
+            String::deserialize(value).err().map(|e| e.to_string())
+        }
+        (Member::Flag, _) => bool::deserialize(value).err().map(|e| e.to_string()),
+        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value)
+            .err()
+            .map(|e| e.to_string()),
         (Member::Map(_) | Member::Struct(_) | Member::Union(_) | Member::Request(_), _) => {
-            HashMap::<String, IgnoredAny>::deserialize(value).err()
+            HashMap::<String, IgnoredAny>::deserialize(value)
+                .err()
+                .map(|e| e.to_string())
         }
     }
 }
@@ -686,6 +711,13 @@ fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_j
 /// It is not read for the phrases of [`crate::deserialize_error`]: the
 /// service answers a `SerializationException` to a string such as
 /// `"may not be empty"` where a boolean goes (measured 2026-12-19).
+///
+/// The service decodes each `B` text and `BS` member while it reads the
+/// body, so a text it refuses is answered ahead of the counts too, in the
+/// body's order with the values of another type, as [`read_request`] reads
+/// them: `!` gets `Buffer is too short for base64 encoding`, and `YQ` is read,
+/// unless a later text is refused, which then gets the length text of `YQ`
+/// (measured 2026-12-25, each body twice).
 fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     let request = if operation == "BatchGetItem" {
         &BATCH_GET
@@ -693,12 +725,16 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
         &BATCH_WRITE
     };
     let mut seen = Seen::default();
-    if let Some(fault) = other_type(body, request, &mut seen) {
-        return Some(crate::serialization_exception(fault.to_string()));
+    if let Some(fault) = read_request(|| other_type(body, request, &mut seen)) {
+        return Some(crate::serialization_exception(fault));
     }
     (seen.empty_request && seen.refused)
         .then_some(DynamoDbError::SerializationException(String::new()))
 }
+
+#[cfg(test)]
+#[path = "request_limits_binary_tests.rs"]
+mod binary_tests;
 
 #[cfg(test)]
 mod tests {
