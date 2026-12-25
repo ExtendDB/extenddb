@@ -29,7 +29,7 @@
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
 //!   `tableCreationParameters.tableName`, `exclusiveStartTableName`,
-//!   `indexName` for `Query`, `Scan` and `SearchVectors`, and
+//!   `indexName` for `Query` and `Scan`, and
 //!   `transactItems.<n>.member.<op>.tableName` (1-based, `put`, `get`,
 //!   `delete`, `update`, `conditionCheck`). A name inside the pattern but of a
 //!   bad length is left to the engine handlers, for the reason given in
@@ -41,9 +41,10 @@
 //!   the text of `extenddb_engine::check_index_name_length` and no pattern
 //!   clause, ahead of the `TableName` pattern and ARN checks and after a
 //!   member of the wrong JSON type (measured 2026-12-10). A
-//!   `SearchVectors` request leaves it to the request checks the handler
-//!   runs next, which answer a missing member ahead of it, as the service
-//!   does.
+//!   `SearchVectors` request gets its member bounds and name checks from the
+//!   request checks the handler runs first
+//!   (`extenddb_engine::check_search_vectors_request`), so a request that
+//!   reaches this gate passes them.
 //! - `ListStreams` has its own validator: `TableName must be at least 3
 //!   characters long and at most 255 characters long`, measured for a U+0000
 //!   name, and on 2026-11-04 for a table ARN and for `abc:def`; applied to
@@ -299,9 +300,9 @@ pub(crate) fn check_table_name_chars(
         "Query" | "Scan" | "SearchVectors" => {
             let index = input.get("IndexName").and_then(Value::as_str);
             if index.is_some_and(|i| extenddb_engine::check_index_name_length(i).is_err()) {
-                // SearchVectors leaves a bad length to its request checks,
-                // which answer a missing or wrong-typed member first, as the
-                // service does, and then this length.
+                // The SearchVectors request checks run ahead of this gate
+                // and refuse a bad length, so this branch and the name checks
+                // below only repeat them for SearchVectors.
                 if operation == "SearchVectors" {
                     return Ok(());
                 }

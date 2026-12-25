@@ -56,6 +56,7 @@ async fn takes_an_inequality(storage: &Arc<dyn StorageEngine>) -> bool {
         storage,
         "123456789012",
         &LimitsConfig::default(),
+        &|_| Ok(()),
     )
     .await
     .is_ok()

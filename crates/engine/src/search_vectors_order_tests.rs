@@ -232,23 +232,21 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
         let mut body = request("missing", 4, us(), None);
         body.as_object_mut().unwrap().remove(member);
         body["ReturnConsumedCapacity"] = json!(value);
-        let refused = answer(&ctx, body.clone()).await;
+        let refused = answer(&ctx, body).await;
         assert!(
             validation(&format!("missing field `{member}`"))(&refused),
             "without {member}, {value}: {refused:?}"
         );
-        assert!(crate::search_vectors_lacks_required_member(&body));
     }
 
     let mut complete = request("missing", 4, us(), None);
     complete["ReturnConsumedCapacity"] = json!("BAD");
-    let refused = answer(&ctx, complete.clone()).await;
+    let refused = answer(&ctx, complete).await;
     assert!(
         matches!(&refused, DynamoDbError::ValidationException(m)
             if m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'")),
         "{refused:?}"
     );
-    assert!(!crate::search_vectors_lacks_required_member(&complete));
 
     // A wrong-typed member (written before or after `ReturnConsumedCapacity`)
     // and a `TopK` of 0 answer ahead of the enum refusal, as the service does
@@ -274,12 +272,11 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
             members.extend(typed.as_object().unwrap().clone());
             members.insert("ReturnConsumedCapacity".into(), json!("BAD"));
             let body = Value::Object(members);
-            let refused = answer(&ctx, body.clone()).await;
+            let refused = answer(&ctx, body).await;
             assert!(
                 matches!(&refused, DynamoDbError::SerializationException(m) if m.contains(text)),
                 "{member} {wrong} first={first}: {refused:?}"
             );
-            assert!(!crate::search_vectors_lacks_required_member(&body));
         }
     }
     let mut zero = request("missing", 4, us(), None);
@@ -295,12 +292,11 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     let mut wrong_type = request("missing", 4, us(), None);
     wrong_type.as_object_mut().unwrap().remove("TopK");
     wrong_type["ReturnConsumedCapacity"] = json!(5);
-    let refused = answer(&ctx, wrong_type.clone()).await;
+    let refused = answer(&ctx, wrong_type).await;
     assert!(
         matches!(refused, DynamoDbError::SerializationException(_)),
         "{refused:?}"
     );
-    assert!(crate::search_vectors_lacks_required_member(&wrong_type));
 
     // `null` reads as a left-out member, as the service does (measured in
     // the review of #1842): a complete body goes on to the table lookup, a
