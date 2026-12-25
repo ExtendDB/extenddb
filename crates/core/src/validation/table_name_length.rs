@@ -99,6 +99,10 @@ pub const MAP_KEYS_ARN: &str = "Map keys must satisfy constraint: \
 const ARN_TOO_SHORT: &str = "Table name of ARN must have length greater than or equal to 3";
 const ARN_TOO_LONG: &str = "Table name of ARN must have length less than or equal to 255";
 
+/// The clause of a table ARN whose table name fails the pattern.
+pub const ARN_PATTERN_CLAUSE: &str =
+    "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+
 /// The clause of a table ARN whose table name `table`, the part after
 /// `table/`, has a length outside 3 to 255, or `None` for one within them.
 /// With `utf16` the length is in UTF-16 code units, as the control-plane
