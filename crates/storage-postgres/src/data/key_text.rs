@@ -28,7 +28,7 @@ use extenddb_core::types::{AttributeValue, Item, KeySchemaElement, ScalarAttribu
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{self, SortKeyValue};
 
-use super::index::{IndexMeta, item_has_index_keys};
+use super::index::{IndexMeta, db_error, item_has_index_keys};
 
 /// The answer to a key value that holds U+0000.
 pub(crate) const NUL_IN_KEY: &str = "Key attribute values cannot contain the character \
@@ -77,6 +77,19 @@ pub(crate) fn parse_sk(
 /// Whether `value` is a string with U+0000, which no key column holds.
 pub(crate) fn holds_nul(value: &AttributeValue) -> bool {
     matches!(value, AttributeValue::S(s) if s.contains('\0'))
+}
+
+/// The answer to a read of a key no row holds: a statement that reads no
+/// row, so a table that another node dropped still answers 42P01, which the
+/// callers map to the table not found.
+pub(crate) async fn read_no_row(table: &str, pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} WHERE false"
+    )))
+    .execute(pool)
+    .await
+    .map_err(db_error)?;
+    Ok(())
 }
 
 /// Whether one of the attributes of `key_schema` that `item` holds is a string

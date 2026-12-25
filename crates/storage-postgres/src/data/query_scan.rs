@@ -8,7 +8,7 @@ use extenddb_core::types::{Item, ScalarAttributeType, TableKeyInfo};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{encode_netstring_composite, sk_column, sk_column_n, sk_info};
 
-use super::key_text::{holds_nul, parse_sk, pk_to_text};
+use super::key_text::{holds_nul, parse_sk, pk_to_text, read_no_row};
 
 use super::query::{
     PaginationBinds, build_key, build_sk_sql, execute_query_sql, execute_scan_sql,
@@ -166,6 +166,7 @@ impl PostgresEngine {
         };
 
         if matches_no_stored_key(key_condition, maps)? {
+            read_no_row(&ddb_table, &self.data_pool).await?;
             return Ok((Vec::new(), None));
         }
 

@@ -301,3 +301,52 @@ def test_query_of_a_multi_attribute_key_matches_no_item(
     values.update(nul_values)
     resp = query()
     assert (resp["Items"], resp["Count"], resp["ScannedCount"]) == ([], 0, 0)
+
+
+SELECT = 'SELECT * FROM "{t}" WHERE pk = ? AND sk = ?'
+DELETE = 'DELETE FROM "{t}" WHERE pk = ? AND sk = ?'
+
+
+def _params(key):
+    return [key["pk"], key["sk"]]
+
+
+@pytest.mark.parametrize("key", NUL_KEYS)
+def test_partiql_finds_no_item(dynamodb_client, table, key):
+    resp = dynamodb_client.execute_statement(
+        Statement=SELECT.format(t=table), Parameters=_params(key)
+    )
+    assert resp["Items"] == []
+    resp = dynamodb_client.execute_statement(
+        Statement=f'SELECT * FROM "{table}" WHERE pk = ?', Parameters=[key["pk"]]
+    )
+    if key["pk"] != CONTROL["pk"]:
+        assert resp["Items"] == []
+    for statement in (DELETE, DELETE + " RETURNING ALL OLD *"):
+        resp = dynamodb_client.execute_statement(
+            Statement=statement.format(t=table), Parameters=_params(key)
+        )
+        assert resp["Items"] == []
+    resp = dynamodb_client.batch_execute_statement(
+        Statements=[
+            {"Statement": SELECT.format(t=table), "Parameters": _params(key)},
+            {"Statement": SELECT.format(t=table), "Parameters": _params(CONTROL_KEY)},
+        ]
+    )
+    assert resp["Responses"] == [{"TableName": table}, {"TableName": table, "Item": CONTROL}]
+    resp = dynamodb_client.batch_execute_statement(
+        Statements=[{"Statement": DELETE.format(t=table), "Parameters": _params(key)}]
+    )
+    assert resp["Responses"] == [{"TableName": table}]
+    resp = dynamodb_client.execute_transaction(
+        TransactStatements=[
+            {"Statement": SELECT.format(t=table), "Parameters": _params(key)},
+            {"Statement": SELECT.format(t=table), "Parameters": _params(CONTROL_KEY)},
+        ]
+    )
+    assert resp["Responses"] == [{}, {"Item": CONTROL}]
+    resp = dynamodb_client.execute_transaction(
+        TransactStatements=[{"Statement": DELETE.format(t=table), "Parameters": _params(key)}]
+    )
+    assert resp["Responses"] == []
+    _control_is_unchanged(dynamodb_client, table)

@@ -459,6 +459,49 @@ REFUSED = [
         "transact_write_items",
         lambda t: dict(TransactItems=[{"Put": {"TableName": t, "Item": NUL_KEY}}]),
     ),
+    (
+        "TransactWriteItems, Update",
+        "transact_write_items",
+        lambda t: dict(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": t,
+                        "Key": NUL_KEY,
+                        "UpdateExpression": "SET v = :v",
+                        "ExpressionAttributeValues": {":v": {"S": "1"}},
+                    }
+                }
+            ]
+        ),
+    ),
+    *[
+        (
+            f"Query, sort key bound {op}",
+            "query",
+            lambda t, op=op: dict(
+                TableName=t,
+                KeyConditionExpression=f"pk = :p AND sk {op} :s",
+                ExpressionAttributeValues={":p": {"S": "p"}, ":s": {"S": f"s{NUL}"}},
+            ),
+        )
+        for op in ("<", "<=", ">", ">=")
+    ],
+    (
+        "Query, ExclusiveStartKey",
+        "query",
+        lambda t: dict(
+            TableName=t,
+            KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues={":p": {"S": "p"}},
+            ExclusiveStartKey={"pk": {"S": "p"}, "sk": {"S": f"s{NUL}"}},
+        ),
+    ),
+    (
+        "Scan, ExclusiveStartKey",
+        "scan",
+        lambda t: dict(TableName=t, ExclusiveStartKey={"pk": {"S": "p"}, "sk": {"S": f"s{NUL}"}}),
+    ),
 ]
 
 
