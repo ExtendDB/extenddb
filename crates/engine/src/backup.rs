@@ -1689,7 +1689,7 @@ fn restore_response(
     desc.prepare_for_response();
 
     let mut out = serialize_output(&json!({ "TableDescription": desc }))?;
-    // Members the service omits from this response and DescribeTable reports.
+    // Members the service omits from this response.
     if let Some(td) = out
         .get_mut("TableDescription")
         .and_then(Value::as_object_mut)
