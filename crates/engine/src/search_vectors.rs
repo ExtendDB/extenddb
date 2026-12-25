@@ -59,18 +59,20 @@ pub struct CheckedSearchVectors(request::Checked);
 /// the backend's vector search, `IndexName`, `SearchVector`, `TopK`, the
 /// expression maps, the projection and the search condition. The service
 /// makes them before it authorizes the request, so the server calls this
-/// ahead of the IAM decision.
+/// ahead of the IAM decision. `raw` is the body as received, from which
+/// `body` was parsed; a missing member's answer gives its position in it.
 ///
 /// # Errors
 ///
 /// Returns the error of the first failed check.
 pub async fn check_search_vectors_request(
     body: &Value,
+    raw: &[u8],
     storage: &std::sync::Arc<dyn extenddb_storage::StorageEngine>,
     account_id: &str,
     limits: &extenddb_core::limits::LimitsConfig,
 ) -> Result<CheckedSearchVectors, DynamoDbError> {
-    request::check(body, storage, account_id, limits)
+    request::check(body, Some(raw), storage, account_id, limits)
         .await
         .map(CheckedSearchVectors)
 }
@@ -102,7 +104,7 @@ pub async fn handle_search_vectors(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let checked = request::check(&body, &ctx.storage, &ctx.account_id, &ctx.limits).await?;
+    let checked = request::check(&body, None, &ctx.storage, &ctx.account_id, &ctx.limits).await?;
     search(checked, ctx).await
 }
 

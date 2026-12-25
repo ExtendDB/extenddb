@@ -73,17 +73,20 @@ pub(super) struct Checked {
 }
 
 /// Check a `SearchVectors` request as far as the checks need no table.
+/// `raw` is the request body as received, when the caller has it; see
+/// [`read_error`].
 ///
 /// # Errors
 ///
 /// Returns the error of the first failed check.
 pub(super) async fn check(
     body: &Value,
+    raw: Option<&[u8]>,
     storage: &Arc<dyn StorageEngine>,
     account_id: &str,
     limits: &LimitsConfig,
 ) -> Result<Checked, DynamoDbError> {
-    let input = read(body).map_err(read_error)?;
+    let input = read(body).map_err(|e| read_error(e, raw))?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -110,7 +113,7 @@ pub(super) async fn check(
     let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
         None => ReturnConsumedCapacity::default(),
         Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
-            .map_err(read_error)?,
+            .map_err(|e| read_error(e, None))?,
     };
 
     // TopK upper bound, with the documented range message.
@@ -205,15 +208,24 @@ const REQUIRED: [&str; 4] = ["IndexName", "SearchVector", "TableName", "TopK"];
 /// The error of a body that does not read as a [`SearchVectorsInput`].
 ///
 /// The service answers a body that lacks one of the required members with a
-/// `ValidationException` that reads ``missing field `<member>` ``, followed by
-/// the position of the body's closing brace (measured on 2026-11-24 and
-/// 2026-12-05 in us-east-1). The body reaches this check parsed, so the
-/// position is not known here and the message ends at the member name. Every
-/// other read failure keeps [`crate::deserialize_error`]'s answer.
-fn read_error(e: serde_json::Error) -> DynamoDbError {
+/// `ValidationException` that reads ``missing field `<member>` at line L
+/// column C``, where L and C are the line and byte column of the body's
+/// closing brace: serde_json's text for a read of the body bytes (measured on
+/// 2026-11-24, 2026-12-05 and 2026-12-24 in us-east-1, with line breaks,
+/// carriage returns, tabs and multibyte characters). With `raw`, the bytes are
+/// read again for that text. A read of the bytes that fails otherwise, such as
+/// on a repeated member (#1690), or no `raw`, leaves the message at the member
+/// name. Every other read failure keeps [`crate::deserialize_error`]'s answer.
+fn read_error(e: serde_json::Error, raw: Option<&[u8]>) -> DynamoDbError {
     let msg = e.to_string();
     if is_missing_member(&msg) {
-        return DynamoDbError::ValidationException(msg);
+        let positioned = raw
+            .and_then(|raw| {
+                read_request(|| serde_json::from_slice::<SearchVectorsInput>(raw)).err()
+            })
+            .map(|e| e.to_string())
+            .filter(|text| text.starts_with(&format!("{msg} at line ")));
+        return DynamoDbError::ValidationException(positioned.unwrap_or(msg));
     }
     crate::deserialize_error(e)
 }
