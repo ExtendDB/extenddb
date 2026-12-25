@@ -344,7 +344,10 @@ fn answer(
 /// of a batch that `check_batch_counts` refuses (an empty `RequestItems`, too
 /// many tables, or a table with no request or key or too many) and that holds
 /// a value of another JSON type, or for a batch over its total the first fault
-/// of its body. The ARN shape checks run as [`answer`] describes.
+/// of its body. A batch over its total whose tables are in more than one
+/// account gets [`MIXED_ACCOUNTS`] in place of the total, as
+/// `check_mixed_account_item_counts` says. The ARN shape checks run as
+/// [`answer`] describes.
 pub(crate) async fn refuse(
     state: &AppState,
     identity: &AuthIdentity,
@@ -355,7 +358,11 @@ pub(crate) async fn refuse(
     let Some(other) = find(operation, input, account_id) else {
         return Ok(());
     };
-    extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
+    if matches!(other, OtherAccount::Mixed) {
+        extenddb_engine::check_mixed_account_item_counts(operation, input, &state.limits)?;
+    } else {
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
+    }
     let OtherAccount::Resource {
         action,
         resource,
