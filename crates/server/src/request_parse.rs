@@ -659,6 +659,71 @@ fn scan_number(body: &[u8], at: &mut usize) -> Step {
     Step::Done
 }
 
+/// The members of an `ExecuteStatement` whose JSON type the engine checks in
+/// written order (see `extenddb_engine`'s `check_member_types`) and that a
+/// number can be written for.
+const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
+    "Statement",
+    "NextToken",
+    "ConsistentRead",
+    "ReturnConsumedCapacity",
+    "ReturnValuesOnConditionCheckFailure",
+];
+
+/// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
+/// parsed `ExecuteStatement` `value` that `serde_json` reads as an `f64` but
+/// the service reads as an integer: `-0` and an integer past `u64` or below
+/// `i64`. The service names the token's kind in its refusal (`NUMBER_VALUE` or
+/// `DECIMAL_VALUE`, see `extenddb_core::serde_helpers::is_decimal_token`), and
+/// a parsed `Number` has lost it: `-0` and `-0.0` are the same `f64`, as are
+/// `100000000000000000000` and `1e20`. A number left an `f64` is a decimal, so
+/// the engine reads the kind from `Number::is_f64`. The value of such a member
+/// is never used, since a number is refused for its type.
+///
+/// `body` is the request body `value` was parsed from. A number [`rewrite_numbers`]
+/// rewrites is read as `value` was (`-` is the integer `0`), except that digits
+/// ending in a `.` (`1.`) are a decimal, as the service reads their token
+/// (measured 2026-12-17 for `NextToken` and `ConsistentRead`); such a member is
+/// written as an `f64`. Its value is never used.
+pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
+    let Some(members) = value.as_object_mut() else {
+        return;
+    };
+    let is_number = Value::is_number;
+    if !NUMBER_CHECKED_MEMBERS
+        .iter()
+        .any(|name| members.get(*name).is_some_and(is_number))
+    {
+        return;
+    }
+    // A body that does not parse as sent is read with its numbers rewritten
+    // and each dropped `.` kept as `.0`, so the text still names a decimal.
+    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?));
+    let Some(texts) = texts else { return };
+    for name in NUMBER_CHECKED_MEMBERS {
+        if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
+            && let Value::Number(n) = member
+        {
+            let decimal = extenddb_core::serde_helpers::is_decimal_token(text.get());
+            if decimal != n.is_f64() {
+                *member = if decimal {
+                    Value::from(0.5)
+                } else {
+                    Value::from(0)
+                };
+            }
+        }
+    }
+}
+
+/// The text of each member of the object `body`, without reading the members.
+/// A duplicate member keeps its last text, as `Value` does.
+fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    HashMap::deserialize(&mut de).ok()
+}
+
 /// The check the handler makes of a request body before it authenticates the
 /// caller, for a body whose [`nesting_depth`] is `depth`. An empty body passes
 /// (the service checks it after authentication). A body within
@@ -901,7 +966,7 @@ fn read_json<T>(
     } else {
         None
     };
-    if let Some(rewritten) = rewrite_numbers(body)
+    if let Some(rewritten) = rewrite_numbers(body, false)
         && let Ok(value) = read(&rewritten)
     {
         return Ok(value);
@@ -938,8 +1003,10 @@ enum Token {
 /// that `.`, and writes `0` for that `-`. Every other number stays as sent,
 /// so `-.`, `1e`, `1.e`, `1e5.`, `1-`, `1.5.5` and `-.5` are still refused.
 /// Only bytes outside strings change, so the bytes of every string and the
-/// structural nesting are unchanged. The pass never recurses.
-fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
+/// structural nesting are unchanged. The pass never recurses. With `keep_dot`
+/// the `.` that ends digits is written as `.0` instead of removed, so a reader
+/// of the text can tell the token was a decimal ([`mark_integer_members`]).
+fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut strings = StringScan::default();
     let mut token = Token::Outside;
@@ -947,6 +1014,7 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
         let outside = strings.outside(b);
         let next = body.get(i + 1).copied();
         let last = !next.is_some_and(number_byte);
+        let dropped_dot = outside && matches!(token, Token::Digits) && b == b'.' && last;
         // The byte written for `b`, or `None` when `b` is removed.
         let write = match (token, b) {
             _ if !outside => Some(b),
@@ -954,10 +1022,10 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
                 None
             }
             (Token::Outside, b'-') if last => Some(b'0'),
-            (Token::Digits, b'.') if last => None,
+            _ if dropped_dot && !keep_dot => None,
             _ => Some(b),
         };
-        if write != Some(b) {
+        if write != Some(b) || dropped_dot {
             out.get_or_insert_with(|| body[..i].to_vec());
         }
         // A removed zero leaves the number before its digits; a removed `.`
@@ -965,6 +1033,9 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
         let Some(write) = write else { continue };
         if let Some(out) = out.as_mut() {
             out.push(write);
+            if dropped_dot {
+                out.push(b'0');
+            }
         }
         token = match (token, b) {
             _ if !outside || !number_byte(b) => Token::Outside,
@@ -1014,6 +1085,126 @@ fn serialization_refusal() -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kind of each number member of `body` after [`mark_integer_members`]:
+    /// `true` for a decimal (an `f64`).
+    fn marked_kinds(body: &str) -> Vec<(String, bool)> {
+        let mut value: Value = serde_json::from_str(body).unwrap();
+        mark_integer_members(body.as_bytes(), &mut value);
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
+            .collect()
+    }
+
+    #[test]
+    fn an_integer_token_read_as_an_f64_is_marked_as_an_integer() {
+        for token in [
+            "-0",
+            "18446744073709551616",
+            "100000000000000000000",
+            "-9223372036854775809",
+        ] {
+            let body = format!(r#"{{"NextToken": {token}}}"#);
+            assert_eq!(
+                marked_kinds(&body),
+                [("NextToken".to_owned(), false)],
+                "{token}"
+            );
+        }
+        for token in [
+            "-0.0",
+            "-0e0",
+            "-1e19",
+            "-1.5e19",
+            "2e19",
+            "18446744073709551616.5",
+            "1e20",
+            "5.5",
+            "1E2",
+            "1e-5",
+        ] {
+            let body = format!(r#"{{"NextToken": {token}}}"#);
+            assert_eq!(
+                marked_kinds(&body),
+                [("NextToken".to_owned(), true)],
+                "{token}"
+            );
+        }
+        // Each of the five checked members is marked, so removing one from
+        // `NUMBER_CHECKED_MEMBERS` fails here.
+        for member in [
+            "Statement",
+            "NextToken",
+            "ConsistentRead",
+            "ReturnConsumedCapacity",
+            "ReturnValuesOnConditionCheckFailure",
+        ] {
+            for token in ["-0", "100000000000000000000"] {
+                let body = format!(r#"{{"{member}": {token}}}"#);
+                assert_eq!(marked_kinds(&body), [(member.to_owned(), false)], "{body}");
+            }
+        }
+        // Each checked member is marked; a member that is not checked, and a
+        // number inside another member, is left as parsed.
+        assert_eq!(
+            marked_kinds(
+                r#"{"Statement": -0, "ConsistentRead": 1e20, "Limit": -0, "X": {"NextToken": -0}}"#
+            ),
+            [
+                ("Statement".to_owned(), false),
+                ("ConsistentRead".to_owned(), true),
+                ("Limit".to_owned(), true),
+            ]
+        );
+        // A number the body rewrites is read as rewritten: `-` is the integer 0.
+        let mut value = serde_json::json!({"NextToken": 0.5});
+        mark_integer_members(br#"{"NextToken": -}"#, &mut value);
+        assert!(value["NextToken"].is_u64());
+        // A duplicate member is read as `Value` reads it, the last text.
+        assert_eq!(
+            marked_kinds(r#"{"NextToken": 1e20, "NextToken": 100000000000000000000}"#),
+            [("NextToken".to_owned(), false)]
+        );
+    }
+
+    /// Digits that end in a `.` parse only once the `.` is dropped, and are a
+    /// decimal for the service (measured 2026-12-17: `NextToken: 1.` and
+    /// `ConsistentRead: 1.` answer `DECIMAL_VALUE`). `05`, `-` and `-05` are
+    /// rewritten too and stay integers.
+    #[test]
+    fn digits_ending_in_a_dot_are_marked_as_a_decimal() {
+        let kinds = |body: &str| {
+            let depth = nesting_depth(body.as_bytes());
+            let mut value = parse_request_value(body.as_bytes(), depth).unwrap();
+            mark_integer_members(body.as_bytes(), &mut value);
+            value
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
+                .collect::<Vec<_>>()
+        };
+        for member in ["NextToken", "ConsistentRead", "Statement"] {
+            for (token, decimal) in [
+                ("1.", true),
+                ("-1.", true),
+                ("0.", true),
+                ("05", false),
+                ("-", false),
+                ("-05", false),
+            ] {
+                let body = format!(r#"{{"{member}": {token}, "Limit": 1.}}"#);
+                assert_eq!(
+                    kinds(&body),
+                    [(member.to_owned(), decimal), ("Limit".to_owned(), false)],
+                    "{body}"
+                );
+            }
+        }
+    }
 
     /// A PutItem-shaped body whose `data` attribute is `wrappers` single-key
     /// maps around a string leaf: `{"M":{"n": ... {"S":"leaf"} ... }}`. Its

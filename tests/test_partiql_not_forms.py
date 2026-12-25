@@ -257,6 +257,66 @@ def test_a_malformed_in_or_not_is_refused(dynamodb_client, pair, condition, mess
     assert _message(dynamodb_client, statement) == message
 
 
+def test_a_query_in_parentheses_after_in_is_refused_for_its_operands(dynamodb_client, pair):
+    # Measured 2026-11-16: a query after IN is not a list.
+    statement = f'SELECT * FROM "{pair}" WHERE pk IN (SELECT pk FROM "{pair}")'
+    assert _message(dynamodb_client, statement) == IN_OPERANDS
+
+
+@pytest.mark.parametrize(
+    "condition, message",
+    [
+        ("pk IN (SELECT)", WF + "Unexpected term"),
+        ("pk IN (SELECT , 1)", WF + "Unexpected term"),
+        ("pk IN (SELECT ] )", WF + "Unexpected term"),
+        ("pk IN (SELECT", WF + "Unexpected term"),
+        (
+            "pk IN (SELECT FROM)",
+            WF + "Expected identifier or an expression but found unexpected keyword 'from' in a select list.",
+        ),
+        ("pk IN (SELECT pk)", WF + "Expected FROM after SELECT list"),
+        ("pk IN (SELECT 1 1)", WF + "Expected FROM after SELECT list"),
+        ("pk IN (SELECT pk FROM)", WF + "Unexpected term"),
+        ('pk IN (SELECT pk FROM "T" WHERE)', WF + "Unexpected term"),
+        ('pk IN (SELECT pk FROM "T" WHERE sk = = 1)', WF + "Unexpected operator"),
+        ('pk IN (SELECT pk FROM "T" WHERE b = <<1)', WF + "Expected RIGHT_DOUBLE_ANGLE_BRACKET"),
+        ('pk IN (SELECT pk FROM "T" LIMIT 1)', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T" WHERE (b = 1)', WF + "Expected RIGHT_PAREN"),
+        ('pk NOT IN (SELECT pk FROM "T")', IN_OPERANDS),
+        # Measured 2026-12-15: a fault in a group, closed or not, or after the
+        # query is the answer; what the query holds is not the statement's.
+        ('pk IN (SELECT pk FROM "T" WHERE (b = = 1))', WF + "Unexpected operator"),
+        ('pk IN (SELECT pk FROM "T" WHERE (b = = 1)', WF + "Unexpected operator"),
+        ('pk IN (SELECT pk FROM "T" WHERE NOT (b = ))', WF + "Unexpected term"),
+        ("pk IN (SELECT pk FROM , 1)", WF + "Unexpected term"),
+        ('pk IN (SELECT pk FROM "T") AND b = = 1', WF + "Unexpected operator"),
+        ('pk IN (SELECT pk FROM "T") ORDER BY', WF + "Unexpected term"),
+        ('pk IN (SELECT pk FROM "T") )', WF + "Unexpected token after expression"),
+        ('pk IN (SELECT pk FROM "T" x)', IN_OPERANDS),
+        # Measured 2026-12-15: a comparison, BETWEEN, LIKE or IN after the
+        # query is the IN text; `= = 1` is a fault at the second operator.
+        ('pk IN (SELECT pk FROM "T") = 1', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T") < 1', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T") BETWEEN 1 AND 2', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T") LIKE \'a\'', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T") IN (1)', IN_OPERANDS),
+        ('pk IN (SELECT pk FROM "T") = = 1', WF + "Unexpected operator"),
+        ('pk IN (SELECT pk FROM "T" WHERE foo(b))', IN_OPERANDS),
+    ],
+)
+def test_a_query_after_in_is_read_for_syntax_faults(dynamodb_client, pair, condition, message):
+    # Measured 2026-11-16 on DynamoDB: a fault in the query is the answer, any
+    # other query is refused for its operands.
+    condition = condition.replace('"T"', f'"{pair}"')
+    assert _message(dynamodb_client, f'SELECT * FROM "{pair}" WHERE {condition}') == message
+
+
+def test_a_comparison_after_a_query_in_an_update_is_the_in_text(dynamodb_client, pair):
+    # Measured 2026-12-15 on DynamoDB.
+    statement = f'UPDATE "{pair}" SET a = 1 WHERE pk IN (SELECT pk FROM "{pair}") = 1'
+    assert _message(dynamodb_client, statement) == IN_OPERANDS
+
+
 def test_a_name_inside_a_list_in_parentheses_is_refused_at_its_position(dynamodb_client, pair):
     statement = f'SELECT * FROM "{pair}" WHERE a IN ((pk, 1))'
     column = statement.index("pk,") + 1

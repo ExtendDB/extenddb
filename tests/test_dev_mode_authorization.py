@@ -245,6 +245,44 @@ def test_list_streams_refuses_a_table_arn_as_its_table_name(stream_table):
         assert err == {"Code": "ValidationException", "Message": message}, (label, err)
 
 
+@pytest.mark.parametrize(
+    "name", ["a/b", "abc/d/e/f", "///", "arn:aws:dynamodb:us-east-1:111111111111:table/t"]
+)
+def test_a_new_table_name_read_as_a_sub_resource_is_denied_in_dev_mode(
+    dynamodb_client, dev_table, name
+):
+    """The service denies this new table name to every caller before the IAM
+    decision, so dev mode keeps the denial (#797). Without the hook before the
+    dev-mode return, a restore answers the pattern error instead."""
+    table = {
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    }
+    # A backup ARN in the caller's own account: another account is refused first.
+    own = dynamodb_client.describe_table(TableName=dev_table)["Table"]["TableArn"]
+    backup = f"{own}/backup/01700000000000-abcdef12"
+    for action, call in (
+        (
+            "ImportTable",
+            lambda: dynamodb_client.import_table(
+                S3BucketSource={"S3Bucket": "no-such-bucket-797"},
+                InputFormat="DYNAMODB_JSON",
+                TableCreationParameters={"TableName": name, **table},
+            ),
+        ),
+        (
+            "Scan",
+            lambda: dynamodb_client.restore_table_from_backup(
+                TargetTableName=name, BackupArn=backup
+            ),
+        ),
+    ):
+        err = _error(call)
+        assert err["Code"] == "AccessDeniedException", (action, err)
+        assert f"to perform: dynamodb:{action} on resource" in err["Message"], err
+        assert err["Message"].endswith(f":table/{name}"), err
+
+
 class TestDevModeKeepsStreamArnScope:
     """The stream ARN refusals run before the dev-mode return (#450, #451).
     The expected answers are the service's, measured 2026-10-23 and tabled in
@@ -358,7 +396,7 @@ class TestDevModeHostGuard:
     def test_browser_request_under_a_rebinding_host_is_refused(self, endpoint_url):
         resp = _list_tables_unsigned(endpoint_url, {"Origin": f"http://{_REBIND_HOST}"})
         assert resp.status_code == 403, resp.text
-        message = resp.json()["message"]
+        message = resp.json()["Message"]
         assert _GUARD_MESSAGE in message
         assert _REBIND_HOST in message
         _assert_security_headers(resp)
@@ -377,7 +415,7 @@ class TestDevModeHostGuard:
             timeout=10,
         )
         assert resp.status_code == 403, resp.text
-        assert _GUARD_MESSAGE in resp.json()["message"]
+        assert _GUARD_MESSAGE in resp.json()["Message"]
         _assert_security_headers(resp)
 
     def test_admin_get_under_the_endpoint_host_is_not_refused(self, endpoint_url):
