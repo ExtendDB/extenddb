@@ -469,7 +469,7 @@ async fn wait_for_table_active(
                 },
             )
             .await
-            .map_err(storage_err_to_dynamo)?;
+            .map_err(after_create)?;
         if desc.table_status == TableStatus::Active {
             return Ok(());
         }

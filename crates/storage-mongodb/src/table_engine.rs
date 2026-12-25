@@ -904,7 +904,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
         self.doc_to_table_description(&table_doc).await
@@ -1074,7 +1074,7 @@ impl MongoEngine {
                             "_id": { "account_id": account_id, "table_name": &input.table_name },
                         })
                         .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                        .map_err(|e| crate::error_class::catalog_read_err(&e))?;
                     table_doc
                         .and_then(|d| d.get_str("billing_mode").ok().map(str::to_owned))
                         .as_deref()
@@ -1191,7 +1191,7 @@ impl MongoEngine {
                     doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
                 )
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| crate::error_class::catalog_read_err(&e))?
                 .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
             pending_stream = Some(
                 self.prepare_stream_update_or_close(
@@ -1355,7 +1355,8 @@ impl MongoEngine {
                     // Deleted or left ACTIVE since the first check; report
                     // which, before any index is inserted.
                     self.require_active_table(&tables_coll, &table_filter, &input.table_name)
-                        .await?;
+                        .await
+                        .map_err(extenddb_storage::error::written)?;
                     return Err(StorageError::TableNotActive(input.table_name.clone()));
                 }
                 Some(merged)
@@ -1367,7 +1368,8 @@ impl MongoEngine {
                     // Fetch table_id
                     let desc = self
                         .describe_table_impl(account_id, &input.table_name)
-                        .await?;
+                        .await
+                        .map_err(extenddb_storage::error::written)?;
                     let index_id = uuid::Uuid::new_v4().to_string();
 
                     let key_schema_bson = bson::to_bson(&create.key_schema)
@@ -1436,7 +1438,8 @@ impl MongoEngine {
                 if let Some(delete) = &update.delete {
                     let desc = self
                         .describe_table_impl(account_id, &input.table_name)
-                        .await?;
+                        .await
+                        .map_err(extenddb_storage::error::written)?;
                     let indexes_coll = self.catalog_db.collection::<Document>("indexes");
                     let index_filter = doc! { "_id": { "table_id": &desc.table_id, "index_name": &delete.index_name } };
                     let index_doc = indexes_coll
@@ -1484,7 +1487,8 @@ impl MongoEngine {
             // not already have.
             let desc = self
                 .describe_table_impl(account_id, &input.table_name)
-                .await?;
+                .await
+                .map_err(extenddb_storage::error::written)?;
             let mut surviving_index_key_schemas: Vec<Vec<KeySchemaElement>> = Vec::new();
             for gsi in desc.global_secondary_indexes.iter().flatten() {
                 surviving_index_key_schemas.push(gsi.key_schema.clone());
@@ -1516,7 +1520,8 @@ impl MongoEngine {
 
         let mut desc = self
             .describe_table_impl(account_id, &input.table_name)
-            .await?;
+            .await
+            .map_err(extenddb_storage::error::written)?;
         answer_status(&mut desc, opens_window);
         Ok(desc)
     }
@@ -1564,7 +1569,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(filter.clone())
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
         extenddb_storage::util::refuse_unless_active(
             table_doc.get_str("table_status").unwrap_or("ACTIVE"),

@@ -25,7 +25,7 @@ The credential cache and the key-info cache share one hard TTL of 60 seconds.
 One request before the fault leaves the access key cached, so authentication is
 served from cache and the faulted requests reach the key-info lookup rather
 than failing authentication first. Each faulted request costs the driver's
-30 second server-selection timeout, so the four run concurrently to finish
+30 second server-selection timeout, so they run concurrently to finish
 inside that window, and they name tables the key-info cache has never seen so
 no cached entry answers for them.
 """
@@ -115,8 +115,8 @@ def _status_code_message(client, call) -> tuple[int, str, str]:
 def test_backend_unreachable_is_service_unavailable(
     dynamodb_client, no_retry_client, mongodb_container
 ):
-    """GetItem, PutItem, Query and BatchGetItem answer 503 while the backend
-    is unreachable."""
+    """GetItem, PutItem, Query, BatchGetItem, DescribeTable and UpdateTable
+    answer 503 while the backend is unreachable."""
     # scoped_table deletes the table on exit, a failed assertion included; the
     # container is back by then, because the inner finally restarts it.
     with scoped_table(dynamodb_client) as table_name:
@@ -124,6 +124,9 @@ def test_backend_unreachable_is_service_unavailable(
         # requests below fail on the key-info lookup rather than on
         # authentication.
         no_retry_client.get_item(TableName=table_name, Key={"pk": {"S": "warmup"}})
+        # Leaves the table's authorization reads cached too, so the faulted
+        # DescribeTable and UpdateTable calls on it reach the engine.
+        no_retry_client.describe_table(TableName=table_name)
 
         cold = f"extenddb-cold-{uuid.uuid4().hex[:12]}"
         calls = {
@@ -140,6 +143,15 @@ def test_backend_unreachable_is_service_unavailable(
             ),
             "BatchGetItem": lambda: no_retry_client.batch_get_item(
                 RequestItems={f"{cold}-b": {"Keys": [{"pk": {"S": "a"}}]}}
+            ),
+            "DescribeTable": lambda: no_retry_client.describe_table(TableName=table_name),
+            # Reaches the backend's update first.
+            "UpdateTable": lambda: no_retry_client.update_table(
+                TableName=table_name, DeletionProtectionEnabled=True
+            ),
+            # Reaches the engine's describe of the table first.
+            "UpdateTable to on demand": lambda: no_retry_client.update_table(
+                TableName=table_name, BillingMode="PAY_PER_REQUEST"
             ),
         }
 

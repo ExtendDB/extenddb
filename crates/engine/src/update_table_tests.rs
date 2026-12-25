@@ -460,6 +460,25 @@ fn an_internal_failure_is_still_an_internal_server_error() {
     assert!(matches!(err, DynamoDbError::InternalServerError(_)));
 }
 
+/// A storage backend that cannot be reached gets the 503 CreateTable gives,
+/// which the SDKs retry, not a 500.
+#[test]
+fn a_fault_that_clears_on_retry_is_service_unavailable() {
+    for error in [
+        StorageError::Transient("server selection timeout".to_owned()),
+        StorageError::Connection("connection refused".to_owned()),
+        StorageError::SnapshotExpired("snapshot too old".to_owned()),
+    ] {
+        let what = format!("{error:?}");
+        match update_table_err_to_dynamo(error, "t") {
+            DynamoDbError::ServiceUnavailable(msg) => {
+                assert_eq!(msg, "Service is temporarily unavailable", "{what}");
+            }
+            other => panic!("{what} answered {other:?}"),
+        }
+    }
+}
+
 /// UpdateTable on a DELETING table: the measured sentence (2026-10-24),
 /// byte for byte, and the other non-ACTIVE statuses keep theirs.
 #[test]

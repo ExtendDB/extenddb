@@ -712,6 +712,10 @@ pub(crate) fn update_table_err_to_dynamo(
         // the state.
         StorageError::IndexesInUse(msg) => DynamoDbError::ResourceInUseException(msg),
         StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
+        // A fault that clears on retry answers the 503 CreateTable gives.
+        e @ (StorageError::Transient(_)
+        | StorageError::Connection(_)
+        | StorageError::SnapshotExpired(_)) => crate::create_table::storage_err_to_dynamo(e),
         other => {
             log_storage_fault!(other, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
