@@ -91,7 +91,7 @@ fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), Dynam
             // `parse_clauses` refuses a list index out of range before this.
             Token::Ident(_) | Token::NameRef(_) => {
                 let path = parser_common::parse_path(tokens, &mut pos)?;
-                check_path_refs(&path, None, maps, kind)?;
+                check_path_refs(&path, None, maps, kind, false)?;
             }
             _ => pos += 1,
         }
@@ -120,6 +120,7 @@ fn check_begins_with_operands(
                 validate_condition_semantics(
                     call,
                     None,
+                    false,
                     maps,
                     ExpressionKind::KeyCondition,
                     false,

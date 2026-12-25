@@ -9,11 +9,14 @@
 use super::super::ast::PathElement;
 use super::super::kind::ExpressionKind;
 use super::super::parser_common::list_index_range_refusal;
+use super::super::reserved_words::is_reserved;
 use super::super::resolver::ExpressionMaps;
 use super::errors::validation;
 use crate::error::DynamoDbError;
 
-/// Check the elements of `path` in written order, then its length. `list_index`
+/// Check the elements of `path` in written order, then its length. With
+/// `enforce_reserved`, a bare reserved word is one more fault of the walk,
+/// ahead of the element's own `#name` and index checks. `list_index`
 /// is the first list index of the expression above 2147483647 as the request
 /// wrote it (`list_index_out_of_range` of its tokens). The walk meets the
 /// indexes in written order, so the first one it refuses is that one. Without
@@ -24,8 +27,18 @@ pub(crate) fn check_path_refs(
     list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
+    enforce_reserved: bool,
 ) -> Result<(), DynamoDbError> {
     for element in path {
+        if enforce_reserved
+            && let PathElement::Attribute(name) = element
+            && is_reserved(name)
+        {
+            return Err(validation(
+                kind,
+                &format!("Attribute name is a reserved keyword; reserved keyword: {name}"),
+            ));
+        }
         if let PathElement::Attribute(name) = element
             && let Some(ref_name) = name.strip_prefix('#')
             && !maps.names.contains_key(ref_name)

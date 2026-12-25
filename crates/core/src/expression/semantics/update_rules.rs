@@ -7,7 +7,6 @@
 use super::super::ast::PathElement;
 use super::super::ast::{ArithOp, Expr, UpdateAction};
 use super::super::kind::ExpressionKind;
-use super::super::reserved_words::is_reserved;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
@@ -76,28 +75,15 @@ struct Refs<'a> {
 }
 
 impl Refs<'_> {
-    /// Check each element of `path` in written order: a reserved word, then
-    /// the `#name` and list index rules. Then `check_path_refs` on the whole
-    /// path, whose elements have passed, checks its length.
+    /// Check `path` as `check_path_refs` does, with the reserved word rule.
     fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
-        for element in path {
-            if self.enforce_reserved
-                && let PathElement::Attribute(name) = element
-                && is_reserved(name)
-            {
-                return Err(validation(
-                    ExpressionKind::Update,
-                    &format!("Attribute name is a reserved keyword; reserved keyword: {name}"),
-                ));
-            }
-            check_path_refs(
-                std::slice::from_ref(element),
-                self.list_index,
-                self.maps,
-                ExpressionKind::Update,
-            )?;
-        }
-        check_path_refs(path, self.list_index, self.maps, ExpressionKind::Update)
+        check_path_refs(
+            path,
+            self.list_index,
+            self.maps,
+            ExpressionKind::Update,
+            self.enforce_reserved,
+        )
     }
 }
 
