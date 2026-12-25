@@ -660,3 +660,109 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn a_select_in_parentheses_is_the_select() {
+    // Measured 2026-11-16 (ExecuteStatement): `(SELECT * FROM "t")` runs.
+    assert_eq!(
+        parse("(SELECT * FROM \"t\")").unwrap(),
+        parse("SELECT * FROM \"t\"").unwrap()
+    );
+    assert_eq!(
+        parse("(select * from t where pk = 'a');").unwrap(),
+        parse("select * from t where pk = 'a'").unwrap()
+    );
+    // Any number of pairs, with spaces, comments and a final semicolon.
+    let plain = parse("SELECT * FROM \"t\" WHERE pk = 'a'").unwrap();
+    for sql in [
+        "((SELECT * FROM \"t\" WHERE pk = 'a'))",
+        "( (SELECT * FROM \"t\" WHERE pk = 'a') )",
+        "(((SELECT * FROM \"t\" WHERE pk = 'a')))",
+        "((SELECT * FROM \"t\" WHERE pk = 'a'));",
+        "( /*x*/ ( /*y*/ SELECT * FROM \"t\" WHERE pk = 'a') )",
+    ] {
+        assert_eq!(parse(sql).unwrap(), plain, "{sql}");
+    }
+}
+
+#[test]
+fn a_select_in_parentheses_wants_every_closing_parenthesis() {
+    // Measured on the service (us-east-1): "Expected RIGHT_PAREN".
+    for sql in [
+        "(SELECT * FROM \"t\"",
+        "(SELECT * FROM \"t\" WHERE pk = 'a'",
+        "(SELECT * FROM \"t\";",
+        "(SELECT * FROM \"t\";)",
+        "(SELECT * FROM \"t\" WHERE pk = 'a' x)",
+        "(SELECT * FROM \"t\" -- note",
+        "((SELECT * FROM \"t\")",
+    ] {
+        assert_eq!(err(sql), wf("Expected RIGHT_PAREN"), "{sql}");
+    }
+}
+
+#[test]
+fn a_limit_around_a_parenthesised_select() {
+    // Measured on the service: inside the parentheses the LIMIT is refused by
+    // name; after them it is a token left over.
+    assert_eq!(
+        err("(SELECT * FROM \"t\" LIMIT 1)"),
+        "Unsupported clause: LIMIT at 1:26:1"
+    );
+    assert_eq!(
+        err("(SELECT * FROM \"t\") LIMIT 1"),
+        wf("Unexpected token after expression")
+    );
+}
+
+#[test]
+fn a_limit_inside_parentheses_without_a_value_is_a_term_error() {
+    // Measured on the service (us-east-1): what follows LIMIT decides the
+    // answer. A term (a sign or NOT, or a parenthesis, then a value) is an
+    // unsupported LIMIT; where none starts, the token gives the term error.
+    let s = "SELECT * FROM \"t\"";
+    for (tail, want) in [
+        (")", "Unexpected term"),
+        ("))", "Unexpected term"),
+        (" ;)", "Unexpected term"),
+        (");", "Unexpected term"),
+        ("", "Unexpected term"),
+        (" SELECT)", "Unexpected term"),
+        (" LIMIT)", "Unexpected keyword"),
+        (" ORDER)", "Unexpected keyword"),
+        (" -)", "Unexpected term"),
+        (" NOT)", "Unexpected term"),
+        (" *)", "Unexpected term"),
+        (" [)", "Unexpected term"),
+        (" ])", "Unexpected term"),
+        (" {)", "Unexpected term"),
+        (" })", "Unexpected term"),
+        (" .)", "Unexpected term"),
+        (" <<)", "Unexpected term"),
+        (" >>)", "Unexpected term"),
+        (" ,)", "Unexpected term"),
+        (" / 1)", "Unexpected operator"),
+        (" || 1)", "Unexpected operator"),
+        (" = 1)", "Unexpected operator"),
+        (" <> 1)", "Unexpected operator"),
+        (" AND)", "Unexpected operator"),
+        (" IN)", "Unexpected operator"),
+    ] {
+        let sql = format!("({s} LIMIT{tail}");
+        assert_eq!(err(&sql), wf(want), "{sql}");
+    }
+    assert_eq!(err(&format!("(({s} LIMIT))")), wf("Unexpected term"));
+    // A sign, NOT or a parenthesis before a value: the LIMIT is unsupported,
+    // placed at the NOT (its length 3) or at the token after the rest.
+    for (tail, want) in [
+        ("1)", "Unsupported clause: LIMIT at 1:26:1"),
+        ("-1)", "Unsupported clause: LIMIT at 1:27:1"),
+        ("+1)", "Unsupported clause: LIMIT at 1:27:1"),
+        ("- 1)", "Unsupported clause: LIMIT at 1:28:1"),
+        ("NOT 1)", "Unsupported clause: LIMIT at 1:26:3"),
+        ("(1)", "Unsupported clause: LIMIT at 1:27:1"),
+    ] {
+        let sql = format!("({s} LIMIT {tail}");
+        assert_eq!(err(&sql), want, "{sql}");
+    }
+}

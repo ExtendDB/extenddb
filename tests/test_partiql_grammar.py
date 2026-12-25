@@ -2267,3 +2267,72 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {NOT_IN_UPDATE}"
     )
+
+
+def test_a_select_in_parentheses_is_the_statement(dynamodb_client, stable):
+    """Measured 2026-11-16 (ExecuteStatement): `(SELECT * FROM "t")` runs and
+    returns the table items. More than one pair runs too, and a SELECT with a
+    key in parentheses runs in BatchExecuteStatement and ExecuteTransaction."""
+    pks = {f"paren-{uuid.uuid4().hex[:8]}" for _ in range(2)}
+    for pk in pks:
+        dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": pk}})
+    resp = dynamodb_client.execute_statement(Statement=f'(SELECT * FROM "{stable}")')
+    assert pks <= {i["pk"]["S"] for i in resp["Items"]}
+
+
+@pytest.mark.parametrize(
+    "tail, message",
+    [
+        (")", WF + "Unexpected term"),
+        (" ;)", WF + "Unexpected term"),
+        ("", WF + "Unexpected term"),
+        (" SELECT)", WF + "Unexpected term"),
+        (" ORDER)", WF + "Unexpected keyword"),
+        (" -)", WF + "Unexpected term"),
+        (" NOT)", WF + "Unexpected term"),
+        (" *)", WF + "Unexpected term"),
+        (" [)", WF + "Unexpected term"),
+        (" <<)", WF + "Unexpected term"),
+        (" .)", WF + "Unexpected term"),
+        (" / 1)", WF + "Unexpected operator"),
+        (" || 1)", WF + "Unexpected operator"),
+        (" = 1)", WF + "Unexpected operator"),
+        (" AND)", WF + "Unexpected operator"),
+        (" 1)", "Unsupported clause: LIMIT at 1:{c}:1"),
+        (" -1)", "Unsupported clause: LIMIT at 1:{c1}:1"),
+        (" +1)", "Unsupported clause: LIMIT at 1:{c1}:1"),
+        (" - 1)", "Unsupported clause: LIMIT at 1:{c2}:1"),
+        (" NOT 1)", "Unsupported clause: LIMIT at 1:{c}:3"),
+        (" (1)", "Unsupported clause: LIMIT at 1:{c1}:1"),
+    ],
+)
+def test_a_limit_inside_a_parenthesised_select_is_read_by_what_follows_it(
+    dynamodb_client, ctable, tail, message
+):
+    """Measured 2026-12 (us-east-1, all three operations): no term after the
+    LIMIT is a term error, an operator or keyword by its class; a value, after
+    a sign, NOT or a parenthesis or not, is an unsupported LIMIT."""
+    head = f'(SELECT * FROM "{ctable}" LIMIT'
+    c = len(head) + 2
+    message = message.format(c=c, c1=c + 1, c2=c + 2)
+    statement = head + tail
+    assert _message(dynamodb_client, statement) == message
+    got = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert got["Responses"][0]["Error"]["Message"] == message
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == (
+        f"Validation failed in TransactStatements[0]: {message}"
+    )
+
+
+def test_a_select_in_two_pairs_of_parentheses_by_key_in_batch_and_transaction(
+    dynamodb_client, stable
+):
+    pk = f"paren-{uuid.uuid4().hex[:8]}"
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": pk}})
+    statement = f"((SELECT * FROM \"{stable}\" WHERE pk = '{pk}'))"
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"][0]["Item"]["pk"]["S"] == pk
+    resp = dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert resp["Responses"][0]["Item"]["pk"]["S"] == pk

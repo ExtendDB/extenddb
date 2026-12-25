@@ -30,6 +30,84 @@ impl Parser {
         } else if self.is_keyword("FROM") {
             self.bump();
             Ok(Statement::Update(self.update_led_by_from()?))
+        } else if let Some(depth) = self.parenthesised_select_depth() {
+            // The service runs `(SELECT ...)` as the statement, in any number
+            // of pairs (measured 2026-11-16, ExecuteStatement; 2026-12 for
+            // BatchExecuteStatement and ExecuteTransaction). Each `(` wants
+            // its `)`; a missing one is "Expected RIGHT_PAREN". A write in
+            // parentheses is not measured and keeps its answer.
+            // shortcut: the pairs are not held to MAX_GROUP_DEPTH; the service
+            // reads about 2000 to 2200 and fails from about 2500 (500), so a
+            // deeper run is answered with the item here.
+            for _ in 0..depth + 2 {
+                self.bump();
+            }
+            let select = self.select(true)?;
+            // A LIMIT inside the parentheses is refused by name, as after a
+            // bare SELECT; one after them is a token left over.
+            if self.is_keyword("LIMIT") {
+                self.bump();
+                // A sign, NOT or an opening parenthesis may precede the value
+                // (measured 2026-12: `LIMIT -1)`, `NOT 1)` and `(1)` are an
+                // unsupported LIMIT, `-)` and `NOT)` a term error). The
+                // clause is placed at the NOT itself, at the token after a
+                // sign or parenthesis.
+                let first = self.peek().clone();
+                let not = self.is_keyword("NOT");
+                if not
+                    || matches!(
+                        first.kind,
+                        TokenKind::Plus | TokenKind::Minus | TokenKind::LParen
+                    )
+                {
+                    self.bump();
+                }
+                // No term starts here (a closer, the end, punctuation, an
+                // operator or a reserved word): a term error, not an
+                // unsupported LIMIT.
+                let value = match &self.peek().kind {
+                    TokenKind::Number(_)
+                    | TokenKind::String(_)
+                    | TokenKind::QuotedIdent(_)
+                    | TokenKind::Ion(_)
+                    | TokenKind::Param => true,
+                    TokenKind::Ident(w) => {
+                        matches!(word_class(w), WordClass::Name | WordClass::Literal)
+                    }
+                    _ => false,
+                };
+                if !value {
+                    return Err(match self.peek().kind {
+                        // SELECT starts a term, so the service calls it "term".
+                        _ if self.is_keyword("SELECT") => {
+                            ParseError::well_formed("Unexpected term")
+                        }
+                        TokenKind::Slash | TokenKind::Concat => {
+                            ParseError::well_formed("Unexpected operator")
+                        }
+                        _ => self.term_error(),
+                    });
+                }
+                let (at, length) = if not {
+                    (first, 3)
+                } else {
+                    (self.peek().clone(), 1)
+                };
+                self.bump();
+                self.refuse_clause(format!(
+                    "Unsupported clause: LIMIT at {}:{}:{length}",
+                    at.line, at.column
+                ));
+            }
+            for _ in 0..=depth {
+                if !self.eat(&TokenKind::RParen) {
+                    return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+                }
+            }
+            if self.is_keyword("LIMIT") {
+                return Err(self.trailing_error());
+            }
+            Ok(Statement::Select(select))
         } else if self.at_exists_statement() {
             Ok(Statement::Exists(self.exists_statement()?))
         } else {
@@ -37,6 +115,17 @@ impl Parser {
             // read as a bare expression and refused by what it is.
             self.bare_statement()
         }
+    }
+
+    /// The number of parentheses opened before a SELECT, less one, when the
+    /// statement starts with nothing but `(` and then SELECT.
+    fn parenthesised_select_depth(&self) -> Option<usize> {
+        let mut n = 0;
+        while matches!(self.nth_kind(n), Some(TokenKind::LParen)) {
+            n += 1;
+        }
+        (n > 0 && matches!(self.nth_kind(n), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT")))
+            .then(|| n - 1)
     }
 
     /// A SELECT after its keyword. `statement` is true for a SELECT statement,
