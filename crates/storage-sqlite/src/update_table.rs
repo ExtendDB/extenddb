@@ -187,9 +187,10 @@ impl SqliteEngine {
                 // with deleting the last vector index, which the service refuses
                 // even though the net state would carry none.
                 //
-                // Only those two shapes are measured. Which of the two fires for a
-                // switch combined with a vector index CREATE is unmapped, and that
-                // shape is refused by the rule below, so it cannot reach this choice.
+                // `handle_update_table` answers a switch beside a vector index
+                // Create or Delete with the second text before the table is read
+                // (measured 2026-12-15), so only a direct call of this store
+                // reaches this choice with VectorIndexUpdates.
                 let message = if input
                     .vector_index_updates
                     .as_ref()
