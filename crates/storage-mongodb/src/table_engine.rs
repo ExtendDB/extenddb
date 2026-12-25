@@ -937,12 +937,12 @@ impl MongoEngine {
             .find(filter)
             .with_options(opts)
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
 
         let docs: Vec<Document> = cursor
             .try_collect()
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
 
         let names: Vec<String> = docs
             .iter()
@@ -1183,6 +1183,18 @@ impl MongoEngine {
         // overlapping stream changes the one whose write finds the document
         // changed re-reads it and is refused by `stream_change` as a request
         // arriving after the other's commit would be.
+        // Whether this request has written, so that a read fault after it
+        // keeps the 500 (`written`): the change can have applied.
+        let mut wrote = false;
+        let after_write = |wrote: bool| {
+            move |e: StorageError| {
+                if wrote {
+                    extenddb_storage::error::written(e)
+                } else {
+                    e
+                }
+            }
+        };
         let mut pending_stream = None;
         let mut stream_guard = Document::new();
         if let Some(ss) = &input.stream_specification {
@@ -1276,9 +1288,11 @@ impl MongoEngine {
                 }
                 return Err(StorageError::TableNotActive(input.table_name.clone()));
             }
+            wrote = true;
         }
         if let Some(pending) = pending_stream {
             pending.apply(self, account_id, &input.table_name).await?;
+            wrote = true;
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
@@ -1289,6 +1303,16 @@ impl MongoEngine {
             updating_until.map(crate::backup_catalog::datetime_epoch_secs),
         )
         .await?;
+        wrote |= input.warm_throughput.is_some()
+            || input
+                .global_secondary_index_updates
+                .iter()
+                .flatten()
+                .any(|u| {
+                    u.update
+                        .as_ref()
+                        .is_some_and(|a| a.warm_throughput.is_some())
+                });
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll
@@ -1309,6 +1333,7 @@ impl MongoEngine {
                 )
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
+            wrote = true;
         }
 
         // Handle GSI updates
@@ -1334,7 +1359,8 @@ impl MongoEngine {
                         doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
                     )
                     .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
+                    .map_err(|e| crate::error_class::catalog_read_err(&e))
+                    .map_err(after_write(wrote))?
                     .as_ref()
                     .and_then(|d| d.get("attribute_definitions"))
                     .map(|b| bson::from_bson(b.clone()))
@@ -1356,9 +1382,10 @@ impl MongoEngine {
                     // which, before any index is inserted.
                     self.require_active_table(&tables_coll, &table_filter, &input.table_name)
                         .await
-                        .map_err(extenddb_storage::error::written)?;
+                        .map_err(after_write(wrote))?;
                     return Err(StorageError::TableNotActive(input.table_name.clone()));
                 }
+                wrote = true;
                 Some(merged)
             } else {
                 None
@@ -1369,7 +1396,7 @@ impl MongoEngine {
                     let desc = self
                         .describe_table_impl(account_id, &input.table_name)
                         .await
-                        .map_err(extenddb_storage::error::written)?;
+                        .map_err(after_write(wrote))?;
                     let index_id = uuid::Uuid::new_v4().to_string();
 
                     let key_schema_bson = bson::to_bson(&create.key_schema)
@@ -1416,6 +1443,7 @@ impl MongoEngine {
                                 StorageError::Internal(e.to_string())
                             }
                         })?;
+                    wrote = true;
 
                     // Pre-create the mongo collection + query indexes
                     // before the backfill worker starts writing — the
@@ -1439,13 +1467,14 @@ impl MongoEngine {
                     let desc = self
                         .describe_table_impl(account_id, &input.table_name)
                         .await
-                        .map_err(extenddb_storage::error::written)?;
+                        .map_err(after_write(wrote))?;
                     let indexes_coll = self.catalog_db.collection::<Document>("indexes");
                     let index_filter = doc! { "_id": { "table_id": &desc.table_id, "index_name": &delete.index_name } };
                     let index_doc = indexes_coll
                         .find_one_and_delete(index_filter)
                         .await
                         .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    wrote = true;
 
                     let index_id = index_doc
                         .and_then(|doc| doc.get_str("index_id").ok().map(str::to_owned))
@@ -1919,10 +1948,10 @@ impl MongoEngine {
             None => indexes_coll
                 .find(index_filter)
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| crate::error_class::catalog_read_err(&e))?
                 .try_collect()
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
+                .map_err(|e| crate::error_class::catalog_read_err(&e))?,
         };
 
         let mut gsis = Vec::new();

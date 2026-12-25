@@ -243,13 +243,14 @@ mod tests {
         );
     }
 
-    /// The two reads an UpdateTable makes first: the engine's describe of the
-    /// table, and the backend's own read of the table document. Each is the
-    /// first read on the closed-port engine. The engine answers `Transient`
-    /// from either as `ServiceUnavailable`.
+    /// The first read of DescribeTable, DeleteTable and UpdateTable: the table
+    /// document. The closed-port engine fails that read first, so the later
+    /// reads of UpdateTable (the billing mode, the stream change, the index
+    /// list and the attribute definitions) are not reached here. The engine
+    /// answers `Transient` as `ServiceUnavailable`.
     #[tokio::test]
     async fn an_unreachable_deployment_makes_the_update_table_reads_transient() {
-        use extenddb_core::types::{DescribeTableInput, UpdateTableInput};
+        use extenddb_core::types::{DeleteTableInput, DescribeTableInput, UpdateTableInput};
         use extenddb_storage::TableEngine;
 
         let engine = engine_on_a_closed_port().await;
@@ -266,6 +267,20 @@ mod tests {
         assert!(
             matches!(describe, StorageError::Transient(_)),
             "describe_table must report an unreachable deployment as Transient, got {describe:?}"
+        );
+
+        let delete = engine
+            .delete_table(
+                "123456789012",
+                DeleteTableInput {
+                    table_name: "any-table".to_owned(),
+                },
+            )
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(delete, StorageError::Transient(_)),
+            "delete_table must report an unreachable deployment as Transient, got {delete:?}"
         );
 
         let update = engine

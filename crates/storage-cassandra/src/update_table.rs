@@ -535,7 +535,10 @@ impl CassandraEngine {
                 &base_key_schema,
                 &base_attr_defs,
             )
-            .await;
+            .await
+            // The tables write and the index holds run first in it, so a fault
+            // there can follow a change that applied.
+            .map_err(extenddb_storage::error::written);
         if let Some(owner) = ttl_control_owner
             && let Err(error) = self
                 .release_ttl_sweep_lease(account_id, &input.table_name, owner)
