@@ -173,3 +173,49 @@ def test_enum_faults_are_listed_after_the_key_fault(raw_client):
     body["ReturnItemCollectionMetrics"] = "BOGUS"
     message = _message(lambda: _sent(raw_client, "BatchGetItem", body))
     assert message.startswith("1 validation error detected: ")
+
+
+MAP_KEYS_ARN = (
+    "Map keys must satisfy constraint: [Valid resource name or resource arn must be given. "
+    "Valid resource arn format is "
+    "'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', "
+    "where Resource name must have length less than or equal to 255, "
+    "Resource name must have length greater than or equal to 3, "
+    "Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+)
+
+
+@pytest.mark.parametrize("operation", ["BatchGetItem", "BatchWriteItem"])
+def test_an_arn_key_is_quoted_with_the_whole_request_items(raw_client, operation):
+    key = "arn:aws:dynamodb:us-east-1:123456789012:backup/t1118name"
+    if operation == "BatchGetItem":
+        items = {key: {"Keys": [{"pk": {"S": "a"}}]}}
+        quoted = f'{{"{key}":{{"Keys":[{{"pk":{{"S":"a"}}}}]}}}}'
+    else:
+        items = {key: [{"PutRequest": {"Item": {"pk": {"S": "a"}}}}]}
+        quoted = f'{{"{key}":[{{"PutRequest":{{"Item":{{"pk":{{"S":"a"}}}}}}}}]}}'
+    message = _message(lambda: _sent(raw_client, operation, {"RequestItems": items}))
+    assert message == (
+        f"1 validation error detected: Value '{quoted}' at 'requestItems' "
+        f"failed to satisfy constraint: {MAP_KEYS_ARN}"
+    )
+
+
+def test_unknown_and_null_members_beside_an_enum_fault(raw_client):
+    entry = {
+        "ProjectionExpression": "pk",
+        "Foo": 1,
+        "AttributesToGet": None,
+        "ConsistentRead": True,
+        "Keys": [{"pk": {"S": "a"}}],
+    }
+    body = {"RequestItems": {"bad name": entry}, "ReturnConsumedCapacity": "BOGUS"}
+    message = _message(lambda: _sent(raw_client, "BatchGetItem", body))
+    assert message == (
+        "2 validation errors detected: "
+        + _quoted(
+            '{"bad name":{"ConsistentRead":true,"Keys":[{"pk":{"S":"a"}}],"ProjectionExpression":"pk"}}'
+        ).split(": ", 1)[1]
+        + "; "
+        + _enum("BOGUS", "returnConsumedCapacity", _CAPACITY)
+    )
