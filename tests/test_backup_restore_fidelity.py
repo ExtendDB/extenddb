@@ -1935,7 +1935,10 @@ def test_index_overrides_listing_the_backups_indexes_restore_them(dynamodb_clien
         for pt in [resp["ProvisionedThroughput"]] + [
             g["ProvisionedThroughput"] for g in resp["GlobalSecondaryIndexes"]
         ]:
-            assert ("NumberOfDecreasesToday" in pt) == (not on_demand), resp
+            if on_demand:
+                assert "NumberOfDecreasesToday" not in pt, resp
+            else:
+                assert pt["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         src = client.describe_table(TableName=source)["Table"]
         got = client.describe_table(TableName=restored)["Table"]
