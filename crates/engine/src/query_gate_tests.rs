@@ -452,3 +452,115 @@ async fn a_select_fault_comes_before_a_range_shape_fault_on_a_multi_attribute_ke
     body["ProjectionExpression"] = json!("a");
     assert_eq!(refusal(&ctx, body).await, SELECT_PROJECTION);
 }
+
+#[tokio::test]
+async fn select_faults_come_before_the_table_and_index_lookups() {
+    // The service answers an absent key condition, then a Select fault,
+    // ahead of a missing table, a missing index and a ConsistentRead on a
+    // GSI (measured 2026-12-25, us-east-1, two sends each).
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    crate::handle_create_table(
+        json!({
+            "TableName": "tbl",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "h", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "gsi1",
+                "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable");
+    let consistent = json!({
+        "TableName": "tbl",
+        "IndexName": "gsi1",
+        "KeyConditionExpression": "h = :x",
+        "ExpressionAttributeValues": {":x": {"S": "a"}},
+        "ConsistentRead": true,
+    });
+    let mut served = false;
+    for _ in 0..200 {
+        if refusal(&ctx, consistent.clone()).await
+            == "Consistent reads are not supported on global secondary indexes"
+        {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(served, "the GSI never served reads");
+    let projection_beside = |what: &str| {
+        format!(
+            "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get {what}"
+        )
+    };
+    let faults = [
+        (
+            json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+            projection_beside("only the Count"),
+        ),
+        (
+            json!({"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "a"}),
+            projection_beside("ALL_ATTRIBUTES"),
+        ),
+        (
+            json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES".to_owned(),
+        ),
+    ];
+    let with = |base: &Value, extra: &Value| {
+        let mut body = base.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let absent_table = json!({
+        "TableName": "nope",
+        "KeyConditionExpression": "pk = :x",
+        "ExpressionAttributeValues": {":x": {"S": "a"}},
+    });
+    let absent_index = with(
+        &absent_table,
+        &json!({"TableName": "tbl", "IndexName": "nope-idx"}),
+    );
+    let shape_on_absent_table = with(&absent_table, &json!({"KeyConditionExpression": "pk > :x"}));
+    let legacy_on_absent_table = json!({
+        "TableName": "nope",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+    });
+    for (fault, want) in &faults {
+        for base in [
+            &absent_table,
+            &absent_index,
+            &consistent,
+            &shape_on_absent_table,
+            &legacy_on_absent_table,
+        ] {
+            let body = with(base, fault);
+            assert_eq!(refusal(&ctx, body.clone()).await, *want, "{body}");
+        }
+        let body = with(&json!({"TableName": "nope"}), fault);
+        assert_eq!(refusal(&ctx, body.clone()).await, EITHER, "{body}");
+    }
+    assert_eq!(
+        refusal(
+            &ctx,
+            with(
+                &absent_table,
+                &json!({"Select": "ALL_PROJECTED_ATTRIBUTES"})
+            )
+        )
+        .await,
+        "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
+    );
+    assert_eq!(refusal(&ctx, json!({"TableName": "nope"})).await, EITHER);
+}

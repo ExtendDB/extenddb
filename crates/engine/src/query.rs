@@ -64,6 +64,15 @@ pub async fn handle_query(
         projection_roots,
     } = request_checks::check_request(body, &ctx.limits)?;
 
+    // No key condition at all, and an empty legacy KeyConditions, then the
+    // Select checks, come after the request checks above and ahead of the
+    // table and index lookups, a ConsistentRead on a GSI, the key condition
+    // checks and the vector index refusal (measured 2026-12-25, two sends
+    // each). The empty KeyConditions is refused here, before its desugar
+    // below reports a missing key schema element.
+    refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
+    validate_select(&input)?;
+
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
         .table_key_info(&input.table_name)
@@ -155,8 +164,7 @@ pub async fn handle_query(
     // More clauses than key attributes answer the count message ahead of the
     // HASH wording, a value type and the shape faults of the parser, on every
     // key schema (measured 2026-12-14, two sends each, legacy KeyConditions
-    // too, and a three-attribute index). The Select checks are reported
-    // before it.
+    // too, and a three-attribute index).
     if !vector_index_named {
         let clauses = match (&key_condition_expression, &input.key_conditions) {
             (Some(Ok(kc)), _) => kc.clause_count(),
@@ -170,28 +178,11 @@ pub async fn handle_query(
         };
         let key_attributes = query_key_info.key_schema.len();
         if clauses > key_attributes {
-            validate_select(&input)?;
             return Err(DynamoDbError::ValidationException(
                 query_conditions_exceed_key_attributes(clauses, key_attributes),
             ));
         }
     }
-
-    // No key condition at all, and an empty legacy KeyConditions, are refused
-    // ahead of the Select checks, on a table and on every index type
-    // (measured 2026-12-18 and on a vector index 2026-12-23, two sends each).
-    // The empty KeyConditions is refused here, before its desugar below
-    // reports a missing key schema element.
-    refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
-
-    // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Scan so both reject the same combinations identically). The service
-    // reports them ahead of every key condition fault: a missing key schema
-    // element, a missing HASH equality, a wrong-typed value, an entry outside
-    // the key schema, for KeyConditionExpression and legacy KeyConditions
-    // alike (measured 2026-12-18), and ahead of the vector index refusal
-    // (measured 2026-12-23).
-    validate_select(&input)?;
 
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
