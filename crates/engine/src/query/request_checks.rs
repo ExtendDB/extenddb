@@ -62,7 +62,7 @@ pub(super) fn check_request(
         Ok(input) => input,
         Err(err) => {
             select_check?;
-            return Err(crate::deserialize_error(err));
+            return Err(crate::query_scan_deserialize_error(err));
         }
     };
 
