@@ -57,12 +57,19 @@ pub async fn handle_describe_stream(
     // found the stream (measured in us-east-1; the answers are quoted in
     // streams/describe_limit_tests.rs).
     let mut clauses = Vec::new();
-    if let Some(start) = &input.exclusive_start_shard_id
-        && start.chars().count() < SHARD_ID_MIN_LEN
-    {
+    let start_len = input
+        .exclusive_start_shard_id
+        .as_deref()
+        .map(|s| s.chars().count());
+    if start_len.is_some_and(|n| n < SHARD_ID_MIN_LEN) {
         clauses.push(clause(
             "exclusiveStartShardId",
             "have length greater than or equal to 28",
+        ));
+    } else if start_len.is_some_and(|n| n > SHARD_ID_MAX_LEN) {
+        clauses.push(clause(
+            "exclusiveStartShardId",
+            "have length less than or equal to 65",
         ));
     }
     clauses.extend(describe_filter::clauses(filter.as_ref()));
