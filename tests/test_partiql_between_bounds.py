@@ -58,6 +58,13 @@ DUPLICATES = (
     "One or more parameter values were invalid: Input collection [1, 1] contains duplicates! "
     "under root"
 )
+DUPLICATE_STRINGS = (
+    "One or more parameter values were invalid: Input collection [b, b] contains duplicates."
+)
+DUPLICATES_K = (
+    "One or more parameter values were invalid: Input collection [2, 2] contains duplicates! "
+    "under root.k"
+)
 IN_OPERANDS = (
     "IN operator must have a left hand argument of type Variable Reference and right hand "
     "argument of type Seq with at least one member"
@@ -184,6 +191,11 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_add(w, <<>>) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_add(w) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}", None, SET_ADD),
+    # A set written with a member twice ahead of the call is refused first.
+    (f"UPDATE \"t\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE {K}", None, DUPLICATES),
+    (f"UPDATE \"t\" SET y = <<'b', 'b'>>, x = set_add(z, <<'a'>>) WHERE {K}", None, DUPLICATE_STRINGS),
+    (f"UPDATE \"t\" SET y = <<1, 1>>, x = set_delete(z, <<'a'>>) WHERE {K}", None, DUPLICATES),
+    (f"UPDATE \"t\" SET y = {{'k': <<2, 2>>}}, x = set_add(z, <<'a'>>) WHERE {K}", None, DUPLICATES_K),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 'a'>> WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = a.* WHERE {K}", None, SET_ADD),
@@ -236,6 +248,10 @@ BATCHES = [
     ([UPDATE_K1], [ORDER]),
     ([SET_ADD_TWICE], [SET_ADD]),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], [SET_ADD]),
+    ([f"UPDATE \"t\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE {K}"], [DUPLICATES]),
+    ([f"UPDATE \"t\" SET y = <<'b', 'b'>>, x = set_add(z, <<'a'>>) WHERE {K}"], [DUPLICATE_STRINGS]),
+    ([f"UPDATE \"t\" SET y = <<1, 1>>, x = set_delete(z, <<'a'>>) WHERE {K}"], [DUPLICATES]),
+    ([f"UPDATE \"t\" SET y = {{'k': <<2, 2>>}}, x = set_add(z, <<'a'>>) WHERE {K}"], [DUPLICATES_K]),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], [SET_ADD]),
     *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], [message]) for statement, message in READ_AFTER_A_CALL],
@@ -253,6 +269,10 @@ TRANSACTIONS = [
     ([f"UPDATE \"t\" SET a = ? WHERE {K} AND y BETWEEN 9 AND 1"], 0, ORDER),
     ([SET_ADD_TWICE], 0, SET_ADD),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], 0, SET_ADD),
+    ([f"UPDATE \"t\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE {K}"], 0, DUPLICATES),
+    ([f"UPDATE \"t\" SET y = <<'b', 'b'>>, x = set_add(z, <<'a'>>) WHERE {K}"], 0, DUPLICATE_STRINGS),
+    ([f"UPDATE \"t\" SET y = <<1, 1>>, x = set_delete(z, <<'a'>>) WHERE {K}"], 0, DUPLICATES),
+    ([f"UPDATE \"t\" SET y = {{'k': <<2, 2>>}}, x = set_add(z, <<'a'>>) WHERE {K}"], 0, DUPLICATES_K),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], 0, SET_ADD),
     *[([statement], 0, message) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], 0, message) for statement, message in READ_AFTER_A_CALL],

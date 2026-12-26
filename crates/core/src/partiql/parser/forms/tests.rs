@@ -149,12 +149,50 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
         "y = y IS NULL",
         "y = y IS NOT MISSING",
         "y = [a]",
+        // A set that repeats a member is refused by the engine's value walk,
+        // after this refusal (see `values`).
+        "y = <<1, 1>>",
     ] {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
         assert_eq!(
             set_call_refusal(&sql),
             "The first argument to SET_ADD must equal the assignment value at 1:20:7",
             "{later}"
+        );
+    }
+}
+
+/// A set written with a member twice ahead of the call is refused first
+/// (measured by the reviewer on PR #2235, 2026-12-17: the set_add and
+/// set_delete statements answer the duplicate text on all three operations).
+#[test]
+fn a_set_written_with_a_member_twice_before_the_call_is_refused_first() {
+    for (sql, refusal) in [
+        (
+            "y = <<1, 1>>, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [1, 1] \
+             contains duplicates! under root",
+        ),
+        (
+            "y = <<'b', 'b'>>, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [b, b] \
+             contains duplicates.",
+        ),
+        (
+            "y = <<1, 1>>, x = set_delete(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [1, 1] \
+             contains duplicates! under root",
+        ),
+        (
+            "y = {'k': <<2, 2>>}, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root.k",
+        ),
+    ] {
+        assert_eq!(
+            err(&format!("{SET_AT}{sql} WHERE pk = 'p'")),
+            refusal,
+            "{sql}"
         );
     }
 }
@@ -166,7 +204,6 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
     const SIMPLE_PATH: &str = "Expected identifier for simple path";
     const LEFT_OVER: &str = "Unexpected token after expression";
     for later in [
-        "y = <<1, 1>>",
         "y = <<1, 'a'>>",
         "y = {1: 2}",
         "y = a.*",
@@ -303,15 +340,6 @@ fn set_delete_assigned_to_another_attribute_names_the_function() {
 fn set_add_of_an_empty_set_literal() {
     let sql = format!("{SET_AT}ss = set_add(ss, <<>>) WHERE pk = 'p'");
     assert_eq!(err(&sql), "Empty bags are not supported");
-}
-
-#[test]
-fn set_add_of_a_set_with_a_repeated_member_reports_the_duplicate() {
-    let sql = format!("{SET_AT}ss = set_add(ss, <<'x', 'x'>>) WHERE pk = 'p'");
-    assert_eq!(
-        err(&sql),
-        "One or more parameter values were invalid: Input collection [x, x] contains duplicates."
-    );
 }
 
 #[test]

@@ -1313,6 +1313,10 @@ NS_EQUAL = (
     "One or more parameter values were invalid: Input collection [1, 1.0] contains duplicates! "
     "under root"
 )
+NS_EQUAL_ZERO_FIRST = (
+    "One or more parameter values were invalid: Input collection [1.0, 1] contains duplicates! "
+    "under root.z"
+)
 
 
 @pytest.fixture(scope="module")
@@ -1343,6 +1347,44 @@ def raw_client(endpoint_url):
         ("UPDATE {t} SET v = <<>> WHERE pk = '{k}'", BAG_EMPTY),
         ("INSERT INTO {t} VALUE {{'pk':'{one}','sk':'b','v':<<1, 1.0>>}}", NS_EQUAL),
         ("UPDATE {t} SET v = <<1, 1.0>> WHERE pk = '{k}' AND sk = 'b'", NS_EQUAL),
+        # Sets of one map are checked in the order written, not by name (#1666).
+        (
+            "UPDATE {t} SET v = {{'z': <<1.0, 1>>, 'a': <<1, 1.0>>}} WHERE pk = '{k}' AND sk = 'b'",
+            NS_EQUAL_ZERO_FIRST,
+        ),
+        (
+            "INSERT INTO {t} VALUE {{'pk':'{one}','sk':'b','m':{{'b':<<1.0, 1>>,'a':<<2, 2.0>>}}}}",
+            NS_EQUAL_ZERO_FIRST.replace("root.z", "root.b"),
+        ),
+        # A set written with a member twice is met in its place in the order written.
+        (
+            "UPDATE {t} SET v = {{'z': <<1.0, 1>>, 'a': <<2, 2>>}} WHERE pk = '{k}' AND sk = 'b'",
+            NS_EQUAL_ZERO_FIRST,
+        ),
+        (
+            "INSERT INTO {t} VALUE {{'pk':'{one}','sk':'b','m':{{'z':<<1.0, 1>>,'a':<<2, 2>>}}}}",
+            NS_EQUAL_ZERO_FIRST,
+        ),
+        (
+            "UPDATE {t} SET v = <<1.0, 1>>, w = <<2, 2>> WHERE pk = '{k}' AND sk = 'b'",
+            NS_EQUAL_ZERO_FIRST.replace("root.z", "root"),
+        ),
+        (
+            "UPDATE {t} SET a = 1 WHERE pk = '{k}' AND sk = 'b' "
+            "AND m = {{'k': <<1.0, 1>>, 'j': <<1, 1.0>>}}",
+            NS_EQUAL_ZERO_FIRST.replace("root.z", "root.k"),
+        ),
+        (
+            "UPDATE {t} SET v = {{'z': <<1.0, 1, 1e200>>, 'a': <<2, 2.0>>}} "
+            "WHERE pk = '{k}' AND sk = 'b'",
+            "Number overflow. Attempting to store a number with magnitude larger than supported "
+            "range under root.z",
+        ),
+        (
+            "UPDATE {t} SET v = {{'b': <<>>, 'z': <<1.0, 1>>, 'a': <<1, 1.0>>}} "
+            "WHERE pk = '{k}' AND sk = 'b'",
+            BAG_EMPTY,
+        ),
     ],
 )
 def test_an_empty_bag_fails_only_its_statement(dynamodb_client, gtable, template, message):
