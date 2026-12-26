@@ -526,3 +526,106 @@ async fn a_refused_disable_writes_no_other_member() {
     }
     engine.pool.close().await;
 }
+
+/// The `StreamViewType` and the `v` of the new and old image of every record,
+/// oldest first. `None` is a missing image.
+type Views = Vec<(String, Option<String>, Option<String>)>;
+
+async fn record_views(engine: &SqliteEngine) -> Views {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT record_data FROM stream_records ORDER BY sequence_number")
+            .fetch_all(&engine.pool)
+            .await
+            .unwrap();
+    rows.iter()
+        .map(|r| {
+            let v: serde_json::Value = serde_json::from_str(r).unwrap();
+            let d = &v["dynamodb"];
+            let image_v = |k: &str| {
+                d.get(k)
+                    .and_then(|i| i["v"]["S"].as_str())
+                    .map(str::to_owned)
+            };
+            (
+                d["StreamViewType"].as_str().unwrap().to_owned(),
+                image_v("NewImage"),
+                image_v("OldImage"),
+            )
+        })
+        .collect()
+}
+
+async fn put_v(engine: &SqliteEngine, pk: &str, v: &str, view_type: StreamViewType) {
+    let key_info = engine.table_key_info(ACCOUNT, "t698").await.unwrap();
+    let item = serde_json::from_value(serde_json::json!({"pk": {"S": pk}, "v": {"S": v}})).unwrap();
+    let capture = StreamCapture {
+        view_type,
+        user_identity: None,
+        region: "us-east-1".into(),
+    };
+    engine
+        .put_item(
+            &key_info,
+            item,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&capture),
+        )
+        .await
+        .unwrap();
+}
+
+/// A write whose capture came from key info cached before a disable and an
+/// enable records with the new stream's view type and the right image of each
+/// side (the old item in the old image, the new item in the new image), for
+/// every pair of earlier and new view types.
+#[tokio::test]
+async fn a_stale_capture_records_with_the_view_type_of_the_stream_it_lands_in() {
+    use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
+    let engine = engine().await;
+    create(&engine, "t698", true).await;
+    let s = |x: Option<&str>| x.map(str::to_owned);
+    let name = |v: StreamViewType| {
+        serde_json::to_value(v)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut earlier = NewAndOldImages;
+    for (n, view) in [KeysOnly, NewAndOldImages, NewImage, OldImage, KeysOnly]
+        .into_iter()
+        .enumerate()
+    {
+        set_stream(&engine, "t698", serde_json::json!({"StreamEnabled": false}))
+            .await
+            .unwrap();
+        set_stream(
+            &engine,
+            "t698",
+            serde_json::json!({"StreamEnabled": true, "StreamViewType": name(view)}),
+        )
+        .await
+        .unwrap();
+        let before = record_views(&engine).await.len();
+        let pk = format!("k{n}");
+        put_v(&engine, &pk, "1", earlier).await;
+        put_v(&engine, &pk, "2", earlier).await;
+        let views = record_views(&engine).await;
+        let (new_1, new_2, old_2) = (
+            matches!(view, NewImage | NewAndOldImages).then_some("1"),
+            matches!(view, NewImage | NewAndOldImages).then_some("2"),
+            matches!(view, OldImage | NewAndOldImages).then_some("1"),
+        );
+        assert_eq!(
+            views[before..],
+            [
+                (name(view), s(new_1), None),
+                (name(view), s(new_2), s(old_2)),
+            ],
+            "stale capture {earlier:?} on a {view:?} stream"
+        );
+        earlier = view;
+    }
+}
