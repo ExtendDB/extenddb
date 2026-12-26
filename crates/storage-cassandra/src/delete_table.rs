@@ -185,6 +185,18 @@ impl CassandraEngine {
                 .map_err(|e| StorageError::Internal(format!("Drop index table: {e}")))?;
         }
 
+        // A request that holds the key info can reach any node, and a node
+        // that still lists the tables serves it. Every live node drops them
+        // before the catalog rows go, so none is served once this answers.
+        if let Err(e) = crate::migrations::wait_for_agreement(
+            &self.session,
+            crate::migrations::AGREEMENT_TIMEOUT,
+        )
+        .await
+        {
+            tracing::warn!("DeleteTable {}: {e}", input.table_name);
+        }
+
         // Delete catalog entries (indexes first due to FK)
         let delete_indexes_query =
             format!("DELETE FROM {catalog_keyspace}.indexes WHERE table_id = ?");

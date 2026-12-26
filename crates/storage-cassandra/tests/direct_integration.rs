@@ -36,6 +36,8 @@ mod consistency_shape;
 mod delete_item;
 #[path = "direct/deleting_window.rs"]
 mod deleting_window;
+#[path = "direct/dropped_data_table.rs"]
+mod dropped_data_table;
 #[path = "direct/groups.rs"]
 mod groups;
 #[path = "direct/gsi_worker_pass.rs"]
