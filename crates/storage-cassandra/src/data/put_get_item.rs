@@ -18,6 +18,13 @@ use crate::CassandraEngine;
 use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
+/// The conflict an attempt answers when another writer changed the item
+/// between its read and its write. A put that loses every attempt this way
+/// answers `Transient` (HTTP 503, which the SDKs retry), never
+/// `TransactionConflictException`: the service commits every unconditional
+/// put that races another on the same key (#802).
+const LOST_RACE: &str = "put_item lost its version check";
+
 /// What a conditional insert found: its answer, the old image being always
 /// absent, or a large delete's hold on the key, which the caller retries.
 enum Inserted {
@@ -63,6 +70,12 @@ impl CassandraEngine {
                 Err(StorageError::TransactionConflict(message))
                     if attempt == TTL_CLAIM_MAX_RETRIES =>
                 {
+                    if message == LOST_RACE {
+                        return Err(StorageError::Transient(format!(
+                            "{LOST_RACE} in {} attempts",
+                            TTL_CLAIM_MAX_RETRIES + 1
+                        )));
+                    }
                     return Err(StorageError::TransactionConflict(message));
                 }
                 // A lost OCC race (another writer committed between our read and
@@ -70,9 +83,10 @@ impl CassandraEngine {
                 // both conditional and unconditional puts. Retry against the new
                 // version: the inner call re-reads the current item and
                 // re-evaluates any condition against it. After exhausting retries,
-                // surface as TransactionConflict (DynamoDB's behaviour for
-                // persistent write contention). A genuine condition failure is
-                // returned as ConditionFailed *before* the write and is not retried.
+                // a lost race answers Transient (`LOST_RACE`) and any other
+                // conflict answers TransactionConflict. A genuine condition
+                // failure is returned as ConditionFailed *before* the write and
+                // is not retried.
                 Err(StorageError::TransactionConflict(_)) => {
                     super::update_item::occ_backoff(&key_info.account_id, attempt).await;
                 }
@@ -362,8 +376,10 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
-            let write_result = self
-                .occ_write(
+            let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
+                Ok(false)
+            } else {
+                self.occ_write(
                     &data_keyspace,
                     &ddb_table,
                     pk_text.as_ref(),
@@ -383,7 +399,8 @@ impl CassandraEngine {
                     ttl_claim,
                     mutation_timestamp,
                 )
-                .await;
+                .await
+            };
             // Released once the batches answered, as in `update_item_impl`.
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)
                 .await;
@@ -394,9 +411,7 @@ impl CassandraEngine {
                 // and write. This is NOT a condition failure: re-read and retry via
                 // the outer loop, which re-evaluates any condition against the new
                 // current item.
-                return Err(StorageError::TransactionConflict(
-                    "put_item lost OCC race (sort key)".to_owned(),
-                ));
+                return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
             }
 
             Ok(Ok(if return_old { old_item_opt } else { None }))
@@ -473,8 +488,10 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
-            let write_result = self
-                .occ_write(
+            let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
+                Ok(false)
+            } else {
+                self.occ_write(
                     &data_keyspace,
                     &ddb_table,
                     pk_text.as_ref(),
@@ -494,7 +511,8 @@ impl CassandraEngine {
                     ttl_claim,
                     mutation_timestamp,
                 )
-                .await;
+                .await
+            };
             // Released once the batches answered, as in `update_item_impl`.
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)
                 .await;
@@ -505,9 +523,7 @@ impl CassandraEngine {
                 // and write. This is NOT a condition failure: re-read and retry via
                 // the outer loop, which re-evaluates any condition against the new
                 // current item.
-                return Err(StorageError::TransactionConflict(
-                    "put_item lost OCC race (pk only)".to_owned(),
-                ));
+                return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
             }
 
             Ok(Ok(if return_old { old_item_opt } else { None }))

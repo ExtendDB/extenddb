@@ -12,12 +12,14 @@ On the MongoDB backend a put on a table with an index writes the item and its
 index entries in one transaction, so concurrent puts on one key abort each
 other and are retried. The retry loop stops after ten seconds, so under load
 ExtendDB may answer 503 ServiceUnavailable where the service answers 200, and
-a client with the SDK default retry mode retries it. What this test holds the
-backend to is the contract the retry loop gives: every call answers 200 or 503
-ServiceUnavailable, never 400 TransactionConflictException and never 500; the
-stored item is one writer's item, whole; and the index holds exactly one entry
-for it. These tests fail on a server that reports a lost race to the client as
-a 400 or a 500, or that sheds more than a tenth of the puts.
+a client with the SDK default retry mode retries it. On the Cassandra backend
+a put that loses its version check in all of its attempts is shed with the
+same 503 (#802). What this test holds the backend to is the contract the
+retry loop gives: every call answers 200 or 503 ServiceUnavailable, never 400
+TransactionConflictException and never 500; the stored item is one writer's
+item, whole; and the index holds exactly one entry for it. These tests fail
+on a server that reports a lost race to the client as a 400 or a 500, or
+that sheds more than a tenth of the puts.
 """
 
 from __future__ import annotations
@@ -135,7 +137,7 @@ def _gsi_entries(client, table: str, pk: str) -> list[str]:
 
 @pytest.mark.skipif(
     configured_backend() == "cassandra",
-    reason="Cassandra answers some of these puts with TransactionConflictException (#802)",
+    reason="Cassandra answers some of these puts 500 on a Paxos write timeout (#1401)",
 )
 def test_unconditional_puts_on_one_key_of_a_gsi_table_commit_or_are_shed(
     dynamodb_client, raw_clients, gsi_table

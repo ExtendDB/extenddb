@@ -267,7 +267,7 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
 
 /// The input of a table with a sort key when `sort_key` is set, and the key
 /// of its item `hot`.
-fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {
+pub(crate) fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {
     let mut input = table_input("ClaimTable");
     let mut key = key();
     if sort_key {
