@@ -32,11 +32,12 @@
 //!
 //! A body whose `ExpressionAttributeValues` holds a value the service cannot
 //! read as one type (a null, no type descriptor, an unknown one, more than
-//! one, a null payload) takes another order on the service. An invalid
-//! `Select` and `ReturnConsumedCapacity` are reported together, with the
-//! range faults in an older form, then the table ARN, the mix, the names and
-//! the values. Here the range checks above come first, then
-//! `unreadable_value_checks`.
+//! one, a null payload), or whose `ExpressionAttributeNames` holds a null
+//! name, takes another order on the service. An invalid `Select` and
+//! `ReturnConsumedCapacity` and the range faults are reported together, each
+//! naming its value, then the table ARN, names without an expression, the
+//! mix, the names keys, the values and last the null name as an empty name;
+//! see `unreadable_value_checks`.
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -50,13 +51,15 @@
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
 use extenddb_core::types::{AttributeValue, ScanInput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::query_key_values::{
-    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, non_empty, present,
+    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, has_null_name, non_empty, present,
     readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
+    unreadable::{names_without_expression, saturate_int32, values_without_expression},
     unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
 };
 
@@ -87,16 +90,19 @@ pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
-    validate_ranges(body)?;
-
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            segment_violations,
+            validate_table_arn_names_and_parameter_mix,
+            validate_body_segment_pairing,
+        );
     }
+    validate_ranges(body)?;
 
     validate_table_arn(body)?;
     crate::validate_enum_fields(
@@ -146,11 +152,96 @@ fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
     }
 }
 
-/// The checks `unreadable_value_checks` makes after the enums: the table ARN,
-/// then the parameter mix.
-fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+/// The checks `unreadable_value_checks` makes after the enums and the ranges:
+/// the table ARN, names without an expression, the parameter mix, then
+/// values without an expression.
+fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
     validate_table_arn(body)?;
-    validate_parameter_mix(body)
+    names_without_expression(body, &["FilterExpression", "ProjectionExpression"])?;
+    validate_parameter_mix(body)?;
+    values_without_expression(body, &[ExpressionKind::Filter])
+}
+
+/// The `TotalSegments` and `Segment` range clauses `unreadable_value_checks`
+/// reports with the enums and `Limit`, in that order, each naming its value
+/// (measured 2026-12-25, each body twice, beside `{"#a": null}` or
+/// `{"S": "a", "X": "1"}`: `TotalSegments` 0 beside `Segment` -1 answers
+/// `2 validation errors detected: Value '0' at 'totalSegments' ...; Value
+/// '-1' at 'segment' ...`, and `Segment` -1 beside `Limit` 0 lists the
+/// segment clause first).
+fn segment_violations(body: &Value) -> (Option<String>, Option<String>) {
+    let get = |field: &str| body.get(field).and_then(Value::as_i64).map(saturate_int32);
+    let clause = |value: i64, name: &str, bound: &str| {
+        format!(
+            "Value '{value}' at '{name}' failed to satisfy constraint: Member must have value {bound}"
+        )
+    };
+    let total = get("TotalSegments").and_then(|total| match total {
+        ..1 => Some(clause(total, "totalSegments", "greater than or equal to 1")),
+        1_000_001.. => Some(clause(
+            total,
+            "totalSegments",
+            "less than or equal to 1000000",
+        )),
+        _ => None,
+    });
+    let segment = get("Segment").and_then(|segment| match segment {
+        ..0 => Some(clause(segment, "segment", "greater than or equal to 0")),
+        1_000_000.. => Some(clause(segment, "segment", "less than or equal to 999999")),
+        _ => None,
+    });
+    (total, segment)
+}
+
+/// [`validate_segment_pairing`] on the raw body, a null member read as an
+/// absent one. A member that is not an integer is left to the handler.
+fn validate_body_segment_pairing(body: &Value) -> Result<(), DynamoDbError> {
+    let read = |field: &str| match body.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_i64().map(Some),
+    };
+    match (read("Segment"), read("TotalSegments")) {
+        (Some(segment), Some(total_segments)) => validate_segment_pairing(segment, total_segments),
+        _ => Ok(()),
+    }
+}
+
+/// `Segment` and `TotalSegments` go together, and `Segment` is below
+/// `TotalSegments`, with one text per direction. `handle_scan` checks this
+/// after the expressions. Beside a null name or a value the service cannot
+/// read, `unreadable_value_checks` checks it after the start key and ahead of
+/// the names keys and the values (measured 2026-12-25, each body twice: beside
+/// `{"#a": null}` or `{"S": "a", "X": "1"}`, `Segment` 0 alone, `TotalSegments`
+/// 2 alone or with a null `Segment`, and `Segment` 5 or 2 with `TotalSegments`
+/// 2 answer these texts beside an invalid names key, `{"N": "bob"}` or an
+/// empty values map).
+///
+/// # Errors
+///
+/// `ValidationException` with the service's text for the first fault.
+pub(crate) fn validate_segment_pairing(
+    segment: Option<i64>,
+    total_segments: Option<i64>,
+) -> Result<(), DynamoDbError> {
+    match (segment, total_segments) {
+        (Some(_), None) => Err(DynamoDbError::ValidationException(
+            "The TotalSegments parameter is required but was not present in the request when \
+             Segment parameter is present"
+                .to_owned(),
+        )),
+        (None, Some(_)) => Err(DynamoDbError::ValidationException(
+            "The Segment parameter is required but was not present in the request when \
+             parameter TotalSegments is present"
+                .to_owned(),
+        )),
+        (Some(segment), Some(total)) if segment >= total => {
+            Err(DynamoDbError::ValidationException(format!(
+                "The Segment parameter is zero-based and must be less than parameter \
+                 TotalSegments: Segment: {segment} is not less than TotalSegments: {total}"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The expression and non-expression parameter mix check.
@@ -233,5 +324,9 @@ fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod null_name_order_tests;
+#[cfg(test)]
+mod null_name_tests;
 #[cfg(test)]
 mod tests;

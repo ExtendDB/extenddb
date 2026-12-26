@@ -10,10 +10,12 @@
 //! reads it as an empty name and reports it last (see [`empty_name_fault`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::QueryInput;
+use extenddb_core::types::{AttributeValue, QueryInput};
 use serde_json::{Map, Value};
 
 use super::{
@@ -133,8 +135,12 @@ fn null_value() -> Value {
 ///    'returnConsumedCapacity' failed to satisfy constraint: ...; Value '0' at
 ///    'limit' failed to satisfy constraint: Member must have value greater
 ///    than or equal to 1`;
-/// 2. the expression and non-expression parameter mix, which
-///    `validate_parameter_mix` checks with the operation's members;
+///    `range_violations` adds the operation's own range clauses between the
+///    enums and `Limit` (the `Scan` segment fields);
+/// 2. the checks `validate_parameter_mix` makes with the operation's members:
+///    the length of the table name of a table ARN, then names without an
+///    expression (see [`names_without_expression`]), then the expression and
+///    non-expression parameter mix;
 /// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
@@ -187,28 +193,37 @@ fn null_value() -> Value {
 pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
+    range_violations: fn(&Value) -> (Option<String>, Option<String>),
     validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
+    validate_segment_pairing: fn(&Value) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
-    let mut violations: Vec<String> = [
+    let (total_segments, segment) = range_violations(body);
+    let limit = body
+        .get("Limit")
+        .and_then(Value::as_i64)
+        .map(saturate_int32)
+        .filter(|limit| *limit < 1)
+        .map(|limit| {
+            format!(
+                "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
+                 greater than or equal to 1"
+            )
+        });
+    let violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
+        total_segments,
         enum_violation(
             body,
             "ReturnConsumedCapacity",
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
+        segment,
+        limit,
     ]
     .into_iter()
     .flatten()
     .collect();
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        violations.push(format!(
-            "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
-             greater than or equal to 1"
-        ));
-    }
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(
@@ -219,7 +234,29 @@ pub(crate) fn unreadable_value_checks(
     }
 
     validate_parameter_mix(body)?;
+    // A fault in `ExclusiveStartKey` comes next, then the `Segment` pairing,
+    // ahead of the names keys, an empty values map and the values (measured
+    // 2026-12-25, each body twice: `{"pk": {}}` beside `{"#a": null}` answers
+    // the start key text beside an invalid names key, a number that is not a
+    // number, an empty values map and a `Segment` with no `TotalSegments`, and
+    // beside `{"S": "a", "X": "1"}` and that `Segment`; the pairing text
+    // answers beside the first three).
+    let null_name = has_null_name(body);
+    let start_key = start_key_fault(body);
+    if let Some(fault @ DynamoDbError::ValidationException(_)) = start_key {
+        return Err(fault);
+    }
+    validate_segment_pairing(body)?;
     validate_name_keys(body)?;
+    if body
+        .get("ExpressionAttributeValues")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        return Err(DynamoDbError::ValidationException(
+            "ExpressionAttributeValues must not be empty".to_owned(),
+        ));
+    }
 
     // The values the service cannot read first, in the order it walks the map
     // (see [`hash_map_order`]). Beside a null name, the values it can read
@@ -228,7 +265,6 @@ pub(crate) fn unreadable_value_checks(
     // "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both value
     // orders, as do four other bodies with the set fault in `:a` and bob in
     // `:b`.
-    let null_name = has_null_name(body);
     let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = hash_map_order(values)
         .into_iter()
         .partition(|(_, value)| unreadable(value));
@@ -253,18 +289,23 @@ pub(crate) fn unreadable_value_checks(
     if !null_name {
         return validate_names(body);
     }
-    // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
-    // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
-    // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
-    // as a name keeps the empty name text, as on `main`. A start key with an
-    // unknown type descriptor is left to the handler's deserializer, which
-    // answers its `SerializationException` as it did on `main` (not measured
-    // on DynamoDB).
-    match start_key_fault(body) {
-        Some(fault @ DynamoDbError::ValidationException(_)) => Err(fault),
+    // An empty string as a name keeps the empty name text, as on `main`. A
+    // start key with an unknown type descriptor is left to the handler's
+    // deserializer, which answers its `SerializationException` as it did on
+    // `main` (not measured on DynamoDB).
+    match start_key {
         Some(_) => Ok(()),
         None => empty_name_fault(body),
     }
+}
+
+/// `value` read as the 32-bit integer the service reads a `Limit`, `Segment`
+/// or `TotalSegments` as: a value outside that range is echoed as its bound
+/// (measured 2026-12-25, each body twice beside `{"#a": null}`: `Segment`
+/// 99999999999 answers `Value '2147483647'`, `Limit` -3000000000 answers
+/// `Value '-2147483648'`).
+pub(crate) fn saturate_int32(value: i64) -> i64 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
 }
 
 /// The deserializer's fault for the `ExclusiveStartKey` of
@@ -283,7 +324,7 @@ fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
 }
 
 /// Whether `ExpressionAttributeNames` holds a null name.
-pub(super) fn has_null_name(body: &Value) -> bool {
+pub(crate) fn has_null_name(body: &Value) -> bool {
     empty_names(body).any(|(_, name)| name.is_null())
 }
 
@@ -357,4 +398,64 @@ fn enum_violation(body: &Value, field: &str, api_name: &str, valid: &[&str]) -> 
             valid.join(", ")
         )
     })
+}
+
+/// Refuse an `ExpressionAttributeNames` map in a request that carries none of
+/// `expressions`, with the text the handler gives. Beside a null name or a
+/// value the service cannot read, the service makes this check after the
+/// table ARN and ahead of the mix and every later check (measured 2026-12-25,
+/// each body twice: on `Scan` without an expression and on `Query` with
+/// `KeyConditions`, `{"#a": null}` beside `{"N": "bob"}`, an invalid key,
+/// `{"S": "a", "X": "1"}` or values with no expression answers this text, and
+/// beside a short table ARN or an invalid `Select` that fault's text).
+pub(crate) fn names_without_expression(
+    body: &Value,
+    expressions: &[&str],
+) -> Result<(), DynamoDbError> {
+    let Some(names) = body.get("ExpressionAttributeNames") else {
+        return Ok(());
+    };
+    let names: HashMap<String, String> = names
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| (key.clone(), String::new()))
+        .collect();
+    let used = expressions
+        .iter()
+        .any(|member| super::present(body, member));
+    extenddb_core::expression::validate_expression_param_usage(Some(&names), used, None, true, &[])
+}
+
+/// Refuse a non-empty `ExpressionAttributeValues` map in a request that
+/// carries none of `expressions`, with the handler's text naming each of
+/// `expressions` as null. Beside a null name or a value the service cannot
+/// read, the service makes this check after the mix and ahead of the start
+/// key, the `Segment` pairing, the names keys and the values (measured
+/// 2026-12-25, each body twice: a `ProjectionExpression` with values answers
+/// `ExpressionAttributeValues can only be specified when using expressions:
+/// FilterExpression is null` on `Scan`, and `...: FilterExpression and
+/// KeyConditionExpression are null` on `Query` with `KeyConditions`; beside
+/// `AttributesToGet` the mix text answers).
+pub(crate) fn values_without_expression(
+    body: &Value,
+    expressions: &[ExpressionKind],
+) -> Result<(), DynamoDbError> {
+    let values: HashMap<String, AttributeValue> = body
+        .get("ExpressionAttributeValues")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| (key.clone(), AttributeValue::Null))
+        .collect();
+    let used = expressions
+        .iter()
+        .any(|kind| super::present(body, kind.as_str()));
+    extenddb_core::expression::validate_expression_param_usage(
+        None,
+        true,
+        Some(&values),
+        used,
+        expressions,
+    )
 }
