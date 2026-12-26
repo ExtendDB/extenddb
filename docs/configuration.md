@@ -13,7 +13,7 @@ The keys below are static: a change takes effect at the next server start. Setti
 
 ## Top-level keys
 
-These keys sit at the top level and must appear before the first [section] header of the file. A top-level key placed after a header lands inside that section. Every section except [storage] and the sections of the other backends then refuses to start the server with "unknown field" and the key named. [storage] reads only `backend` and the section of the binary's own backend, and drops any other key without an error. A binary does not read the sections of the other backends.
+These keys sit at the top level and must appear before the first [section] header of the file. A top-level key placed after a header lands inside that section. Every section except the sections of the other backends then refuses to start the server with "unknown field" and the key named; [storage] refuses it with "unknown key". A binary does not read the sections of the other backends.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -50,7 +50,7 @@ Transport Layer Security (TLS) is mandatory. `extenddb init` generates a self-si
 
 ## `[storage]`
 
-Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
+Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. Any key or table under [storage] other than `backend` and the four backend sections, such as [storage.tls] written for [storage.cassandra.tls], is refused with "unknown key" and the key named. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
 
 | Key | Default | Description |
 |-----|---------|-------------|
