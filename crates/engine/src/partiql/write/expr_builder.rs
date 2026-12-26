@@ -15,6 +15,48 @@ use super::{av_type_label, to_json_value};
 use crate::partiql::bind_parameter;
 use crate::partiql::expr_bridge::compare_symbol;
 
+fn arith_symbol(op: ArithOp) -> &'static str {
+    match op {
+        ArithOp::Add => "+",
+        ArithOp::Sub => "-",
+    }
+}
+
+/// The refusal of the operands of one arithmetic operator, left side first.
+fn operand_type_refusal_here(
+    left: &Operand,
+    symbol: &str,
+    right: &Operand,
+    params: &[AttributeValue],
+) -> Option<String> {
+    [left, right].into_iter().find_map(|side| {
+        side.not_a_number(params).map(|av| {
+            format!(
+                "Incorrect operand type for operator or function; operator or function: {symbol}, operand type: {}",
+                av_type_label(av)
+            )
+        })
+    })
+}
+
+/// The first operand-type refusal of an arithmetic operator anywhere in
+/// `operand`. The service gives it before it reads the table (measured
+/// 2026-12-13, on a table that does not exist), so the statement checks run
+/// this ahead of the table lookup. The innermost operator comes first: the
+/// left subtree, then the right, then the operator's own operands (measured
+/// 2026-12-15).
+pub(crate) fn operand_type_refusal(operand: &Operand, params: &[AttributeValue]) -> Option<String> {
+    match operand {
+        Operand::Arith(left, op, right) => operand_type_refusal(left, params)
+            .or_else(|| operand_type_refusal(right, params))
+            .or_else(|| operand_type_refusal_here(left, arith_symbol(*op), right, params)),
+        Operand::Function(_, args) => args
+            .iter()
+            .find_map(|arg| operand_type_refusal(arg, params)),
+        Operand::Literal(_) | Operand::Parameter(_) | Operand::Path(_) => None,
+    }
+}
+
 // --- expression builder ---------------------------------------------------
 
 /// Allocates `#name` / `:value` placeholders and the maps the classic handlers
@@ -76,10 +118,7 @@ impl ExprBuilder {
             }
             Operand::Path(path) => self.path(path),
             Operand::Arith(left, op, right) => {
-                let symbol = match op {
-                    ArithOp::Add => "+",
-                    ArithOp::Sub => "-",
-                };
+                let symbol = arith_symbol(*op);
                 // The service type-checks an inline literal operand of an
                 // arithmetic expression up front, and a `?` bound to a value
                 // as it does the same literal (measured 2026-12-13): a value
@@ -87,13 +126,8 @@ impl ExprBuilder {
                 // operator and the type, distinct from the generic runtime
                 // message a string ATTRIBUTE operand produces in the classic
                 // evaluator.
-                for side in [left.as_ref(), right.as_ref()] {
-                    if let Some(av) = side.not_a_number(params) {
-                        return Err(DynamoDbError::ValidationException(format!(
-                            "Incorrect operand type for operator or function; operator or function: {symbol}, operand type: {}",
-                            av_type_label(av)
-                        )));
-                    }
+                if let Some(message) = operand_type_refusal_here(left, symbol, right, params) {
+                    return Err(DynamoDbError::ValidationException(message));
                 }
                 let left = self.grouped(left, params)?;
                 let right = self.grouped(right, params)?;

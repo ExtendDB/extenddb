@@ -306,10 +306,9 @@ impl Parser {
     }
 
     /// Note the operands of a `+` or a `-` in a SET value, once both are
-    /// read. The translation refuses an operand that is a literal, or a `?`
-    /// bound to a value, that is not a number for its type, after the table
-    /// lookup. The service reports that refusal before the table lookup and
-    /// ahead of the operator count of the SET values when the operator and
+    /// read. The engine's statement checks refuse an operand that is a
+    /// literal, or a `?` bound to a value, that is not a number for its type,
+    /// before the table lookup. The service reports that refusal ahead of the operator count of the SET values when the operator and
     /// its operands hold no more than the 301st operator, and the count
     /// otherwise (measured 2026-12-13 with each literal type and each
     /// parameter type on either side). The count is then not reported, and
