@@ -24,7 +24,7 @@
 
 use serde_json::Value;
 
-use extenddb_core::error::{DynamoDbError, validation_errors};
+use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 
 /// The values of `ProjectionType`, in the service's order.
 const PROJECTION_TYPES: &[&str] = &["ALL", "INCLUDE", "KEYS_ONLY"];
@@ -241,10 +241,12 @@ const UPDATE_TABLE: &[(&str, Shape)] = &[
     ),
 ];
 
-/// Each member outside its set or over its length: the value sent, the
-/// member's path and the constraint it fails.
+/// Each member constraint fault of the body: the value sent (`None` for a
+/// missing member, which the service writes as `Value null`), the member's
+/// path and the constraint it fails. [`crate::table_constraints`] records
+/// the faults this module does not.
 #[derive(Default)]
-pub(crate) struct EnumFaults(Vec<(String, String, String)>);
+pub(crate) struct EnumFaults(pub(crate) Vec<(Option<String>, String, String)>);
 
 impl EnumFaults {
     pub(crate) fn create_table(body: &mut Value) -> Result<Self, DynamoDbError> {
@@ -253,6 +255,8 @@ impl EnumFaults {
         faults.sse_specification(body);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
+        faults.table_members(body);
+        faults.create_table_members(body);
         faults.member_types(body, CREATE_TABLE)
     }
 
@@ -260,6 +264,8 @@ impl EnumFaults {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexUpdates", true);
         faults.stream_view_type(body);
+        faults.table_members(body);
+        faults.update_table_members(body);
         faults.member_types(body, UPDATE_TABLE)
     }
 
@@ -269,6 +275,12 @@ impl EnumFaults {
     /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
     /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
     /// not hold.
+    /// The `SerializationException` of an `UpdateTable` member of the wrong
+    /// JSON type, whatever else the body holds.
+    pub(crate) fn update_table_type_fault(body: &Value) -> Option<DynamoDbError> {
+        wrong_type(body, &[TABLE, UPDATE_TABLE])
+    }
+
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
         if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
@@ -281,15 +293,27 @@ impl EnumFaults {
             return Ok(());
         }
         // The first ten faults in the service's order, and the count says 10
-        // too (measured 2026-12-02 with twelve enum faults).
-        let faults: Vec<(&str, &str, &str)> = self
-            .0
-            .iter()
+        // too (measured 2026-12-02 with twelve enum faults and 2026-12-24
+        // with eleven faults of five members).
+        let mut faults: Vec<_> = self.0.iter().collect();
+        faults.sort_by_cached_key(|(_, path, _)| crate::table_constraints::member_order(path));
+        let clauses: Vec<String> = faults
+            .into_iter()
             .take(crate::request_limits::MAX_PARTS)
-            .map(|(value, path, constraint)| (value.as_str(), path.as_str(), constraint.as_str()))
+            .map(|(value, path, constraint)| match value {
+                Some(value) => {
+                    format!(
+                        "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
+                    )
+                }
+                None => {
+                    format!("Value null at '{path}' failed to satisfy constraint: {constraint}")
+                }
+            })
             .collect();
-        let message = validation_errors(&faults);
-        Err(DynamoDbError::ValidationException(message))
+        Err(DynamoDbError::ValidationException(
+            validation_errors_detected(&clauses),
+        ))
     }
 
     /// The `Projection.ProjectionType` of each element of the list `member`,
@@ -302,8 +326,14 @@ impl EnumFaults {
             ("/Projection/ProjectionType", "")
         };
         let path = format!("{}{}", member[..1].to_ascii_lowercase(), &member[1..]);
+        let start = self.0.len();
         let elements = body.get_mut(member).and_then(Value::as_array_mut);
         for (i, element) in elements.into_iter().flatten().enumerate() {
+            // Later faults of a long list are never listed; see
+            // `crate::table_constraints`.
+            if self.0.len() - start >= crate::request_limits::MAX_PARTS {
+                break;
+            }
             let at = format!("{path}.{}.member{segment}.projection.projectionType", i + 1);
             self.one_of(element.pointer_mut(pointer), at, PROJECTION_TYPES);
         }
@@ -319,7 +349,7 @@ impl EnumFaults {
                 crate::request_limits::length_constraint(key, KMS_MASTER_KEY_ID_MAX)
         {
             self.0.push((
-                key.to_owned(),
+                Some(key.to_owned()),
                 "sSESpecification.kMSMasterKeyId".to_owned(),
                 constraint,
             ));
@@ -341,13 +371,13 @@ impl EnumFaults {
 
     /// A string `value` outside `valid`. The member then holds the first
     /// value of `valid`, so that the read goes on past it.
-    fn one_of(&mut self, value: Option<&mut Value>, path: String, valid: &[&str]) {
+    pub(crate) fn one_of(&mut self, value: Option<&mut Value>, path: String, valid: &[&str]) {
         if let Some(value) = value
             && let Some(sent) = value.as_str()
             && !valid.contains(&sent)
         {
             let constraint = crate::enum_constraint(valid);
-            self.0.push((sent.to_owned(), path, constraint));
+            self.0.push((Some(sent.to_owned()), path, constraint));
             *value = Value::from(valid[0]);
         }
     }
@@ -379,9 +409,13 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
                 None
             }
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
-                .iter()
-                .find_map(|element| wrong_type(element, &[inner])),
+            // The service skips a null element (measured 2026-12-24).
+            (&List(inner), Value::Array(list))
+                if list.iter().all(|e| e.is_object() || e.is_null()) =>
+            {
+                list.iter()
+                    .find_map(|element| wrong_type(element, &[inner]))
+            }
             _ => Some(crate::serialization_exception(name.clone())),
         }
     })
