@@ -6705,6 +6705,101 @@
           ]
         }
       ]
+    },
+    {
+      "name": "TransactGetItems refuses a table name of 2 characters before the lookup",
+      "op": "TransactGetItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Get": {
+              "TableName": "ab",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'ab' at 'transactItems.1.member.get.tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "TransactGetItems lists every table name of a bad length in one message",
+      "op": "TransactGetItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Get": {
+              "TableName": "ab",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          },
+          {
+            "Get": {
+              "TableName": "x",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "2 validation errors detected: Value 'ab' at 'transactItems.1.member.get.tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value 'x' at 'transactItems.2.member.get.tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "TransactGetItems lists an empty table name and one over 1024 characters alone",
+      "op": "TransactGetItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Get": {
+              "TableName": "",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          },
+          {
+            "Get": {
+              "TableName": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "2 validation errors detected: Value at 'TransactItems.0.member.Get.TableName' failed to satisfy constraint: Member must have length greater than or equal to 1; Value at 'TransactItems.1.member.Get.TableName' failed to satisfy constraint: Member must have length less than or equal to 1024"
+        }
+      ]
     }
   ]
 }

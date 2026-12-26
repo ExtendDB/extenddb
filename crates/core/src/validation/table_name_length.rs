@@ -322,6 +322,83 @@ pub fn check_transact_member_bound<'a>(
     Err(member_error(over))
 }
 
+/// The `TransactGetItems` names outside the bounds of the `TableName` member,
+/// each `(Get index, name)` in request order: every empty one and every one
+/// over 1024 characters and over the deployment's maximum `max`, a table ARN
+/// included, at `TransactItems.<n>.member.Get.TableName` with `n` counted
+/// from 0. The service lists them alone, ahead of every other name fault of
+/// the request, and lists the first 10 of them (measured 2026-12-24).
+///
+/// # Errors
+///
+/// `ValidationException` listing each such name, up to 10.
+pub fn check_transact_get_member_bounds<'a>(
+    names: impl IntoIterator<Item = (usize, &'a str)>,
+    max: usize,
+) -> Result<(), DynamoDbError> {
+    let clauses: Vec<(String, &'static str)> = names
+        .into_iter()
+        .filter_map(|(i, name)| {
+            let clause = if name.is_empty() {
+                MEMBER_TOO_SHORT
+            } else if name.chars().count() > MEMBER_MAX.max(max) {
+                MEMBER_TOO_LONG
+            } else {
+                return None;
+            };
+            Some((format!("TransactItems.{i}.member.Get.TableName"), clause))
+        })
+        .take(10)
+        .collect();
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    Err(member_error(clauses))
+}
+
+/// The table names of a bad length in the Gets of a `TransactGetItems`
+/// request, given in request order, with the deployment's bounds: the names
+/// of [`check_transact_get_member_bounds`], or else every Get's length fault
+/// in one message (measured 2026-12-24). A table ARN takes the fault of its
+/// table name's length. The service answers them ahead of the projection and
+/// key checks.
+///
+/// # Errors
+///
+/// `ValidationException` listing each such name.
+pub fn validate_transact_get_names(
+    names: &[&str],
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    check_transact_get_member_bounds(
+        names.iter().copied().enumerate(),
+        limits.max_table_name_length,
+    )?;
+    let bounds = table_name_bounds(limits);
+    let located: Vec<(&str, String, &str)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &name)| {
+            let clause = if name.starts_with("arn:") {
+                item_arn_length_clause(name)
+            } else {
+                length_clause(name, bounds)
+            };
+            Some((name, transact_name_location(i, "Get"), clause?))
+        })
+        .collect();
+    if located.is_empty() {
+        return Ok(());
+    }
+    let faults: Vec<(&str, &str, &str)> = located
+        .iter()
+        .map(|(name, location, clause)| (*name, location.as_str(), *clause))
+        .collect();
+    Err(DynamoDbError::ValidationException(validation_errors(
+        &faults,
+    )))
+}
+
 /// The clause of a `TransactItems` action that holds no operation, which the
 /// service reports at `transactItems` with an empty value (measured
 /// 2026-12-07).
