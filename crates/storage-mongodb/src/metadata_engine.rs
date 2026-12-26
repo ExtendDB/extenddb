@@ -43,6 +43,30 @@ fn extract_id_fields(doc: &Document) -> (String, String) {
     (account_id, table_name)
 }
 
+/// The filter of the `update_ttl` write. A disable also matches
+/// `ttl_attribute`, so it applies only while TTL is on for the attribute the
+/// engine read; `update_one` on one document is atomic, so two concurrent
+/// disables cannot both match. An enable has no condition on the attribute.
+fn ttl_update_filter(
+    account_id: &str,
+    table_name: &str,
+    enabled: bool,
+    attribute_name: &str,
+) -> Document {
+    let mut filter = doc! {
+        "_id": { "account_id": account_id, "table_name": table_name },
+        // DELETING is admitted beside ACTIVE: the service runs
+        // UpdateTimeToLive's ordinary rules during the window and the write
+        // lands on the catalog document the delete then removes (measured
+        // 2026-10-25). The other non-ACTIVE statuses keep their refusal.
+        "table_status": { "$in": ["ACTIVE", "DELETING"] },
+    };
+    if !enabled {
+        filter.insert("ttl_attribute", attribute_name);
+    }
+    filter
+}
+
 impl MetadataEngine for MongoEngine {
     fn describe_ttl(
         &self,
@@ -85,6 +109,7 @@ impl MetadataEngine for MongoEngine {
         Box::pin(async move {
             let coll = self.catalog_db.collection::<Document>("tables");
 
+            let filter = ttl_update_filter(&account_id, &table_name, enabled, &attribute_name);
             let ttl_val = if enabled {
                 mongodb::bson::Bson::String(attribute_name)
             } else {
@@ -93,15 +118,7 @@ impl MetadataEngine for MongoEngine {
 
             let result = coll
                 .update_one(
-                    // DELETING is admitted beside ACTIVE: the service runs
-                    // UpdateTimeToLive's ordinary rules during the window and
-                    // the write lands on the catalog document the delete then
-                    // removes (measured 2026-10-25). The other non-ACTIVE
-                    // statuses keep their refusal.
-                    doc! {
-                        "_id": { "account_id": &account_id, "table_name": &table_name },
-                        "table_status": { "$in": ["ACTIVE", "DELETING"] },
-                    },
+                    filter,
                     doc! {
                         "$set": {
                             "ttl_attribute": ttl_val,
@@ -122,6 +139,11 @@ impl MetadataEngine for MongoEngine {
 
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
+                    Some(table)
+                        if matches!(table.get_str("table_status"), Ok("ACTIVE" | "DELETING")) =>
+                    {
+                        Err(StorageError::ConditionFailed(None))
+                    }
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }
@@ -559,6 +581,32 @@ impl MetadataEngine for MongoEngine {
             }
             Ok(results)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ttl_update_filter;
+    use mongodb::bson::doc;
+
+    #[test]
+    fn a_disable_matches_only_the_attribute_it_read() {
+        let disable = ttl_update_filter("123456789012", "t", false, "ttl");
+        assert_eq!(disable.get_str("ttl_attribute"), Ok("ttl"));
+        assert_eq!(
+            disable.get_document("table_status"),
+            Ok(&doc! { "$in": ["ACTIVE", "DELETING"] })
+        );
+    }
+
+    #[test]
+    fn an_enable_has_no_condition_on_the_attribute() {
+        let enable = ttl_update_filter("123456789012", "t", true, "ttl");
+        assert!(!enable.contains_key("ttl_attribute"), "{enable}");
+        assert_eq!(
+            enable.get_document("table_status"),
+            Ok(&doc! { "$in": ["ACTIVE", "DELETING"] })
+        );
     }
 }
 
