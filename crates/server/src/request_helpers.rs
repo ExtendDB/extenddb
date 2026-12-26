@@ -198,6 +198,11 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
+    // TransactWriteItems lists its token, count and member-bound name faults
+    // ahead of a name outside the pattern (see `transact_write_members`).
+    if operation == "TransactWriteItems" {
+        extenddb_engine::check_transact_write_members(input, &state.limits)?;
+    }
     crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);

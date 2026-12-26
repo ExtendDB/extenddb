@@ -4383,7 +4383,7 @@
       ]
     },
     {
-      "name": "table names: TransactWriteItems with an empty member TableName answers ResourceNotFoundException",
+      "name": "table names: TransactWriteItems with an empty member TableName answers the length clause at the member",
       "op": "TransactWriteItems",
       "body": {
         "TransactItems": [
@@ -4399,11 +4399,11 @@
           }
         ]
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value at 'TransactItems.0.member.Put.TableName' failed to satisfy constraint: Member must have length greater than or equal to 1"
         }
       ]
     },
