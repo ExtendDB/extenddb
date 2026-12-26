@@ -65,6 +65,7 @@ fn statement_condition_err(expr: &str, m: &ExpressionMaps, function_operands: bo
     match validate_condition_semantics(
         &parsed,
         list_index,
+        false,
         m,
         ExpressionKind::Condition,
         function_operands,

@@ -143,6 +143,8 @@ mod condition_rules;
 mod errors;
 mod refs;
 #[cfg(test)]
+mod reserved_condition_tests;
+#[cfg(test)]
 mod reserved_tests;
 #[cfg(test)]
 mod tests;

@@ -141,7 +141,7 @@ impl Projection {
     ) -> Result<Self, DynamoDbError> {
         let mut resolved = Vec::with_capacity(paths.len());
         for path in paths.iter().filter(|path| !path.is_empty()) {
-            check_path_refs(path, list_index, maps, ExpressionKind::Projection)?;
+            check_path_refs(path, list_index, maps, ExpressionKind::Projection, false)?;
             let path = resolve_path(path, maps)?;
             if reject_overlap {
                 check_overlap(&resolved, &path)?;

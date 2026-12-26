@@ -119,26 +119,41 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-/// Tokenize, reserved-word check, and parse a required `ConditionExpression`,
+const DEPTH_EXCEEDED: &str = "expression nesting depth exceeded";
+
+/// Tokenize and parse a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
 /// `check_expression_size_with`). Also returns the first list index of the
 /// expression above 2147483647, which the semantic pass refuses.
+///
+/// A reserved word is a fault of the semantic walk, after every syntax error
+/// (see `validate_condition_semantics`).
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
-/// reserved-word errors.
+/// Returns `DynamoDbError::ValidationException` for over-size and syntax errors.
 pub fn parse_condition_expr_with(
     expr: &str,
     limits: &LimitsConfig,
     include_length: bool,
 ) -> Result<(Expr, Option<String>), DynamoDbError> {
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
-    tokenize_expression(expr, limits)
+    tokenize_with_limit(expr, limits.max_expression_tokens)
         .and_then(|tokens| {
-            let parsed = parse_condition_from(&tokens, expr, limits.max_expression_depth)?;
+            let parsed = match parse_condition_from(&tokens, expr, limits.max_expression_depth) {
+                Ok(parsed) => parsed,
+                // The service has no depth limit, so a reserved word anywhere
+                // comes before the refusal of the depth.
+                Err(DynamoDbError::ValidationException(msg))
+                    if limits.enforce_reserved_keywords && msg.ends_with(DEPTH_EXCEEDED) =>
+                {
+                    validate_no_reserved_words(&tokens)?;
+                    return Err(DynamoDbError::ValidationException(msg));
+                }
+                Err(err) => return Err(err),
+            };
             Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
         })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
@@ -251,6 +266,7 @@ pub fn parse_condition_checked(
     validate_condition_semantics(
         &parsed,
         list_index.as_deref(),
+        limits.enforce_reserved_keywords,
         maps,
         kind,
         limits.condition_function_operands,
@@ -463,6 +479,7 @@ pub fn parse_key_condition_expr(
                     validate_condition_semantics(
                         &condition,
                         list_index_out_of_range(&tokens),
+                        false,
                         maps,
                         ExpressionKind::KeyCondition,
                         limits.condition_function_operands,
@@ -779,6 +796,9 @@ mod tests {
         }
     }
 
+    const REDUNDANT: &str = "The expression has redundant parentheses;";
+    const RESERVED_NAME: &str = "Attribute name is a reserved keyword; reserved keyword: name";
+
     /// Size and token limits raised so only the depth limit refuses the
     /// expressions below.
     fn raised() -> LimitsConfig {
@@ -808,6 +828,101 @@ mod tests {
                 std::panic::resume_unwind(worker.join().expect_err("no answer and no panic"))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} ran for 10 s"),
+        }
+    }
+
+    /// A reserved word is a fault of the walk: a syntax error written after it
+    /// comes first, and so does the redundant parentheses refusal. The service
+    /// has no depth limit, so a reserved word beside a too deep chain of NOTs
+    /// is the answer (each row measured in us-east-1 on 2026-12-25, twice).
+    #[test]
+    fn a_reserved_word_follows_the_grammar_and_precedes_the_depth_refusal() {
+        let limits = raised();
+        let maps = build_expression_maps(
+            None,
+            Some(&HashMap::from([(
+                ":w".to_owned(),
+                AttributeValue::S("w".to_owned()),
+            )])),
+        );
+        let deep = "NOT ".repeat(limits.max_expression_depth + 1);
+        let paren = format!("{}a = :w{}", "(".repeat(100), ")".repeat(100));
+        let rows = [
+            ("name = :w", RESERVED_NAME),
+            ("name = :w AND #u = :w", RESERVED_NAME),
+            (
+                "#u = :w AND name = :w",
+                "An expression attribute name used in the document path is not defined; attribute name: #u",
+            ),
+            (
+                "name = :w AND",
+                "Syntax error; token: \"<EOF>\", near: \"AND\"",
+            ),
+            (&format!("name = :w AND {paren}"), REDUNDANT),
+            (&format!("{paren} AND name = :w"), REDUNDANT),
+            (&format!("{deep}a = :w AND name = :w"), RESERVED_NAME),
+            (&format!("name = :w AND {deep}a = :w"), RESERVED_NAME),
+            (
+                &format!("{deep}a = :w"),
+                "expression nesting depth exceeded",
+            ),
+        ];
+        for (expr, want) in rows {
+            for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
+                let err = on_small_stack("deep condition", {
+                    let (expr, maps, limits) = (expr.to_owned(), maps.clone(), raised());
+                    move || parse_condition_checked(&expr, &maps, &limits, true, kind).map(drop)
+                })
+                .unwrap_err();
+                let DynamoDbError::ValidationException(msg) = err else {
+                    panic!("{expr}: {err:?}");
+                };
+                assert_eq!(msg, format!("Invalid {}: {want}", kind.as_str()), "{expr}");
+            }
+        }
+    }
+
+    /// With `enforce_reserved_keywords` off, no path of a condition or a
+    /// filter is refused as a reserved word, beside the depth refusal too.
+    #[test]
+    fn a_reserved_word_is_accepted_when_the_limit_is_off() {
+        let limits = LimitsConfig {
+            enforce_reserved_keywords: false,
+            ..raised()
+        };
+        let maps = build_expression_maps(
+            None,
+            Some(&HashMap::from([(
+                ":w".to_owned(),
+                AttributeValue::S("w".to_owned()),
+            )])),
+        );
+        let deep = "NOT ".repeat(limits.max_expression_depth + 1);
+        let rows = [
+            ("name = :w".to_owned(), None),
+            (
+                "foo(a) AND name = :w".to_owned(),
+                Some("Invalid function name; function: foo"),
+            ),
+            (
+                format!("{deep}a = :w AND name = :w"),
+                Some("expression nesting depth exceeded"),
+            ),
+        ];
+        for (expr, want) in rows {
+            for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
+                let result = on_small_stack("deep condition", {
+                    let (expr, maps, limits) = (expr.clone(), maps.clone(), limits.clone());
+                    move || parse_condition_checked(&expr, &maps, &limits, true, kind).map(drop)
+                });
+                match (result, want) {
+                    (Ok(()), None) => {}
+                    (Err(DynamoDbError::ValidationException(msg)), Some(want)) => {
+                        assert_eq!(msg, format!("Invalid {}: {want}", kind.as_str()), "{expr}");
+                    }
+                    (other, _) => panic!("{expr}: {other:?}"),
+                }
+            }
         }
     }
 
