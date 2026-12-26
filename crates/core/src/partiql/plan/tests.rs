@@ -661,6 +661,120 @@ fn an_or_nested_in_an_or_is_read_once_per_level() {
 }
 
 #[test]
+fn the_size_of_a_key_before_in_or_between_is_a_filter_on_the_key() {
+    let refusal = |condition: &str| {
+        let w = where_of(&select(&format!("pk = 'p' AND {condition}")));
+        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+        analysis
+            .single()
+            .and_then(|read| filter_key_refusal(&read.filter, KEYS))
+    };
+    let named = |key: &str| {
+        Some(format!(
+            "Filter Expression can only contain non-primary key attributes: Primary key \
+             attribute: {key}"
+        ))
+    };
+    assert_eq!(refusal("size(sk) IN [1]"), named("sk"));
+    assert_eq!(refusal("size(sk) BETWEEN 1 AND 1"), named("sk"));
+    assert_eq!(refusal("size(m) IN [size(sk)]"), named("sk"));
+    assert_eq!(refusal("size(pk) IN [11]"), named("pk"));
+    assert_eq!(refusal("size(pk.x) IN [1]"), named("pk"));
+    for condition in [
+        "size(sk.x) IN [1]",
+        "NOT size(sk.x) BETWEEN 1 AND 2",
+        "size(sk[0]) IN [1]",
+        "a IN [size(sk.x)]",
+    ] {
+        assert_eq!(refusal(condition), named("sk"), "{condition}");
+    }
+    // An OR that holds a path into a key keeps the path-into-key text (as
+    // `sk.x = 1` in an OR does): no filter-on-key refusal here, see
+    // `path_into_key_refusal`.
+    for condition in [
+        "(size(sk.x) IN [1] OR a = 1)",
+        "(a = 1 OR size(sk.x) IN [1])",
+    ] {
+        assert_eq!(refusal(condition), None, "{condition}");
+        let w = where_of(&select(&format!("pk = 'p' AND {condition}")));
+        assert_eq!(
+            WhereAnalysis::new(&w, KEYS, &literal).path_into_key_refusal(KEYS),
+            Some(scalar_message("sk")),
+            "{condition}"
+        );
+    }
+    for condition in [
+        "size(sk) NOT IN [1]",
+        "NOT size(sk) BETWEEN 2 AND 3",
+        "NOT NOT size(sk) IN [1]",
+        "size(sk) NOT IN [1] = false",
+        "(size(sk) IN [1] OR a = 1)",
+        "(a = 1 OR size(sk) BETWEEN 1 AND 1)",
+    ] {
+        assert_eq!(refusal(condition), named("sk"), "{condition}");
+    }
+    assert_eq!(refusal("size(sk) = 1"), None);
+    assert_eq!(refusal("size(m) IN [1]"), None);
+    assert_eq!(refusal("size(m) NOT IN [1]"), None);
+    // A bare key attribute as the first operand keeps its role and the later
+    // operands are not asked (measured 2026-12-24: the service names sk for
+    // `sk BETWEEN size(pk) AND 'z'`; `sk IN ['a', size(sk)]` runs). The one
+    // exception is a list of one holding `size` of that same bare key
+    // (`sk IN [size(sk)]`, measured 2026-12-16). Its role is `PathAndKey`, so
+    // an OR holding it is not split (the head's answer, not measured).
+    for condition in [
+        "sk BETWEEN size(pk) AND 'z'",
+        "sk BETWEEN 'a' AND size(pk)",
+        "sk IN [size(sk)]",
+        "(sk IN [size(sk)] OR a = 1)",
+        "(a = 1 OR sk IN [size(sk)])",
+    ] {
+        assert_eq!(refusal(condition), named("sk"), "{condition}");
+    }
+    for condition in [
+        "sk NOT IN [size(sk)]",
+        "NOT sk BETWEEN size(pk) AND 'z'",
+        "sk NOT IN [size(pk)]",
+        "NOT sk IN [size(pk)]",
+        "sk NOT BETWEEN size(sk) AND 'z'",
+        "sk IN ['a', size(sk)]",
+        "sk IN [size(sk), 'a']",
+        "sk IN ['a', 'b', size(sk)]",
+        "sk IN ['a', size(sk.x)]",
+        "sk NOT IN [size(pk.x)]",
+        // Any other list of one keeps the role of its first operand, as on
+        // main (not measured).
+        "sk IN [size(pk)]",
+        "pk IN [size(sk)]",
+        "sk IN [size(sk.x)]",
+        "sk IN [size(sk[0])]",
+        "sk IN [size(pk.x)]",
+        "sk IN [size(m)]",
+        // A path into a key first keeps the path-into-key text (not
+        // measured with `size`).
+        "sk.x IN [size(sk)]",
+        "sk.x IN ['a', size(sk)]",
+        "sk[0] IN [size(sk)]",
+        // The operand count refusal of `size` comes before this one.
+        "a IN [size(sk, 1)]",
+        "a BETWEEN size(sk, 1) AND 3",
+        "sk IN [size(sk, 1)]",
+        "size(sk, 1) IN [2]",
+        "a IN [size(sk), size(sk, 1)]",
+        "a IN [size(sk, 1), size(sk)]",
+        "size(sk) IN [size(sk, 1)]",
+    ] {
+        // The condition alone: the key reading may not take it as a filter
+        // on the key (`PathAndKey`).
+        let w = where_of(&select(condition));
+        assert!(
+            !matches!(roles::role(&w, KEYS), roles::Role::PathAndKey(_)),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn a_path_into_a_key_is_refused_anywhere_in_the_where() {
     let refusal = |condition: &str| {
         let w = where_of(&select(condition));
