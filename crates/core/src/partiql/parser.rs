@@ -235,6 +235,7 @@ fn parse_attempt_into(
         in_values: false,
         after_where: false,
         after_not: false,
+        in_timestamp_arguments: false,
         bare_left: false,
         nesting: Nesting::new(inline),
         operators: 0,
@@ -318,6 +319,10 @@ struct Parser {
     after_where: bool,
     /// Whether the predicate being read follows a NOT.
     after_not: bool,
+    /// Set while the arguments of `IS TIMESTAMP(` are read, where a
+    /// subquery is read as an operand and refused with the arguments (see
+    /// [`Parser::subquery_argument`]).
+    in_timestamp_arguments: bool,
     /// Set when an operand that is not a condition was read as the left
     /// argument of an AND or an OR, until that operator is read.
     bare_left: bool,
