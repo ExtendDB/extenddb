@@ -297,16 +297,6 @@ impl SqliteEngine {
         // One clock read for the throughput and the status, so both compare
         // the end of an UPDATING window with the same instant.
         let now = time::OffsetDateTime::now_utc();
-        let provisioned_throughput = row
-            .provisioned_throughput
-            .as_deref()
-            .map(|s| parse_json::<TableThroughputRecord>(s, "provisioned_throughput"))
-            .transpose()?
-            .map(|record| {
-                record.description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64())
-            })
-            .unwrap_or_default();
-
         let stored_status = match row.table_status.as_str() {
             "ACTIVE" => TableStatus::Active,
             "CREATING" => TableStatus::Creating,
@@ -318,11 +308,23 @@ impl SqliteEngine {
                 )));
             }
         };
-        let table_status = reported_status(
-            stored_status,
-            parse_transition_at(row.status_transition_at.as_deref())?,
-            now,
-        );
+        let transition_at = parse_transition_at(row.status_transition_at.as_deref())?;
+        let table_status = reported_status(stored_status, transition_at, now);
+        let window = transition_at
+            .filter(|_| table_status == TableStatus::Updating)
+            .map(|at| (at - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64());
+        let provisioned_throughput = row
+            .provisioned_throughput
+            .as_deref()
+            .map(|s| parse_json::<TableThroughputRecord>(s, "provisioned_throughput"))
+            .transpose()?
+            .map(|record| {
+                record.description(
+                    (now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64(),
+                    window,
+                )
+            })
+            .unwrap_or_default();
 
         let creation_epoch = parse_timestamp(&row.creation_date_time)
             .map(|dt| dt.unix_timestamp() as f64)

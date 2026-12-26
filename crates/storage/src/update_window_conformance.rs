@@ -18,6 +18,11 @@
 //!   The table then reports `UPDATING` and the units of the change that
 //!   applied.
 //! - A `DeletionProtectionEnabled` change inside that window answers `ACTIVE`.
+//!
+//! With a delay of 1 s, a raise answers `UPDATING` with the instant of the
+//! request. Every `DescribeTable` read in a tight loop across the end of the
+//! window carries that instant while the table reads `UPDATING` and one
+//! later instant, the same every time, once it reads `ACTIVE` (#1206).
 
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
@@ -138,6 +143,70 @@ pub async fn run(
         desc.table_status,
         TableStatus::Active,
         "DeletionProtectionEnabled"
+    );
+    set_delay("0").await;
+    the_instant_follows_the_status(engine, account_id, prefix, set_delay).await;
+}
+
+/// `LastIncreaseDateTime` and `TableStatus` of one `DescribeTable` never
+/// disagree, across the end of the window of a raise.
+async fn the_instant_follows_the_status(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    prefix: &str,
+    set_delay: SetDelay<'_>,
+) {
+    let table = format!("{prefix}e");
+    create(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+    )
+    .await;
+    set_delay("1").await;
+    let raise = json!({"ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 9}});
+    let response = update(engine, account_id, &table, &raise)
+        .await
+        .expect("a raise");
+    assert_eq!(response.table_status, TableStatus::Updating, "the raise");
+    let stamp = response
+        .provisioned_throughput
+        .last_increase_date_time
+        .expect("the instant of the request");
+    let (mut updating, mut active, mut settled) = (0, 0, None);
+    // Eight readers at once, so a read can land on either side of the edge.
+    while active < 40 {
+        let answers = join_all((0..8).map(|_| describe(engine, account_id, &table))).await;
+        for desc in answers {
+            let at = desc.provisioned_throughput.last_increase_date_time;
+            match desc.table_status {
+                TableStatus::Updating => {
+                    assert_eq!(at, Some(stamp), "UPDATING, after {updating} UPDATING");
+                    updating += 1;
+                }
+                TableStatus::Active => {
+                    let at = at.expect("an instant once ACTIVE");
+                    assert!(at >= stamp, "ACTIVE: {at} before {stamp}");
+                    assert_eq!(
+                        *settled.get_or_insert(at),
+                        at,
+                        "ACTIVE, after {active} ACTIVE"
+                    );
+                    active += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(
+        updating > 0 && active >= 40,
+        "{updating} UPDATING, {active} ACTIVE"
+    );
+    assert!(
+        settled > Some(stamp),
+        "ACTIVE: {settled:?}, request {stamp}"
     );
     set_delay("0").await;
 }

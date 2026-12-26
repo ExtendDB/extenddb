@@ -406,6 +406,10 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
             let settled = describe(&ctx, &table).await;
             assert_eq!(settled["TableStatus"], "ACTIVE", "row {i} {members}");
             reported = sent_member(&settled, active, sent, reported);
+            if updating == Sent::New && active == Sent::New {
+                let before_active = last_increase(&response["TableDescription"], sent);
+                assert!(reported > before_active, "row {i} {members}: {settled}");
+            }
         }
         let deleted = call(&ctx, "DeleteTable", json!({"TableName": table}))
             .await

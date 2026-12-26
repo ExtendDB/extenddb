@@ -199,12 +199,13 @@ impl CassandraEngine {
 
         // The end of the UPDATING window this request opens, in epoch
         // milliseconds, written to `status_transition_at` below.
+        let request_ms = chrono::Utc::now().timestamp_millis();
         let updating_until = if opens_window {
             let delay_secs = self.control_plane_delay_secs().await;
             (delay_secs > 0.0).then(|| {
                 #[allow(clippy::cast_possible_truncation)]
                 let delay_ms = (delay_secs * 1000.0) as i64;
-                (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms)).timestamp_millis()
+                request_ms + delay_ms
             })
         } else {
             None
@@ -217,6 +218,7 @@ impl CassandraEngine {
                 stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
                 stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
+                crate::cassandra_util::millis_to_seconds_f64(request_ms),
                 updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
             );
             let pt_json = serde_json::to_string(&record)

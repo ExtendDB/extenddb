@@ -328,3 +328,20 @@ def test_last_increase_date_time_follows_the_measured_answers(increases, row):
                 assert step["sent"] - CLOCK_SLACK_SECONDS <= at <= time.time(), (at, step)
         reported = step["answers"][-1]["ProvisionedThroughput"].get("LastIncreaseDateTime")
     assert "LastIncreaseDateTime" not in increases[row]["deleted"]["ProvisionedThroughput"]
+
+
+@pytest.mark.parametrize("row", ["raise_twice", "raise_read", "raise_read_lower_write"])
+def test_last_increase_date_time_is_later_once_active(increases, row):
+    """Measured on 2026-12-24 and 2026-12-25: once the table is ACTIVE again,
+    DescribeTable reports an instant after the one the UpdateTable response
+    carried, and every answer that says UPDATING carries the instant of the
+    request. On ExtendDB a window can end before the response is built, and
+    its end can equal the request instant, so ACTIVE is held to not before."""
+    for step in increases[row]["steps"]:
+        update, describe, settled = step["answers"]
+        first = update["ProvisionedThroughput"]["LastIncreaseDateTime"]
+        for answer in (update, describe):
+            if answer["TableStatus"] == "UPDATING":
+                assert answer["ProvisionedThroughput"]["LastIncreaseDateTime"] == first
+        assert settled["TableStatus"] == "ACTIVE"
+        assert settled["ProvisionedThroughput"]["LastIncreaseDateTime"] >= first
