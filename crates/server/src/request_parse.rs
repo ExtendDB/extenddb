@@ -20,7 +20,10 @@
 //! an over deep body only after it (measured 2026-11-19, us-east-1: unsigned, a
 //! 20000 wrapper PutItem is a `MissingAuthenticationTokenException`, and the
 //! same body without its last byte a `SerializationException`). The handler
-//! follows that order. Before authentication it builds no tree. It reads a
+//! follows that order, except for `SearchVectors`: the service authenticates
+//! before it reads that operation's body (measured 2026-12-19, us-east-1:
+//! unsigned `{"TableName":` is a `MissingAuthenticationTokenException`). Before
+//! authentication it builds no tree. It reads a
 //! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
@@ -38,10 +41,11 @@
 //! once. None recurses past `serde_json`'s default depth.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 
 use serde::Deserialize;
-use serde::de::DeserializeSeed;
+use serde::de::{DeserializeSeed, IgnoredAny};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
@@ -162,20 +166,203 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
 /// ceiling except a number [`rewrite_numbers`] rewrites (leading zeros, a lone
 /// `-`, digits that end in a `.`), and refusing a body nested past the
 /// ceiling.
+#[cfg(test)]
 pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, DynamoDbError> {
+    parse_request_value_for_operation(body, depth, "PutItem")
+}
+
+/// Parse a request body for `operation`, as [`parse_request_value`] does. A
+/// body whose `X-Amz-Target` names `SearchVectors` answers an EOF fault with
+/// the parser's own text as a `ValidationException`; every other fault and
+/// every other operation keeps the message-less `SerializationException`. A
+/// body nested past the ceiling gets the message-less refusal for every
+/// operation, as main does.
+pub(crate) fn parse_request_value_for_operation(
+    body: &[u8],
+    depth: usize,
+    operation: &str,
+) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    read_json(body, |body| {
-        let mut de = serde_json::Deserializer::from_slice(body);
-        de.disable_recursion_limit();
-        let value = Value::deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
-    })
+    read_json(body, operation == "SearchVectors", parse_json_value)
+}
+
+/// The typed `SearchVectors` request shape, used only to classify a parse
+/// failure the same way the service's typed deserializer does. Required
+/// members stay required so a wrong-typed member fails before a later EOF.
+#[derive(Deserialize)]
+struct SearchVectorsPayload {
+    // Read through serde only, to get the same type faults as the service's typed
+    // deserializer; the underscore names keep the never-read fields out of the lint.
+    #[serde(rename = "IndexName")]
+    _index_name: String,
+    #[serde(rename = "SearchVector")]
+    _search_vector: Vec<MirrorValue>,
+    #[serde(rename = "TableName")]
+    _table_name: String,
+    #[serde(rename = "TopK")]
+    _top_k: i32,
+    #[serde(rename = "SearchConditionExpression")]
+    _search_condition_expression: Option<String>,
+    #[serde(rename = "ProjectionExpression")]
+    _projection_expression: Option<String>,
+    #[serde(rename = "ExpressionAttributeNames")]
+    _expression_attribute_names: Option<UniqueKeyMap<String>>,
+    #[serde(rename = "ExpressionAttributeValues")]
+    _expression_attribute_values: Option<UniqueKeyMap<MirrorValue>>,
+    #[serde(rename = "ReturnConsumedCapacity")]
+    _return_consumed_capacity: Option<String>,
+}
+
+/// The typed request read from a JSON object only: a top-level array is a type
+/// fault, where a derived struct would read it as a sequence.
+struct MirrorRequest;
+
+impl<'de> Deserialize<'de> for MirrorRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = MirrorRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<MirrorRequest, A::Error> {
+                SearchVectorsPayload::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|_| MirrorRequest)
+            }
+        }
+        deserializer.deserialize_map(RequestVisitor)
+    }
+}
+
+/// A map that refuses a repeated key at its own level, as the service does for
+/// `ExpressionAttributeNames` and `ExpressionAttributeValues`.
+struct UniqueKeyMap<V>(PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueKeyMap<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor<V>(PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueVisitor<V> {
+            type Value = UniqueKeyMap<V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UniqueKeyMap<V>, A::Error> {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("Duplicate key found in payload"));
+                    }
+                    map.next_value::<V>()?;
+                }
+                Ok(UniqueKeyMap(PhantomData))
+            }
+        }
+        deserializer.deserialize_map(UniqueVisitor(PhantomData))
+    }
+}
+
+/// An attribute value read by descriptor name and payload JSON type only. The
+/// service checks nothing more at this stage: `{"NULL":false}`, `{"SS":[]}`
+/// and `{"B":"Y"}` all read cleanly, and only an unknown descriptor is a
+/// fault of its own.
+struct MirrorValue;
+
+impl<'de> Deserialize<'de> for MirrorValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "NULL", "BOOL"];
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = MirrorValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<MirrorValue, A::Error> {
+                let Some(name) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::invalid_length(0, &"one descriptor"));
+                };
+                match name.as_str() {
+                    "S" | "N" | "B" => {
+                        map.next_value::<String>()?;
+                    }
+                    "SS" | "NS" | "BS" => {
+                        map.next_value::<Vec<String>>()?;
+                    }
+                    "M" => {
+                        map.next_value::<HashMap<String, MirrorValue>>()?;
+                    }
+                    "L" => {
+                        map.next_value::<Vec<MirrorValue>>()?;
+                    }
+                    "NULL" | "BOOL" => {
+                        map.next_value::<bool>()?;
+                    }
+                    _ => {
+                        let _ = DESCRIPTORS;
+                        return Err(serde::de::Error::custom(format!(
+                            "unsupported attribute descriptor {name}"
+                        )));
+                    }
+                }
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "attribute value has more than one descriptor",
+                    ));
+                }
+                Ok(MirrorValue)
+            }
+        }
+        deserializer.deserialize_map(ValueVisitor)
+    }
+}
+
+/// The parser text the typed `SearchVectors` parse answers as a
+/// `ValidationException`, or `None` when that parse reaches a type fault (or
+/// any other fault) first. The text is an EOF fault or a `Data` fault that
+/// starts `invalid value`, `duplicate field` or `unknown variant`. The parse
+/// keeps `serde_json`'s default recursion limit, as the service does. Unknown
+/// members are skipped as `IgnoredAny`.
+fn search_vectors_typed_message(body: &[u8]) -> Option<String> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let error = MirrorRequest::deserialize(&mut de).err()?;
+    let text = error.to_string();
+    let validation = match error.classify() {
+        serde_json::error::Category::Eof => true,
+        serde_json::error::Category::Data => {
+            ["invalid value", "duplicate field", "unknown variant"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+        }
+        _ => false,
+    };
+    validation.then_some(text)
+}
+
+fn parse_json_value(body: &[u8]) -> serde_json::Result<Value> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
 }
 
 /// The members of an `ExecuteStatement` whose JSON type the engine checks in
@@ -248,7 +435,22 @@ fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::Ra
 /// (the service checks it after authentication). A body within
 /// [`UNAUTHENTICATED_PARSE_DEPTH`] is read by [`check_request_value`], a deeper
 /// one by [`check_request_syntax`]. Neither builds a tree.
+#[cfg(test)]
 pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
+    check_before_authentication_for_operation(body, depth, "PutItem")
+}
+
+/// The check of [`check_before_authentication`] for `operation`. The service
+/// authenticates `SearchVectors` before it reads the body, so that operation
+/// skips the pre-authentication check.
+pub(crate) fn check_before_authentication_for_operation(
+    body: &[u8],
+    depth: usize,
+    operation: &str,
+) -> Result<(), DynamoDbError> {
+    if operation == "SearchVectors" {
+        return Ok(());
+    }
     if body.is_empty() {
         Ok(())
     } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
@@ -286,7 +488,7 @@ pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), Dynam
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
-    read_json(body, |body| {
+    read_json(body, false, |body| {
         let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
@@ -459,11 +661,27 @@ impl serde::de::Visitor<'_> for RawText {
 /// as before.
 fn read_json<T>(
     body: &[u8],
+    search_vectors: bool,
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
-    read(body)
-        .or_else(|e| rewrite_numbers(body, false).map_or(Err(e), |body| read(&body)))
-        .map_err(|_| serialization_refusal())
+    if let Ok(value) = read(body) {
+        return Ok(value);
+    }
+    let first_message = if search_vectors {
+        search_vectors_typed_message(body)
+    } else {
+        None
+    };
+    if let Some(rewritten) = rewrite_numbers(body, false)
+        && let Ok(value) = read(&rewritten)
+    {
+        return Ok(value);
+    }
+    if let Some(message) = first_message {
+        Err(DynamoDbError::ValidationException(message))
+    } else {
+        Err(serialization_refusal())
+    }
 }
 
 /// What the bytes of a number read so far spell, for [`rewrite_numbers`].
@@ -1044,5 +1262,124 @@ mod tests {
             assert!(depth > UNAUTHENTICATED_PARSE_DEPTH, "{} bytes", body.len());
             assert!(check_request_syntax(body).is_ok(), "{} bytes", body.len());
         }
+    }
+    #[test]
+    fn search_vectors_eof_faults_are_validation_errors_with_the_parser_text() {
+        let rows: [(&[u8], &str); 7] = [
+            (b"", "EOF while parsing a value at line 1 column 0"),
+            (b"  ", "EOF while parsing a value at line 1 column 2"),
+            (b"\t", "EOF while parsing a value at line 1 column 1"),
+            (b"\n", "EOF while parsing a value at line 2 column 0"),
+            (b" \n  ", "EOF while parsing a value at line 2 column 2"),
+            (
+                br#"{"TableName":"#,
+                "EOF while parsing a value at line 1 column 13",
+            ),
+            (
+                br#"{"TableName":"x","#,
+                "EOF while parsing a value at line 1 column 17",
+            ),
+        ];
+        for (body, expected) in rows {
+            let depth = nesting_depth(body);
+            let parsed =
+                parse_request_value_for_operation(body, depth, "SearchVectors").unwrap_err();
+            assert!(
+                matches!(parsed, DynamoDbError::ValidationException(_)),
+                "{parsed:?}"
+            );
+            assert_eq!(parsed.message(), expected);
+            let put = parse_request_value(body, depth).unwrap_err();
+            assert!(matches!(put, DynamoDbError::SerializationException(_)));
+            assert!(put.message().is_empty());
+            assert!(
+                check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
+            );
+            if !body.is_empty() {
+                let pre =
+                    check_before_authentication_for_operation(body, depth, "PutItem").unwrap_err();
+                assert!(matches!(pre, DynamoDbError::SerializationException(_)));
+                assert!(pre.message().is_empty());
+            }
+        }
+        let deep_body = format!("{{\"x\":{}", "[".repeat(MAX_REQUEST_JSON_DEPTH));
+        let deep_depth = nesting_depth(deep_body.as_bytes());
+        assert!(deep_depth > MAX_REQUEST_JSON_DEPTH);
+        let deep =
+            parse_request_value_for_operation(deep_body.as_bytes(), deep_depth, "SearchVectors")
+                .unwrap_err();
+        assert!(matches!(deep, DynamoDbError::SerializationException(_)));
+        assert!(deep.message().is_empty());
+        let deep_put = parse_request_value(deep_body.as_bytes(), deep_depth).unwrap_err();
+        assert!(matches!(deep_put, DynamoDbError::SerializationException(_)));
+        assert!(deep_put.message().is_empty());
+        let other_faults: [&[u8]; 5] = [
+            b"}".as_slice(),
+            br#"{"TopK":01,"#.as_slice(),
+            br#"{"TableName":123,"IndexName":"i","#.as_slice(),
+            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":1}],"#.as_slice(),
+            br#"{"Unknown":1."#.as_slice(),
+        ];
+        for body in other_faults {
+            let depth = nesting_depth(body);
+            let parsed =
+                parse_request_value_for_operation(body, depth, "SearchVectors").unwrap_err();
+            assert!(matches!(parsed, DynamoDbError::SerializationException(_)));
+            assert!(parsed.message().is_empty());
+            assert!(
+                check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn search_vectors_past_the_ceiling_gets_the_serialization_refusal() {
+        // Bodies past MAX_REQUEST_JSON_DEPTH get the message-less refusal for
+        // every operation, as main does, without recursing or parsing the tree.
+        for wrappers in [
+            MAX_REQUEST_JSON_DEPTH + 1,
+            6_000,
+            16_000,
+            16_001,
+            20_000,
+            100_000,
+            1_000_000,
+        ] {
+            let rows = [
+                format!("{{\"x\":{}", "[".repeat(wrappers)).into_bytes(),
+                format!("{{\"x\":{}{{", "{\"a\":".repeat(wrappers)).into_bytes(),
+                format!("{{\"x\":{}{{\"a\":", "[".repeat(wrappers)).into_bytes(),
+            ];
+            for body in rows {
+                let depth = nesting_depth(&body);
+                assert!(depth > MAX_REQUEST_JSON_DEPTH, "depth {depth}");
+                let answer =
+                    parse_request_value_for_operation(&body, depth, "SearchVectors").unwrap_err();
+                assert!(
+                    matches!(answer, DynamoDbError::SerializationException(_)),
+                    "{answer:?}"
+                );
+                assert!(answer.message().is_empty());
+                let put = parse_request_value(&body, depth).unwrap_err();
+                assert!(matches!(put, DynamoDbError::SerializationException(_)));
+                assert!(put.message().is_empty());
+            }
+        }
+        let complete = format!("{{\"x\":{}{}}}", "[".repeat(6_000), "]".repeat(6_000));
+        let wrong_closer = format!("{{\"x\":{}}}", "[".repeat(6_000));
+        for body in [complete, wrong_closer] {
+            let depth = nesting_depth(body.as_bytes());
+            assert!(depth > MAX_REQUEST_JSON_DEPTH);
+            let answer = parse_request_value_for_operation(body.as_bytes(), depth, "SearchVectors")
+                .unwrap_err();
+            assert!(matches!(answer, DynamoDbError::SerializationException(_)));
+            assert!(answer.message().is_empty());
+        }
+        let big = format!("{{\"x\":{}", "[".repeat(16_777_211));
+        let depth = nesting_depth(big.as_bytes());
+        let answer =
+            parse_request_value_for_operation(big.as_bytes(), depth, "SearchVectors").unwrap_err();
+        assert!(matches!(answer, DynamoDbError::SerializationException(_)));
+        assert!(answer.message().is_empty());
     }
 }

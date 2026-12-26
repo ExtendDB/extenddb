@@ -120,7 +120,10 @@ pub(crate) async fn handle_request(
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
     // stack of the open containers (see request_parse), and the body is parsed once the caller is
-    // authenticated (#1416). No check before authentication reads a member of
+    // authenticated (#1416). `SearchVectors` skips this check because the
+    // service authenticates it before reading the body (measured 2026-12-19:
+    // unsigned, a cut SearchVectors body is MissingAuthenticationTokenException).
+    // No check before authentication reads a member of
     // the body: the operation comes from the X-Amz-Target header, and the
     // table name, ARN and limit checks run in `authorize_request`.
     // Do not parse the body into a tree above this line: the handler test in
@@ -129,7 +132,8 @@ pub(crate) async fn handle_request(
     // only, so a tree built on another thread (`std::thread::scope` in the
     // check, `spawn_blocking` above it) is not seen by it.
     let depth = crate::request_parse::nesting_depth(&body);
-    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    let pre_auth_check =
+        crate::request_parse::check_before_authentication_for_operation(&body, depth, &operation);
     if let Err(e) = pre_auth_check {
         return error_response(&e, &request_id);
     }
@@ -502,16 +506,17 @@ async fn serve_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let mut input: Value = match crate::request_parse::parse_request_value(body, depth) {
-        Ok(input) => input,
-        Err(error) => {
-            return Err(Refused {
-                error,
-                account_id: Some(account_id.to_string()),
-                table_name: None,
-            });
-        }
-    };
+    let mut input: Value =
+        match crate::request_parse::parse_request_value_for_operation(body, depth, operation) {
+            Ok(input) => input,
+            Err(error) => {
+                return Err(Refused {
+                    error,
+                    account_id: Some(account_id.to_string()),
+                    table_name: None,
+                });
+            }
+        };
     if operation == "ExecuteStatement" {
         crate::request_parse::mark_integer_members(body, &mut input);
     }
