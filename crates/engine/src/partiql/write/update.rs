@@ -14,7 +14,7 @@ use extenddb_core::partiql::ast::{
     Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
-use extenddb_core::validation::validate_index_key_literal_operands;
+use extenddb_core::validation::{IndexKeyDialect, validate_index_key_literal_operands_as};
 
 use super::expr_builder::ExprBuilder;
 use super::{
@@ -166,11 +166,12 @@ fn check_index_keys(
     key_info: &TableKeyInfo,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    validate_index_key_literal_operands(
+    validate_index_key_literal_operands_as(
         actions,
         &index_keys(key_info),
         &key_info.attribute_definitions,
         maps,
+        IndexKeyDialect::PartiqlWrite,
     )
 }
 
