@@ -242,4 +242,72 @@ mod tests {
             "index_info_by_table_id must report it as Transient, got {index:?}"
         );
     }
+
+    /// The first read of DescribeTable, DeleteTable and UpdateTable: the table
+    /// document. The closed-port engine fails that read first, so the later
+    /// reads of UpdateTable (the billing mode, the stream change, the index
+    /// list and the attribute definitions) are not reached here. The engine
+    /// answers `Transient` as `ServiceUnavailable`.
+    #[tokio::test]
+    async fn an_unreachable_deployment_makes_the_update_table_reads_transient() {
+        use extenddb_core::types::{DeleteTableInput, DescribeTableInput, UpdateTableInput};
+        use extenddb_storage::TableEngine;
+
+        let engine = engine_on_a_closed_port().await;
+
+        let describe = engine
+            .describe_table(
+                "123456789012",
+                DescribeTableInput {
+                    table_name: "any-table".to_owned(),
+                },
+            )
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(describe, StorageError::Transient(_)),
+            "describe_table must report an unreachable deployment as Transient, got {describe:?}"
+        );
+
+        let delete = engine
+            .delete_table(
+                "123456789012",
+                DeleteTableInput {
+                    table_name: "any-table".to_owned(),
+                },
+            )
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(delete, StorageError::Transient(_)),
+            "delete_table must report an unreachable deployment as Transient, got {delete:?}"
+        );
+
+        let update = engine
+            .update_table(
+                "123456789012",
+                UpdateTableInput {
+                    table_name: "any-table".to_owned(),
+                    billing_mode: None,
+                    table_throughput_mode: None,
+                    provisioned_throughput: None,
+                    deletion_protection_enabled: Some(true),
+                    global_secondary_index_updates: None,
+                    attribute_definitions: None,
+                    stream_specification: None,
+                    table_class: None,
+                    on_demand_throughput: None,
+                    vector_index_updates: None,
+                    warm_throughput: None,
+                    sse_specification: None,
+                    replica_updates: None,
+                },
+            )
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(update, StorageError::Transient(_)),
+            "update_table must report an unreachable deployment as Transient, got {update:?}"
+        );
+    }
 }

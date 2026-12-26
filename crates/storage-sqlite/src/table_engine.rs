@@ -100,7 +100,13 @@ impl TableEngine for SqliteEngine {
         input: UpdateTableInput,
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_owned();
-        Box::pin(async move { self.update_table_impl(&account_id, input).await })
+        // A fault after the catalog commit follows a change that applied, so
+        // no fault of this call answers as one that clears on retry.
+        Box::pin(async move {
+            self.update_table_impl(&account_id, input)
+                .await
+                .map_err(extenddb_storage::error::written)
+        })
     }
 
     fn table_key_info(
