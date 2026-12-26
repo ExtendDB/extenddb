@@ -41,21 +41,9 @@ pub(crate) async fn handle_put_item_with(
     ctx: &OperationContext,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
-    // Validate table name from raw body first (takes priority over enum errors)
-    if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
-        extenddb_core::validation::table_name_length::validate_item_table_name(
-            table_name,
-            &ctx.limits,
-        )?;
-    } else if body.get("TableName").is_none()
-        || body
-            .get("TableName")
-            .is_some_and(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'tableName' failed to satisfy constraint: Member must not be null".to_owned()
-        ));
-    }
+    // Validate table name from raw body first (takes priority over enum
+    // errors), after a value of the wrong JSON type.
+    crate::check_single_item_table_name("PutItem", &body, &ctx.limits)?;
 
     // Pre-validate enum fields (report all invalid enums together)
     // Aggregated, in the measured clause order (2026-08-24, us-east-1: three

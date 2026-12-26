@@ -111,6 +111,11 @@ mod search_vectors_extended;
 mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
+mod single_item;
+pub(crate) use single_item::check_single_item_table_name;
+pub use single_item::single_item_type_fault;
+#[cfg(test)]
+mod single_item_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
