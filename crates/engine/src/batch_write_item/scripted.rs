@@ -274,6 +274,15 @@ pub(crate) async fn batch_that_applies_nothing_after_a_connection_error()
     (err, data.writes())
 }
 
+/// A batch of two puts that both meet a held item, so nothing is applied and
+/// the batch answers 500.
+pub(crate) async fn batch_that_applies_nothing_after_a_conflict() -> DynamoDbError {
+    let held = || Err(StorageError::TransactionConflict("held".to_owned()));
+    let data = Scripted::new(vec![held(), held()]);
+    let items = json!({"t": [put("a"), put("b")]});
+    rejected(run(&data, items, &["t"], found(&["t"])).await)
+}
+
 /// The body of a batch that must have been answered with a 200.
 pub(super) fn answered(result: Result<DispatchResult, DynamoDbError>) -> DispatchResult {
     result.unwrap_or_else(|e| panic!("the batch must answer 200: {e:?}"))

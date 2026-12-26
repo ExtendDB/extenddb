@@ -456,7 +456,7 @@ mod failing_store;
 /// carries the table when the batch names one table, and no table when it
 /// names two (measured 2026-12-05 on BatchGetItem). A batch that answers
 /// another error keeps the dimensions it had: a `BatchWriteItem` with one
-/// throttled and one conflicted request answers 503, counts in
+/// throttled and one conflicted request answers 500, counts in
 /// `SystemErrors` with no table and records no throttle point. Each row: the
 /// operation, the reason the backend's throttle names, the request, the
 /// status, and the (sum, data points) expected for each metric,
@@ -531,7 +531,7 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             "BatchWriteItem",
             table,
             json!({"RequestItems": {"TTT": puts(&["k2", "c1"])}}),
-            503,
+            500,
             [z, z, z, z, z, (1.0, 1), z],
         ),
     ];

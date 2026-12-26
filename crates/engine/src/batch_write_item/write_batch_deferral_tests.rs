@@ -74,28 +74,39 @@ async fn unprocessed_items_hold_only_the_failed_requests_and_capacity_the_applie
 }
 
 /// A batch of which no request applied is an error, not a 200 whose client
-/// replays it at full speed. Every request is tried first. The service
-/// answered 500 InternalServerError for such a batch; this server answers 503,
-/// which the SDKs retry with backoff. A throttle beside a failure of another
-/// kind answers 503 too: only a batch of which every request was throttled
+/// replays it at full speed. Every request is tried first. The service answered
+/// 500 InternalServerError for such a batch whose requests were all on held
+/// items (measured 2026-10-27 and 2026-12-23). A deferral for a storage fault
+/// answers 503 ServiceUnavailable instead. A throttle beside a conflict answers
+/// the conflict's 500: only a batch of which every request was throttled
 /// answers the throttle error.
 #[tokio::test]
-async fn a_batch_where_nothing_applied_answers_503_after_trying_every_request() {
-    for (first, second) in [
-        (transient(), transient()),
-        (conflict(), conflict()),
-        (throttle(), conflict()),
+async fn a_batch_where_nothing_applied_answers_after_trying_every_request() {
+    for (first, second, status) in [
+        (transient(), transient(), 503),
+        (conflict(), conflict(), 500),
+        (throttle(), conflict(), 500),
+        (conflict(), transient(), 503),
+        (transient(), conflict(), 503),
+        (throttle(), transient(), 503),
     ] {
         let data = Scripted::new(vec![Err(first.clone()), Err(second.clone())]);
         let items = json!({"t": [put("a"), put("b")]});
 
         let err = rejected(run(&data, items, &["t"], found(&["t"])).await);
 
-        assert!(
-            matches!(err, DynamoDbError::ServiceUnavailable(_)),
+        assert_eq!(
+            err.status_code(),
+            status,
             "{first:?}, {second:?} gave {err:?}"
         );
-        assert_eq!(err.status_code(), 503);
+        let (class, message) = if status == 500 {
+            ("InternalServerError", "Internal server error")
+        } else {
+            ("ServiceUnavailable", "Service is temporarily unavailable")
+        };
+        assert_eq!(err.error_type(), class, "{first:?}, {second:?}");
+        assert_eq!(err.message(), message, "{first:?}, {second:?}");
         assert_eq!(data.writes(), ["t/a", "t/b"], "{first:?}, {second:?}");
     }
 }
