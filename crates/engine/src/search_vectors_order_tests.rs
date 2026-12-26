@@ -24,7 +24,7 @@ use crate::test_context::catalog_context;
 
 /// A table "tbl" with a four-dimension vector index "vix" whose HASH element
 /// is `Country`, once the index serves searches.
-async fn table(ctx: &OperationContext) {
+pub(super) async fn table(ctx: &OperationContext) {
     crate::handle_create_table(
         json!({
             "TableName": "tbl",
