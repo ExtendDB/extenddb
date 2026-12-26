@@ -151,12 +151,13 @@ async fn batch_write_item_alone_reads_a_binary_only_with_its_padding() {
 /// A `B` without its padding ahead of such a fault (m7, n3, n4, n8) gets the
 /// text of its length, and so does one after an unknown type descriptor
 /// (n9), a second type descriptor (n10 to n12), a null payload (n13) or a
-/// null member (n7, n15).
+/// null member (n7, n15). An array where `S`, `N` or `M` goes (n16 to n18)
+/// gets the classic text of a `PutItem` (#1836 covers the service's texts).
 #[tokio::test]
 async fn batch_write_item_checks_the_padding_of_the_items_and_keys_alone() {
     let yq = || json!({"B": "YQ"});
     #[rustfmt::skip]
-    let rows: [(&str, Value, Option<Answer>); 22] = [
+    let rows: [(&str, Value, Option<Answer>); 25] = [
         ("m1", json!({"PutRequest": {"Item": {"pk": {"S": "m1"}}, "B": "x"}}), Some(Ok(None))),
         ("m2", json!({"PutRequest": {"Item": {"pk": {"S": "m2"}}}, "BS": ["x"]}), Some(Ok(None))),
         ("m3", json!({"DeleteRequest": {"Key": {"pk": {"S": "m3"}}, "B": "x"}}), Some(Ok(None))),
@@ -179,6 +180,12 @@ async fn batch_write_item_checks_the_padding_of_the_items_and_keys_alone() {
         ("n13", put(json!({"pk": {"S": "n13"}, "u": {"S": null}, "v": yq()})), Some(length(2))),
         ("n14", put(json!({"pk": {"S": "n14"}, "u": {"SS": [1]}, "v": yq()})), None),
         ("n15", put(json!({"pk": {"S": "n15"}, "u": {"L": [null]}, "v": yq()})), Some(length(2))),
+        // A fault of the JSON type that is not a base64 fault keeps the
+        // classic text, as in a PutItem, whatever text the PartiQL path gives
+        // it (an empty one for an array where a string goes).
+        ("n16", put(item("n16", json!({"S": []}))), None),
+        ("n17", put(item("n17", json!({"N": []}))), None),
+        ("n18", put(item("n18", json!({"M": []}))), None),
     ];
     let (ctx, _dir) = tables().await;
     let mut wrong = Vec::new();
