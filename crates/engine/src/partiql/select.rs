@@ -48,6 +48,7 @@ pub(super) use read_plan::{MAX_DECOMPOSED_READS, TOO_MANY_DECOMPOSED_READS};
 pub(super) use response::project_item;
 
 mod order;
+pub(in crate::partiql) use order::ORDER_BY_WITHOUT_WHERE;
 mod read_plan;
 mod request;
 mod response;

@@ -660,3 +660,20 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn a_token_after_a_delete_table_is_a_syntax_error() {
+    // Measured 2026-12-08.
+    for sql in [
+        "DELETE FROM \"t\" 1 WHERE pk = 'q'",
+        "DELETE FROM \"t\" SET a = 1 WHERE pk = 'q'",
+        "DELETE FROM \"t\" foo bar WHERE pk = 'q'",
+    ] {
+        assert_eq!(err(sql), wf("Unexpected token after expression"), "{sql}");
+    }
+    // One word is still an alias.
+    assert_eq!(
+        err("DELETE FROM \"t\" foo WHERE pk = 'q'"),
+        "Aliasing is not supported"
+    );
+}
