@@ -541,6 +541,19 @@ async fn serve_request(
         }
     };
 
+    // A structure written as a JSON array or an enum written as a JSON object
+    // in a CreateTable, UpdateTable, TagResource or RestoreTableFromBackup
+    // body is refused while the service reads the body, ahead of the IAM
+    // decision and the table name and ARN checks (measured 2026-12-24).
+    if let Err(e) = extenddb_engine::check_read_through_members(operation, &input) {
+        record_refused_request(&state.metrics, &e, &account_id, operation);
+        return Err(Refused {
+            error: e,
+            account_id: Some(account_id.to_string()),
+            table_name: metric_table_name(operation, &input, &state.limits),
+        });
+    }
+
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
     // form gets the member checks of that form ahead of the table name gate in
     // `authorize_request` (see `extenddb_engine::check_older_form_members`).

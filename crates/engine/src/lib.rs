@@ -77,6 +77,7 @@ mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
 mod nested_enums;
+pub use nested_enums::check_read_through_members;
 mod older_form;
 pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]

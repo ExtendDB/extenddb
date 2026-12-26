@@ -309,6 +309,7 @@ pub async fn handle_tag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    crate::check_read_through_members("TagResource", &body)?;
     let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     if input.resource_arn.is_empty() {
