@@ -10,7 +10,7 @@
 //! `RUST_LOG` nor `EXTENDDB__LOGGING__LEVEL` changed that (no filter reads
 //! them). A command's result and a log line must not share a stream, so the
 //! binary installs this subscriber first, writing to stderr, and upstream's
-//! `try_init` then fails with a one-line warning on stderr and leaves ours.
+//! `try_init` then fails, stays quiet because a subscriber is set, and leaves ours.
 
 /// The log filter of a command-line subcommand (everything but `serve`).
 ///
