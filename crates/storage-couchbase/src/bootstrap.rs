@@ -125,7 +125,7 @@ pub(crate) fn is_backend_data_collection(c: &str) -> bool {
 /// TTL reconciler rebuilds an out-of-date index). FORWARD-ONLY: a pre-v3.2 build has no
 /// dual reader and silently mis-reads the map form (set→list, binary→base64); this marker
 /// is advanced only by `init`/`migrate`, not a serve-only upgrade, so rollback is not
-/// auto-detectable — see docs/runbooks/upgrades.md "Rollback".
+/// auto-detectable — see "Upgrades" in docs/couchbase-setup.md.
 const CATALOG_VERSION: &str = "3";
 /// [`CATALOG_VERSION`] as a number, for `storage_format::verdict`.
 #[cfg(test)]
@@ -280,7 +280,7 @@ impl std::fmt::Debug for CouchbaseBootstrapper {
 
 impl CouchbaseBootstrapper {
     /// Build from the configuration `serve` and `verify` load: the config file
-    /// with the `EXTENDDB__*` environment overrides applied (Helm passes the
+    /// with the `EXTENDDB__*` environment overrides applied (a deployment can pass the
     /// password-bearing connection string only as
     /// `EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING`) and the
     /// `[storage.couchbase]` checks. Reading the raw file instead made

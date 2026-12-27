@@ -168,6 +168,21 @@ on it fail after the key-value deadline, and the rest are served.
 refuses to start on a catalog that a newer build migrated. No rollback procedure
 is tested.
 
+### Rotating the encryption key
+
+Stored credential secrets are encrypted under `EXTENDDB_ENCRYPTION_KEY` (or
+`EXTENDDB_ENCRYPTION_KEY_FILE`): base64 of 32 bytes, or 64 hex characters. To rotate it:
+
+1. Keep the old key in `EXTENDDB_ENCRYPTION_KEY_PREVIOUS` (or `..._PREVIOUS_FILE`) and
+   set the new key as `EXTENDDB_ENCRYPTION_KEY`. Secrets that only the old key opens
+   still decrypt, and the server logs a warning while any remain.
+2. Stop the servers and run `extenddb migrate --yes`, which re-encrypts every secret
+   under the current key.
+3. Remove the previous key.
+
+A server refuses to start when the configured key opens none of the stored secrets
+and no previous key is set.
+
 A stream that is turned off and on again gets a new stream (a new ARN and shards).
 `EXTENDDB_STREAM_GENERATIONS=off` keeps the earlier behaviour, where the old stream
 resumes, which is unsafe for consumers that checkpoint a closed shard (KCL, Lambda).

@@ -1956,7 +1956,7 @@ pub fn parse_url(url: &str) -> Result<ConnUrl, StorageError> {
             return Err(StorageError::Internal(
                 "connection string has no credentials (expected couchbase://user:pass@host/bucket); \
                  refusing to fall back to Administrator/password — configure the least-privilege \
-                 Couchbase user documented in the Helm chart / demo seed".into(),
+                 Couchbase user described in docs/couchbase-setup.md".into(),
             ));
         }
     };
@@ -4048,7 +4048,7 @@ pub(crate) fn external_encryption_key() -> Result<Option<String>, String> {
 /// `EXTENDDB_ENCRYPTION_KEY_PREVIOUS` or `EXTENDDB_ENCRYPTION_KEY_PREVIOUS_FILE`.
 /// Secrets that only it opens still decrypt, and `migrate` re-encrypts them under
 /// the current key (access keys also as they are used, with [`REENCRYPT_ON_USE`]
-/// on; docs/runbooks/encryption-key-rotation.md). Only meaningful next to a current
+/// on; see "Rotating the encryption key" in docs/couchbase-setup.md). Only meaningful next to a current
 /// external key.
 pub(crate) fn previous_encryption_key() -> Result<Option<String>, String> {
     let previous = key_from_env(
@@ -4133,7 +4133,7 @@ pub(crate) fn startup_key_check(
 }
 
 /// SHA-256 (hex) of the credential-encryption key committed in
-/// demo/docker-compose.yml. Compared by hash so the key is never repeated in
+/// the Couchbase demo stack, which is public. Compared by hash so the key is never repeated in
 /// code or logs.
 const DEMO_ENCRYPTION_KEY_SHA256: &str =
     "963a2a37c5c87d39f3481d064eef22c3ac0ea5da0b93bf102fcd46ec813fc21d";
@@ -4161,8 +4161,8 @@ pub(crate) fn demo_key_refusal(
         .collect();
     (hex == DEMO_ENCRYPTION_KEY_SHA256).then(|| {
         format!(
-            "the credential-encryption key in use is the demo key committed to the public repository \
-             (demo/docker-compose.yml): it protects nothing. Supply your own EXTENDDB_ENCRYPTION_KEY \
+            "the credential-encryption key in use is the demo key published with the Couchbase demo stack: it protects \
+             nothing. Supply your own EXTENDDB_ENCRYPTION_KEY \
              (or set {DEMO_MODE}=1 for the demo stack)"
         )
     })
@@ -4707,7 +4707,7 @@ fn key_status(
         Err(_) => Err(KeyError::Mismatch(format!(
             "the configured credential-encryption key does not open {evidence}: it is not the key \
              this deployment's secrets were encrypted with. To rotate keys, keep the old key in \
-             EXTENDDB_ENCRYPTION_KEY_PREVIOUS (docs/runbooks/encryption-key-rotation.md)"
+             EXTENDDB_ENCRYPTION_KEY_PREVIOUS (docs/couchbase-setup.md, \"Rotating the encryption key\")"
         ))),
     }
 }
@@ -4813,7 +4813,7 @@ fn sampled_key_status(
         Some(Err(KeyError::Mismatch(_))) => Err(KeyError::Mismatch(format!(
             "the configured credential-encryption key opens none of {n} stored credential secret(s): \
              it is not the key this deployment's secrets were encrypted with. To rotate keys, keep the \
-             old key in EXTENDDB_ENCRYPTION_KEY_PREVIOUS (docs/runbooks/encryption-key-rotation.md)"
+             old key in EXTENDDB_ENCRYPTION_KEY_PREVIOUS (docs/couchbase-setup.md, \"Rotating the encryption key\")"
         ))),
         Some(other) => other,
     }

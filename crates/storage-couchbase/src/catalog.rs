@@ -3942,8 +3942,8 @@ pub(crate) fn listed_groups(user_doc: &Value) -> Option<Vec<String>> {
 /// through `add_group_member`, which refuses a user without a doc (NotFound,
 /// as before the list), and `delete_user` takes the user off every group
 /// before its doc goes. So no group written through the API lists such a
-/// principal. It is the one seeded straight into `access_keys` (demo/seed.sh,
-/// the QE rig: `admin`), and scanning for it put the query and index services
+/// principal. It is the one seeded straight into `access_keys` (a demo or
+/// test rig seeds `admin` this way), and scanning for it put the query and index services
 /// back on every authorization-cache miss (#271).
 ///
 /// A failed read is an error, never "no groups": dropping a group drops its

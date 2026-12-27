@@ -6260,6 +6260,27 @@ where
     Ok(())
 }
 
+/// A Query whose BETWEEN bounds are reversed: the service names both operands after
+/// the rule, as `{S:z}`, `{N:9}` or `{B:<base64>}`.
+fn between_reversed_error(low: &AttributeValue, high: &AttributeValue) -> StorageError {
+    use base64::Engine as _;
+    let show = |v: &AttributeValue| match v {
+        AttributeValue::S(s) => format!("S:{s}"),
+        AttributeValue::N(n) => format!("N:{n}"),
+        AttributeValue::B(b) => {
+            format!("B:{}", base64::engine::general_purpose::STANDARD.encode(b))
+        }
+        _ => "<value>".to_owned(),
+    };
+    StorageError::Validation(format!(
+        "Invalid KeyConditionExpression: The BETWEEN operator requires upper bound to be \
+         greater than or equal to lower bound; lower bound operand: AttributeValue: {{{}}}, \
+         upper bound operand: AttributeValue: {{{}}}",
+        show(low),
+        show(high)
+    ))
+}
+
 /// A key-condition operand may not be an empty string/binary (DynamoDB rejects an
 /// empty value for a key attribute). Used by the Query key-condition builder (#109).
 fn reject_empty_key_operand(name: &str, v: &AttributeValue) -> Result<(), StorageError> {
@@ -6270,7 +6291,7 @@ fn reject_empty_key_operand(name: &str, v: &AttributeValue) -> Result<(), Storag
         _ => return Ok(()),
     };
     Err(StorageError::Validation(format!(
-        "One or more parameter values were invalid: \
+        "One or more parameter values are not valid. \
          The AttributeValue for a key attribute cannot contain an empty {kind} value. Key: {name}"
     )))
 }
@@ -6279,7 +6300,8 @@ fn reject_empty_key_operand(name: &str, v: &AttributeValue) -> Result<(), Storag
 /// Query's LeadingKeys fence to the key value's text, so a value in other digits is not
 /// bound and the fence lets it through; read as the number it would reach a partition the
 /// fence keeps the principal from. It is refused here, as the older engine refused every
-/// such number. Sort key and filter values are read as the digits they stand for.
+/// such number. A filter on a value in those digits is not refused: it matches nothing, as
+/// it does in the service (a filter on U+FF11 U+FF12 returns a Count of 0).
 fn reject_non_ascii_digit_partition_value(v: &AttributeValue) -> Result<(), StorageError> {
     match v {
         AttributeValue::N(n) if !n.is_ascii() => Err(StorageError::Validation(format!(
@@ -6576,8 +6598,9 @@ mod index_read_tests {
 #[cfg(test)]
 mod paging_tests {
     use super::{
-        PAGE_BYTE_BUDGET, QueryBinder, cursor_after_pred, page_cutoff, prefix_range_bounds,
-        prefix_upper_bound, reject_empty_begins_with_operand, reject_empty_key_operand,
+        PAGE_BYTE_BUDGET, QueryBinder, between_reversed_error, cursor_after_pred, page_cutoff,
+        prefix_range_bounds, prefix_upper_bound, reject_empty_begins_with_operand,
+        reject_empty_key_operand,
     };
     use extenddb_core::types::AttributeValue;
     use serde_json::Value;
@@ -6750,6 +6773,13 @@ mod paging_tests {
         };
         assert!(msg(&AttributeValue::S(String::new())).contains("empty string value. Key: sk"));
         assert!(msg(&AttributeValue::B(vec![])).contains("empty binary value. Key: sk"));
+        // The service's wording is "are not valid." (measured for every range
+        // operator and both BETWEEN bounds), not "were invalid:".
+        assert_eq!(
+            msg(&AttributeValue::S(String::new())),
+            "One or more parameter values are not valid. The AttributeValue for a key attribute \
+             cannot contain an empty string value. Key: sk"
+        );
         // CB-31: begins_with takes an empty binary prefix (whole partition), but an
         // empty string prefix stays refused, with the string wording.
         assert!(reject_empty_begins_with_operand("sk", &AttributeValue::B(vec![])).is_ok());
@@ -6765,6 +6795,36 @@ mod paging_tests {
         assert!(reject_empty_key_operand("sk", &AttributeValue::B(vec![])).is_err());
         assert!(reject_empty_key_operand("pk", &AttributeValue::S("x".into())).is_ok());
         assert!(reject_empty_key_operand("pk", &AttributeValue::N("0".into())).is_ok());
+    }
+
+    /// A BETWEEN whose bounds are reversed names both operands, as the service does.
+    #[test]
+    fn a_reversed_between_names_its_operands() {
+        use extenddb_storage::error::StorageError;
+        let msg = |lo: AttributeValue, hi: AttributeValue| match between_reversed_error(&lo, &hi) {
+            StorageError::Validation(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let head = "Invalid KeyConditionExpression: The BETWEEN operator requires upper bound to be \
+                    greater than or equal to lower bound";
+        assert_eq!(
+            msg(AttributeValue::N("9".into()), AttributeValue::N("1".into())),
+            format!(
+                "{head}; lower bound operand: AttributeValue: {{N:9}}, upper bound operand: \
+                 AttributeValue: {{N:1}}"
+            )
+        );
+        assert_eq!(
+            msg(AttributeValue::S("z".into()), AttributeValue::S("a".into())),
+            format!(
+                "{head}; lower bound operand: AttributeValue: {{S:z}}, upper bound operand: \
+                 AttributeValue: {{S:a}}"
+            )
+        );
+        assert!(
+            msg(AttributeValue::B(vec![2]), AttributeValue::B(vec![1]))
+                .ends_with("AttributeValue: {B:AQ==}")
+        );
     }
 
     /// CB-31 (decision: keep). Evidence, in the order the brief ranks it:
@@ -18376,7 +18436,7 @@ impl CouchbaseEngine {
             Ok(r) if r.status().is_success() => tracing::warn!(
                 "provisioned per-account Couchbase user `{user}` scoped to `{bucket}`.`{scope}`; \
                  its password is stored encrypted in catalog.settings `{}` \
-                 (docs/runbooks/per-account-rbac.md)",
+                 (docs/couchbase-setup.md, EXTENDDB_PROVISION_ACCOUNT_RBAC)",
                 account_rbac_password_key(account_id)
             ),
             Ok(r) => tracing::warn!(
@@ -24563,11 +24623,7 @@ impl DataEngine for CouchbaseEngine {
                         // Encoding is order-preserving within a type, so lo > hi on
                         // the encoded bounds means the caller gave low > high.
                         if lo > hi {
-                            return Err(StorageError::Validation(
-                                "Invalid KeyConditionExpression: The BETWEEN operator requires \
-                                 upper bound to be greater than or equal to lower bound"
-                                    .into(),
-                            ));
+                            return Err(between_reversed_error(&llow, &lhigh));
                         }
                         preds.push(format!(
                             "t.`_xdb`.`{col}` BETWEEN {} AND {}",

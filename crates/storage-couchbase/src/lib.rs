@@ -93,7 +93,7 @@ pub mod conn;
 // A release build with the test-only fault hooks (pause points, injected
 // ambiguous COMMIT) must be a deliberate act: it fails to compile unless
 // EXTENDDB_ALLOW_FAULT_HOOKS_RELEASE=1 is set at build time (the test image
-// builds set it; see demo/Dockerfile).
+// builds set it).
 const _: () = assert!(
     fault_hooks_build_allowed(
         cfg!(feature = "fault-hooks"),

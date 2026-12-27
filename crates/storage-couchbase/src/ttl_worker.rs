@@ -63,8 +63,8 @@ const MAX_CLOCK_SKEW_MS: i64 = 60_000;
 /// LastDay`) is actually served — upstream's own flush worker also keeps 24 h (#184).
 /// Metrics are stored as fixed time buckets (a document per metric per one-minute
 /// bucket), so 24 h is bounded; the prune is index-bounded. A long-lived demo stack
-/// that wants to keep `catalog.metrics` tiny sets this to `3600` (the old value) —
-/// see demo/docker-compose.yml. Clamped to [60 s, 7 d].
+/// that wants to keep `catalog.metrics` tiny sets this to `3600` (the old value).
+/// Clamped to [60 s, 7 d].
 fn metrics_retention() -> Duration {
     use std::sync::OnceLock;
     static SECS: OnceLock<u64> = OnceLock::new();
