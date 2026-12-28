@@ -41,16 +41,26 @@ def gsi(projection: dict, name: str = "gsi1", key: str = "g") -> dict:
             "Projection": projection}
 
 
-def lsi(projection: dict, name: str = "lsi1") -> dict:
+def lsi(projection: dict, name: str = "lsi1", key: str = "l") -> dict:
     return {"IndexName": name,
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
-                          {"AttributeName": "l", "KeyType": "RANGE"}],
+                          {"AttributeName": key, "KeyType": "RANGE"}],
             "Projection": projection}
 
 
-def vector(projection: dict, name: str = "by-emb") -> dict:
-    return {"IndexName": name, "VectorAttribute": {"AttributeName": "emb"}, "Dimensions": 3,
-            "DistanceFunction": "COSINE", "Projection": projection}
+def vector(projection: dict, name: str = "by-emb", dimensions: int = 3) -> dict:
+    return {"IndexName": name, "VectorAttribute": {"AttributeName": "emb"},
+            "Dimensions": dimensions, "DistanceFunction": "COSINE", "Projection": projection}
+
+
+DIMENSIONS_0 = (
+    "1 validation error detected: Value '0' at 'vectorIndexes.1.member.dimensions' failed to "
+    "satisfy constraint: Member must have value greater than or equal to 1"
+)
+UNDEFINED_ZZ = (
+    "One or more parameter values were invalid: Some index key attributes are not defined in "
+    "AttributeDefinitions. Keys: [{}], AttributeDefinitions: [sk, pk, l, g]"
+)
 
 
 def create_table(**members) -> dict:
@@ -178,6 +188,43 @@ CREATE = [
             f"Value 'y' at 'localSecondaryIndexes.1.member.projection.projectionType' {SET}",
         ]),
     ),
+    # Measured 2026-12-28: each index in turn, its key definitions, then its
+    # projection, LSIs first; the vector member constraints before any null.
+    ("before-a-later-undefined-key",
+     {"GlobalSecondaryIndexes": [gsi(NULL), gsi(ALL, "gsi2", "zz")]}, UNKNOWN),
+    ("lsi-before-a-gsi-undefined-key",
+     {"LocalSecondaryIndexes": [lsi(NULL)], "GlobalSecondaryIndexes": [gsi(ALL, "gsi2", "zz")]},
+     UNKNOWN),
+    ("after-an-earlier-undefined-key",
+     {"GlobalSecondaryIndexes": [gsi(ALL, "gsi1", "zz"), gsi(NULL, "gsi2")]},
+     UNDEFINED_ZZ.format("zz")),
+    ("after-an-lsi-undefined-key",
+     {"GlobalSecondaryIndexes": [gsi(NULL)], "LocalSecondaryIndexes": [lsi(ALL, key="zz")]},
+     UNDEFINED_ZZ.format("zz, pk")),
+    ("before-a-later-lsi-undefined-key",
+     {"LocalSecondaryIndexes": [lsi(NULL), lsi(ALL, "lsi2", "zz")]}, UNKNOWN),
+    ("lsi-null-beside-an-empty-gsi-list",
+     {"LocalSecondaryIndexes": [lsi(NULL)], "GlobalSecondaryIndexes": []}, UNKNOWN),
+    ("lsi-empty-beside-an-empty-gsi-list",
+     {"LocalSecondaryIndexes": [lsi({})], "GlobalSecondaryIndexes": []}, UNKNOWN),
+    ("lsi-attributes-only-beside-an-empty-gsi-list",
+     {"LocalSecondaryIndexes": [lsi({"NonKeyAttributes": ["n"]})], "GlobalSecondaryIndexes": []},
+     UNKNOWN),
+    ("lsi-null-after-vector-member-constraints",
+     {"LocalSecondaryIndexes": [lsi(NULL)], "VectorIndexes": [vector(ALL, dimensions=0)]},
+     DIMENSIONS_0),
+    ("gsi-null-after-vector-member-constraints",
+     {"GlobalSecondaryIndexes": [gsi(NULL)], "VectorIndexes": [vector(ALL, dimensions=0)]},
+     DIMENSIONS_0),
+    ("vector-null-after-its-dimensions-range",
+     {"VectorIndexes": [vector(NULL, dimensions=100000)]},
+     INVALID + "Number of dimensions must be between 1 and 4096 inclusive."),
+    ("gsi-null-before-a-vector-dimensions-range",
+     {"GlobalSecondaryIndexes": [gsi(NULL)], "VectorIndexes": [vector(ALL, dimensions=100000)]},
+     UNKNOWN),
+    ("null-with-a-null-attribute-name",
+     {"GlobalSecondaryIndexes": [gsi({"ProjectionType": None, "NonKeyAttributes": [None]})]},
+     UNKNOWN),
 ]
 
 
@@ -234,6 +281,21 @@ UPDATE = [
         {"BillingMode": "PROVISIONED"},
         INVALID + "ProvisionedThroughput must be specified when BillingMode is PROVISIONED",
     ),
+    # Measured 2026-12-28: a vector index Create answers its null after its
+    # element rules and before the next element.
+    ("vector-create-null-after-an-element-without-an-action", [],
+     {"VectorIndexUpdates": [{"Update": {"IndexName": "x"}}, {"Create": vector(NULL)}]},
+     INVALID + "One of VectorIndexUpdate.Create or VectorIndexUpdate.Delete must not be null"),
+    ("vector-create-null-after-its-attribute-definitions", [],
+     {"VectorIndexUpdates": [{"Create": {**vector(NULL), "VectorAttribute": {"AttributeName": "pk"}}}]},
+     INVALID + "Conflicting attribute definition for 'pk'. An attribute cannot be defined in "
+     "AttributeDefinitions when used as a VectorAttribute."),
+    ("vector-create-null-before-a-later-element", [],
+     {"VectorIndexUpdates": [{"Create": vector(NULL)}, {}]}, UNKNOWN),
+    ("vector-create-null-after-its-dimensions", [],
+     {"VectorIndexUpdates": [{"Create": vector(NULL, dimensions=0)}]},
+     "1 validation error detected: Value '0' at 'vectorIndexUpdates.1.member.create.dimensions' "
+     "failed to satisfy constraint: Member must have value greater than or equal to 1"),
 ]
 
 

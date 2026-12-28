@@ -15,7 +15,7 @@ use super::{
     ATTRIBUTE_DEFINITION, EnumFaults, INDEX, KEY_SCHEMA, ON_DEMAND, PROVISIONED, SSE, SSE_TYPES,
     Shape,
 };
-use Shape::{Enum, List, Structure, Text};
+use Shape::{Enum, List, Structure, Text, Texts};
 
 /// The values of `BillingMode`, in the service's order.
 const BILLING_MODES: &[&str] = &["PROVISIONED", "PAY_PER_REQUEST"];
@@ -48,12 +48,19 @@ const RESTORE: &[(&str, Shape)] = &[
     ("TargetTableName", Text),
 ];
 
-/// The members of an `ImportTable` body. `FileSource` is ExtendDB's own and
-/// is left to the typed read.
+/// The members of an `ImportTable` body, with ExtendDB's own `FileSource`.
 const IMPORT: &[(&str, Shape)] = &[
     ("ClientToken", Text),
+    ("FileSource", Structure(&[("Path", Text)])),
     ("InputCompressionType", Enum),
     ("InputFormat", Enum),
+    (
+        "InputFormatOptions",
+        Structure(&[(
+            "Csv",
+            Structure(&[("Delimiter", Text), ("HeaderList", Texts)]),
+        )]),
+    ),
     (
         "TableCreationParameters",
         Structure(&[
@@ -84,7 +91,9 @@ impl EnumFaults {
             if let Some(units) = body
                 .get("ProvisionedThroughputOverride")
                 .and_then(|t| t.get(member))
-                .and_then(Value::as_i64)
+                .and_then(|units| {
+                    extenddb_core::serde_helpers::deserialize_capacity_units(units.clone()).ok()
+                })
                 .filter(|units| *units < 1)
             {
                 let path = format!("provisionedThroughputOverride.{}", lower_camel(member));
@@ -93,19 +102,11 @@ impl EnumFaults {
                     .push((units.to_string(), path, AT_LEAST_ONE.to_owned()));
             }
         }
-        let before = faults.0.len();
         faults.one_of(
             body.get_mut("BillingModeOverride"),
             "billingModeOverride".to_owned(),
             BILLING_MODES,
         );
-        // No override in place of the value: a PROVISIONED one would bring
-        // the throughput refusals of the parse ahead of the faults.
-        if faults.0.len() > before
-            && let Some(billing) = body.get_mut("BillingModeOverride")
-        {
-            *billing = Value::Null;
-        }
         faults.projections(body, "LocalSecondaryIndexOverride", false);
         faults.projections(body, "GlobalSecondaryIndexOverride", false);
         faults.member_types(body, &[RESTORE])

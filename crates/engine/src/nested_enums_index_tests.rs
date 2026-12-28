@@ -91,8 +91,8 @@ fn restore_overrides_list_billing_then_lsi_then_gsi() {
     }
 }
 
-/// The parse that follows reads no value outside its set, and no
-/// PROVISIONED billing mode in place of a bad one.
+/// The parse that follows reads no value outside its set. A bad billing
+/// mode reads as PROVISIONED: the parse refusals wait behind the record.
 #[cfg(feature = "backup")]
 #[test]
 fn restore_overrides_leave_values_the_parse_reads() {
@@ -100,7 +100,7 @@ fn restore_overrides_leave_values_the_parse_reads() {
                           "GlobalSecondaryIndexOverride": [index("x")],
                           "LocalSecondaryIndexOverride": [index("ALL")]});
     EnumFaults::restore_overrides(&mut body).expect("no member of the wrong type");
-    assert_eq!(body["BillingModeOverride"], Value::Null);
+    assert_eq!(body["BillingModeOverride"], "PROVISIONED");
     assert_eq!(
         body["GlobalSecondaryIndexOverride"][0]["Projection"]["ProjectionType"],
         "ALL"
@@ -213,6 +213,17 @@ fn null_or_missing_projection_types_are_recorded_with_a_stand_in() {
         vectors["VectorIndexes"][0]["Projection"]["ProjectionType"],
         "KEYS_ONLY"
     );
+    // A null name in NonKeyAttributes goes with the null ProjectionType
+    // (measured 2026-12-28).
+    let mut nulls = json!({"GlobalSecondaryIndexes": [
+        gsi(json!({"ProjectionType": null, "NonKeyAttributes": [null]})),
+    ]});
+    let faults = EnumFaults::create_table(&mut nulls).expect("no member of the wrong type");
+    assert_eq!(faults.null_projections(), [at(IndexList::Global, 0)]);
+    assert_eq!(
+        nulls["GlobalSecondaryIndexes"][0]["Projection"],
+        json!({"ProjectionType": "KEYS_ONLY", "NonKeyAttributes": []})
+    );
     let mut vector_update = json!({"VectorIndexUpdates": [{"Create": gsi(json!({}))}]});
     let faults = EnumFaults::update_table(&mut vector_update).expect("no member of the wrong type");
     assert_eq!(faults.null_projections(), [at(IndexList::Vector, 0)]);
@@ -262,6 +273,22 @@ fn a_member_of_the_wrong_type_answers_before_the_record() {
     assert!(wrong(EnumFaults::import_table(&mut import)));
     let mut import = json!({"InputFormat": "BOGUS", "TableCreationParameters": "x"});
     assert!(wrong(EnumFaults::import_table(&mut import)));
+    // InputFormatOptions and FileSource of another JSON type (measured
+    // 2026-12-28 for InputFormatOptions; FileSource is ExtendDB's own).
+    for (member, value) in [
+        ("InputFormatOptions", json!("zz")),
+        ("InputFormatOptions", json!(5)),
+        ("InputFormatOptions", json!({"Csv": "x"})),
+        ("InputFormatOptions", json!({"Csv": {"Delimiter": 5}})),
+        ("InputFormatOptions", json!({"Csv": {"HeaderList": 5}})),
+        ("FileSource", json!("zz")),
+        ("FileSource", json!({"Path": 5})),
+    ] {
+        let mut import = json!({"TableCreationParameters": {
+            "GlobalSecondaryIndexes": [index("x")]}});
+        import[member] = value;
+        assert!(wrong(EnumFaults::import_table(&mut import)), "{member}");
+    }
     let mut import =
         json!({"TableCreationParameters": {"GlobalSecondaryIndexes": [index("x"), "zz"]}});
     assert!(wrong(EnumFaults::import_table(&mut import)));
@@ -317,6 +344,28 @@ fn restore_throughput_joins_the_record() {
             )
         ))
     );
+    // A fraction truncates toward zero and a figure past the 64-bit range
+    // saturates, as the service names them (measured 2026-12-28).
+    for (sent, named) in [
+        (json!(0.5), "0"),
+        (json!(0.0), "0"),
+        (json!(-1.5), "-1"),
+        (json!(-1e30), "-9223372036854775808"),
+    ] {
+        let mut body = json!({"ProvisionedThroughputOverride": {"ReadCapacityUnits": sent,
+                              "WriteCapacityUnits": 5}});
+        let faults = EnumFaults::restore_overrides(&mut body).expect("no member of the wrong type");
+        let want = clause(
+            named,
+            "provisionedThroughputOverride.readCapacityUnits",
+            at_least_one,
+        );
+        assert_eq!(
+            message(&faults),
+            Some(format!("1 validation error detected: {want}")),
+            "{sent}"
+        );
+    }
 }
 
 /// The import lists each enum member of its body (measured 2026-12-25).

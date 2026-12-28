@@ -242,3 +242,141 @@ fn answer_with_vectors(gsis: &[Value], vectors: &[Value], nulls: &[NullProjectio
         nulls,
     )
 }
+
+/// Each index in turn, its key definitions, then its name and projection,
+/// LSIs first, after the LSI count and range key, and a vector index's
+/// member constraints before any null (measured 2026-12-28).
+#[test]
+fn each_index_answers_its_key_definitions_then_its_projection() {
+    let all = json!({"ProjectionType": "ALL"});
+    let stand_in = json!({"ProjectionType": "KEYS_ONLY"});
+    let at = |list, position| NullProjectionType { list, position };
+    let unknown = format!("{INVALID}Unknown ProjectionType: null");
+    let undefined = |keys: &str| {
+        format!(
+            "{INVALID}Some index key attributes are not defined in AttributeDefinitions. \
+             Keys: [{keys}], AttributeDefinitions: [sk, pk, l, g]"
+        )
+    };
+    let on = |index: Value, key: &str| {
+        let mut index = index;
+        let schema = index["KeySchema"].as_array_mut().expect("a key schema");
+        let last = schema.len() - 1;
+        schema[last]["AttributeName"] = json!(key);
+        index
+    };
+    let rows = [
+        (
+            vec![
+                gsi("gsi1", stand_in.clone()),
+                on(gsi("gsi2", all.clone()), "zz"),
+            ],
+            vec![],
+            vec![at(IndexList::Global, 0)],
+            unknown.clone(),
+        ),
+        (
+            vec![on(gsi("gsi2", all.clone()), "zz")],
+            vec![lsi("lsi1", stand_in.clone())],
+            vec![at(IndexList::Local, 0)],
+            unknown.clone(),
+        ),
+        (
+            vec![
+                on(gsi("gsi1", all.clone()), "zz"),
+                gsi("gsi2", stand_in.clone()),
+            ],
+            vec![],
+            vec![at(IndexList::Global, 1)],
+            undefined("zz"),
+        ),
+        (
+            vec![gsi("gsi1", stand_in.clone())],
+            vec![on(lsi("lsi1", all.clone()), "zz")],
+            vec![at(IndexList::Global, 0)],
+            undefined("zz, pk"),
+        ),
+        (
+            vec![gsi("gsi1", all.clone())],
+            vec![
+                lsi("lsi1", stand_in.clone()),
+                on(lsi("lsi2", all.clone()), "zz"),
+            ],
+            vec![at(IndexList::Local, 0)],
+            unknown.clone(),
+        ),
+    ];
+    for (gsis, lsis, nulls, want) in rows {
+        assert_eq!(answer(&gsis, &lsis, &nulls), want, "{gsis:?} {lsis:?}");
+    }
+
+    let dimensions = |n: i64| {
+        let mut v = vector("by-emb", all.clone());
+        v["Dimensions"] = json!(n);
+        v
+    };
+    let gsi_null = [gsi("gsi1", stand_in.clone())];
+    let lsis = [lsi("lsi1", stand_in.clone())];
+    let got = answer_full(
+        &[gsi("gsi1", all.clone())],
+        &lsis,
+        &[dimensions(0)],
+        &[at(IndexList::Local, 0)],
+    );
+    assert!(got.contains("vectorIndexes.1.member.dimensions"), "{got}");
+    let got = answer_full(
+        &gsi_null,
+        &[lsi("lsi1", all.clone())],
+        &[dimensions(0)],
+        &[at(IndexList::Global, 0)],
+    );
+    assert!(got.contains("vectorIndexes.1.member.dimensions"), "{got}");
+    let got = answer_full(
+        &gsi_null,
+        &[lsi("lsi1", all.clone())],
+        &[dimensions(100_000)],
+        &[at(IndexList::Global, 0)],
+    );
+    assert_eq!(got, unknown);
+    let mut own = dimensions(100_000);
+    own["Projection"] = stand_in.clone();
+    let got = answer_full(
+        &[gsi("gsi1", all.clone())],
+        &[lsi("lsi1", all.clone())],
+        &[own],
+        &[at(IndexList::Vector, 0)],
+    );
+    assert!(got.contains("between 1 and 4096"), "{got}");
+}
+
+/// An LSI with a null ProjectionType beside an empty GSI list answers the
+/// null (measured 2026-12-28).
+#[test]
+fn an_lsi_null_beside_an_empty_gsi_list_answers_the_null() {
+    let mut body = json!({
+        "TableName": "projection-order",
+        "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                      {"AttributeName": "sk", "KeyType": "RANGE"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"},
+                                 {"AttributeName": "sk", "AttributeType": "S"},
+                                 {"AttributeName": "l", "AttributeType": "S"}],
+        "GlobalSecondaryIndexes": [],
+    });
+    body["LocalSecondaryIndexes"] = json!([lsi("lsi1", json!({"ProjectionType": "KEYS_ONLY"}))]);
+    let input: CreateTableInput = serde_json::from_value(body).expect("the body reads");
+    let nulls = [NullProjectionType {
+        list: IndexList::Local,
+        position: 0,
+    }];
+    let got = validate_create_table_definition(&input, &LimitsConfig::default(), &nulls);
+    assert_eq!(
+        got.map_err(|e| e.to_string()),
+        Err(format!("{INVALID}Unknown ProjectionType: null"))
+    );
+    let got = validate_create_table_definition(&input, &LimitsConfig::default(), &[]);
+    assert!(got.is_err_and(|e| {
+        e.to_string()
+            .contains("List of GlobalSecondaryIndexes is empty")
+    }));
+}

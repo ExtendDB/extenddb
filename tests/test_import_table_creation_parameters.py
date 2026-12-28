@@ -479,9 +479,16 @@ def test_every_enum_member_of_the_body_joins_the_message():
         ({"GlobalSecondaryIndexes": [gsi(Projection={})], "SSESpecification": {"Enabled": 5}}, {}),
         ({"GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"}), "zz"]}, {}),
         (None, {"InputFormat": "BOGUS", "TableCreationParameters": "x"}),
+        *[({"GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"})]},
+           {"InputFormatOptions": options})
+          for options in ("zz", 5, {"Csv": "x"}, {"Csv": {"Delimiter": 5}},
+                          {"Csv": {"HeaderList": 5}})],
+        ({"GlobalSecondaryIndexes": [gsi(Projection={"ProjectionType": "x"})]},
+         {"FileSource": {"Path": 5}}),
     ],
     ids=["projection-type", "billing-mode", "null-projection-type", "index-string",
-         "parameters-string"],
+         "parameters-string", "options-string", "options-number", "options-csv-string",
+         "options-delimiter-number", "options-header-list-number", "file-source-path-number"],
 )
 def test_a_member_of_the_wrong_type_comes_first(members, extra):
     """Measured 2026-12-25: SerializationException beside each record."""

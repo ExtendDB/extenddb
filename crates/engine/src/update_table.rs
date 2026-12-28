@@ -183,20 +183,13 @@ pub async fn handle_update_table(
     // ProjectionType and projection count rules, element by element, after the
     // billing, throughput and index update rules above and before the stream
     // rules below (measured 2026-12-15 and 2026-12-17).
-    // A null or missing ProjectionType of a vector index Create answers
-    // before the table lookup (measured 2026-12-25 on a missing table).
-    if enum_faults
-        .null_projections()
-        .iter()
-        .any(|n| n.list == extenddb_core::validation::IndexList::Vector)
-    {
-        return Err(DynamoDbError::ValidationException(
-            extenddb_core::validation::UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
-        ));
-    }
-    extenddb_core::validation::validate_vector_index_updates(
+    // A null or missing ProjectionType of a Create answers after that
+    // element's other rules and before the next element (measured
+    // 2026-12-28).
+    extenddb_core::validation::validate_vector_index_updates_with(
         input.vector_index_updates.as_ref(),
         input.attribute_definitions.as_deref().unwrap_or_default(),
+        enum_faults.null_projections(),
     )?;
 
     validate_stream_specification(&input)?;

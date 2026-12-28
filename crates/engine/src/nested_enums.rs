@@ -341,6 +341,15 @@ impl EnumFaults {
             if !projection.get("ProjectionType").is_none_or(Value::is_null) {
                 continue;
             }
+            // The service reads past a null name (measured 2026-12-28:
+            // `[null]` answers the null ProjectionType), and the request is
+            // refused, so the null names go.
+            if let Some(names) = projection
+                .get_mut("NonKeyAttributes")
+                .and_then(Value::as_array_mut)
+            {
+                names.retain(|name| !name.is_null());
+            }
             let attributes = projection
                 .get("NonKeyAttributes")
                 .and_then(Value::as_array)

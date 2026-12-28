@@ -107,6 +107,18 @@ CLAUSES = [
         {"GlobalSecondaryIndexOverride": [None, gsi("x", "gsi2")]},
         [f"Value 'x' at '{GSI_PATH}.2.member.projection.projectionType' {SET}"],
     ),
+    *[
+        (
+            f"read-throughput-{tag}",
+            {"BillingModeOverride": "PROVISIONED",
+             "ProvisionedThroughputOverride": {"ReadCapacityUnits": sent, "WriteCapacityUnits": 5},
+             "GlobalSecondaryIndexOverride": [gsi("all")]},
+            [THROUGHPUT.format("read").replace("'0'", f"'{named}'"), clause("all", GSI_PATH)],
+        )
+        for tag, sent, named in (("half", 0.5, "0"), ("zero-point", 0.0, "0"),
+                                 ("minus-one-and-a-half", -1.5, "-1"),
+                                 ("past-the-range", -1e30, "-9223372036854775808"))
+    ],
     (
         "second-entry",
         {"GlobalSecondaryIndexOverride": [gsi("ALL"), gsi("x", "gsi2")]},
