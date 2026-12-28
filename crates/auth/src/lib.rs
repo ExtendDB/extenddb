@@ -186,15 +186,32 @@ impl AuthProvider for BuiltinAuthProvider {
         // complaint in one message when more than one is wrong.
         sigv4::verify::check_scope(&parsed, self.credentials.region(), &timestamp)?;
 
-        let resolved = self
+        // A session key that presents no token gets UnrecognizedClientException
+        // whether or not the session has expired: the service answers
+        // ExpiredTokenException only when a token is presented (measured
+        // 2026-12-19, see #2586). The lookup answers ExpiredTokenException for
+        // an expired session, so a request without the token header is turned
+        // into the invalid-token answer here.
+        let resolved = match self
             .credentials
             .lookup(&parsed.access_key_id, &parsed.date)
-            .await?
-            .ok_or_else(|| {
-                DynamoDbError::UnrecognizedClientException(
+            .await
+        {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                return Err(DynamoDbError::UnrecognizedClientException(
                     "The security token included in the request is invalid.".to_owned(),
-                )
-            })?;
+                ));
+            }
+            Err(DynamoDbError::ExpiredTokenException(_))
+                if !headers.contains_key("x-amz-security-token") =>
+            {
+                return Err(DynamoDbError::UnrecognizedClientException(
+                    "The security token included in the request is invalid.".to_owned(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         let credential = resolved.credential();
 
         // S-5: Track inactive status but do NOT return early. Continue through

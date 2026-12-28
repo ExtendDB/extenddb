@@ -90,6 +90,56 @@ async fn expired_session_returns_expired_token_exception() {
     }
 }
 
+/// Measured 2026-12-19: a session key sent without X-Amz-Security-Token gets
+/// UnrecognizedClientException from the service even after the session has
+/// expired; ExpiredTokenException is the answer only when a token is
+/// presented.
+#[tokio::test]
+async fn expired_session_without_token_returns_unrecognized_client() {
+    let store = MockCredentialStore {
+        credential: None,
+        error: Some("The security token included in the request is expired"),
+    };
+    let provider = provider_over(store);
+    let headers = make_headers_with_auth("ASIAEXTENDDB00000000", None);
+
+    let result = provider.authenticate(&headers, b"{}").await;
+    match result {
+        Err(DynamoDbError::UnrecognizedClientException(msg)) => {
+            assert_eq!(
+                msg,
+                "The security token included in the request is invalid."
+            );
+        }
+        other => panic!("Expected UnrecognizedClientException, got: {other:?}"),
+    }
+}
+
+/// The same answer comes from the cache-hit expiry check: a session whose
+/// `expires_at` has passed answers UnrecognizedClientException to a request
+/// that carries no token header.
+#[tokio::test]
+async fn expired_cached_session_without_token_returns_unrecognized_client() {
+    let mut session = credential(true);
+    session.expires_at = Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(1));
+    let provider = provider_over(MockCredentialStore {
+        credential: Some(session),
+        error: None,
+    });
+    let headers = signed_headers("ASIAEXTENDDB00000000", "us-east-1", None, b"{}");
+
+    let result = provider.authenticate(&headers, b"{}").await;
+    match result {
+        Err(DynamoDbError::UnrecognizedClientException(msg)) => {
+            assert_eq!(
+                msg,
+                "The security token included in the request is invalid."
+            );
+        }
+        other => panic!("Expected UnrecognizedClientException, got: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn nonexistent_key_returns_unrecognized_client() {
     let store = MockCredentialStore {
