@@ -16,8 +16,9 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::stream_capture;
 use crate::transact_write_helpers::{
-    IDEMPOTENT_MISMATCH_MESSAGE, PreparedOp, compute_fingerprint, key_pass_failure,
-    stored_value_nesting_reasons, validate_client_request_token, validate_value_map_nesting,
+    IDEMPOTENT_MISMATCH_MESSAGE, PreparedOp, TokenFingerprints, key_pass_failure,
+    stored_value_nesting_reasons, transact_write_with_token, validate_client_request_token,
+    validate_value_map_nesting,
 };
 use crate::{DispatchMetrics, DispatchResult};
 use extenddb_core::error::DynamoDbError;
@@ -215,24 +216,21 @@ pub(crate) async fn handle_compared_transact_write_items(
     let ops: Vec<extenddb_storage::TransactWriteOp<'_>> =
         prepared.iter().map(|p| p.to_storage_op()).collect();
 
-    // The fingerprint keyed by the client request token, computed once the
-    // request passed every check, so a refused request does not compute it.
+    // The fingerprints keyed by the client request token, computed once the
+    // request passed every check, so a refused request does not compute them.
     // Nothing before this point looks up or stores the token. The two Return
     // fields are part of the fingerprint: the service refuses a replay that
     // changes either of them.
-    let fingerprint = input
-        .client_request_token
-        .as_deref()
-        .map(|t| {
-            compute_fingerprint(
-                compared.as_ref().unwrap_or(&body),
-                t,
-                input.return_consumed_capacity,
-                input.return_item_collection_metrics,
-                &ctx.limits,
-            )
-        })
-        .unwrap_or_default();
+    let fingerprints = input.client_request_token.as_deref().map(|t| {
+        TokenFingerprints::of(
+            compared.as_ref().unwrap_or(&body),
+            &body,
+            t,
+            input.return_consumed_capacity,
+            input.return_item_collection_metrics,
+            &ctx.limits,
+        )
+    });
 
     // Idempotency token validation (REQ-TRANSACT-003).
     // The token is passed to the storage layer and checked atomically within
@@ -242,11 +240,10 @@ pub(crate) async fn handle_compared_transact_write_items(
         .client_request_token
         .as_deref()
         .map(super::transact_write_helpers::stored_token);
-    let idempotency = token.as_deref().map(|t| extenddb_storage::IdempotencyKey {
-        account_id: ctx.account_id.as_ref(),
-        token: t,
-        fingerprint: fingerprint.as_str(),
-    });
+    let idempotency = token
+        .as_deref()
+        .zip(fingerprints.as_ref())
+        .map(|(t, f)| (ctx.account_id.as_ref(), t, f));
 
     // Built before the storage call, so that a replay answers this map too.
     let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
@@ -260,7 +257,7 @@ pub(crate) async fn handle_compared_transact_write_items(
         }
     }
 
-    let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
+    let images = match transact_write_with_token(ctx.storage.as_ref(), &ops, idempotency).await {
         Ok(images) => images,
         Err(extenddb_storage::error::StorageError::IdempotentReplay { created_at }) => {
             // A same-token replay re-reads the stored result rather than
