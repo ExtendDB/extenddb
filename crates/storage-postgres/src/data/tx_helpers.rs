@@ -272,7 +272,9 @@ pub(super) async fn delete_item_in_tx(
 /// - old=Some, new=Some → Modify
 /// - old=Some, new=None → Remove
 ///
-/// For Delete operations where the item didn't exist, no stream record is written.
+/// No stream record is written for a Delete of an item that did not exist,
+/// or for a write that left the item as it was
+/// ([`StreamEventName::of_write`]).
 pub(super) async fn write_stream_record_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key_info: &TableKeyInfo,
@@ -372,13 +374,9 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         return Ok(());
     };
 
-    // Determine the correct event type from old/new state.
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        // Unreachable: early return above handles (None, None).
-        (None, None) => return Ok(()),
+    // Before the shard lock, so a write that left the item as it was takes none.
+    let Some(event) = StreamEventName::of_write(old_item, new_item) else {
+        return Ok(());
     };
 
     // Extract key attributes.
