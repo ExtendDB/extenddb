@@ -128,14 +128,6 @@ pub(crate) fn check_request(
         ));
     }
 
-    crate::read_helpers::validate_attributes_to_get_names(
-        input
-            .request_items
-            .values()
-            .flat_map(|ka| ka.attributes_to_get.iter().flatten())
-            .map(String::as_str),
-    )?;
-
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
@@ -229,6 +221,12 @@ pub(crate) fn check_request(
         input.request_items.keys(),
         limits,
     )?;
+    // An empty name comes after the table name length (measured 2026-12-28).
+    for ka in input.request_items.values() {
+        crate::read_helpers::validate_attributes_to_get_names(
+            ka.attributes_to_get.iter().flatten().map(String::as_str),
+        )?;
+    }
 
     total?;
     Ok((input, table_projections))

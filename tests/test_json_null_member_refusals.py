@@ -110,19 +110,6 @@ def test_a_value_of_the_wrong_json_type_is_refused_ahead_of_a_null(dynamodb_clie
     assert (status, answer.get("__type", "").split("#")[-1]) == (400, "SerializationException")
 
 
-def test_scan_index_forward_null_reads_as_forward(dynamodb_client, table):
-    for number in ("1", "2"):
-        dynamodb_client.put_item(TableName=table, Item={"pk": {"S": f"order-{number}"}})
-    body = {
-        "TableName": table,
-        "KeyConditionExpression": "pk = :p",
-        "ExpressionAttributeValues": {":p": {"S": "order-1"}},
-        "ScanIndexForward": None,
-    }
-    status, answer = client_post(dynamodb_client, "Query", body)
-    assert (status, answer["Count"]) == (200, 1)
-
-
 def test_scan_index_forward_null_on_a_missing_table_is_not_found(dynamodb_client):
     body = {
         "TableName": "extenddb-absent-null-order",

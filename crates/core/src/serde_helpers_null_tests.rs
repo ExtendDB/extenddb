@@ -106,3 +106,36 @@ fn a_null_start_key_member_is_refused_with_the_start_key_sentence() {
     assert!(super::is_null_member_refusal(&err.to_string()));
     assert!(err.to_string().ends_with(&format!("{NULL}: zz is null")));
 }
+
+#[test]
+fn a_b_text_that_does_not_decode_comes_ahead_of_a_null() {
+    for b in ["!!!", "YQ"] {
+        let err = put(json!({"pk": {"S": "k"}, "a": null, "b": {"B": b}})).unwrap_err();
+        assert!(crate::types::is_base64_refusal(&err), "{b}: {err}");
+    }
+}
+
+fn start_key(key: serde_json::Value) -> String {
+    serde_json::from_value::<ScanInput>(json!({"TableName": "t", "ExclusiveStartKey": key}))
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn a_start_key_names_the_first_null_in_hash_map_order() {
+    assert!(start_key(json!({"a": null, "p": null})).ends_with(&format!("{NULL}: p is null")));
+}
+
+#[test]
+fn a_start_key_null_comes_ahead_of_other_value_faults() {
+    for other in [json!({}), json!({"S": "a", "N": "1"})] {
+        let err = start_key(json!({"pk": other, "zz": null}));
+        assert!(err.ends_with(&format!("{NULL}: zz is null")), "{err}");
+    }
+}
+
+#[test]
+fn a_start_key_shape_fault_comes_ahead_of_a_null() {
+    let err = start_key(json!({"zz": null, "pk": {"S": 1}}));
+    assert!(!super::is_null_member_refusal(&err), "{err}");
+}

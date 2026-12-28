@@ -92,10 +92,14 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
+    if crate::query_key_values::has_null_attribute_name(body)
+        || values.is_some_and(|values| values.values().any(unreadable))
     {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&serde_json::Map::new()),
+            validate_table_arn_and_parameter_mix,
+        );
     }
 
     validate_table_arn(body)?;

@@ -64,7 +64,10 @@ pub fn validate_projection_unused_names(
 
 /// Refuse an empty `AttributesToGet` name with `Empty attribute name`, as the
 /// service does (measured 2026-12-28, us-east-1). A JSON null element reaches
-/// here as an empty name.
+/// here as an empty name. The service walks the list in order, and a name
+/// written twice ahead of the empty one gets its duplicate text instead
+/// (`["a", "a", ""]`). ExtendDB does not refuse a duplicate name yet (#1852),
+/// so such a list is left as it was.
 ///
 /// # Errors
 ///
@@ -72,10 +75,16 @@ pub fn validate_projection_unused_names(
 pub(crate) fn validate_attributes_to_get_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), DynamoDbError> {
-    if names.into_iter().any(str::is_empty) {
-        return Err(DynamoDbError::ValidationException(
-            "Empty attribute name".to_owned(),
-        ));
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(DynamoDbError::ValidationException(
+                "Empty attribute name".to_owned(),
+            ));
+        }
+        if !seen.insert(name) {
+            return Ok(());
+        }
     }
     Ok(())
 }

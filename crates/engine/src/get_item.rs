@@ -73,10 +73,6 @@ pub async fn handle_get_item(
         ));
     }
 
-    crate::read_helpers::validate_attributes_to_get_names(
-        input.attributes_to_get.iter().flatten().map(String::as_str),
-    )?;
-
     // M2: Use name placeholders to avoid reserved-word collisions when
     // desugaring legacy AttributesToGet into a ProjectionExpression.
     let (effective_projection, extra_proj_names) = if input.projection_expression.is_some() {
@@ -144,6 +140,10 @@ pub async fn handle_get_item(
             &ctx.limits,
         )?;
     }
+    // An empty name comes after the table name length (measured 2026-12-28).
+    crate::read_helpers::validate_attributes_to_get_names(
+        input.attributes_to_get.iter().flatten().map(String::as_str),
+    )?;
 
     let key_info = ctx
         .table_key_info(&input.table_name)

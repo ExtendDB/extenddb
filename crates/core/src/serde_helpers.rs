@@ -400,14 +400,24 @@ where
     let Some(raw) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
         return Ok(None);
     };
-    let mut out = Item::new();
-    for (name, value) in raw {
-        if value.is_null() {
+    if raw.values().any(Value::is_null) {
+        // A value of the wrong JSON type comes first, then the first null in
+        // the order of a Java `HashMap`, ahead of every other value fault
+        // (measured 2026-12-28, us-east-1: `{"a": null, "p": null}` names
+        // `p`, `{"pk": {}, "zz": null}` names `zz`).
+        check_shapes(&raw).map_err(de::Error::custom)?;
+        if let Some((name, _)) = crate::map_order::hash_map_order(&raw)
+            .into_iter()
+            .find(|(_, value)| value.is_null())
+        {
             return Err(de::Error::custom(format!(
                 "{INVALID_START_KEY}: {}",
-                null_member(&name)
+                null_member(name)
             )));
         }
+    }
+    let mut out = Item::new();
+    for (name, value) in raw {
         let av = start_key_value(value).map_err(de::Error::custom)?;
         out.insert(name, av);
     }
@@ -441,9 +451,7 @@ fn read_member_map(
             })
             .collect();
     }
-    for value in raw.values().filter(|value| !value.is_null()) {
-        check_types(value, |_| Ok(Vec::new()))?;
-    }
+    check_shapes(&raw)?;
     let mut item = Item::new();
     for (name, value) in crate::map_order::hash_map_order(raw) {
         if value.is_null() {
@@ -453,6 +461,16 @@ fn read_member_map(
         item.insert(name, read);
     }
     Ok(item)
+}
+
+/// The shape faults of the members of a map that holds a null: a value of the
+/// wrong JSON type or a `B` text that does not decode with its padding. Each is
+/// answered ahead of the null (measured 2026-12-28, us-east-1: a null beside
+/// `{"S": 1}`, `{"B": "!!!"}` or `{"B": "YQ"}` answers `SerializationException`).
+fn check_shapes(raw: &Map<String, Value>) -> Result<(), String> {
+    raw.values()
+        .filter(|value| !value.is_null())
+        .try_for_each(|value| check_types(value, decode_padded_base64))
 }
 
 /// Deserialize a key or an item (`Key`, `Item`): a member that is a JSON null
