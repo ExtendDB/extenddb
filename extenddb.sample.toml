@@ -435,12 +435,28 @@
 [storage.couchbase]
 # Couchbase backend. One bucket holds the catalog and the data. See
 # [Couchbase setup](./couchbase-setup.md).
+#
+# `max_connections` and `max_catalog_connections` are accepted and have no
+# effect on this backend: the SDK manages its own connections.
 
 # The endpoint, the user, the password and the bucket, as
 # couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of
 # this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. No
 # default.
 # connection_string = "couchbase://Administrator@localhost/extenddb"
+
+# Optional cross-check: the bucket name, which must agree with the connection
+# string. No default.
+# bucket = "extenddb"
+
+# Optional cross-check: the user name, which must agree with the connection
+# string. No default.
+# username = "Administrator"
+
+# Optional cross-check: the password, which must agree with the connection
+# string. Keep it out of this file: set EXTENDDB__STORAGE__COUCHBASE__PASSWORD.
+# No default.
+# password = "..."
 
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption

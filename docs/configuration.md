@@ -118,12 +118,14 @@ TLS between the server and the Cassandra nodes. Without this section the server 
 
 Couchbase backend. One bucket holds the catalog and the data. See [Couchbase setup](./couchbase-setup.md).
 
+`max_connections` and `max_catalog_connections` are accepted and have no effect on this backend: the SDK manages its own connections.
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `connection_string` | none | The endpoint, the user, the password and the bucket, as couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. Example: `connection_string = "couchbase://Administrator@localhost/extenddb"` |
-| `bucket`, `username`, `password` | none | Optional cross-checks that must agree with the connection string. |
-
-`max_connections` and `max_catalog_connections` are accepted and have no effect on this backend: the SDK manages its own connections.
+| `bucket` | none | Optional cross-check: the bucket name, which must agree with the connection string. Example: `bucket = "extenddb"` |
+| `username` | none | Optional cross-check: the user name, which must agree with the connection string. Example: `username = "Administrator"` |
+| `password` | none | Optional cross-check: the password, which must agree with the connection string. Keep it out of this file: set EXTENDDB__STORAGE__COUCHBASE__PASSWORD. Example: `password = "..."` |
 
 ## `[auth]`
 
@@ -212,7 +214,7 @@ The knobs backup and restore jobs and the reconciler read. Every key has a defau
 
 ## `[backup.store]`
 
-Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB (CreateBackup answers CREATING and a job of the server uploads; Cassandra writes in-catalog backups with or without a store), and where restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a filesystem store at `backups/` beside the database file. Absent on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database: no store, and CreateBackup writes in-catalog backups with a deprecation warning. Instances that share a catalog must share one store root (an S3 bucket and prefix, or a shared mount). The administration guide's section on the backup store covers startup validation, the store identity file and the `extenddb backup` commands.
+Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB (CreateBackup answers CREATING and a job of the server uploads; Cassandra and Couchbase write in-catalog backups with or without a store, and Couchbase ignores this section), and where restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a filesystem store at `backups/` beside the database file. Absent on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database: no store, and CreateBackup writes in-catalog backups with a deprecation warning. Instances that share a catalog must share one store root (an S3 bucket and prefix, or a shared mount). The administration guide's section on the backup store covers startup validation, the store identity file and the `extenddb backup` commands.
 
 | Key | Default | Description |
 |-----|---------|-------------|
