@@ -74,9 +74,11 @@ pub async fn handle_update_table(
         input.vector_index_updates.as_ref(),
         ctx.storage.as_vector_search(),
     )?;
-    // Same per-index rules CreateTable applies, so a malformed index is rejected
-    // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(input.vector_index_updates.as_ref())?;
+    // The member constraints of the vector index changes come first. Their
+    // other rules follow the index rules below.
+    extenddb_core::validation::validate_vector_index_update_members(
+        input.vector_index_updates.as_ref(),
+    )?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
     for update in input.vector_index_updates.iter_mut().flatten() {
@@ -175,10 +177,16 @@ pub async fn handle_update_table(
         ));
     }
 
-    // The service answers the element, attribute definition and ProjectionType
-    // rules of the vector index changes, element by element, after the rules
-    // above and before the stream rules below (measured 2026-12-17).
-    extenddb_core::validation::validate_vector_index_actions(&input)?;
+    // The other vector index rules, with the per-index rules CreateTable
+    // applies, so a malformed index is rejected identically whichever path it
+    // arrives by. The service answers the element, attribute definition,
+    // ProjectionType and projection count rules, element by element, after the
+    // billing, throughput and index update rules above and before the stream
+    // rules below (measured 2026-12-15 and 2026-12-17).
+    extenddb_core::validation::validate_vector_index_updates(
+        input.vector_index_updates.as_ref(),
+        input.attribute_definitions.as_deref().unwrap_or_default(),
+    )?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
