@@ -118,6 +118,14 @@ impl Unit {
 /// on-demand table.
 #[must_use]
 pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> {
+    create_table_sum(input, CapacityUnits::wrapping_add)
+}
+
+/// The units of `input`'s table and indexes, added with `add`.
+fn create_table_sum(
+    input: &CreateTableInput,
+    add: fn(CapacityUnits, CapacityUnits) -> CapacityUnits,
+) -> Option<CapacityUnits> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
         return None;
     }
@@ -129,7 +137,7 @@ pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> 
             .flatten()
             .filter_map(|gsi| gsi.provisioned_throughput.as_ref())
             .map(CapacityUnits::of)
-            .fold(table, CapacityUnits::wrapping_add),
+            .fold(table, add),
     )
 }
 
@@ -226,14 +234,17 @@ pub fn update_table_capacity(
 /// `reserved` is what the account's tables hold already. The account maximum
 /// is checked first, against what the request provisions
 /// ([`create_table_capacity`]), read units before write units. Like the
-/// service, the sum of `reserved` and the request wraps past `i64::MAX`, so a
-/// figure that takes it past that bound gets the per-index sentence and not
-/// the account one (measured 2026-12-25). Then the
+/// service, the sum of `reserved` and the request wraps past `i64::MAX`, so
+/// the account check passes on a sum that wraps below the maximum, and the
+/// per-table and per-index checks answer (measured 2026-12-25). Then the
 /// table's own throughput is checked against the per-table maximum, and then
 /// each index's throughput against the same maximum, with the per-index
 /// sentence. The service does not hold the table and its indexes together to
 /// the per-table maximum: a table at 20001 read units with an index at 20000
 /// is created under a per-table maximum of 40000 (measured 2026-11-27).
+/// Last, the account maximum is checked again on a sum that saturates at
+/// `i64::MAX`, so a wrapped sum never admits a request over it. Only a
+/// per-table maximum raised near `i64::MAX / 21` reaches that check.
 ///
 /// # Errors
 ///
@@ -252,7 +263,7 @@ pub fn check_create_table_capacity(
         let limit = unit.account_max(limits);
         let (reserved, requested) = (unit.of(reserved), unit.of(requested));
         // shortcut: read units wrap like write units here, but the service sums
-        // read figures near 2^62 as 64-bit floats; revisit once that is measured.
+        // read figures past about 2^62 another way; revisit once that is measured.
         if reserved.wrapping_add(requested) > limit {
             return Err(account_refusal(
                 unit, region, reserved, limit, None, requested,
@@ -275,6 +286,16 @@ pub fn check_create_table_capacity(
             if unit.of(requested) > max {
                 return Err(per_table_refusal(unit, index, requested, max, region));
             }
+        }
+    }
+    let capped = create_table_sum(input, CapacityUnits::saturating_add).unwrap_or_default();
+    for unit in Unit::BOTH {
+        let limit = unit.account_max(limits);
+        let (reserved, requested) = (unit.of(reserved), unit.of(capped));
+        if reserved.saturating_add(requested) > limit {
+            return Err(account_refusal(
+                unit, region, reserved, limit, None, requested,
+            ));
         }
     }
     Ok(())

@@ -54,9 +54,9 @@ def index_name(action: str, name: str, constraint: str) -> str:
 SHORT = "have length greater than or equal to 3"
 
 
-def index(*writes) -> dict:
-    """Indexes `by-label`, `by-1`, ... created beside the table, at 5 read
-    units and each of `writes`."""
+def index(*writes, read=5) -> dict:
+    """Indexes `by-label`, `by-1`, ... created beside the table, at `read`
+    read units and each of `writes`."""
     return {
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -66,7 +66,7 @@ def index(*writes) -> dict:
             "IndexName": "by-label" if n == 0 else f"by-{n}",
             "KeySchema": [{"AttributeName": "label", "KeyType": "HASH"}],
             "Projection": {"ProjectionType": "ALL"},
-            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": write},
+            "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write},
         } for n, write in enumerate(writes)],
     }
 
@@ -112,15 +112,21 @@ def account(requested: int) -> str:
 
 
 ACCOUNT = account(1000000000006)
-# Any index over the maximum; the service names any one of them.
-PER_INDEX = (
-    re.escape("The requested WriteCapacityUnits for index ")
-    + r"by-[a-z0-9]+"
-    + re.escape(
-        f", {MAX}, is above the per index maximum for the account in {{region}}. "
-        "Per table maximum: {write_max}. " + GUIDE
+
+
+def per_index(unit: str, value: int) -> str:
+    """Any index over the maximum; the service names any one of them."""
+    return (
+        re.escape(f"The requested {unit} for index ")
+        + r"by-[a-z0-9]+"
+        + re.escape(
+            f", {value}, is above the per index maximum for the account in {{region}}. "
+            "Per table maximum: {write_max}. " + GUIDE
+        )
     )
-)
+
+
+PER_INDEX = per_index("WriteCapacityUnits", MAX)
 
 # (operation, table read, table write, members, error, text pattern). The
 # members are added to the body: an index created beside the table or a key
@@ -167,6 +173,10 @@ ROWS = [
     ("CreateTable", 5, 5, index(MAX), LIMIT, PER_INDEX),
     ("CreateTable", 5, 5, index(MAX, MAX, MAX), LIMIT, PER_INDEX),
     ("CreateTable", 5, 5, index(MAX, MAX, 80000), LIMIT, account(80003)),
+    # Measured on 2026-12-28: read units wrap too. The per-table read and
+    # write maxima were the same on the measured account.
+    ("CreateTable", 5, 5, index(5, 5, read=2**62), LIMIT,
+     per_index("ReadCapacityUnits", 2**62)),
 ]
 
 
