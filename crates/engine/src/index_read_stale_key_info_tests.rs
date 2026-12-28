@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::{OperationContext, dispatch};
 
 mod data_read_miss;
+mod legacy_update;
 
 use data_read_miss::DataReadMiss;
 

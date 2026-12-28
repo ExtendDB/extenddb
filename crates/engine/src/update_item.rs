@@ -212,6 +212,7 @@ pub(crate) async fn handle_update_item_with(
     )
     .map_err(single_item_write_prefix)?;
     maps.finished_item_sizing = finished_item_sizing;
+    maps.legacy_attribute_updates = input.attribute_updates.is_some();
 
     // No UpdateExpression and no AttributeUpdates: no-op upsert.
     // Some("") still errors via parse_update_expr_checked. The checked parse
@@ -298,13 +299,25 @@ pub(crate) async fn handle_update_item_with(
     // action, so it is reported even when the condition would fail or another
     // action could not be applied. A value written from an attribute reference
     // or from if_not_exists is checked by the storage layer
-    // on the written item instead.
+    // on the written item instead. An empty index key written through
+    // AttributeUpdates comes next, ahead of the condition too; a storage layer
+    // that reads the indexes afresh judges it there instead, so an index
+    // deleted by another server is not enforced from this cached key info.
+    let index_refs = extenddb_core::validation::index_key_refs(&key_info);
     extenddb_core::validation::validate_index_key_literal_operands(
         &actions,
-        &extenddb_core::validation::index_key_refs(&key_info),
+        &index_refs,
         &key_info.attribute_definitions,
         &maps,
     )?;
+    if !ctx.storage.update_item_checks_legacy_index_keys() {
+        extenddb_core::validation::validate_legacy_index_key_not_empty(
+            &actions,
+            &index_refs,
+            &maps,
+            ctx.limits.max_item_size_bytes,
+        )?;
+    }
 
     // A path into a key attribute in the condition, then in the update, then
     // in a function or arithmetic operand of the update (measured 2026-12-12:
