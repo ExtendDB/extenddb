@@ -11,7 +11,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, ResolvedElement, UpdateAction};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
-    Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
+    Operand, Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
 use extenddb_core::validation::validate_index_key_literal_operands;
@@ -40,18 +40,24 @@ pub(super) async fn run_update(
     let parts = build_update_parts(ctx, update, &req.parameters).await?;
     // The item check below reads the item.
     gate.pass().await?;
-    // A path into a key attribute among the WHERE's other conditions is
-    // refused after the refusals of the `UpdateItem` request, which the
-    // update below gives: a SET or REMOVE of a key attribute, then a
-    // secondary index key given a value of the wrong type (measured
-    // 2026-11-05).
-    if let Some(refusal) = &parts.condition_key_refusal {
+    // A path into a key attribute is refused after the refusals of the
+    // `UpdateItem` request that come ahead of it, which the update below
+    // gives: a SET or REMOVE of a key attribute, then a secondary index key
+    // given a value of the wrong type (measured 2026-11-05 and 2026-12-15).
+    if parts.target_key_refusal.is_some() || parts.condition_key_refusal.is_some() {
         let key_info = ctx
             .table_key_info(&update.table)
             .await
             .map_err(storage_err_to_dynamo)?;
-        if update_refusal(&ctx.limits, &parts, &key_info)?.is_none() {
-            return Err(DynamoDbError::ValidationException(refusal.clone()));
+        let refusal = match update_refusal(&ctx.limits, &parts, &key_info)? {
+            None => parts.condition_key_refusal.clone(),
+            Some(error) => parts
+                .target_key_refusal
+                .clone()
+                .filter(|target| target == error.message()),
+        };
+        if let Some(refusal) = refusal {
+            return Err(DynamoDbError::ValidationException(refusal));
         }
     }
     if item_depth::sets_a_value_past_the_item_limit(update, &req.parameters)
@@ -102,18 +108,25 @@ pub(crate) struct UpdateParts {
     pub condition: String,
     pub names: Map<String, Value>,
     pub values: Map<String, Value>,
-    /// The refusal of a path into a key attribute among the WHERE's other
-    /// conditions (see `common::condition_key_refusal`), which the
-    /// statement gets once it is authorized.
+    /// The refusal of a path into a key attribute among the targets of the
+    /// statement (see `target_key_refusal`), which the statement gets once
+    /// it is authorized.
+    pub target_key_refusal: Option<String>,
+    /// The refusal of a path into a key attribute among the SET values that
+    /// are paths, else among the WHERE's other conditions (see
+    /// `common::condition_key_refusal`), which the statement gets once it is
+    /// authorized.
     pub condition_key_refusal: Option<String>,
 }
 
 /// The refusal `UpdateItem` gives the request of `parts` on the table
 /// `key_info` before it reads the item, in its words and in its order: a
 /// SET or REMOVE of a key attribute, then a secondary index key given a
-/// value of the wrong type. A statement is refused for a path into a key
+/// value of the wrong type, then a path into a key attribute among the
+/// targets of the statement. A statement is refused for a path into a key
 /// attribute among its other conditions only after these (measured
-/// 2026-11-05 on `ExecuteStatement` and `BatchExecuteStatement`).
+/// 2026-11-05 on `ExecuteStatement` and `BatchExecuteStatement`, and
+/// 2026-12-15).
 ///
 /// # Errors
 ///
@@ -126,8 +139,13 @@ pub(crate) fn update_refusal(
     key_info: &TableKeyInfo,
 ) -> Result<Option<DynamoDbError>, DynamoDbError> {
     let (actions, maps) = request_actions(limits, parts)?;
+    let target = || match &parts.target_key_refusal {
+        Some(refusal) => Err(DynamoDbError::ValidationException(refusal.clone())),
+        None => Ok(()),
+    };
     Ok(validate_no_key_updates(&actions, key_info, &maps)
         .and_then(|()| check_index_keys(&actions, key_info, &maps))
+        .and_then(|()| target())
         .err())
 }
 
@@ -174,6 +192,44 @@ fn check_index_keys(
     )
 }
 
+/// The refusal of a path into a key attribute among the targets of
+/// `update`: a key of a secondary index, as the table's keys are refused as
+/// targets first (see [`update_refusal`]). It comes after the refusal of a
+/// secondary index key given a value of the wrong type, and ahead of a path
+/// among the values (measured 2026-12-15: `SET lsi1sk = 1, gz.leaf = 'x'`
+/// names lsi1sk's type, `SET note = sk.leaf, lsi1sk.leaf = 'x'` names
+/// `IndexKey: lsi1sk`). The service checks one index at a time, so it names
+/// some paths ahead of the type of another index's key (`SET lsi1sk = 1,
+/// lsi2sk.leaf = 'x'` names `IndexKey: lsi2sk`; #2280).
+pub(crate) fn target_key_refusal(
+    update: &UpdateStatement,
+    key_info: &TableKeyInfo,
+) -> Option<String> {
+    let targets = update.sets.iter().map(|set| &set.path);
+    let targets = targets.chain(update.set_members.iter().map(|set| &set.path));
+    common::statement_path_refusal(
+        &common::deep_roots(targets.chain(&update.removes)),
+        key_info,
+    )
+}
+
+/// The refusal of a path into a key attribute among the SET values of
+/// `update` that are paths. It comes after the refusal of a secondary index
+/// key given a value of the wrong type, and ahead of a path into a key
+/// attribute among the WHERE's other conditions (measured 2026-12-15: `SET
+/// lsi1sk = 1, note = lsi2sk.leaf` names lsi1sk's type, `SET note =
+/// lsi1sk.leaf` with the condition `lsi2sk.leaf = 'x'` names lsi1sk).
+pub(crate) fn value_key_refusal(
+    update: &UpdateStatement,
+    key_info: &TableKeyInfo,
+) -> Option<String> {
+    let values = update.sets.iter().filter_map(|set| match &set.value {
+        Operand::Path(path) => Some(path),
+        _ => None,
+    });
+    common::statement_path_refusal(&common::deep_roots(values), key_info)
+}
+
 /// Translate an `UPDATE` into its `UpdateItem` pieces. Does not dispatch.
 ///
 /// # Errors
@@ -196,8 +252,9 @@ pub(crate) async fn build_update_parts(
 
     let (key, residual) = split_key_where(where_clause, pk_name, sk_name, params)?;
     common::check_key_types(&key, &key_info)?;
-    let condition_key_refusal =
-        common::condition_key_refusal(where_clause, pk_name, sk_name, params);
+    let target_key_refusal = target_key_refusal(update, &key_info);
+    let condition_key_refusal = value_key_refusal(update, &key_info)
+        .or_else(|| common::condition_key_refusal(where_clause, &key_info, params));
 
     let mut builder = ExprBuilder::default();
 
@@ -240,6 +297,7 @@ pub(crate) async fn build_update_parts(
         condition,
         names: builder.names,
         values: builder.values,
+        target_key_refusal,
         condition_key_refusal,
     })
 }
