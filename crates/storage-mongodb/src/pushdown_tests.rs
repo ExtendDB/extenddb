@@ -419,3 +419,51 @@ fn attribute_type_invalid_tag_is_not_pushable() {
     let maps = maps_with(&[(":t", AttributeValue::S("$ne".into()))]);
     assert!(!is_pushable(&expr, &maps).is_yes());
 }
+
+fn function_on(name: &str, value: &str) -> Pushable {
+    let expr = Expr::Function {
+        name: name.into(),
+        args: vec![path("v"), Expr::Placeholder(":s".into())],
+    };
+    is_pushable(
+        &expr,
+        &maps_with(&[(":s", AttributeValue::S(value.into()))]),
+    )
+}
+
+#[test]
+fn a_string_holding_u0000_is_not_pushed_as_a_regex() {
+    // MongoDB refuses a `$regex` holding U+0000 with error 2 (#2577).
+    assert_eq!(
+        function_on("begins_with", "a\0b"),
+        Pushable::No("begins_with prefix MongoDB cannot match as a regex")
+    );
+    assert_eq!(
+        function_on("contains", "a\0b"),
+        Pushable::No("contains string MongoDB cannot match as a regex")
+    );
+}
+
+#[test]
+fn a_regex_longer_than_mongodb_accepts_is_not_pushed() {
+    // The bound is 16,384 bytes, the longest `$regex` every supported
+    // MongoDB release accepts (#2577). `begins_with` adds the `^` anchor, and
+    // each escaped `.` takes two bytes.
+    let a = |n| "a".repeat(n);
+    let dots = |n| ".".repeat(n);
+    assert_eq!(function_on("begins_with", &a(16_383)), Pushable::Yes);
+    assert_eq!(
+        function_on("begins_with", &a(16_384)),
+        Pushable::No("begins_with prefix MongoDB cannot match as a regex")
+    );
+    assert_eq!(function_on("contains", &a(16_384)), Pushable::Yes);
+    assert_eq!(
+        function_on("contains", &a(16_385)),
+        Pushable::No("contains string MongoDB cannot match as a regex")
+    );
+    assert_eq!(function_on("contains", &dots(8_192)), Pushable::Yes);
+    assert_eq!(
+        function_on("contains", &dots(8_193)),
+        Pushable::No("contains string MongoDB cannot match as a regex")
+    );
+}

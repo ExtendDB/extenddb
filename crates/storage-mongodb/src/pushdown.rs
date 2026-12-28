@@ -217,6 +217,9 @@ fn walk(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
                 if !arg_resolves_to_scalar_type(&args[1], maps, AttrKind::S) {
                     return Pushable::No("begins_with non-string prefix");
                 }
+                if !string_regex_accepted(&args[1], maps, true) {
+                    return Pushable::No("begins_with prefix MongoDB cannot match as a regex");
+                }
                 Pushable::Yes
             }
             "contains" => {
@@ -227,6 +230,9 @@ fn walk(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
                 // proptest-covered; N is not pushable because number
                 // storage is string-based.
                 match value_kind(&args[1], maps) {
+                    Some(AttrKind::S) if !string_regex_accepted(&args[1], maps, false) => {
+                        Pushable::No("contains string MongoDB cannot match as a regex")
+                    }
                     Some(AttrKind::S) => Pushable::Yes,
                     Some(AttrKind::N) => Pushable::No("contains on N operand"),
                     Some(AttrKind::B) => Pushable::No("contains on B operand (not yet covered)"),
@@ -351,6 +357,19 @@ fn value_kind(expr: &Expr, maps: &ExpressionMaps) -> Option<AttrKind> {
         AttributeValue::Null => AttrKind::Null,
         _ => return None,
     })
+}
+
+/// Whether MongoDB accepts the `$regex` pattern the compiler builds for the
+/// S value `expr` resolves to (`anchored` for `begins_with`). A string MongoDB
+/// refuses as a pattern takes the evaluated path instead (#2577).
+fn string_regex_accepted(expr: &Expr, maps: &ExpressionMaps, anchored: bool) -> bool {
+    let Expr::Placeholder(name) = expr else {
+        return false;
+    };
+    match maps.resolve_value(name) {
+        Ok(AttributeValue::S(s)) => crate::condition::regex_pattern_accepted(s, anchored),
+        _ => false,
+    }
 }
 
 fn arg_resolves_to_scalar_type(expr: &Expr, maps: &ExpressionMaps, expected: AttrKind) -> bool {
