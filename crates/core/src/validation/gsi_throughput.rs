@@ -63,20 +63,34 @@
 //! all, so ExtendDB answers this sentence for them: a table
 //! `OnDemandThroughput` on a PROVISIONED table, a `ResourcePolicy` that is
 //! not JSON, and more than 20 `NonKeyAttributes` on one index.
+//!
+//! A GSI of a `PAY_PER_REQUEST` `CreateTable` that carries a
+//! `ProvisionedThroughput` gets `ProvisionedThroughput should not be
+//! specified for index: <name> when BillingMode is PAY_PER_REQUEST` at the
+//! same place (measured in us-east-1 on 2026-12-28, each request twice):
+//! after an undefined table key, the faults of the local secondary indexes
+//! (their key schema, a repeated key name, a table without a range key, an
+//! undefined key, their projection), and the shape, an undefined key, a
+//! repeated key name and the projection of each GSI listed before it. It
+//! answers before the shape, an undefined key and a repeated key name of the
+//! index it names, before that index's projection, and before the stream
+//! specification. A GSI listed after it with a shape fault does not answer
+//! first. Its place against the vector index member constraints and two
+//! local secondary indexes of one name is not measured.
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, validate_gsi_key_schema_list, validate_index_key_definitions,
-    validate_local_index_faults,
+    check_projection, validate_gsi_billing, validate_gsi_key_schema_list,
+    validate_index_key_definitions, validate_local_index_faults,
 };
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
 use crate::types::{BillingMode, CreateTableInput};
 
 /// Refuse a PROVISIONED `CreateTable` whose GSI has no
-/// `ProvisionedThroughput`, after the checks the service makes first (see the
-/// module documentation). A request whose GSIs all carry one, or an
-/// on-demand request, passes unchanged.
+/// `ProvisionedThroughput`, or a `PAY_PER_REQUEST` one whose GSI has one,
+/// after the checks the service makes first (see the module documentation).
+/// Any other request passes unchanged.
 ///
 /// # Errors
 ///
@@ -86,14 +100,15 @@ pub(super) fn validate_gsi_throughput_specified(
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::Provisioned {
-        return Ok(());
-    }
+    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
     let gsis = input
         .global_secondary_indexes
         .as_deref()
         .unwrap_or_default();
-    let Some(position) = gsis.iter().position(|g| g.provisioned_throughput.is_none()) else {
+    let Some(position) = gsis
+        .iter()
+        .position(|g| g.provisioned_throughput.is_some() == on_demand)
+    else {
         return Ok(());
     };
     // An empty GSI key schema is a member constraint the service reports
@@ -119,6 +134,9 @@ pub(super) fn validate_gsi_throughput_specified(
         check_projection(&gsi.projection)?;
     }
 
+    if on_demand {
+        return validate_gsi_billing(&gsis[position], BillingMode::PayPerRequest);
+    }
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: ProvisionedThroughput is not specified \
          for index: {}",
@@ -436,5 +454,165 @@ mod tests {
         wide["Dimensions"] = json!(4097);
         assert_eq!(message(with_vector(wide)), format!("{MISSING}gsi1"));
         assert_eq!(message(with_vector(vector())), format!("{MISSING}gsi1"));
+    }
+
+    const SPECIFIED: &str = "One or more parameter values were invalid: ProvisionedThroughput \
+                             should not be specified for index: ";
+
+    fn on_demand(gsis: Value) -> Value {
+        let mut body = table(gsis);
+        body["BillingMode"] = json!("PAY_PER_REQUEST");
+        body.as_object_mut()
+            .unwrap()
+            .remove("ProvisionedThroughput");
+        body
+    }
+
+    fn keys(elements: &[(&str, &str)]) -> Value {
+        elements
+            .iter()
+            .map(|(name, kind)| json!({ "AttributeName": name, "KeyType": kind }))
+            .collect()
+    }
+
+    fn with_local(mut body: Value, lsi_keys: Value, projection: &str) -> Value {
+        body["KeySchema"] = keys(&[("pk", "HASH"), ("sk", "RANGE")]);
+        body["AttributeDefinitions"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({ "AttributeName": "sk", "AttributeType": "S" })]);
+        body["LocalSecondaryIndexes"] = json!([{
+            "IndexName": "lsi1",
+            "KeySchema": lsi_keys,
+            "Projection": { "ProjectionType": projection },
+        }]);
+        body
+    }
+
+    // Measured in us-east-1 on 2026-12-28, each request twice: on an on-demand
+    // table, a GSI with throughput answers before its own key schema shape and
+    // an undefined key of its own, and before the shape of a GSI listed after
+    // it.
+    #[test]
+    fn an_on_demand_gsi_with_throughput_comes_before_its_own_shape() {
+        let rows = [
+            ("first key RANGE", keys(&[("g", "RANGE")])),
+            (
+                "HASH after RANGE",
+                keys(&[("g", "HASH"), ("h", "RANGE"), ("pk", "HASH")]),
+            ),
+            (
+                "five HASH",
+                keys(&[
+                    ("g", "HASH"),
+                    ("h", "HASH"),
+                    ("pk", "HASH"),
+                    ("a", "HASH"),
+                    ("b", "HASH"),
+                ]),
+            ),
+            (
+                "five RANGE",
+                keys(&[
+                    ("g", "HASH"),
+                    ("h", "RANGE"),
+                    ("pk", "RANGE"),
+                    ("a", "RANGE"),
+                    ("b", "RANGE"),
+                    ("c", "RANGE"),
+                ]),
+            ),
+            ("undefined and first key RANGE", keys(&[("q", "RANGE")])),
+            ("own key repeated", repeated("g")),
+        ];
+        for (what, gsi_keys) in rows {
+            let body = on_demand(json!([gsi("gsi1", gsi_keys, true)]));
+            assert_eq!(
+                message(body),
+                format!("{SPECIFIED}gsi1 when BillingMode is PAY_PER_REQUEST"),
+                "{what}"
+            );
+        }
+        let later_shape = on_demand(json!([
+            gsi("gsi1", hash("h"), true),
+            gsi("gsi2", keys(&[("g", "RANGE")]), false)
+        ]));
+        assert_eq!(
+            message(later_shape),
+            format!("{SPECIFIED}gsi1 when BillingMode is PAY_PER_REQUEST")
+        );
+        let mut stream = on_demand(json!([gsi("gsi1", keys(&[("g", "RANGE")]), true)]));
+        stream["StreamSpecification"] = json!({ "StreamEnabled": true });
+        assert_eq!(
+            message(stream),
+            format!("{SPECIFIED}gsi1 when BillingMode is PAY_PER_REQUEST")
+        );
+    }
+
+    // The same measurements: an undefined table key, the faults of an LSI and
+    // the faults of a GSI listed before answer first.
+    #[test]
+    fn an_on_demand_gsi_with_throughput_comes_after_the_earlier_faults() {
+        let earlier_shape = on_demand(json!([
+            gsi("gsi1", keys(&[("g", "RANGE")]), false),
+            gsi("gsi2", hash("h"), true)
+        ]));
+        assert!(message(earlier_shape).contains("KeySchema"));
+        let earlier_undefined = on_demand(json!([
+            gsi("gsi1", hash("q"), false),
+            gsi("gsi2", hash("h"), true)
+        ]));
+        assert!(message(earlier_undefined).contains("Keys: [q]"));
+        let earlier_repeat = on_demand(json!([
+            gsi("gsi1", repeated("g"), false),
+            gsi("gsi2", hash("h"), true)
+        ]));
+        assert_eq!(message(earlier_repeat), DUPLICATE_KEY_ATTRIBUTE);
+        let mut include = gsi("gsi1", hash("g"), false);
+        include["Projection"] = json!({ "ProjectionType": "INCLUDE" });
+        let earlier_projection = on_demand(json!([include, gsi("gsi2", hash("h"), true)]));
+        assert!(message(earlier_projection).contains("ProjectionType is INCLUDE"));
+        let mut undefined_table_key = on_demand(json!([gsi("gsi1", hash("g"), true)]));
+        undefined_table_key["KeySchema"] = hash("zz");
+        assert!(message(undefined_table_key).contains("Keys: [zz]"));
+
+        let gsis = || on_demand(json!([gsi("gsi1", keys(&[("g", "RANGE")]), true)]));
+        let rows = [
+            (
+                "LSI one element",
+                with_local(gsis(), hash("pk"), "KEYS_ONLY"),
+                "lsi1",
+            ),
+            (
+                "LSI two HASH",
+                with_local(gsis(), keys(&[("pk", "HASH"), ("h", "HASH")]), "KEYS_ONLY"),
+                "KeySchema",
+            ),
+            (
+                "LSI other HASH",
+                with_local(gsis(), keys(&[("g", "HASH"), ("h", "RANGE")]), "KEYS_ONLY"),
+                "HASH key",
+            ),
+            (
+                "LSI undefined key",
+                with_local(gsis(), keys(&[("pk", "HASH"), ("q", "RANGE")]), "KEYS_ONLY"),
+                "Keys: [q, pk]",
+            ),
+            (
+                "LSI projection",
+                with_local(gsis(), keys(&[("pk", "HASH"), ("h", "RANGE")]), "INCLUDE"),
+                "ProjectionType is INCLUDE",
+            ),
+        ];
+        for (what, body, expected) in rows {
+            let answer = message(body);
+            assert!(
+                answer.contains(expected) && !answer.contains(SPECIFIED),
+                "{what}: {answer}"
+            );
+        }
+        let mut no_range = with_local(gsis(), keys(&[("pk", "HASH"), ("h", "RANGE")]), "KEYS_ONLY");
+        no_range["KeySchema"] = hash("pk");
+        assert!(message(no_range).contains("does not have a range key"));
     }
 }
