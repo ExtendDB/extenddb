@@ -16,11 +16,11 @@
 //!   item it walks from the base table and serves the projection and the
 //!   filter from that item (see `base_join`).
 
-use std::collections::BTreeSet;
-
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::ast::{Operand, Projection, SelectStatement, WhereExpr};
-use extenddb_core::types::{IndexInfo, IndexType, KeySchemaElement, ProjectionType};
+use extenddb_core::types::{IndexInfo, IndexType, KeySchemaElement};
+
+use crate::index_fetch::{projected_attributes, unprojected};
 
 /// Refuse a read of `info` that names an attribute the index does not
 /// project, in the filter of a keyed read or in the projection of a GSI read.
@@ -94,41 +94,6 @@ pub(super) fn reaches_back(
     }
 }
 
-/// The attributes an index holds (table key, index key and any `INCLUDE`
-/// attributes), or `None` when it projects every attribute.
-fn projected_attributes<'a>(
-    info: &'a IndexInfo,
-    base_key_schema: &'a [KeySchemaElement],
-) -> Option<BTreeSet<&'a str>> {
-    if info.projection.projection_type == ProjectionType::All {
-        return None;
-    }
-    let mut held: BTreeSet<&str> = base_key_schema
-        .iter()
-        .chain(&info.key_schema)
-        .map(|k| k.attribute_name.as_str())
-        .collect();
-    if let Some(non_key) = &info.projection.non_key_attributes {
-        held.extend(non_key.iter().map(String::as_str));
-    }
-    Some(held)
-}
-
-/// The names in `names` the index does not hold, deduplicated, in the order
-/// the statement first names them.
-fn unprojected<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    held: &BTreeSet<&str>,
-) -> Vec<&'a str> {
-    let mut missing: Vec<&str> = Vec::new();
-    for name in names {
-        if !held.contains(name) && !missing.contains(&name) {
-            missing.push(name);
-        }
-    }
-    missing
-}
-
 /// The top-level attribute name of every path a WHERE term references.
 pub(super) fn where_roots<'a>(expr: &'a WhereExpr, out: &mut Vec<&'a str>) {
     match expr {
@@ -180,8 +145,8 @@ mod tests {
     use extenddb_core::partiql::ast::Statement;
     use extenddb_core::partiql::parse;
     use extenddb_core::partiql::plan::{KeyNames, WhereAnalysis};
-    use extenddb_core::types::KeyType;
     use extenddb_core::types::Projection as IndexProjection;
+    use extenddb_core::types::{KeyType, ProjectionType};
 
     fn select(sql: &str) -> SelectStatement {
         match parse(sql).unwrap() {

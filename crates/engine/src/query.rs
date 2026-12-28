@@ -17,8 +17,8 @@ use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
-use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
+use crate::index_fetch::{query_page_capacity, query_table_items};
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
     index_read_result, unresolved_index_error, validate_query_select_index_support,
@@ -26,7 +26,7 @@ use crate::index_helpers::{
 use crate::legacy_filter::{
     desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
 };
-use crate::read_helpers::{PostRead, read_page};
+use crate::read_helpers::{PostRead, read_page_fetching};
 use crate::serialize_output;
 use crate::start_key::{
     QueryReadShape, page_ends_at_far_end, validate_query_exclusive_start_key,
@@ -62,6 +62,7 @@ pub async fn handle_query(
         extra_proj_names,
         compiled_projection,
         projection_roots,
+        projection_attributes: projected,
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
@@ -463,6 +464,7 @@ pub async fn handle_query(
     // checks (measured 2026-10-23 and 2026-11-12, and on a KEYS_ONLY GSI in
     // us-east-1 on 2026-11-20).
     validate_query_select_index_support(input.select, index_info.as_ref())?;
+    let fetch = query_table_items(ctx, &key_info, index_info.as_ref(), &input, &projected)?;
 
     // Determine which key schema to use for LastEvaluatedKey extraction.
     // For index queries, the LEK includes both the index key and the base table key,
@@ -481,12 +483,12 @@ pub async fn handle_query(
         index_proj,
         base_key_schema: &key_info.key_schema,
     };
-    let strongly_consistent = input.consistent_read == Some(true);
-    let read_opts = ReadOptions::new(strongly_consistent);
-    let page = read_page(
+    let read_opts = ReadOptions::new(input.consistent_read == Some(true));
+    let page = read_page_fetching(
         input.limit,
         input.exclusive_start_key.as_ref(),
         &post,
+        fetch.as_ref().map(|t| t as _),
         |cursor, count| {
             let read = ctx.storage.query_rows(
                 &query_key_info,
@@ -503,6 +505,10 @@ pub async fn handle_query(
         },
     )
     .await?;
+    // Capacity: the pre-projection size of the rows read, plus table items.
+    let (rcu, consumed_capacity) =
+        query_page_capacity(&input, index_info.as_ref(), &page, fetch.is_some());
+    let pre_projection_bytes = page.evaluated_bytes;
     let mut result = page.post;
     // A page that ends at the far end of the sort key range carries no key;
     // the start key check would refuse it.
@@ -521,21 +527,12 @@ pub async fn handle_query(
         result.last_evaluated_key = None;
     }
 
-    // Capacity metering: RCU based on the pre-projection size of the evaluated items.
-    let pre_projection_bytes = page.evaluated_bytes;
-    let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
-
     let output = QueryOutput {
         items: result.items,
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::page_read_capacity(
-            input.return_consumed_capacity,
-            &input.table_name,
-            index_info.as_ref(),
-            rcu,
-        ),
+        consumed_capacity,
     };
 
     let body = serialize_output(&output)?;

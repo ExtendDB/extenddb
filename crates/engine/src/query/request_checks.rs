@@ -36,6 +36,8 @@ pub(super) struct CheckedRequest {
     /// The attributes the projection's paths into a map member or a list
     /// element start at (see `deep_path_roots`).
     pub(super) projection_roots: Vec<String>,
+    /// The attribute each projection path starts at, in written order.
+    pub(super) projection_attributes: Vec<String>,
 }
 
 /// Read a `Query` body and refuse its faults that come before the table is
@@ -262,6 +264,12 @@ pub(super) fn check_request(
         Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
         None => Vec::new(),
     };
+    let projection_attributes = match projection {
+        Some((ref paths, _)) => {
+            crate::index_fetch::projection_path_roots(paths, &maps, &extra_proj_names)
+        }
+        None => Vec::new(),
+    };
     Ok(CheckedRequest {
         input,
         maps,
@@ -271,6 +279,7 @@ pub(super) fn check_request(
         extra_proj_names,
         compiled_projection,
         projection_roots,
+        projection_attributes,
     })
 }
 

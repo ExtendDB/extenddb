@@ -19,6 +19,7 @@ use extenddb_core::types::{
 use extenddb_storage::{BoxedFuture, ReadRow, ReadRowsResult};
 
 use crate::create_table::storage_err_to_dynamo;
+use crate::index_fetch::{FETCH_WINDOW, TableItems, table_item_blocks};
 use crate::index_helpers::apply_index_projection;
 
 /// Reject `ExpressionAttributeNames` entries the projection never references.
@@ -115,6 +116,9 @@ pub struct PostRead<'a> {
 pub struct PageReadResult {
     pub post: PostReadResult,
     pub evaluated_bytes: usize,
+    /// The 4 KB blocks of the table items read behind the index entries (see
+    /// [`read_page_fetching`]), 0 when none were read.
+    pub table_item_blocks: u64,
 }
 
 /// Applies `FilterExpression`, `ProjectionExpression`, `Select`, and the page
@@ -126,6 +130,12 @@ struct PostReadAccumulator<'a> {
     scanned_count: i64,
     filtered_count: i64,
     evaluated_bytes: usize,
+    /// The bytes of the table items read behind the index entries.
+    fetched_bytes: usize,
+    table_item_blocks: u64,
+    /// Index entries whose table item was gone or rewritten (see
+    /// `push_read`).
+    dropped_count: i64,
     result_items: Vec<Item>,
     last_processed_key: Option<Item>,
 }
@@ -138,6 +148,9 @@ impl<'a> PostReadAccumulator<'a> {
             scanned_count: 0,
             filtered_count: 0,
             evaluated_bytes: 0,
+            fetched_bytes: 0,
+            table_item_blocks: 0,
+            dropped_count: 0,
             result_items: Vec::new(),
             last_processed_key: None,
         }
@@ -150,9 +163,59 @@ impl<'a> PostReadAccumulator<'a> {
     /// ends at the budget, with `Count` 0 and a `LastEvaluatedKey`, as the
     /// service does.
     fn push(&mut self, item: &Item) -> Result<(), DynamoDbError> {
-        self.evaluated_bytes += item_size_bytes(item);
+        self.push_read(item, None).map(|_| ())
+    }
+
+    /// The bytes that count toward the page: the rows read and the table
+    /// items read behind them.
+    fn page_bytes(&self) -> usize {
+        self.evaluated_bytes + self.fetched_bytes
+    }
+
+    /// The table item rows this page may still read: an estimate of the
+    /// entries the rest of the byte budget holds, from the entries and items
+    /// read so far, one for the first, at most [`FETCH_WINDOW`].
+    fn fetch_window(&self) -> usize {
+        let read = usize::try_from(self.scanned_count + self.dropped_count).unwrap_or(0);
+        if read == 0 {
+            return 1;
+        }
+        let avg = (self.page_bytes() / read).max(1);
+        (PAGE_END_BYTES.saturating_sub(self.page_bytes()) / avg + 1).clamp(1, FETCH_WINDOW)
+    }
+
+    /// Evaluate the row `row`, served from `fetched` when the table item
+    /// behind it was read. Returns `false` for an entry that no longer
+    /// exists: its table item is gone, or carries other table or index key
+    /// values than the row (the item was written between the two reads). Such
+    /// an entry is charged (its row and the item read) and counts toward the
+    /// page bytes, but is neither evaluated, returned nor counted in
+    /// `ScannedCount`; what the service charges and counts for it is not
+    /// measured.
+    fn push_read(
+        &mut self,
+        row: &Item,
+        fetched: Option<Option<&Item>>,
+    ) -> Result<bool, DynamoDbError> {
+        self.evaluated_bytes += item_size_bytes(row);
+        let row_key = extract_key(row, self.post.lek_key_schema);
+        let item = match fetched {
+            Some(table_item) => {
+                self.fetched_bytes += table_item.map_or(0, item_size_bytes);
+                self.table_item_blocks += table_item_blocks(table_item);
+                match table_item {
+                    Some(item) if extract_key(item, self.post.lek_key_schema) == row_key => item,
+                    _ => {
+                        self.dropped_count += 1;
+                        self.last_processed_key = Some(row_key);
+                        return Ok(false);
+                    }
+                }
+            }
+            None => row,
+        };
         self.scanned_count += 1;
-        self.last_processed_key = Some(extract_key(item, self.post.lek_key_schema));
+        self.last_processed_key = Some(row_key);
 
         if let Some(filter_expr) = self.post.filter {
             let passed = evaluate_condition(filter_expr, item, self.post.maps).map_err(|e| {
@@ -164,7 +227,7 @@ impl<'a> PostReadAccumulator<'a> {
                 }
             })?;
             if !passed {
-                return Ok(());
+                return Ok(true);
             }
         }
 
@@ -174,13 +237,13 @@ impl<'a> PostReadAccumulator<'a> {
             let projected = if let Some(proj) = self.post.projection {
                 proj.apply(item)
             } else if let Some(idx) = self.post.index_proj {
-                apply_index_projection(item, idx, self.post.base_key_schema)
+                apply_index_projection(row, idx, self.post.base_key_schema)
             } else {
                 item.clone()
             };
             self.result_items.push(projected);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Items to request next so the remaining budget fills in one round trip,
@@ -189,8 +252,8 @@ impl<'a> PostReadAccumulator<'a> {
         if self.scanned_count == 0 {
             return FIRST_CHUNK;
         }
-        let avg = (self.evaluated_bytes / usize::try_from(self.scanned_count).unwrap_or(1)).max(1);
-        let remaining = PAGE_BYTE_BUDGET.saturating_sub(self.evaluated_bytes);
+        let avg = (self.page_bytes() / usize::try_from(self.scanned_count).unwrap_or(1)).max(1);
+        let remaining = PAGE_BYTE_BUDGET.saturating_sub(self.page_bytes());
         // One extra so the read that fills the budget also learns whether
         // more data exists, and an eighth of slack for size variance.
         let want = remaining / avg + 1;
@@ -219,6 +282,7 @@ impl<'a> PostReadAccumulator<'a> {
                 last_evaluated_key: if more { self.last_processed_key } else { None },
             },
             evaluated_bytes: self.evaluated_bytes,
+            table_item_blocks: self.table_item_blocks,
         }
     }
 }
@@ -250,6 +314,33 @@ pub async fn read_page<'s, F>(
     limit: Option<i64>,
     exclusive_start_key: Option<&Item>,
     post: &PostRead<'_>,
+    fetch: F,
+) -> Result<PageReadResult, DynamoDbError>
+where
+    F: FnMut(Option<&Item>, i64) -> BoxedFuture<'s, ReadRowsResult>,
+{
+    read_page_fetching(limit, exclusive_start_key, post, None, fetch).await
+}
+
+/// [`read_page`], with each row of an index read served from the table item
+/// behind it when `table_items` is `Some`: the filter and the projection see
+/// that item, its bytes count toward the page beside the row's, and its
+/// blocks are returned in [`PageReadResult::table_item_blocks`]. An entry
+/// whose item is gone or was rewritten under other keys is left out (see
+/// `PostReadAccumulator::push_read`). The items are read a window at a time
+/// as the page needs them: one first, then as many as the rest of the byte
+/// budget is estimated to hold from the entries read so far, at most
+/// [`FETCH_WINDOW`]. A page can still read up to that estimate's error past
+/// the item that ends it; those reads are not charged.
+///
+/// # Errors
+///
+/// As [`read_page`], and the storage error of a table item read.
+pub async fn read_page_fetching<'s, F>(
+    limit: Option<i64>,
+    exclusive_start_key: Option<&Item>,
+    post: &PostRead<'_>,
+    table_items: Option<&dyn TableItems>,
     mut fetch: F,
 ) -> Result<PageReadResult, DynamoDbError>
 where
@@ -275,6 +366,9 @@ where
             .await
             .map_err(storage_err_to_dynamo)?;
 
+        // The table items of rows[window_start..window_start + window.len()].
+        let mut window: Vec<Option<Item>> = Vec::new();
+        let mut window_start = 0;
         for (at, row) in rows.iter().enumerate() {
             // A backend that returns more than it was asked for must not push
             // the page past Limit.
@@ -283,8 +377,27 @@ where
             }
             match row {
                 ReadRow::Item(item) => {
-                    acc.push(item)?;
-                    if acc.evaluated_bytes >= PAGE_END_BYTES {
+                    match table_items {
+                        Some(table_items) => {
+                            if at >= window_start + window.len() {
+                                let end = (at + acc.fetch_window()).min(rows.len());
+                                window = table_items
+                                    .fetch(&rows[at..end])
+                                    .await
+                                    .map_err(storage_err_to_dynamo)?;
+                                window_start = at;
+                            }
+                            let table_item = window[at - window_start].take();
+                            // An entry that is dropped is counted here only to
+                            // size the next table read; scanned_count, which
+                            // carries the Limit, leaves it out.
+                            if !acc.push_read(item, Some(table_item.as_ref()))? {
+                                held_seen += 1;
+                            }
+                        }
+                        None => acc.push(item)?,
+                    }
+                    if acc.page_bytes() >= PAGE_END_BYTES {
                         // A Query returns a key only when data may follow the
                         // crossing item; a Scan always does (measured
                         // 2026-12-18).
@@ -332,3 +445,7 @@ mod held_tests;
 #[cfg(test)]
 #[path = "read_helpers_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "read_helpers_fetch_tests.rs"]
+mod fetch_tests;
