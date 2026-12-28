@@ -512,9 +512,7 @@ async fn serve_request(
             });
         }
     };
-    if operation == "ExecuteStatement" {
-        crate::request_parse::mark_integer_members(body, &mut input);
-    }
+    crate::request_parse::mark_integer_members(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
