@@ -276,6 +276,38 @@ pub fn check_types(
     value: &Value,
     decode: fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    check_payloads(value, decode, false)
+}
+
+/// [`check_types`] for the values a `PutItem` or `BatchWriteItem` writes,
+/// where the service reads a `BOOL` or `NULL` payload written as one of the
+/// strings in [`reads_as_boolean`] as a boolean. The other readers keep
+/// refusing them (#1424).
+///
+/// # Errors
+///
+/// As [`check_types`].
+pub fn check_written_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    check_payloads(value, decode, true)
+}
+
+/// The strings the service reads as a boolean in a `BOOL` or `NULL` payload,
+/// in any letter case (measured 2026-12-28, us-east-1, two sends per string;
+/// `on`, `off`, the empty string and `x` are refused).
+fn reads_as_boolean(text: &str) -> bool {
+    ["true", "false", "yes", "no", "t", "f", "y", "n", "1", "0"]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+fn check_payloads(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+    boolean_text: bool,
+) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -285,6 +317,7 @@ pub fn check_types(
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
+            ("NULL" | "BOOL", Value::String(text)) if boolean_text && reads_as_boolean(text) => {}
             ("B", Value::String(text)) => drop(decode(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
@@ -305,12 +338,12 @@ pub fn check_types(
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member, decode)?;
+                    check_payloads(member, decode, boolean_text)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item, decode)?;
+                    check_payloads(item, decode, boolean_text)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),
@@ -416,6 +449,24 @@ pub fn is_decimal_token(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn written_types_read_a_boolean_string_and_check_types_does_not() {
+        let decode = decode_padded_base64;
+        for word in ["true", "FALSE", "yes", "n", "1", "0"] {
+            for tag in ["BOOL", "NULL"] {
+                let value = serde_json::json!({ tag: word });
+                assert_eq!(check_written_types(&value, decode), Ok(()), "{value}");
+                assert!(check_types(&value, decode).is_err(), "{value}");
+            }
+        }
+        for word in ["on", "off", "", "x"] {
+            let value = serde_json::json!({"BOOL": word});
+            assert!(check_written_types(&value, decode).is_err(), "{value}");
+        }
+        let nested = serde_json::json!({"L": [{"BOOL": "true"}, {"NS": [1]}]});
+        assert!(check_written_types(&nested, decode).is_err());
+    }
+
     use super::*;
     use serde::Deserialize;
 

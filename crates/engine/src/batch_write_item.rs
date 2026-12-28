@@ -71,19 +71,17 @@ pub(crate) fn check_request(
     }
     // A value of the wrong JSON type is read ahead of every check of a value's
     // content, as in PutItem (measured 2026-12-28; #1104).
-    if total.is_ok() {
-        extenddb_core::types::read_request(|| {
-            values()
-                .filter(|value| !value.is_null())
-                .try_for_each(|value| {
-                    extenddb_core::serde_helpers::check_types(
-                        value,
-                        extenddb_core::types::decode_member,
-                    )
-                })
-        })
-        .map_err(crate::serialization_exception)?;
-    }
+    extenddb_core::types::read_request(|| {
+        values()
+            .filter(|value| !value.is_null())
+            .try_for_each(|value| {
+                extenddb_core::serde_helpers::check_written_types(
+                    value,
+                    extenddb_core::types::decode_member,
+                )
+            })
+    })
+    .map_err(crate::serialization_exception)?;
     // Over the total, see `request_limits::over_total`. The values are read
     // again here, because the read below moves an owned body.
     let reread = total

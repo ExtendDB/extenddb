@@ -1,10 +1,11 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A PutItem item with a value of the wrong JSON type (issue #1104). The
-//! service reads the JSON of the whole item first, so the answer is a
-//! SerializationException ahead of an empty value, a null or a set fault in
-//! any attribute. Measured in us-east-1 on 2026-12-28, two sends per row.
+//! A PutItem or BatchWriteItem value of the wrong JSON type (issue #1104). The
+//! service reads the JSON of the whole request first, so the answer is a
+//! SerializationException ahead of an empty value, the table name or an enum
+//! member. Measured in us-east-1 on 2026-12-28, two sends per row. The tests
+//! pin the class only: the text is this reader's own (#1012).
 
 use serde_json::{Value, json};
 
@@ -12,20 +13,39 @@ use extenddb_core::error::DynamoDbError;
 
 use crate::partiql::test_context::{block_on, context};
 
-fn put(members: &str) -> Value {
+const TABLE: &str = "oracle-1104-missing";
+
+fn put(members: &str, extra: Value) -> Value {
     let item: Value =
         serde_json::from_str(&format!(r#"{{"pk": {{"S": "k1"}}, {members}}}"#)).unwrap();
-    json!({ "TableName": "oracle-1104-missing", "Item": item })
+    let mut body = json!({ "TableName": TABLE, "Item": item });
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    body
 }
 
-fn is_serialization(body: Value) -> bool {
+fn answer(operation: &str, body: Value) -> &'static str {
     block_on(async {
         let ctx = context(None).await;
-        matches!(
-            crate::put_item::handle_put_item(body, &ctx).await,
-            Err(DynamoDbError::SerializationException(_))
-        )
+        let result = match operation {
+            "put" => crate::put_item::handle_put_item(body, &ctx).await,
+            _ => crate::batch_write_item::handle_batch_write_item(body, &ctx).await,
+        };
+        match result {
+            Err(DynamoDbError::SerializationException(_)) => "serialization",
+            Err(DynamoDbError::ValidationException(_)) => "validation",
+            _ => "other",
+        }
     })
+}
+
+fn batch(requests: Vec<Value>) -> Value {
+    json!({"RequestItems": {TABLE: requests}})
+}
+
+fn put_request(members: &str) -> Value {
+    json!({"PutRequest": {"Item": put(members, json!({}))["Item"].clone()}})
 }
 
 #[test]
@@ -35,27 +55,67 @@ fn wrong_json_type_is_a_serialization_exception() {
         r#""a": {"SS": [1]}"#,
         r#""a": {"BS": [1]}"#,
         r#""a": {"L": [{}, {"S": 1}]}"#,
-        r#""a": {"NS": [1]}, "b": null"#,
-        r#""a": null, "b": {"SS": [1]}"#,
-        r#""a": {}, "b": {"NS": [1]}"#,
         r#""a": {"NS": [1]}, "b": {}"#,
+        r#""a": {}, "b": {"NS": [1]}"#,
+        r#""a": {}, "b": {"N": 1}"#,
+        r#""a": {}, "b": {"S": true}"#,
+        r#""a": {}, "b": {"M": []}"#,
+        r#""a": {}, "b": {"L": {}}"#,
+        r#""a": {}, "b": {"SS": "x"}"#,
+        r#""a": {}, "b": "x""#,
+        r#""a": {}, "b": {"BOOL": "x"}"#,
+        r#""a": {}, "b": {"NULL": "on"}"#,
+        r#""a": {"SS": []}, "b": {"NS": [1]}"#,
+        r#""a": {"M": {"k": {"L": [{"NS": [1]}]}}}"#,
     ] {
-        assert!(is_serialization(put(members)), "{members}");
+        assert_eq!(
+            answer("put", put(members, json!({}))),
+            "serialization",
+            "{members}"
+        );
     }
 }
 
 #[test]
-fn batch_write_item_answers_the_same() {
-    let body = json!({"RequestItems": {"oracle-1104-missing": [
-        {"PutRequest": {"Item": {"pk": {"S": "k1"}, "a": {"NS": [1]}}}}]}});
-    let serialization = block_on(async {
-        let ctx = context(None).await;
-        matches!(
-            crate::batch_write_item::handle_batch_write_item(body, &ctx).await,
-            Err(DynamoDbError::SerializationException(_))
-        )
-    });
-    assert!(serialization);
+fn wrong_json_type_comes_ahead_of_the_other_members() {
+    let set = r#""a": {"NS": [1]}"#;
+    for extra in [
+        json!({"ReturnValues": "BOGUS"}),
+        json!({"ReturnValues": "ALL_NEW"}),
+        json!({"ReturnConsumedCapacity": "X"}),
+        json!({"ReturnItemCollectionMetrics": "X"}),
+        json!({"TableName": "a"}),
+        json!({"TableName": null}),
+    ] {
+        assert_eq!(
+            answer("put", put(set, extra.clone())),
+            "serialization",
+            "{extra}"
+        );
+    }
+    let mut body = put(set, json!({}));
+    body.as_object_mut().unwrap().remove("TableName");
+    assert_eq!(answer("put", body), "serialization");
+}
+
+#[test]
+fn a_string_read_as_a_boolean_is_not_a_type_fault() {
+    for word in [
+        "true", "false", "TRUE", "False", "yes", "No", "t", "n", "1", "0",
+    ] {
+        for tag in ["BOOL", "NULL"] {
+            let members = format!(r#""a": {{}}, "b": {{"{tag}": "{word}"}}"#);
+            assert_eq!(
+                answer("put", put(&members, json!({}))),
+                "validation",
+                "{members}"
+            );
+            let batched = batch(vec![put_request(&members)]);
+            assert_eq!(answer("batch", batched), "validation", "{members}");
+        }
+    }
+    let nested = r#""a": {"L": [{}, {"BOOL": "true"}]}"#;
+    assert_eq!(answer("put", put(nested, json!({}))), "validation");
 }
 
 #[test]
@@ -65,6 +125,57 @@ fn other_faults_keep_their_class() {
         r#""a": {"NS": []}"#,
         r#""a": {"SS": ["x", "x"]}"#,
     ] {
-        assert!(!is_serialization(put(members)), "{members}");
+        assert_eq!(
+            answer("put", put(members, json!({}))),
+            "validation",
+            "{members}"
+        );
     }
+}
+
+#[test]
+fn batch_write_item_answers_the_same() {
+    let set = r#""a": {"NS": [1]}"#;
+    let key = json!({"DeleteRequest": {"Key": {"pk": {"NS": [1]}}}});
+    let filler = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|i| json!({"PutRequest": {"Item": {"pk": {"S": format!("f{i}")}}}}))
+            .collect()
+    };
+    let mut second = filler(1);
+    second.push(put_request(set));
+    let mut after_empty = filler(1);
+    after_empty.push(put_request(r#""a": {}, "b": {"NS": [1]}"#));
+    let mut keyed = filler(1);
+    keyed.push(key.clone());
+    for requests in [
+        vec![put_request(set)],
+        second,
+        after_empty,
+        keyed,
+        vec![key],
+    ] {
+        assert_eq!(
+            answer("batch", batch(requests.clone())),
+            "serialization",
+            "{requests:?}"
+        );
+    }
+    // 13 puts on each of two tables are over the request total of 25.
+    let over = |last: Value| {
+        let mut first = filler(13);
+        first.push(last);
+        json!({"RequestItems": {TABLE: first, "oracle-1104-missing-b": filler(13)}})
+    };
+    assert_eq!(answer("batch", over(put_request(set))), "serialization");
+    assert_eq!(
+        answer("batch", over(put_request(r#""a": {}, "b": {"NS": [1]}"#))),
+        "serialization"
+    );
+    let enum_member = json!({"ReturnConsumedCapacity": "X"});
+    let mut body = batch(vec![put_request(set)]);
+    body.as_object_mut()
+        .unwrap()
+        .extend(enum_member.as_object().unwrap().clone());
+    assert_eq!(answer("batch", body), "serialization");
 }
