@@ -466,8 +466,9 @@ pub fn open_shard_ids_before(table_id: &str, label: &str, shards: &[ShardRow]) -
 }
 
 /// A stream's status: only the table's newest stream, while its specification
-/// is enabled, is `ENABLED` (`DISABLING` once the table is being deleted);
-/// every other stream of the table is `DISABLED`.
+/// is enabled, is `ENABLED` (`ENABLING` while the table is still being
+/// created, `DISABLING` once it is being deleted); every other stream of the
+/// table is `DISABLED`.
 #[must_use]
 pub fn stream_status(table: &TableStreamRow, label: &str) -> StreamStatus {
     let current = table.stream_label.as_deref() == Some(label)
@@ -477,6 +478,8 @@ pub fn stream_status(table: &TableStreamRow, label: &str) -> StreamStatus {
             .is_some_and(|s| s.stream_enabled);
     if !current {
         StreamStatus::Disabled
+    } else if table.table_status == "CREATING" {
+        StreamStatus::Enabling
     } else if table.table_status == "DELETING" {
         StreamStatus::Disabling
     } else {
@@ -515,6 +518,9 @@ pub fn open_shard_ids(shards: &[ShardRow]) -> Vec<String> {
 }
 
 /// Build a `DescribeStream` answer from the table row and all its shard rows.
+/// An `ENABLING` stream lists no shards, as the service answers while the
+/// table is `CREATING` (measured in us-east-1 on 2026-12-28, also with a
+/// `Limit` and an `ExclusiveStartShardId`).
 ///
 /// # Errors
 ///
@@ -534,9 +540,14 @@ pub fn describe_stream(
         .into_iter()
         .find(|s| s.label == label)
         .ok_or_else(|| stream_not_found(&stream_arn))?;
+    let status = stream_status(table, &label);
     let limit = extenddb_core::limits::page_size(limit.unwrap_or(100));
-    let mut remaining: Vec<&ShardRow> = stream
-        .shards
+    let listed: &[ShardRow] = if matches!(status, StreamStatus::Enabling) {
+        &[]
+    } else {
+        &stream.shards
+    };
+    let mut remaining: Vec<&ShardRow> = listed
         .iter()
         .filter(|r| exclusive_start_shard_id.is_none_or(|s| r.shard_id.as_str() > s))
         .collect();
@@ -545,7 +556,7 @@ pub fn describe_stream(
     remaining.truncate(limit);
     Ok(StreamDescription {
         creation_request_date_time: None,
-        stream_status: stream_status(table, &label),
+        stream_status: status,
         stream_view_type: stream.view_type,
         stream_arn,
         stream_label: label,
@@ -575,6 +586,8 @@ pub fn describe_stream(
 /// and [`crate::util::SHARD_DOES_NOT_EXIST`] when the stream exists but the
 /// shard is not one of its own (measured 2026-10-24 for a shard of the table's
 /// other stream and for a well-formed shard id the account never had).
+/// An `ENABLING` stream gets [`crate::util::STREAM_DOES_NOT_EXIST`] for any
+/// shard id (measured in us-east-1 on 2026-12-28).
 pub fn validate_shard(
     table: Option<&TableStreamRow>,
     label: &str,
@@ -588,6 +601,9 @@ pub fn validate_shard(
                 .find(|s| s.label == label)
         })
         .ok_or_else(stream_does_not_exist)?;
+    if table.is_some_and(|t| matches!(stream_status(t, label), StreamStatus::Enabling)) {
+        return Err(stream_does_not_exist());
+    }
     stream
         .shards
         .into_iter()
@@ -616,3 +632,7 @@ pub use list::list_streams;
 #[cfg(test)]
 #[path = "stream_lineage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stream_lineage_enabling_tests.rs"]
+mod enabling_tests;
