@@ -761,6 +761,160 @@ def test_a_bare_expression_is_refused_by_what_it_is(dynamodb_client, statement, 
     assert _message(dynamodb_client, statement) == message
 
 
+# An EXISTS of the measurements below; `{t}` is the table.
+_E = "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')"
+
+
+def _w(condition):
+    """An EXISTS over `{t}` with the WHERE condition `condition`."""
+    return f"EXISTS(SELECT * FROM \"{{t}}\" WHERE {condition})"
+
+
+_LIMIT = _w("pk = 'a' LIMIT 1")
+
+# An EXISTS over a table whose name breaks the name rule.
+_SHORT = "EXISTS(SELECT * FROM \"ab\" WHERE pk = 'a')"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        f"({_E})",
+        f"NOT {_E}",
+        f"{_E} AND 1 = 1",
+        f"{_E} OR 1 = 1",
+        _w(f"pk = 'a' AND {_E}"),
+        _w("attribute_exists(1)"),
+        f"({_w('attribute_exists(1)')})",
+        f"NOT {_w('attribute_exists(1)')}",
+        f"(({_E}))",
+        f"(NOT {_E})",
+        f"{_E} AND (1 = 1)",
+        f"NOT {_E} = true",
+        f"({_E}) IN [true]",
+        f"({_E} OR a = 1)",
+        f"{_E} AND 1 = {_E}",
+        f"NOT {_E} + 1",
+        f"NOT {_E}.a",
+        f"NOT {_w('sk IN 1')}",
+        f"NOT {_w('1 IS MISSING')}",
+        _w(f"pk = 'a' AND {_E} AND sk IN 1"),
+        _w(f"{_E}[0] = 1"),
+        _w(f"{_E}[a] = 1"),
+        _w(f"{_E}.a[0] = 1"),
+        _w(f"{_E}['a'] = 1"),
+        _w(f"({_E})[0] = 1"),
+        _w(f"{_E} IS MISSING"),
+        _w(f"pk = 'a' AND {_LIMIT}"),
+        _LIMIT,
+        f"NOT {_LIMIT}",
+        f"NOT {_w(f'{_E} AND attribute_exists(1)')}",
+        f"EXISTS(SELECT * FROM {_E} WHERE pk = 'a')",
+        _w("sk IN 1"),
+        _w("1 IS MISSING"),
+        f"({_SHORT})",
+        f"NOT {_SHORT}",
+        f"{_SHORT} AND 1 = 1",
+        _w(f"pk = 'a' AND {_SHORT}"),
+        "NOT " + _w("pk = 'a' AND " + _SHORT),
+    ],
+    ids=["parentheses", "not", "and", "or", "nested", "presence", "parentheses-presence", "not-presence",
+         "double-parentheses", "parentheses-not", "and-parentheses", "not-comparison", "parentheses-in",
+         "parentheses-or", "and-comparison-exists", "not-plus", "not-step", "not-in-operand", "not-is-missing",
+         "nested-then-in", "nested-bracket", "nested-bracket-name", "nested-steps", "nested-bracket-string",
+         "nested-group-bracket", "nested-is-missing", "nested-limit", "limit", "not-limit",
+         "nested-then-presence", "nested-source", "leading-in-operand", "leading-is-missing",
+         "short-name-parentheses", "short-name-not", "short-name-and", "short-name-nested",
+         "short-name-not-nested"],
+)
+def test_an_exists_in_any_position_is_refused_outside_a_transaction(dynamodb_client, stable, template):
+    # Measured 2026-11-18 (#1111), 2026-11-30, 2026-12-15 and 2026-12-24 on
+    # ExecuteStatement; the short-name rows in the review of #1539.
+    assert _message(dynamodb_client, template.format(t=stable)) == CHECK
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        (_w(f"pk = 'a' AND {_w('pk = ')}"), "Unexpected term"),
+        (f"({_E}", "Expected RIGHT_PAREN"),
+        (f"NOT {_E[:-1]}", "Expected RIGHT_PAREN"),
+        (_E[:-1], "Expected RIGHT_PAREN"),
+        (_w(f"pk = 'a' AND {_E}")[:-1], "Expected RIGHT_PAREN"),
+        (f"NOT {_w('sk IN 1 AND pk = ')}", "Unexpected term"),
+        (f"NOT {_w(chr(39) + 'x' + chr(39) + ' IS NOT MISSING AND pk = ')}", "Unexpected term"),
+        (_w(f"pk = 'a' AND {_w('pk = ' + chr(39) + 'a' + chr(39) + ' LIMIT )')}"), "Unexpected term"),
+        (f"NOT {_w(f'{_E} AND attribute_exists(1) AND pk = ')}", "Unexpected term"),
+        (_w(f"{_E} IS MISSING AND"), "Unexpected term"),
+        (_w(f"(({_E}.a)) IS MISSING AND"), "Unexpected term"),
+    ],
+    ids=["nested-syntax-error", "unclosed-parenthesis", "unclosed-after-not", "unclosed", "unclosed-nested",
+         "in-then-syntax-error", "is-missing-then-syntax-error", "limit-then-syntax-error",
+         "restore-then-syntax-error", "stand-in-is-missing", "stand-in-step-is-missing"],
+)
+def test_a_syntax_error_in_an_exists_comes_before_the_refusal(dynamodb_client, stable, template, message):
+    assert _message(dynamodb_client, template.format(t=stable)) == f"{WF}{message}"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE {c} AND pk = )",
+        "(EXISTS(SELECT * FROM \"{t}\" WHERE {c} AND pk = ))",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE {c}) AND pk = )",
+    ],
+    ids=["not", "parentheses", "nested"],
+)
+@pytest.mark.parametrize(
+    "construct",
+    ["a < b < c", "contains(a, 'x') IN [1]", "begins_with(a, 'x') = 1", "a IN [1] IN [1]",
+     "a IN (SELECT a FROM \"x\")", "size(a) IN 1"],
+    ids=["chained-comparison", "contains-in", "begins-with-comparison", "chained-in", "in-subquery", "size-in"],
+)
+def test_a_construct_inside_an_exists_that_is_not_read_keeps_the_syntax_error(
+    dynamodb_client, stable, template, construct
+):
+    # Measured 2026-12-24: the service reads the construct, so the syntax
+    # error after it comes first.
+    statement = template.replace("{c}", construct).format(t=stable)
+    assert _message(dynamodb_client, statement) == f"{WF}Unexpected term"
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        ("(EXISTS(SELECT (a > 1) FROM \"{t}\" WHERE pk = 'a') = 1 OR a", "Expected RIGHT_PAREN"),
+        ("(EXISTS(SELECT " + _E + " = true FROM \"{t}\" WHERE pk = 'a') AND ())", "Unexpected term"),
+    ],
+    ids=["select-list-comparison", "select-list-exists-comparison"],
+)
+def test_an_exists_with_an_unread_select_list_keeps_its_answer(dynamodb_client, stable, template, message):
+    # Measured 2026-12-24 on the service and the previous parser.
+    assert _message(dynamodb_client, template.format(t=stable)) == f"{WF}{message}"
+
+
+_PRESENCE = (
+    "Operator or function requires a document path; operator or function: attribute_exists"
+)
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        (_w("attribute_exists(1) <> 1"), _PRESENCE),
+        (_w("attribute_exists(1) IN [1]"), _PRESENCE),
+        (_E[:-1], f"{WF}Expected RIGHT_PAREN"),
+    ],
+    ids=["comparison", "in", "unclosed"],
+)
+def test_an_exists_in_a_transaction_keeps_its_answer(dynamodb_client, stable, template, message):
+    # Measured 2026-12-24 on ExecuteTransaction: the presence refusal comes
+    # before the syntax error that stops a parse at a comparison after a call.
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": template.format(t=stable)}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {message}"
+
+
 def test_a_bare_is_test_on_a_parameter(dynamodb_client):
     assert _message(dynamodb_client, "? IS NULL", Parameters=[{"S": "v"}]) == "Unsupported operation: IsType"
 

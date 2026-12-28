@@ -347,10 +347,15 @@ impl Parser {
                 // (measured 2026-11-02: `1 IS MISSING` and `'x' IS NOT
                 // MISSING`). Other literals are not measured.
                 Operand::Literal(AttributeValue::N(_) | AttributeValue::S(_)) => {
-                    Err(ParseError::new(
-                        "Operator or function requires a document path; operator or function: \
-                         attribute_not_exists",
-                    ))
+                    const REFUSAL: &str = "Operator or function requires a document path; \
+                         operator or function: attribute_not_exists";
+                    // In an EXISTS the EXISTS text comes first (measured
+                    // 2026-12-15).
+                    if self.outside_transaction && self.in_exists {
+                        self.defer(REFUSAL);
+                        return Ok(WhereExpr::IsType(left, ty, negated));
+                    }
+                    Err(ParseError::new(REFUSAL))
                 }
                 _ => Err(ParseError::new("IS MISSING requires an attribute path")),
             };
@@ -413,6 +418,12 @@ impl Parser {
             }
             TokenKind::LDoubleAngle => self.nested(Nest::Literal, Self::in_bag)?,
             _ if self.at_closing_token() => return Err(self.term_error()),
+            // In an EXISTS the service reads the operand and answers the
+            // EXISTS text (measured 2026-11-18 and 2026-12-15).
+            _ if self.outside_transaction && self.in_exists => {
+                self.defer(IN_OPERANDS);
+                vec![self.operand()?]
+            }
             _ => return Err(ParseError::new(IN_OPERANDS)),
         };
         if items.is_empty() {
