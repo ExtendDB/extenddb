@@ -4,7 +4,7 @@
 //! `UpdateTable` operation handler.
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{BillingMode, UpdateTableInput};
+use extenddb_core::types::{BillingMode, OnDemandThroughput, UpdateTableInput};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -74,9 +74,11 @@ pub async fn handle_update_table(
         input.vector_index_updates.as_ref(),
         ctx.storage.as_vector_search(),
     )?;
-    // Same per-index rules CreateTable applies, so a malformed index is rejected
-    // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(input.vector_index_updates.as_ref())?;
+    // The member constraints of the vector index changes come first. Their
+    // other rules follow the index rules below.
+    extenddb_core::validation::validate_vector_index_update_members(
+        input.vector_index_updates.as_ref(),
+    )?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
     for update in input.vector_index_updates.iter_mut().flatten() {
@@ -175,12 +177,14 @@ pub async fn handle_update_table(
         ));
     }
 
-    // The service answers the element, attribute definition and ProjectionType
-    // rules of the vector index changes, element by element, after the rules
-    // above and before the stream rules below (measured 2026-12-17).
+    // The other vector index rules, with the per-index rules CreateTable
+    // applies, so a malformed index is rejected identically whichever path it
+    // arrives by. The service answers the element, attribute definition,
+    // ProjectionType and projection count rules, element by element, after the
+    // billing, throughput and index update rules above and before the stream
+    // rules below (measured 2026-12-15 and 2026-12-17).
     // A null or missing ProjectionType of a vector index Create answers
-    // before the table lookup (measured 2026-12-25 on a missing table). Its
-    // order against the vector index rules is not measured.
+    // before the table lookup (measured 2026-12-25 on a missing table).
     if enum_faults
         .null_projections()
         .iter()
@@ -190,7 +194,10 @@ pub async fn handle_update_table(
             extenddb_core::validation::UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
         ));
     }
-    extenddb_core::validation::validate_vector_index_actions(&input)?;
+    extenddb_core::validation::validate_vector_index_updates(
+        input.vector_index_updates.as_ref(),
+        input.attribute_definitions.as_deref().unwrap_or_default(),
+    )?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
@@ -384,6 +391,7 @@ pub async fn handle_update_table(
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let vector_index_updates = input.vector_index_updates.clone();
+    let sent_on_demand = input.on_demand_throughput.clone();
     let mut desc = ctx
         .storage
         .update_table(&ctx.account_id, input)
@@ -407,6 +415,7 @@ pub async fn handle_update_table(
         .await;
 
     desc.prepare_for_response();
+    answer_sent_minus_one(&mut desc.on_demand_throughput, sent_on_demand.as_ref());
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
@@ -463,6 +472,36 @@ fn list_deleting_indexes(
             })
         {
             list.insert(place.min(list.len()), entry);
+        }
+    }
+}
+
+/// Put each -1 that the request sets into the `UpdateTable` answer. The
+/// backend stores such a member as absent
+/// ([`UpdateTableInput::on_demand_after`]), and `DynamoDB` reports the -1 in
+/// its answer only (measured in us-east-1 on 2026-12-15).
+fn answer_sent_minus_one(
+    answer: &mut Option<OnDemandThroughput>,
+    sent: Option<&OnDemandThroughput>,
+) {
+    let Some(sent) = sent
+        .filter(|s| s.max_read_request_units == Some(-1) || s.max_write_request_units == Some(-1))
+    else {
+        return;
+    };
+    let answer = answer.get_or_insert(OnDemandThroughput::UNSET);
+    for (sent, answer) in [
+        (
+            sent.max_read_request_units,
+            &mut answer.max_read_request_units,
+        ),
+        (
+            sent.max_write_request_units,
+            &mut answer.max_write_request_units,
+        ),
+    ] {
+        if sent == Some(-1) {
+            *answer = sent;
         }
     }
 }
