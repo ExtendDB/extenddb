@@ -173,8 +173,8 @@ pub(crate) fn timestamp_to_millis(secs: f64) -> Option<i64> {
 }
 
 /// Convert an AT_SEQUENCE_NUMBER position to the AFTER position the token
-/// carries: `n - 1`, zero-padded to the backend's stored width so lexicographic
-/// order matches numeric order. `n == 0` is the first possible record, so
+/// carries: `n - 1` as `position_text` writes it, so its text order is
+/// numeric order. `n == 0` is the first possible record, so
 /// "at 0" reads from the beginning, the same as TRIM_HORIZON.
 ///
 /// `last` is a closed shard's last record number (`None` while the shard is
@@ -194,7 +194,7 @@ pub(crate) fn at_sequence_to_after(
         n = n.min(end);
     }
     Ok(if n > 0 {
-        format!("{:0>width$}", n - 1)
+        crate::streams_sequence_number::position_text(n - 1, width)
     } else {
         String::new()
     })
