@@ -785,9 +785,16 @@ impl MongoEngine {
             && self.gsi_cache_get_fresh(&key_info.table_id) == Some(false)
             && matches!(is_pushable(cond, maps), Pushable::Yes)
         {
-            return self
+            match self
                 .delete_item_pushdown(key_info, key, return_old, cond, maps)
-                .await;
+                .await
+            {
+                Err(StorageError::Internal(msg)) if msg.contains("raced by concurrent writer") => {
+                    // Fall through to the session-scoped path, which
+                    // evaluates the condition on the item it reads.
+                }
+                res => return res,
+            }
         }
 
         let coll_name = data_collection_name(&key_info.table_id);
@@ -3253,6 +3260,20 @@ impl MongoEngine {
         match existing {
             Some(doc) => {
                 let existing_item = document_to_item(&doc)?;
+                // The delete misses an item that another writer stored
+                // between the two calls, or the pushdown filter rejects an
+                // item that the condition evaluator accepts. Answer
+                // ConditionalCheckFailed only when the condition fails on
+                // the item found here; otherwise the session-scoped path
+                // reads the item and decides.
+                let passed = expression::evaluate_condition(condition, &existing_item, maps)
+                    .map_err(|e| StorageError::Validation(e.to_string()))?;
+                if passed {
+                    return Err(StorageError::Internal(
+                        "pushdown delete raced by concurrent writer; retry via session-scoped path"
+                            .to_owned(),
+                    ));
+                }
                 Err(StorageError::ConditionFailed(Some(existing_item)))
             }
             None => {
