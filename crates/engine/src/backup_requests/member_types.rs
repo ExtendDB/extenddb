@@ -113,6 +113,19 @@ mod tests {
                 json!({"TableName": {}, "BackupName": 5}),
                 "Start of structure or map found where not expected",
             ),
+            // Another member, of any type, is skipped.
+            (
+                json!({"X": {}, "TableName": 5, "BackupName": "bk"}),
+                "NUMBER_VALUE cannot be converted to String",
+            ),
+            (
+                json!({"X": [1, {"a": 2}], "TableName": "t1553", "BackupName": true}),
+                "TRUE_VALUE cannot be converted to String",
+            ),
+            (
+                json!({"TableName": 5, "BackupName": "bk", "X": 5}),
+                "NUMBER_VALUE cannot be converted to String",
+            ),
         ];
         for (body, text) in rows {
             assert_eq!(answer(&body).as_deref(), Some(text), "{body}");

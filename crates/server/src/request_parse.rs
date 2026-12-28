@@ -194,8 +194,9 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupName"];
 
 /// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
-/// parsed `ExecuteStatement` `value` (of `CREATE_BACKUP_NUMBER_CHECKED_MEMBERS`
-/// for a `CreateBackup`, and of no member for another `operation`) that `serde_json` reads as an `f64` but
+/// parsed `ExecuteStatement` `value` (of
+/// `CREATE_BACKUP_NUMBER_CHECKED_MEMBERS` for a `CreateBackup`, and of no
+/// member for another `operation`) that `serde_json` reads as an `f64` but
 /// the service reads as an integer: `-0` and an integer past `u64` or below
 /// `i64`. The service names the token's kind in its refusal (`NUMBER_VALUE` or
 /// `DECIMAL_VALUE`, see `extenddb_core::serde_helpers::is_decimal_token`), and
