@@ -76,6 +76,7 @@ mod int32_member;
 mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
+mod lsi_index_actions;
 mod nested_enums;
 mod older_form;
 pub use older_form::check_older_form_members;
