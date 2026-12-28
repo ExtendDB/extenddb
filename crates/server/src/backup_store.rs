@@ -740,7 +740,13 @@ fn warn_default_root_unusable(root: &str, problem: &str) {
 /// prints (the canonical directory, `banner_target`), with the configured
 /// spelling beside it only where the two differ.
 #[must_use]
-pub fn banner_line(backup: &BackupConfig, database_file: Option<&Path>) -> String {
+pub fn banner_line(backup: &BackupConfig, database_file: Option<&Path>, backend: &str) -> String {
+    if backend == "couchbase" {
+        // `configure` opens no store on this backend, whatever `[backup.store]`
+        // says, so the banner must not announce one.
+        return "backup store: not used on Couchbase; CreateBackup writes in-catalog backups"
+            .to_owned();
+    }
     let resolved = match backup.resolve_store(database_file) {
         Ok(resolved) => resolved,
         Err(e) => return format!("backup store: configuration error ({e})"),
@@ -1900,6 +1906,25 @@ mod tests {
         assert!(setup.not_configured.is_some());
     }
 
+    /// With a store configured, the Couchbase banner says the store is not
+    /// used, as the startup log line does, and does not name its root.
+    #[test]
+    fn the_banner_says_a_configured_store_is_not_used_on_couchbase() {
+        let backup = BackupConfig {
+            store: Some(extenddb_backup_store::BackupStoreConfig {
+                kind: BackupStoreKind::Filesystem,
+                filesystem: Some(extenddb_backup_store::FilesystemStoreConfig {
+                    path: PathBuf::from("/nonexistent/backups"),
+                }),
+                s3: None,
+            }),
+            ..BackupConfig::default()
+        };
+        let line = banner_line(&backup, None, "couchbase");
+        assert!(line.contains("not used on Couchbase"), "{line}");
+        assert!(!line.contains("/nonexistent/backups"), "{line}");
+    }
+
     /// The banner quotes a root that is empty or begins or ends with
     /// whitespace so the line shows where the path ends (none of these
     /// resolves to another spelling on the test host).
@@ -1916,7 +1941,7 @@ mod tests {
                 }),
                 ..BackupConfig::default()
             };
-            banner_line(&backup, None)
+            banner_line(&backup, None, "sqlite")
         };
         let missing = format!("/nonexistent-{}/backups", uuid::Uuid::new_v4().simple());
         assert!(
@@ -1965,7 +1990,7 @@ mod tests {
                 }),
                 ..BackupConfig::default()
             };
-            banner_line(&backup, None)
+            banner_line(&backup, None, "sqlite")
         };
         let canonical = canonical_real.join("backups");
         assert_eq!(

@@ -253,6 +253,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo, extensions: Extensions) -> anyhow
         extenddb_server::backup_store::banner_line(
             &app_config.backup,
             app_config.storage.database_file().as_deref(),
+            backend,
         )
     );
     let mut warnings = app_config.storage.startup_warnings();
