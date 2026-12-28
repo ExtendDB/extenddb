@@ -453,8 +453,10 @@
 # string. No default.
 # username = "Administrator"
 
-# Optional cross-check: the password, which must agree with the connection
-# string. Keep it out of this file: set EXTENDDB__STORAGE__COUCHBASE__PASSWORD.
+# Optional cross-check: the password, which must equal the connection string's
+# password (startup fails if it differs). The connection string is what is
+# used, so keep the password out of this file by setting
+# EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING, and leave this key unset.
 # No default.
 # password = "..."
 

@@ -125,7 +125,7 @@ Couchbase backend. One bucket holds the catalog and the data. See [Couchbase set
 | `connection_string` | none | The endpoint, the user, the password and the bucket, as couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. Example: `connection_string = "couchbase://Administrator@localhost/extenddb"` |
 | `bucket` | none | Optional cross-check: the bucket name, which must agree with the connection string. Example: `bucket = "extenddb"` |
 | `username` | none | Optional cross-check: the user name, which must agree with the connection string. Example: `username = "Administrator"` |
-| `password` | none | Optional cross-check: the password, which must agree with the connection string. Keep it out of this file: set EXTENDDB__STORAGE__COUCHBASE__PASSWORD. Example: `password = "..."` |
+| `password` | none | Optional cross-check: the password, which must equal the connection string's password (startup fails if it differs). The connection string is what is used, so keep the password out of this file by setting EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING, and leave this key unset. Example: `password = "..."` |
 
 ## `[auth]`
 
