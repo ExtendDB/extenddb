@@ -4,14 +4,15 @@
 """GetRecords with a ShardIterator or a Limit of the wrong JSON type.
 
 Every expected value here was measured on DynamoDB Streams (us-east-1,
-2026-12-25, raw signed requests, each request twice with the same answer).
+2026-12-25 and 2026-12-28, raw signed requests, each request twice with the same answer).
 The service reads the body member by member in the order it is written, and
 the first ShardIterator or Limit of a JSON type it cannot read gets a
 SerializationException with the deserializer's text, before the iterator is
 decoded and before the Limit bounds. A ShardIterator that is a number, a
 boolean, an object or an array is such a member; a Limit that is a string, a
-boolean, an object or an array is too. A decimal Limit beside a valid
-iterator is read and served.
+boolean, an object or an array is too. A numeric Limit is truncated toward
+zero and saturated to the int32 range before its bounds are checked. A
+stream in another account is denied only after the type checks.
 
 The bodies are signed and sent as written, so the members and the number
 tokens reach the server exactly as listed.
@@ -103,11 +104,62 @@ def iterator(dynamodb_client, streams_client):
         wait_for_deleted(dynamodb_client, name)
 
 
+@pytest.fixture(scope="module")
+def at_first_record(dynamodb_client, streams_client):
+    """A function that returns a new AT_SEQUENCE_NUMBER iterator, as a JSON
+    string token, on the first of six records that one item's puts write."""
+    prefix = os.environ.get("EXTENDDB_TEST_TABLE_PREFIX", "").strip() or "extenddb-"
+    name = f"{prefix}records-limit-{uuid.uuid4().hex[:8]}"
+    dynamodb_client.create_table(
+        TableName=name,
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        BillingMode="PAY_PER_REQUEST",
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"},
+    )
+    try:
+        wait_for_active(dynamodb_client, name)
+        arn = dynamodb_client.describe_table(TableName=name)["Table"]["LatestStreamArn"]
+        for v in range(6):
+            dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "p"}, "v": {"N": str(v)}})
+        found = None
+        for shard in streams_client.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]:
+            it = streams_client.get_shard_iterator(
+                StreamArn=arn, ShardId=shard["ShardId"], ShardIteratorType="TRIM_HORIZON"
+            )["ShardIterator"]
+            # The service can answer empty pages before the first record.
+            for _ in range(10):
+                page = streams_client.get_records(ShardIterator=it)
+                if page["Records"] or "NextShardIterator" not in page:
+                    break
+                it = page["NextShardIterator"]
+            if page["Records"]:
+                found = shard["ShardId"], page["Records"][0]["dynamodb"]["SequenceNumber"]
+                break
+        assert found, "no shard holds the records"
+
+        def make() -> str:
+            return json.dumps(
+                streams_client.get_shard_iterator(
+                    StreamArn=arn,
+                    ShardId=found[0],
+                    ShardIteratorType="AT_SEQUENCE_NUMBER",
+                    SequenceNumber=found[1],
+                )["ShardIterator"]
+            )
+
+        yield make
+    finally:
+        dynamodb_client.delete_table(TableName=name)
+        wait_for_deleted(dynamodb_client, name)
+
+
 @pytest.mark.parametrize(
     ("body", "message"),
     [
         ('{"ShardIterator": 5}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": 0}', TO_STRING.format("NUMBER_VALUE")),
+        ('{"ShardIterator": -1}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": -0}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": 18446744073709551616}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": -9223372036854775809}', TO_STRING.format("NUMBER_VALUE")),
@@ -173,3 +225,62 @@ def test_a_string_iterator_that_does_not_decode_is_invalid(streams_client, body)
         "ValidationException",
         "Invalid ShardIterator",
     )
+
+
+GE_1 = (
+    "1 validation error detected: Value at 'limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1"
+)
+LE_1000 = "One or more parameter values were invalid: Limit should be less than or equal to 1000"
+
+
+@pytest.mark.parametrize(
+    ("limit", "answer"),
+    [
+        ("2.9", 2),
+        ("1000.9", 6),
+        ("0.9", GE_1),
+        ("-0.5", GE_1),
+        ("-2147483649", GE_1),
+        ("4294967301", LE_1000),
+        ("2147483648.5", LE_1000),
+    ],
+)
+def test_a_numeric_limit_is_truncated_and_saturated(streams_client, at_first_record, limit, answer):
+    """Six records follow the iterator, so a served Limit is the record count."""
+    body = f'{{"ShardIterator": {at_first_record()}, "Limit": {limit}}}'
+    status, doc = _post(streams_client, "GetRecords", body)
+    if isinstance(answer, int):
+        assert status == 200, doc
+        assert len(doc["Records"]) == answer, body
+    else:
+        assert _error((status, doc)) == (400, "ValidationException", answer), body
+
+
+def _foreign(iterator: str) -> str:
+    """The iterator with its stream ARN moved to another account."""
+    arn, rest = json.loads(iterator).split("|", 1)
+    fields = arn.split(":")
+    fields[4] = "111122223333"
+    return json.dumps(":".join(fields) + "|" + rest)
+
+
+DENIED = ("AccessDeniedException", "Access is denied")
+STRING_LIMIT = ("SerializationException", TO_INTEGER.format("STRING_VALUE"))
+
+
+@pytest.mark.parametrize(
+    ("template", "answer"),
+    [
+        ('{{"ShardIterator": {it}}}', DENIED),
+        ('{{"ShardIterator": {it}, "Limit": 0}}', DENIED),
+        ('{{"ShardIterator": {it}, "Limit": "x"}}', STRING_LIMIT),
+        ('{{"Limit": "x", "ShardIterator": {it}}}', STRING_LIMIT),
+        ('{{"ShardIterator": {it}, "Limit": []}}', ("SerializationException", None)),
+    ],
+)
+def test_a_wrong_type_limit_comes_before_the_account_check(
+    streams_client, at_first_record, template, answer
+):
+    body = template.format(it=_foreign(at_first_record()))
+    assert _error(_post(streams_client, "GetRecords", body)) == (400, *answer), body
