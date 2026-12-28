@@ -37,6 +37,7 @@
 //! `ShardId` and Limit 0 it got [`LONG_START_FILTER_AND_BELOW_ONE`].
 //!
 //! A stream from before v0.1.14 on a table whose name is over 40 characters
+//! (44 for v0.1.0 to v0.1.3)
 //! has shard ids over 65 characters, and DescribeStream returns them as
 //! `LastEvaluatedShardId`. Such an id is looked up and passes when it is a
 //! shard of the stream ([`super::start_over_max`]); DynamoDB has no shard id
@@ -57,7 +58,6 @@ use extenddb_storage::{StreamEngine, StreamListResult, StreamRecordsResult};
 
 use super::handle_describe_stream;
 use crate::OperationContext;
-use crate::partiql::test_context::context;
 
 const MISSING: &str =
     "arn:aws:dynamodb:us-east-1:000000000000:table/Missing/stream/2026-10-22T00:00:00.000";
@@ -107,15 +107,29 @@ enum Answer {
 /// The test context over a migrated in-memory engine holding the table
 /// `Orders` with a stream. Returns the context and the stream's ARN.
 async fn context_with_stream() -> (OperationContext, String) {
-    let mut ctx = context(None).await;
-    let storage =
+    let (ctx, arn, _) = context_with_stream_named("Orders").await;
+    (ctx, arn)
+}
+
+/// [`context_with_stream`] for the table `name`, and the engine under it.
+async fn context_with_stream_named(
+    name: &str,
+) -> (
+    OperationContext,
+    String,
+    Arc<extenddb_storage_sqlite::SqliteEngine>,
+) {
+    let mut ctx =
+        crate::test_context::context_on(crate::test_context::memory_engine().await, "000000000000");
+    let storage = Arc::new(
         extenddb_storage_sqlite::SqliteEngine::new_in_memory("us-east-1", &ctx.account_id, 409_600)
             .await
-            .expect("a migrated in-memory engine opens");
-    ctx.storage = Arc::new(storage);
+            .expect("a migrated in-memory engine opens"),
+    );
+    ctx.storage = storage.clone();
     let created = crate::handle_create_table(
         json!({
-            "TableName": "Orders",
+            "TableName": name,
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "BillingMode": "PAY_PER_REQUEST",
@@ -129,7 +143,7 @@ async fn context_with_stream() -> (OperationContext, String) {
         .as_str()
         .expect("the table has a stream")
         .to_owned();
-    (ctx, arn)
+    (ctx, arn, storage)
 }
 
 #[tokio::test]
@@ -268,6 +282,7 @@ async fn a_long_start_id_is_refused_before_the_shard_filter_checks() {
 /// A stream whose one shard has the id `known`, and whose lookups are counted.
 struct OneShard {
     known: String,
+    fault: bool,
     lookups: std::sync::atomic::AtomicUsize,
 }
 
@@ -330,8 +345,11 @@ impl StreamEngine for OneShard {
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let found = shard_id == self.known;
+        let fault = self.fault;
         Box::pin(async move {
-            if found {
+            if fault {
+                Err(StorageError::Internal("disk".to_owned()))
+            } else if found {
                 Ok(None)
             } else {
                 Err(extenddb_storage::util::shard_does_not_exist())
@@ -364,11 +382,16 @@ async fn a_long_start_id_that_is_a_shard_of_the_stream_passes() {
     let other = format!("shardId-{}-{:016}", "t".repeat(50), 1);
     let streams = OneShard {
         known: legacy.clone(),
+        fault: false,
         lookups: std::sync::atomic::AtomicUsize::new(0),
     };
     let check = |start: String| {
         let streams = &streams;
-        async move { super::start_over_max(streams, "000000000000", MISSING, &start).await }
+        async move {
+            super::start_over_max(streams, "000000000000", MISSING, &start)
+                .await
+                .expect("the lookup answers")
+        }
     };
     assert!(!check(legacy).await);
     assert!(check(other).await);
@@ -376,4 +399,76 @@ async fn a_long_start_id_that_is_a_shard_of_the_stream_passes() {
     assert!(!check(ID_65.to_owned()).await);
     assert!(!check(VALID_ID.to_owned()).await);
     assert_eq!(streams.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A storage fault on the lookup of a long start id is the fault, not a
+/// refusal of the id.
+#[tokio::test]
+async fn a_failed_lookup_of_a_long_start_id_is_not_a_refusal() {
+    let streams = OneShard {
+        known: String::new(),
+        fault: true,
+        lookups: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let long = format!("shardId-{}-{:016}", "t".repeat(50), 0);
+    let answer = super::start_over_max(&streams, "000000000000", MISSING, &long).await;
+    assert!(
+        matches!(answer, Err(DynamoDbError::InternalServerError(_))),
+        "{answer:?}"
+    );
+}
+
+/// The handler pages a stream whose shards carry the 75 character ids of a
+/// release before v0.1.14: the id of a shard is a page start, and another id
+/// of that length gets the clause.
+#[tokio::test]
+async fn describe_stream_pages_a_stream_with_long_shard_ids() {
+    let name = "t".repeat(50);
+    let (ctx, arn, engine) = context_with_stream_named(&name).await;
+    let ids = |out: &serde_json::Value| -> Vec<String> {
+        out["StreamDescription"]["Shards"]
+            .as_array()
+            .expect("shards")
+            .iter()
+            .map(|s| s["ShardId"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    let all = handle_describe_stream(json!({"StreamArn": arn}), &ctx)
+        .await
+        .expect("the stream describes");
+    let originals = ids(&all);
+    assert!(originals.len() > 1, "{originals:?}");
+    let mut legacy = Vec::new();
+    for (i, old) in originals.iter().enumerate() {
+        let new = format!("shardId-{name}-{i:016}");
+        assert_eq!(new.chars().count(), 75);
+        engine
+            .rename_shard_for_tests(old, &new)
+            .await
+            .expect("the shard is renamed");
+        legacy.push(new);
+    }
+    let mut seen = Vec::new();
+    let mut start: Option<String> = None;
+    for _ in 0..=legacy.len() {
+        let mut body = json!({"StreamArn": arn, "Limit": 1});
+        if let Some(start) = &start {
+            body["ExclusiveStartShardId"] = json!(start);
+        }
+        let page = handle_describe_stream(body, &ctx)
+            .await
+            .expect("a shard id of the stream is a page start");
+        seen.extend(ids(&page));
+        match page["StreamDescription"]["LastEvaluatedShardId"].as_str() {
+            Some(last) => start = Some(last.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, legacy);
+    let unknown = format!("shardId-{name}-{:016}", 99);
+    let body = json!({"StreamArn": arn, "ExclusiveStartShardId": unknown});
+    match handle_describe_stream(body, &ctx).await {
+        Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, LONG_START),
+        other => panic!("{other:?}"),
+    }
 }
