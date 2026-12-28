@@ -33,11 +33,13 @@ fn base_conn() -> Option<String> {
     Some(conn.trim_end_matches('/').to_owned())
 }
 
-#[tokio::test]
-async fn a_stored_data_row_sqlx_refuses_is_named_without_its_value() {
+/// The error of `PostgresEngine::new` on a scratch catalog whose data
+/// connection string row is `row(base, scratch database name)`, or `None`
+/// to skip.
+async fn engine_error_with_row(row: impl Fn(&str, &str) -> String) -> Option<String> {
     let Some(base) = base_conn() else {
         eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
-        return;
+        return None;
     };
     let db_name = format!(
         "eddb_data_row_{}",
@@ -67,7 +69,7 @@ async fn a_stored_data_row_sqlx_refuses_is_named_without_its_value() {
         "INSERT INTO settings (key, value) VALUES ('data_database_connection_string', $1) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(REFUSED_ROW)
+    .bind(row(&base, &db_name))
     .execute(&catalog)
     .await
     .expect("store the refused row");
@@ -88,11 +90,41 @@ async fn a_stored_data_row_sqlx_refuses_is_named_without_its_value() {
     .await
     .expect("drop the scratch database");
     admin.close().await;
+    Some(text.expect("the engine refuses the stored row"))
+}
 
-    let text = text.expect("the engine refuses the stored row");
+#[tokio::test]
+async fn a_stored_data_row_sqlx_refuses_is_named_without_its_value() {
+    let Some(text) = engine_error_with_row(|_, _| REFUSED_ROW.to_owned()).await else {
+        return;
+    };
     assert!(text.contains("data database connection failed"), "{text}");
     assert!(text.contains("sslmode parameter"), "{text}");
     assert!(!text.contains("RETPW"), "{text}");
     assert!(!text.contains("SEC"), "{text}");
     assert!(!text.contains("password="), "{text}");
+}
+
+/// A row on the test's own server whose password parameter holds a raw `&`
+/// before `user=RETPW`: sqlx reads `RETPW` as the user name, and the server
+/// quotes it when it refuses the login.
+#[tokio::test]
+async fn a_stored_data_row_with_a_user_after_the_password_is_refused() {
+    let row = |base: &str, db_name: &str| {
+        let mut url = url::Url::parse(base).expect("the base is a URL");
+        url.set_password(None).expect("the base has a host");
+        url.set_path(db_name);
+        url.set_query(Some("password=SEC&user=RETPW"));
+        url.to_string()
+    };
+    let Some(text) = engine_error_with_row(row).await else {
+        return;
+    };
+    assert!(text.contains("data database connection failed"), "{text}");
+    assert!(
+        text.contains("the user parameter comes after the password parameter"),
+        "{text}"
+    );
+    assert!(!text.contains("RETPW"), "{text}");
+    assert!(!text.contains("SEC"), "{text}");
 }

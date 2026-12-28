@@ -93,8 +93,10 @@ pub struct ConnParts {
 /// # Errors
 ///
 /// Returns an error if the connection string is not a `postgresql://` or
-/// `postgres://` URL, lacks a user, host, port or database, or a component
-/// decodes to invalid UTF-8.
+/// `postgres://` URL, lacks a user, host, port or database, has a component
+/// that decodes to invalid UTF-8, or gives `user`, `dbname`, `options` or
+/// `options[...]` after a `password` or `sslpassword` key (see
+/// `connect_options::after_password`).
 pub fn parse_connection_string(conn: &str) -> anyhow::Result<ConnParts> {
     const SCHEME_ERROR: &str = "Connection string must start with postgresql:// or postgres://";
     let url = url::Url::parse(conn).map_err(|e| match e {
@@ -104,6 +106,10 @@ pub fn parse_connection_string(conn: &str) -> anyhow::Result<ConnParts> {
     })?;
     if !matches!(url.scheme(), "postgresql" | "postgres") {
         anyhow::bail!(SCHEME_ERROR);
+    }
+    if let Some(key) = crate::connect_options::after_password(&url) {
+        let refused = crate::connect_options::Refused::AfterPassword(key);
+        anyhow::bail!("Connection string cannot be read: {refused}");
     }
 
     let decode = |component: &str, what: &str| -> anyhow::Result<String> {

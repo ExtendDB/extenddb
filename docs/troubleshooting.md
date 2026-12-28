@@ -55,6 +55,23 @@ For a catalog with a key ring the row is encrypted under the data encryption key
 
 **Prevention:** This issue is fixed in versions after 0.1, which automatically encode Unix socket paths correctly.
 
+### `the user parameter comes after the password parameter, where it can be the end of a password that holds a raw &`
+
+The same message names `dbname`, `options` or `options[...]` in place of `user`.
+
+**Cause:** On PostgreSQL, the query of the connection string gives that parameter after a `password` or `sslpassword` parameter (in any case, with or without `-` and `_`). The driver ends a password at a raw `&` and reads the rest as the next parameter, and the server quotes a user name, database name or option it refuses, so a split password would be printed. ExtendDB refuses such a string for the catalog connection string and for the `data_database_connection_string` row the catalog holds.
+
+**Fix:** Give the parameter before the password parameter, or give the user name before the `@` and the database name as the path of the URL, and write each `&` in a password as `%26`:
+```toml
+# Before (refused):
+connection_string = "postgresql://127.0.0.1:5432/extenddb_catalog?password=***&user=extenddb"
+
+# After:
+connection_string = "postgresql://extenddb@127.0.0.1:5432/extenddb_catalog?password=***"
+```
+
+For the `data_database_connection_string` row, correct it as the previous entry shows: with `psql` for a catalog without a key ring, and with `extenddb encryption-key set-data-connection` for a catalog with one.
+
 ### `password authentication failed for user "extenddb"`
 
 **Cause:** The PostgreSQL `extenddb` user doesn't exist or the password doesn't match.
