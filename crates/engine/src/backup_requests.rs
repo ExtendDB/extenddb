@@ -112,69 +112,6 @@ pub(crate) fn required_str<'a>(
     })
 }
 
-/// The `TableName` of `CreateBackup` and `ListBackups`, which the service
-/// accepts as the table's name or its ARN (measured on DynamoDB; the model
-/// gives the member the `TableName` shape, max 255, so an SDK built from it
-/// refuses the ARN form client-side and only a hand-built request sends it).
-/// An ARN is `arn:aws:dynamodb:<region>:<account>:table/<name>`: another
-/// account's is `AccessDeniedException`, as a backup ARN of another account
-/// is, checked first (an ARN of another account in another region is
-/// `AccessDeniedException` on the service, measured on DynamoDB for
-/// CreateBackup and ListBackups); one whose region is not this server's
-/// (`region`, compared as written, so `US-EAST-1` differs from `us-east-1`)
-/// is `ValidationException` with the service's text (`1 validation error
-/// detected: Invalid AWS region in '<arn>'`, measured the same way). The
-/// name part is then checked as a name.
-pub(crate) fn create_backup_table_name<'a>(
-    body: &'a Value,
-    account_id: &str,
-    region: &str,
-    limits: &LimitsConfig,
-) -> Result<&'a str, DynamoDbError> {
-    let value = required_str(body, "TableName", "tableName")?;
-    let Some(rest) = value.strip_prefix("arn:") else {
-        validate_name_member(value, "tableName", table_name_bounds(limits))?;
-        return Ok(value);
-    };
-    let not_valid = || {
-        DynamoDbError::ValidationException(
-            "Invalid Request: TableName is not a valid table name or table ARN".to_owned(),
-        )
-    };
-    let fields: Vec<&str> = rest.split(':').collect();
-    let [partition, "dynamodb", arn_region, arn_account, resource] = fields.as_slice() else {
-        return Err(not_valid());
-    };
-    if *partition != extenddb_storage::util::ARN_PARTITION
-        || arn_region.is_empty()
-        || arn_account.is_empty()
-        || !arn_account.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(not_valid());
-    }
-    let Some(name) = resource.strip_prefix("table/") else {
-        return Err(not_valid());
-    };
-    if name.contains('/') {
-        return Err(not_valid());
-    }
-    // The account before the region: another account's ARN in another
-    // region is AccessDeniedException on the service (measured on DynamoDB
-    // for CreateBackup and ListBackups, twice each).
-    if *arn_account != account_id {
-        return Err(DynamoDbError::AccessDeniedException(
-            "Access is denied".to_owned(),
-        ));
-    }
-    if *arn_region != region {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Invalid AWS region in '{value}'"
-        )));
-    }
-    validate_name_member(name, "tableName", table_name_bounds(limits))?;
-    Ok(name)
-}
-
 /// Handle `ListBackups`.
 pub(crate) async fn handle_list_backups(
     body: Value,
@@ -206,13 +143,31 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
     body: &Value,
 ) -> Result<Value, DynamoDbError> {
     let limit = match body.get("Limit") {
-        None | Some(Value::Null) => LIST_BACKUPS_MAX_LIMIT,
-        Some(v) => {
-            let limit = v.as_i64().ok_or_else(|| {
-                DynamoDbError::SerializationException(
-                    "Start of structure or map found where not expected: Limit".to_owned(),
-                )
-            })?;
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Start of structure or map found where not expected: Limit".to_owned(),
+            )
+        })?),
+    };
+    // A `TableName` the service refuses, by name or by ARN, or one of the
+    // wrong JSON type, is answered after a `Limit` of the wrong JSON type and
+    // before the `limit` and `backupType` clauses (measured on DynamoDB in
+    // us-east-1 on 25 Dec 2026 with `Limit` 0, 101 and "x" and `BackupType`
+    // `BAD`, twice each). This is the engine's order. Over HTTP the server's
+    // table name gate answers a name it refuses before this code runs (#2925).
+    let table_name = match body.get("TableName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(_)) => Some(create_backup_table_name(body, account_id, region, limits)?),
+        Some(_) => {
+            return Err(DynamoDbError::SerializationException(
+                "Start of structure or map found where not expected: TableName".to_owned(),
+            ));
+        }
+    };
+    let limit = match limit {
+        None => LIST_BACKUPS_MAX_LIMIT,
+        Some(limit) => {
             let clause = if limit < 1 {
                 Some(format!(
                     "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
@@ -237,15 +192,6 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
                 ));
             }
             limit
-        }
-    };
-    let table_name = match body.get("TableName") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(_)) => Some(create_backup_table_name(body, account_id, region, limits)?),
-        Some(_) => {
-            return Err(DynamoDbError::SerializationException(
-                "Start of structure or map found where not expected: TableName".to_owned(),
-            ));
         }
     };
     let filter = ListBackupsFilter::backup_type(body)?;
@@ -582,6 +528,9 @@ pub(crate) fn storage_err_to_dynamo(e: StorageError) -> DynamoDbError {
         }
     }
 }
+
+mod table_name;
+pub(crate) use table_name::create_backup_table_name;
 
 // The restore in `crate::backup` reads its `TargetTableName` with
 // `pitr::table_name_member` and `pitr::check_restore_table_name`.
