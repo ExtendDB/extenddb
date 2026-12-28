@@ -46,6 +46,11 @@ mod iam_leftovers;
 mod index;
 #[path = "direct/index_delay_reads.rs"]
 mod index_delay_reads;
+#[path = "direct/index_dropped_table.rs"]
+mod index_dropped_table;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/index_dropped_table_hooks.rs"]
+mod index_dropped_table_hooks;
 #[path = "direct/index_propagation_setting.rs"]
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]

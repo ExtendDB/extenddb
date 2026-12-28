@@ -576,8 +576,17 @@ pub(crate) async fn backfill_gsi(
         }
 
         // Update heartbeat after each page so a recovery worker can
-        // distinguish a live (slow) backfill from a crashed one.
-        write_backfill_heartbeat(session, catalog_keyspace, table_id, index_name).await;
+        // distinguish a live (slow) backfill from a crashed one. The build
+        // stops once its index row is gone. A heartbeat that failed leaves
+        // the decision to the next page's heartbeat or to the conditional
+        // switch to ACTIVE.
+        match write_backfill_heartbeat(session, catalog_keyspace, table_id, index_name).await {
+            Ok(false) => return Err(StorageError::IndexNotFound(index_name.to_owned())),
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
+            }
+        }
 
         // Advance the cursor. A full page whose last row has a sort key goes
         // on inside that row's partition. Otherwise the token cursor moves
@@ -636,25 +645,70 @@ pub(crate) async fn backfill_gsi(
 
 /// Write the backfill heartbeat of the index `index_name` of `table_id`. A
 /// recovery scan skips a CREATING index whose heartbeat is younger than its
-/// stale threshold. A failure is logged.
+/// stale threshold.
+///
+/// Conditional on the row being CREATING, so a heartbeat does not write the
+/// row again after a DeleteTable or a GSI Delete removed it. `Ok(false)` when
+/// the row is gone or no longer CREATING.
+///
+/// # Errors
+///
+/// The error of a write whose outcome is unknown.
 pub(crate) async fn write_backfill_heartbeat(
     session: &std::sync::Arc<crate::engine::CassandraSession>,
     catalog_keyspace: &str,
     table_id: &str,
     index_name: &str,
-) {
-    if let Err(e) = crate::cassandra_util::execute::<StorageError>(
+) -> Result<bool, StorageError> {
+    crate::cassandra_util::apply_lwt::<StorageError>(
         session,
         &format!(
             "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
-             WHERE table_id = ? AND index_name = ?"
+             WHERE table_id = ? AND index_name = ? IF index_status = 'CREATING'"
         ),
         cdrs_tokio::query_values!(table_id, index_name),
         "backfill_gsi_heartbeat",
     )
     .await
-    {
-        tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
+}
+
+impl CassandraEngine {
+    /// Remove a GSI that an UpdateTable created on a table removed since:
+    /// its index row, its data table and its propagation hold. Each step's
+    /// failure is logged and the next runs.
+    pub(crate) async fn remove_created_index(
+        &self,
+        account_keyspace: &str,
+        table_id: &str,
+        index_id: &str,
+        index_name: &str,
+    ) {
+        if let Err(e) = crate::cassandra_util::execute::<StorageError>(
+            &self.session,
+            &format!(
+                "DELETE FROM {}.indexes WHERE table_id = ? AND index_name = ?",
+                self.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(table_id, index_name),
+            "remove_created_index",
+        )
+        .await
+        {
+            tracing::warn!("remove index row {index_name} of table {table_id}: {e}");
+        }
+        if let Err(e) = self.drop_index_data_table(account_keyspace, index_id).await {
+            tracing::warn!("remove index table {index_name} of table {table_id}: {e}");
+        }
+        if let Err(e) = crate::propagation_hold::release_propagation_hold(
+            &self.session_arc(),
+            account_keyspace,
+            table_id,
+            index_id,
+        )
+        .await
+        {
+            tracing::warn!("release hold {index_name} of table {table_id}: {e}");
+        }
     }
 }
 

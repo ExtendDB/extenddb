@@ -768,6 +768,9 @@ async fn recover_stale_backfills(
 
     let catalog_ks = engine.catalog_keyspace();
 
+    // The data tables and holds that a DeleteTable did not read go first.
+    crate::index_cleanup::remove_holds_of_dropped_tables(engine, account_ks).await;
+
     // Find all CREATING indexes whose heartbeat is stale (or NULL).
     let cutoff_ms = (chrono::Utc::now() - stale_threshold).timestamp_millis();
 
@@ -821,9 +824,20 @@ async fn recover_stale_backfills(
             {
                 Ok(Some(r)) => r,
                 Ok(None) => {
-                    tracing::warn!(
-                        "gsi_recovery: base table for index {index_name} not found, skipping"
-                    );
+                    // DeleteTable read the index rows before this row landed
+                    // (#2692). The row goes here; the hold sweep of the pass
+                    // over the owner's keyspace removes the data table and
+                    // the hold.
+                    if let Err(e) = crate::index_cleanup::delete_index_row(
+                        engine,
+                        &table_id,
+                        &index_name,
+                        &index_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!("gsi_recovery: remove {index_name} of a dropped table: {e}");
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -936,13 +950,38 @@ async fn recover_stale_backfills(
         // there, a plain write would create the row again of a GSI that
         // UpdateTable deleted after the CREATE TABLE.
         schema_agreed(engine, &index_name, shutdown).await;
-        crate::data::ddl::write_backfill_heartbeat(
+        // A DeleteTable or a GSI Delete that removed the row since the claim
+        // ends the pass for this index before it creates the table again,
+        // and the hold goes. A heartbeat of unknown outcome ends it too.
+        crate::test_hooks::gsi_create::recovery_before_heartbeat(&table_id).await;
+        match crate::data::ddl::write_backfill_heartbeat(
             &engine.session,
             &catalog_ks,
             &table_id,
             &index_name,
         )
-        .await;
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(e) = crate::propagation_hold::release_propagation_hold(
+                    &engine.session_arc(),
+                    account_ks,
+                    &table_id,
+                    &index_id,
+                )
+                .await
+                {
+                    tracing::warn!("gsi_recovery: release hold for {index_name}: {e}");
+                }
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("gsi_recovery: heartbeat for {index_name}: {e}");
+                release_index(engine, &table_id, &index_name).await;
+                continue;
+            }
+        }
         if let Err(e) = engine
             .create_index_data_table(
                 account_ks,
@@ -983,6 +1022,7 @@ async fn recover_stale_backfills(
         // Run the backfill in a task of its own so the recovery loop is not
         // blocked, and in `backfills` so the worker returns only after it.
         let session = engine.session_arc();
+        let engine_owned = Arc::clone(engine);
         let gsi_queue = Arc::clone(&engine.gsi_queue);
         let account_ks_owned = account_ks.to_owned();
         let catalog_ks_owned = catalog_ks.clone();
@@ -1017,34 +1057,54 @@ async fn recover_stale_backfills(
                 return;
             };
 
-            if let Err(e) = result {
+            let activated = if let Err(e) = result {
                 tracing::error!(
                     "gsi_recovery: backfill for '{index_name_owned}' failed again: {e}"
                 );
+                false
             } else {
-                let flip = crate::cassandra_util::execute::<extenddb_storage::error::StorageError>(
-                    &session,
-                    &format!(
-                        "UPDATE {catalog_ks_owned}.indexes \
+                // Conditional, so the row of an index removed since is not
+                // written again.
+                let flip =
+                    crate::cassandra_util::apply_lwt::<extenddb_storage::error::StorageError>(
+                        &session,
+                        &format!(
+                            "UPDATE {catalog_ks_owned}.indexes \
                          SET index_status = 'ACTIVE' \
-                         WHERE table_id = ? AND index_name = ?"
-                    ),
-                    cdrs_tokio::query_values!(table_id_owned.as_str(), index_name_owned.as_str()),
-                    "gsi_recovery_activate",
+                         WHERE table_id = ? AND index_name = ? IF index_status = 'CREATING'"
+                        ),
+                        cdrs_tokio::query_values!(
+                            table_id_owned.as_str(),
+                            index_name_owned.as_str()
+                        ),
+                        "gsi_recovery_activate",
+                    )
+                    .await;
+                flip.unwrap_or_else(|e| {
+                    tracing::error!("gsi_recovery: failed to activate '{index_name_owned}': {e}");
+                    false
+                })
+            };
+            // A backfill of an index whose table or row went since the claim
+            // leaves no data table.
+            let keep_hold = !activated
+                && crate::index_cleanup::remove_if_dropped(
+                    &engine_owned,
+                    &account_ks_owned,
+                    &table_id_owned,
+                    &index_name_owned,
+                    &index_id_owned,
                 )
                 .await;
-                if let Err(e) = flip {
-                    tracing::error!("gsi_recovery: failed to activate '{index_name_owned}': {e}");
-                }
-            }
 
-            if let Err(e) = crate::propagation_hold::release_propagation_hold(
-                &session,
-                &account_ks_owned,
-                &table_id_owned,
-                &index_id_owned,
-            )
-            .await
+            if !keep_hold
+                && let Err(e) = crate::propagation_hold::release_propagation_hold(
+                    &session,
+                    &account_ks_owned,
+                    &table_id_owned,
+                    &index_id_owned,
+                )
+                .await
             {
                 tracing::error!(
                     "gsi_recovery: failed to release hold for '{index_name_owned}': {e}"

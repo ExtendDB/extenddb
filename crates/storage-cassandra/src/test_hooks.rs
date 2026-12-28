@@ -693,6 +693,9 @@ pub fn stop_rewrite(backup_arn: &str, at: RewriteStop) {
     });
 }
 
+/// The pauses of a GSI Create: see the module.
+pub mod gsi_create;
+
 /// Make the next lightweight transactions that convert the in-catalog row
 /// of `backup_arn` into its index row (`replace_with_index_row`) answer
 /// `WriteOutcome::Unknown`, one fault per write in the order given, as

@@ -33,6 +33,7 @@ pub mod data;
 mod delete_table;
 pub mod engine;
 pub mod gsi_queue;
+mod index_cleanup;
 mod management_store;
 mod metadata_engine;
 pub mod migrations;

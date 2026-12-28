@@ -937,11 +937,6 @@ impl CassandraEngine {
                     {
                         tracing::warn!("UpdateTable {}: {e}", input.table_name);
                     }
-
-                    // The backfill recovery worker picks up any CREATING index
-                    // with a null or stale heartbeat. Wake it immediately so
-                    // the new index doesn't wait for the periodic scan interval.
-                    self.gsi_backfill_notify.notify_one();
                 }
                 if update.delete.is_some() {
                     let index_id = &gsi_deletes[delete_idx];
@@ -951,8 +946,35 @@ impl CassandraEngine {
             }
         }
 
-        self.build_table_description(account_id, &input.table_name)
-            .await
+        if !gsi_creates.is_empty() {
+            crate::test_hooks::gsi_create::before_gsi_create_check(account_id).await;
+        }
+        let description = self
+            .build_table_description(account_id, &input.table_name)
+            .await;
+        if !gsi_creates.is_empty() {
+            // A DeleteTable that read the index rows before this request
+            // wrote its own removes neither these rows nor their tables. When
+            // the name no longer holds this table, the request removes them
+            // and answers as DynamoDB answers a GSI Create on a table that a
+            // DeleteTable is removing.
+            let gone = match &description {
+                Ok(d) => d.table_id != table_id,
+                Err(e) => matches!(e, StorageError::TableNotFound(_)),
+            };
+            if gone {
+                for (index_id, index_name) in gsi_creates {
+                    self.remove_created_index(&account_ks, table_id, index_id, index_name)
+                        .await;
+                }
+                return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+            }
+            // The backfill recovery worker picks up any CREATING index with a
+            // null or stale heartbeat. Wake it immediately so the new index
+            // doesn't wait for the periodic scan interval.
+            self.gsi_backfill_notify.notify_one();
+        }
+        description
     }
 
     /// One attempt of `update_table`'s write of the `tables` row: `UPDATE ...
