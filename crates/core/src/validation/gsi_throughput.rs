@@ -75,8 +75,19 @@
 //! answers before the shape, an undefined key and a repeated key name of the
 //! index it names, before that index's projection, and before the stream
 //! specification. A GSI listed after it with a shape fault does not answer
-//! first. Its place against the vector index member constraints and two
-//! local secondary indexes of one name is not measured.
+//! first. A repeated key name of an LSI or of an earlier GSI answers first
+//! when the two elements have one key type. A HASH and a RANGE of one name
+//! answer "Both the Hash Key and the Range Key element in the KeySchema have
+//! the same name" first on DynamoDB, and ExtendDB answers this sentence (#1073,
+//! #1596).
+//! Two local secondary indexes of one name answer "Duplicate index name"
+//! first on DynamoDB (measured 2026-12-28, 2 of 2), and ExtendDB does not
+//! (#2976). An empty key schema of a GSI is a member constraint on DynamoDB
+//! that ExtendDB lacks (#1109, #2814). With one on the request, the key schema checks
+//! run as before this rule and check the throughput of their own index only.
+//! The place against the vector index member constraints is not measured. An empty
+//! `NonKeyAttributes`, more than 20 of them, and a throughput below 1 on an
+//! earlier GSI are member constraints on DynamoDB (#2916, #2953, #1109).
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
@@ -549,6 +560,51 @@ mod tests {
         );
     }
 
+    // Measured in us-east-1 on 2026-12-28, each request twice: the index the
+    // sentence names is the first GSI that has a throughput, past index 0.
+    #[test]
+    fn an_on_demand_gsi_with_throughput_past_the_first_is_named() {
+        let rows = [
+            (
+                "G1",
+                gsi("gsiA", hash("h"), false),
+                gsi("gsiB", keys(&[("g", "RANGE")]), true),
+                "gsiB",
+            ),
+            (
+                "G2",
+                gsi("gsiA", hash("h"), false),
+                gsi("gsiB", hash("g"), true),
+                "gsiB",
+            ),
+            (
+                "G3",
+                gsi("gsiA", hash("h"), false),
+                gsi("gsiB", repeated("g"), true),
+                "gsiB",
+            ),
+            (
+                "G4",
+                gsi("gsiA", hash("h"), true),
+                gsi("gsiB", hash("g"), true),
+                "gsiA",
+            ),
+            (
+                "G5",
+                gsi("gsiA", hash("h"), true),
+                gsi("gsiB", keys(&[("g", "RANGE")]), true),
+                "gsiA",
+            ),
+        ];
+        for (what, first, second, named) in rows {
+            assert_eq!(
+                message(on_demand(json!([first, second]))),
+                format!("{SPECIFIED}{named} when BillingMode is PAY_PER_REQUEST"),
+                "{what}"
+            );
+        }
+    }
+
     // The same measurements: an undefined table key, the faults of an LSI and
     // the faults of a GSI listed before answer first.
     #[test]
@@ -586,7 +642,7 @@ mod tests {
             (
                 "LSI two HASH",
                 with_local(gsis(), keys(&[("pk", "HASH"), ("h", "HASH")]), "KEYS_ONLY"),
-                "KeySchema",
+                "second KeySchemaElement is not a RANGE",
             ),
             (
                 "LSI other HASH",

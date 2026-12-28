@@ -11,7 +11,7 @@ us-east-1 on 2026-12-28.
 The ``FIRST`` rows pair that throughput with a fault the service reports
 after it: the key schema shape of the same index, an undefined key of the
 same index, a key named twice in the same index, a shape fault of a GSI
-listed after it, and the stream
+listed after it, a first GSI without throughput, and the stream
 specification. The ``BEFORE`` rows pair it with a fault the service reports
 first: an undefined table key, a fault of a local secondary index, and a
 fault of a GSI listed before the one with throughput. Their texts are not
@@ -107,6 +107,31 @@ FIRST = [
         "gsiA",
     ),
     (
+        "second_gsi_range_first",
+        table(GlobalSecondaryIndexes=[gsi("gsiA", [hash_("h")], pt=False), gsi("gsiB", [range_("g")])]),
+        "gsiB",
+    ),
+    (
+        "second_gsi_hash",
+        table(GlobalSecondaryIndexes=[gsi("gsiA", [hash_("h")], pt=False), gsi("gsiB", [hash_("g")])]),
+        "gsiB",
+    ),
+    (
+        "second_gsi_repeated_key",
+        table(GlobalSecondaryIndexes=[gsi("gsiA", [hash_("h")], pt=False), gsi("gsiB", [hash_("g"), hash_("g")])]),
+        "gsiB",
+    ),
+    (
+        "two_gsis_with_throughput",
+        table(GlobalSecondaryIndexes=[gsi("gsiA", [hash_("h")]), gsi("gsiB", [hash_("g")])]),
+        "gsiA",
+    ),
+    (
+        "two_gsis_with_throughput_second_shape",
+        table(GlobalSecondaryIndexes=[gsi("gsiA", [hash_("h")]), gsi("gsiB", [range_("g")])]),
+        "gsiA",
+    ),
+    (
         "stream_without_view_type",
         table(StreamSpecification={"StreamEnabled": True}, GlobalSecondaryIndexes=[gsi("gsi1", [range_("g")])]),
         "gsi1",
@@ -180,3 +205,10 @@ def test_checks_the_service_makes_before_the_gsi_throughput(
     assert "should not be specified for index" not in message
     if expected is not None:
         assert message == expected
+
+
+def test_an_lsi_shape_fault_comes_before_a_gsi_shape_fault(dynamodb_client_no_validation, unique_table_name):
+    """ExtendDB and DynamoDB word it differently; both name the second element."""
+    body = with_lsi([hash_("pk"), hash_("l")], gsi_keys=[range_("g")])
+    message = refused_create(dynamodb_client_no_validation, unique_table_name, **body)
+    assert "second KeySchemaElement is not a RANGE" in message
