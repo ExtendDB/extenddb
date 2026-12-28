@@ -34,9 +34,22 @@
 //!   item is read is left out of the page (see
 //!   [`read_page_fetching`](crate::read_helpers::read_page_fetching)).
 //!
+//! A Scan of an index answers the same, measured on the service on
+//! 2026-12-28, each request twice, with these differences:
+//!
+//! * The GSI refusal comes ahead of the `ExclusiveStartKey` checks, the
+//!   check that the key belongs to the `Segment` included.
+//! * A filter that names an attribute the index does not project is not
+//!   refused. It is evaluated on the table item when the page reads the
+//!   items and on the index entry when it does not.
+//! * The service charges a Scan at least one unit for each storage
+//!   partition a page reads, on the `Table` arm as on the index arm. Here a
+//!   page is charged at least one block on the `Table` arm, as a Query is.
+//!   The two agree on a page that ends inside one partition.
+//!
 //! The functions take the index, the table key schema and the attribute
-//! names a read projects, so a Scan or a `PartiQL` `SELECT` of an index can
-//! use them as Query does.
+//! names a read projects, so a `PartiQL` `SELECT` of an index can use them
+//! as Query and Scan do.
 
 use std::collections::BTreeSet;
 
@@ -44,7 +57,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, PathElement};
 use extenddb_core::types::{
     ConsumedCapacity, IndexInfo, IndexType, Item, KeySchemaElement, ProjectionType, QueryInput,
-    Select, TableKeyInfo, extract_key, item_size_bytes,
+    ReturnConsumedCapacity, Select, TableKeyInfo, extract_key, item_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{BoxedFuture, ReadOptions, ReadRow, StorageEngine};
@@ -206,16 +219,36 @@ pub fn query_table_items<'a>(
     input: &QueryInput,
     projected: &[String],
 ) -> Result<Option<TableItemFetch<'a>>, DynamoDbError> {
-    let reads = check_index_projection(
+    index_table_items(
+        ctx,
+        key_info,
         index,
-        &key_info.key_schema,
         input.select.as_ref(),
+        input.consistent_read == Some(true),
         projected,
-    )?;
+    )
+}
+
+/// The table item reads of a Query or a Scan of `index` (see
+/// [`query_table_items`]): the GSI refusal, then a [`TableItemFetch`] with
+/// the read's consistency (`strongly_consistent`) when it needs the items.
+///
+/// # Errors
+///
+/// Returns the GSI refusal.
+pub fn index_table_items<'a>(
+    ctx: &'a crate::OperationContext,
+    key_info: &'a TableKeyInfo,
+    index: Option<&IndexInfo>,
+    select: Option<&Select>,
+    strongly_consistent: bool,
+    projected: &[String],
+) -> Result<Option<TableItemFetch<'a>>, DynamoDbError> {
+    let reads = check_index_projection(index, &key_info.key_schema, select, projected)?;
     Ok(reads.then(|| TableItemFetch {
         storage: ctx.storage.as_ref(),
         key_info,
-        opts: ReadOptions::new(input.consistent_read == Some(true)),
+        opts: ReadOptions::new(strongly_consistent),
     }))
 }
 
@@ -229,16 +262,31 @@ pub fn query_page_capacity(
     page: &PageReadResult,
     fetched: bool,
 ) -> (f64, Option<ConsumedCapacity>) {
-    let consistent = input.consistent_read == Some(true);
-    let rows = read_capacity_units(page.evaluated_bytes, consistent);
-    let mut capacity = page_read_capacity(
+    index_page_capacity(
         input.return_consumed_capacity,
         &input.table_name,
+        input.consistent_read == Some(true),
         index,
-        rows,
-    );
+        page,
+        fetched,
+    )
+}
+
+/// The read units and `ConsumedCapacity` of a Query or Scan `page` of
+/// `index` (see [`query_page_capacity`]).
+#[must_use]
+pub fn index_page_capacity(
+    rcc: ReturnConsumedCapacity,
+    table_name: &str,
+    strongly_consistent: bool,
+    index: Option<&IndexInfo>,
+    page: &PageReadResult,
+    fetched: bool,
+) -> (f64, Option<ConsumedCapacity>) {
+    let rows = read_capacity_units(page.evaluated_bytes, strongly_consistent);
+    let mut capacity = page_read_capacity(rcc, table_name, index, rows);
     let blocks = fetched.then_some(page.table_item_blocks);
-    let table = add_table_read(capacity.as_mut(), blocks, consistent);
+    let table = add_table_read(capacity.as_mut(), blocks, strongly_consistent);
     (rows + table, capacity)
 }
 
@@ -329,3 +377,7 @@ mod tests;
 #[cfg(test)]
 #[path = "index_fetch_query_tests.rs"]
 mod query_tests;
+
+#[cfg(test)]
+#[path = "index_fetch_scan_tests.rs"]
+mod scan_tests;

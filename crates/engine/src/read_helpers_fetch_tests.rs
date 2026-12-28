@@ -86,13 +86,25 @@ impl TableItems for Table {
     }
 }
 
-/// One page over `index` (KEYS_ONLY rows, in index order), served from
-/// `table` when it is given.
+/// One Query page over `index` (KEYS_ONLY rows, in index order), served
+/// from `table` when it is given.
 fn run(
     index: &[Item],
     table: Option<&Table>,
     limit: Option<i64>,
     filter: Option<(&str, &str)>,
+) -> PageReadResult {
+    run_page(index, table, limit, filter, false)
+}
+
+/// [`run`], for a Scan page when `scan` is set: a Scan page that ends at the
+/// byte budget always carries a key.
+fn run_page(
+    index: &[Item],
+    table: Option<&Table>,
+    limit: Option<i64>,
+    filter: Option<(&str, &str)>,
+    scan: bool,
 ) -> PageReadResult {
     let schema = lek_schema();
     let base = vec![schema[0].clone()];
@@ -110,7 +122,7 @@ fn run(
         maps: &maps,
         lek_key_schema: &schema,
         select: None,
-        key_at_budget: false,
+        key_at_budget: scan,
         index_proj: None,
         base_key_schema: &base,
     };
@@ -215,4 +227,41 @@ fn the_items_are_read_a_bounded_window_at_a_time() {
     assert_eq!(windows[0], 1);
     assert!(windows.iter().all(|&w| w <= FETCH_WINDOW), "{windows:?}");
     assert_eq!(windows.iter().sum::<usize>(), 100);
+}
+
+#[test]
+fn a_scan_page_leaves_out_a_gone_or_rewritten_entry() {
+    let (index, table) = raced();
+    let page = run_page(&index, Some(&table), None, None, true);
+    assert_eq!(pks(&page), ["p1", "p4"]);
+    assert_eq!((page.post.count, page.post.scanned_count), (2, 2));
+    assert_eq!(page.post.last_evaluated_key, None);
+    let page = run_page(&index, Some(&table), Some(2), None, true);
+    assert_eq!(pks(&page), ["p1", "p4"]);
+    assert_eq!(
+        page.post.last_evaluated_key,
+        Some(extract_key(&index[3], &lek_schema()))
+    );
+}
+
+/// The item behind a dropped entry still counts toward the 1 MB: a Scan
+/// page that reaches it there ends on that entry, with its key, and returns
+/// the entries before it.
+#[test]
+fn a_scan_page_that_reaches_the_budget_on_a_dropped_entry_ends_there() {
+    let (index, _) = raced();
+    let mut moved = item("p3", "k9", Some("x"));
+    moved.insert("pad".to_owned(), s(&"p".repeat(PAGE_BYTE_BUDGET)));
+    let table = Table::new(vec![
+        item("p1", "k1", Some("x")),
+        moved,
+        item("p4", "k4", Some("y")),
+    ]);
+    let page = run_page(&index, Some(&table), None, None, true);
+    assert_eq!(pks(&page), ["p1"]);
+    assert_eq!((page.post.count, page.post.scanned_count), (1, 1));
+    assert_eq!(
+        page.post.last_evaluated_key,
+        Some(extract_key(&index[2], &lek_schema()))
+    );
 }

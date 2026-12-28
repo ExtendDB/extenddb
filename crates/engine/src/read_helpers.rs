@@ -287,7 +287,9 @@ impl<'a> PostReadAccumulator<'a> {
     }
 }
 
-/// Read one page of a Query or Scan from storage in chunks.
+/// Read one page of a Query or Scan from storage in chunks, each row of an
+/// index read served from the table item behind it when `table_items` is
+/// `Some`.
 ///
 /// `fetch(cursor, count)` performs the storage read for up to `count` items
 /// after `cursor` (a full `LastEvaluatedKey`-shaped key, or `None` for the
@@ -304,29 +306,10 @@ impl<'a> PostReadAccumulator<'a> {
 /// time of a page depend on the page, not on the size of the table or
 /// partition behind it.
 ///
-/// # Errors
-///
-/// Returns the storage error mapped through `storage_err_to_dynamo`, a
-/// `ValidationException` from `FilterExpression` evaluation, or an
-/// `InternalServerError` when storage returns a page that does not advance
-/// the cursor (which would otherwise loop).
-pub async fn read_page<'s, F>(
-    limit: Option<i64>,
-    exclusive_start_key: Option<&Item>,
-    post: &PostRead<'_>,
-    fetch: F,
-) -> Result<PageReadResult, DynamoDbError>
-where
-    F: FnMut(Option<&Item>, i64) -> BoxedFuture<'s, ReadRowsResult>,
-{
-    read_page_fetching(limit, exclusive_start_key, post, None, fetch).await
-}
-
-/// [`read_page`], with each row of an index read served from the table item
-/// behind it when `table_items` is `Some`: the filter and the projection see
-/// that item, its bytes count toward the page beside the row's, and its
-/// blocks are returned in [`PageReadResult::table_item_blocks`]. An entry
-/// whose item is gone or was rewritten under other keys is left out (see
+/// With `table_items`, the filter and the projection see the table item, its
+/// bytes count toward the page beside the row's, and its blocks are returned
+/// in [`PageReadResult::table_item_blocks`]. An entry whose item is gone or
+/// was rewritten under other keys is left out (see
 /// `PostReadAccumulator::push_read`). The items are read a window at a time
 /// as the page needs them: one first, then as many as the rest of the byte
 /// budget is estimated to hold from the entries read so far, at most
@@ -335,7 +318,11 @@ where
 ///
 /// # Errors
 ///
-/// As [`read_page`], and the storage error of a table item read.
+/// Returns the storage error mapped through `storage_err_to_dynamo` (of the
+/// index read or of a table item read), a `ValidationException` from
+/// `FilterExpression` evaluation, or an `InternalServerError` when storage
+/// returns a page that does not advance the cursor (which would otherwise
+/// loop).
 pub async fn read_page_fetching<'s, F>(
     limit: Option<i64>,
     exclusive_start_key: Option<&Item>,
@@ -436,6 +423,20 @@ where
         }
         cursor = next;
     }
+}
+
+/// [`read_page_fetching`] without table items, for the tests of the page.
+#[cfg(test)]
+pub async fn read_page<'s, F>(
+    limit: Option<i64>,
+    exclusive_start_key: Option<&Item>,
+    post: &PostRead<'_>,
+    fetch: F,
+) -> Result<PageReadResult, DynamoDbError>
+where
+    F: FnMut(Option<&Item>, i64) -> BoxedFuture<'s, ReadRowsResult>,
+{
+    read_page_fetching(limit, exclusive_start_key, post, None, fetch).await
 }
 
 #[cfg(test)]

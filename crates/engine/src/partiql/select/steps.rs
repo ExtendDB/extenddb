@@ -54,7 +54,7 @@ const PAGE_END: u64 = crate::read_helpers::PAGE_END_BYTES as u64;
 /// ['a', 'b']` gives [a/1, a/2, b/1] with the key b/1 and a NextToken, then
 /// [b/2]; with partitions a, b and c of one such item, `pk IN ['a', 'b',
 /// 'c']` gives all three in the first page). A Query that ends its own page
-/// at 1 MB ends it on that item (see `read_helpers::read_page`).
+/// at 1 MB ends it on that item (see `read_helpers::read_page_fetching`).
 ///
 /// A page visits at most 10 disjuncts (see `visits::PAGE_VISITS`), and the
 /// rules above apply within that cap (measured 2026-11-03: `pk IN [...]`

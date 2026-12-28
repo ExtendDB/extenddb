@@ -20,15 +20,15 @@ use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
-use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
+use crate::index_fetch::{index_page_capacity, index_table_items, projection_path_roots};
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
     index_read_result, unresolved_index_error,
 };
 use crate::legacy_filter::desugar_filter;
-use crate::read_helpers::{PostRead, read_page};
+use crate::read_helpers::{PostRead, read_page_fetching};
 use crate::serialize_output;
 use crate::start_key::validate_scan_exclusive_start_key;
 use crate::{DispatchMetrics, DispatchResult};
@@ -37,6 +37,9 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Reads all items from the table (or segment), applies `FilterExpression`
 /// post-read, applies `ProjectionExpression`, and enforces the 1 MB limit.
+/// A Scan of a secondary index that names an attribute the index does not
+/// project is refused on a GSI and reads the table items on an LSI (see
+/// [`crate::index_fetch`]).
 ///
 /// # Errors
 ///
@@ -387,6 +390,24 @@ pub async fn handle_scan(
         ));
     }
 
+    // A projection naming an attribute the index does not hold: refused on
+    // a GSI, read from the table items on an LSI. On a Scan the service makes
+    // the refusal ahead of the ExclusiveStartKey checks, the Segment check of
+    // the key included (measured 2026-12-28; a Query makes it after them).
+    let projected = match projection {
+        Some((ref paths, _)) => projection_path_roots(paths, &maps, &extra_proj_names),
+        None => Vec::new(),
+    };
+    let strongly_consistent = input.consistent_read == Some(true);
+    let fetch = index_table_items(
+        ctx,
+        &key_info,
+        index_info.as_ref(),
+        input.select.as_ref(),
+        strongly_consistent,
+        &projected,
+    )?;
+
     let index_proj = if matches!(input.select, Some(Select::AllProjectedAttributes)) {
         index_info.as_ref()
     } else {
@@ -462,12 +483,12 @@ pub async fn handle_scan(
         index_proj,
         base_key_schema: &key_info.key_schema,
     };
-    let strongly_consistent = input.consistent_read == Some(true);
     let read_opts = ReadOptions::new(strongly_consistent);
-    let page = read_page(
+    let page = read_page_fetching(
         input.limit,
         input.exclusive_start_key.as_ref(),
         &post,
+        fetch.as_ref().map(|t| t as _),
         |cursor, count| {
             let read = ctx.storage.scan_rows(
                 &scan_key_info,
@@ -483,23 +504,24 @@ pub async fn handle_scan(
         },
     )
     .await?;
-    let result = page.post;
-
-    // Capacity metering: RCU based on the pre-projection size of the evaluated items.
+    // Capacity: the pre-projection size of the rows read, plus table items.
+    let (rcu, consumed_capacity) = index_page_capacity(
+        input.return_consumed_capacity,
+        &input.table_name,
+        strongly_consistent,
+        index_info.as_ref(),
+        &page,
+        fetch.is_some(),
+    );
     let pre_projection_bytes = page.evaluated_bytes;
-    let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
+    let result = page.post;
 
     let output = ScanOutput {
         items: result.items,
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::page_read_capacity(
-            input.return_consumed_capacity,
-            &input.table_name,
-            index_info.as_ref(),
-            rcu,
-        ),
+        consumed_capacity,
     };
 
     let body = serialize_output(&output)?;
