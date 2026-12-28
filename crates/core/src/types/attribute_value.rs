@@ -258,8 +258,14 @@ impl Drop for Scope {
     }
 }
 
-/// Decode a `B` text or a `BS` member with the reading in effect.
-fn decode_member(text: &str) -> Result<Vec<u8>, String> {
+/// Decode a `B` text or a `BS` member with the reading in effect. A walk of
+/// raw JSON that calls it inside [`read_request`], in the order the
+/// deserializer reads the members, gets the deserializer's answer.
+///
+/// # Errors
+///
+/// The refusal of the reading in effect, empty for no message.
+pub fn decode_member(text: &str) -> Result<Vec<u8>, String> {
     READING.with_borrow_mut(|reading| match reading {
         Reading::Value => decode_base64(text),
         Reading::Padded => decode_padded_base64(text),
