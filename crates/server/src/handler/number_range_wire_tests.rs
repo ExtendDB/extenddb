@@ -1,0 +1,121 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+//! A capacity figure past the range of a 64-bit float in a request body,
+//! driven through `handle_request`: each row is the whole body Amazon DynamoDB
+//! answered in us-east-1 on 2026-12-25 or 2026-12-28 (each request sent
+//! twice, the same answer both times).
+
+use serde_json::{Value, json};
+
+use super::throttle_wire_tests::{build_state, call_raw};
+
+const MISSING: &str = "number-range-missing";
+const TABLE: &str = "number-range-t";
+
+fn invalid(message: &str) -> Value {
+    json!({"__type": "com.amazon.coral.validate#ValidationException", "message": message})
+}
+
+fn bounds(unit: &str) -> Value {
+    invalid(&format!(
+        "Given value 9223372036854775807 for {unit} is out of bounds"
+    ))
+}
+
+fn minimum(value: &str, unit: &str) -> Value {
+    invalid(&format!(
+        "1 validation error detected: Value '{value}' at 'provisionedThroughput.{unit}' failed \
+         to satisfy constraint: Member must have value greater than or equal to 1"
+    ))
+}
+
+fn update(read: &str, write: &str) -> String {
+    update_member(read, "WriteCapacityUnits", write)
+}
+
+fn update_member(read: &str, member: &str, write: &str) -> String {
+    format!(
+        r#"{{"TableName":"{MISSING}","ProvisionedThroughput":{{"ReadCapacityUnits":{read},"{member}":{write}}}}}"#
+    )
+}
+
+fn create(table: &str, keys: &str, read: &str, write: &str) -> String {
+    format!(
+        r#"{{"TableName":"{table}",{keys},"BillingMode":"PROVISIONED","ProvisionedThroughput":{{"ReadCapacityUnits":{read},"WriteCapacityUnits":{write}}}}}"#
+    )
+}
+
+const ONE_KEY: &str = r#""AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}]"#;
+const TWO_HASH_KEYS: &str = r#""AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"HASH"}]"#;
+
+#[tokio::test]
+async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it() {
+    let (state, _) = build_state().await;
+    let z400 = format!("1{}", "0".repeat(400));
+    let (neg_z400, z400_5) = (format!("-{z400}"), format!("{z400}.5"));
+    let wcu = bounds("WriteCapacityUnits");
+    let rcu = bounds("ReadCapacityUnits");
+    let min = minimum("-9223372036854775808", "writeCapacityUnits");
+    let zero = minimum("0", "writeCapacityUnits");
+    let refused = json!({"__type": "com.amazon.coral.service#SerializationException"});
+    let rows: Vec<(&str, String, &Value)> = vec![
+        ("UpdateTable", update("5", "1e400"), &wcu),
+        ("UpdateTable", update("5", "1E400"), &wcu),
+        ("UpdateTable", update("5", "1.5e400"), &wcu),
+        ("UpdateTable", update("5", "1e2147483646"), &wcu),
+        ("UpdateTable", update("5", "0.1e2147483647"), &wcu),
+        ("UpdateTable", update("5", "1.7976931348623158e308"), &wcu),
+        ("UpdateTable", update("5", &z400), &wcu),
+        ("UpdateTable", update("5", &z400_5), &wcu),
+        ("UpdateTable", update("1e400", "5"), &rcu),
+        ("UpdateTable", update(&z400, "5"), &rcu),
+        ("UpdateTable", update("5", "-1e400"), &min),
+        ("UpdateTable", update("5", &neg_z400), &min),
+        ("UpdateTable", update("5", "-1.7976931348623158e308"), &min),
+        ("UpdateTable", update("5", "1e2147483647"), &zero),
+        ("UpdateTable", update("5", "1E2147483647"), &zero),
+        ("UpdateTable", update("5", "10e2147483646"), &zero),
+        (
+            "UpdateTable",
+            update_member("5", "Write\\u0043apacityUnits", "1e400"),
+            &wcu,
+        ),
+        ("CreateTable", create(TABLE, ONE_KEY, "5", "1e400"), &wcu),
+        ("CreateTable", create(TABLE, ONE_KEY, "5", &neg_z400), &min),
+        (
+            "CreateTable",
+            create(TABLE, TWO_HASH_KEYS, "5", "1e400"),
+            &wcu,
+        ),
+        (
+            "CreateTable",
+            create(TABLE, TWO_HASH_KEYS, "5", &z400),
+            &wcu,
+        ),
+        ("CreateTable", create(TABLE, ONE_KEY, "5", "01e400"), &wcu),
+        ("CreateTable", create(TABLE, ONE_KEY, "1e400", "05"), &rcu),
+        (
+            "CreateTable",
+            create(TABLE, ONE_KEY, "1e400", "1e400"),
+            &rcu,
+        ),
+        ("CreateTable", create("1e400", ONE_KEY, "5", "1e400"), &wcu),
+        // Only a number that parses as one JSON number is read.
+        (
+            "CreateTable",
+            create(TABLE, ONE_KEY, "5", "+1e400"),
+            &refused,
+        ),
+        (
+            "CreateTable",
+            create(TABLE, ONE_KEY, "5", "1e400").replacen("}}", "},}", 1),
+            &refused,
+        ),
+    ];
+    for (operation, body, want) in rows {
+        let (status, answer) = call_raw(&state, operation, body.clone()).await;
+        let shown = &body[..body.len().min(160)];
+        assert_eq!(status, 400, "{shown}: {answer}");
+        assert_eq!(&answer, want, "{shown}");
+    }
+}

@@ -234,3 +234,54 @@ def test_capacity_figure(
         assert table["TableStatus"] == "ACTIVE"
         throughput = table["ProvisionedThroughput"]
         assert (throughput["ReadCapacityUnits"], throughput["WriteCapacityUnits"]) == (5, 7)
+
+
+def zero(unit: str = "write") -> str:
+    """DynamoDB's text for the minimum of 1, for a figure it read as 0."""
+    return re.escape(
+        f"1 validation error detected: Value '0' at "
+        f"'provisionedThroughput.{unit}CapacityUnits' failed to satisfy "
+        "constraint: Member must have value greater than or equal to 1"
+    )
+
+
+Z400 = "1" + "0" * 400
+
+# (read token, write token, error, text pattern) for UpdateTable on a table
+# that does not exist, written as raw JSON because json.dumps cannot write a
+# number past the float range. Measured in us-east-1 on 2026-12-25 and
+# 2026-12-28, each request twice: past the float range the service reads the
+# largest figure of the token's sign, or 0 once the value's exponent reaches
+# 2147483647, and refuses a written exponent past 2147483647.
+RAW_ROWS = [
+    ("5", "1e400", INVALID, bounds(MAX)),
+    ("5", "1E400", INVALID, bounds(MAX)),
+    ("5", Z400, INVALID, bounds(MAX)),
+    ("5", Z400 + ".5", INVALID, bounds(MAX)),
+    ("5", "1.7976931348623158e308", INVALID, bounds(MAX)),
+    ("5", "0.1e2147483647", INVALID, bounds(MAX)),
+    ("5", "-1e400", INVALID, minimum(-MAX - 1)),
+    ("5", "-" + Z400, INVALID, minimum(-MAX - 1)),
+    ("5", "1e2147483647", INVALID, zero()),
+    ("5", "10e2147483646", INVALID, zero()),
+    ("10e2147483646", "5", INVALID, zero("read")),
+    ("1e400", "1e400", INVALID, bounds(MAX, "ReadCapacityUnits")),
+    # The service adds the message "Bad number format" (#2927).
+    ("5", "1e2147483648", "SerializationException", r"(Bad number format)?"),
+    ("5", "+1e400", "SerializationException", ""),
+]
+
+
+@pytest.mark.parametrize("read,write,error,text", RAW_ROWS)
+def test_capacity_figure_past_the_float_range(target, read, write, error, text):
+    post = target[0]
+    body = (
+        '{"TableName":"extenddb-test-missing-1564","ProvisionedThroughput":'
+        f'{{"ReadCapacityUnits":{read},"WriteCapacityUnits":{write}}}}}'
+    )
+    resp = post("UpdateTable", body.encode())
+    assert resp.status_code == 400, resp.text
+    answer = resp.json()
+    assert answer["__type"].endswith("#" + error), answer
+    message = answer.get("message", answer.get("Message", ""))
+    assert re.fullmatch(text, message), message

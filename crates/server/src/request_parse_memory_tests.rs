@@ -301,6 +301,25 @@ fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
     assert_copies_within("16 raw values, retry of the body", &body, RETRY_FACTOR);
 }
 
+/// The most the check holds, as a multiple of the body, for a body whose
+/// retry rewrites both a leading zero and every capacity figure in it. The
+/// copy of `rewrite_numbers` and the copy of the capacity rewrite, at most
+/// about 1.8 times the body, are alive together, and each grows by doubling.
+const CAPACITY_RETRY_FACTOR: usize = 6;
+
+#[test]
+fn the_retry_of_capacity_figures_holds_a_bounded_copy() {
+    // The shortest figure the rewrite writes longer, `1e309`, after the
+    // shortest key, in 2 MiB of members, and a `01` that needs the first
+    // rewrite too.
+    let mut body = b"[".to_vec();
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(b"{\"ReadCapacityUnits\":1e309},");
+    }
+    body.extend_from_slice(b"01]");
+    assert_copies_within("capacity figures, retry", &body, CAPACITY_RETRY_FACTOR);
+}
+
 /// An authentication provider that knows no caller.
 pub(crate) struct NoCaller;
 
