@@ -2267,3 +2267,194 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {NOT_IN_UPDATE}"
     )
+
+
+# ---- RETURNING ---------------------------------------------------------------
+
+
+RETURNING_ELEMENT = "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING MODIFIED",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' returning all",
+        "UPDATE \"{t}\" t SET x = 1 WHERE pk = 'a' RETURNING BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING BOGUS * x",
+        "FROM \"{t}\" WHERE pk = 'a' SET x = 1 RETURNING BOGUS *",
+        "FROM \"{t}\" WHERE pk = 'a' SET x = 1 RETURNING ALL",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING BOGUS",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING NEW ALL *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING \"ALL\" OLD *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING ALL",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING MODIFIED",
+        "DELETE FROM \"{t}\" t WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' returning bogus *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL ALL *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING MODIFIED BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING NEW *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING OLD *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING MODIFIED ALL NEW *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING MODIFIED ALL OLD *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING 1 *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING BOGUS * x",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING NEW *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING MODIFIED ALL OLD *",
+        "DELETE FROM \"ab\" WHERE pk = ? RETURNING BOGUS *",
+        "UPDATE \"ab\" SET x = 1 WHERE pk = ? RETURNING BOGUS *",
+    ],
+)
+def test_a_bad_returning_clause_is_a_syntax_error(dynamodb_client, stable, template):
+    """Measured on us-east-1 (#1675) for UPDATE and DELETE in all three operations."""
+    statement = template.format(t=stable)
+    assert _message(dynamodb_client, statement) == WF + RETURNING_ELEMENT
+    responses = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])[
+        "Responses"
+    ]
+    assert responses == [{"Error": {"Code": "ValidationError", "Message": WF + RETURNING_ELEMENT}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == (
+        f"Validation failed in TransactStatements[0]: {WF}{RETURNING_ELEMENT}"
+    )
+
+
+RETURNING_STAR = "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause"
+RETURNING_MANY = "Invalid syntax with multiple returning elements in RETURNING clause"
+INFIX = "Missing right-hand side expression of infix operator"
+
+# Measured on us-east-1 (#2226 reviews, #2240) for UPDATE and DELETE in all three
+# operations: these answer with the syntax prefix.
+RETURNING_TAILS = {
+    "RETURNING ALL NEW * *": INFIX,
+    "RETURNING ALL OLD * ,": RETURNING_ELEMENT,
+    # #2240: no `*` and nothing after the element.
+    "RETURNING ALL OLD": "Unexpected term",
+    "RETURNING MODIFIED NEW;": "Unexpected term",
+    # A `;` after the second `*` is not the end of the statement.
+    "RETURNING ALL NEW * *;": "Unexpected term",
+    "RETURNING ALL OLD * * ;": "Unexpected term",
+    # The service reads every element before it refuses a second one.
+    "RETURNING ALL OLD * , ALL NEW * , x": RETURNING_ELEMENT,
+    "RETURNING ALL OLD * , ALL NEW * *": INFIX,
+}
+
+# The service answers these without the prefix, after its other checks.
+BARE_RETURNING_TAILS = {
+    "RETURNING ALL NEW BOGUS": RETURNING_STAR,
+    'RETURNING ALL OLD "*"': RETURNING_STAR,
+    "RETURNING ALL OLD x": RETURNING_STAR,
+    "RETURNING ALL OLD true": RETURNING_STAR,
+    "RETURNING ALL OLD 1": RETURNING_STAR,
+    "RETURNING ALL OLD * , ALL NEW *": RETURNING_MANY,
+    "RETURNING ALL OLD * , ALL OLD *": RETURNING_MANY,
+    "RETURNING ALL OLD * , MODIFIED NEW *": RETURNING_MANY,
+}
+
+RETURNING_HEADS = [
+    "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a'",
+    "DELETE FROM \"{t}\" WHERE pk = 'a'",
+]
+
+
+def _answers(client, statement):
+    """The refusal of `statement` in ExecuteStatement, BatchExecuteStatement
+    and ExecuteTransaction, each as (code, message)."""
+    single = _err(client, statement)
+    item = client.batch_execute_statement(Statements=[{"Statement": statement}])["Responses"][0]
+    batch = (item["Error"]["Code"], item["Error"]["Message"])
+    with pytest.raises(ClientError) as e:
+        client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    err = e.value.response["Error"]
+    return single, batch, (err["Code"], err["Message"])
+
+
+@pytest.mark.parametrize("tail", list(RETURNING_TAILS))
+@pytest.mark.parametrize("head", RETURNING_HEADS)
+def test_a_bad_tail_after_a_returning_element_has_its_own_text(dynamodb_client, stable, head, tail):
+    statement = f"{head.format(t=stable)} {tail}"
+    text = WF + RETURNING_TAILS[tail]
+    single, batch, tx = _answers(dynamodb_client, statement)
+    assert single == ("ValidationException", text)
+    assert batch == ("ValidationError", text)
+    assert tx == ("ValidationException", f"Validation failed in TransactStatements[0]: {text}")
+
+
+@pytest.mark.parametrize("tail", list(BARE_RETURNING_TAILS))
+@pytest.mark.parametrize("head", RETURNING_HEADS)
+def test_a_bad_tail_after_a_returning_element_has_no_syntax_prefix(
+    dynamodb_client, stable, head, tail
+):
+    statement = f"{head.format(t=stable)} {tail}"
+    text = BARE_RETURNING_TAILS[tail]
+    single, batch, tx = _answers(dynamodb_client, statement)
+    assert single == ("ValidationException", text)
+    assert batch == ("ValidationError", text)
+    assert tx == ("ValidationException", f"Validation failed in TransactStatements[0]: {text}")
+
+
+# Faults of the statement itself, each answered ahead of a bad RETURNING tail
+# (#2226 review at da478d4): an alias, a parameter count, a missing table, a
+# key not pinned by equality, a bad operand.
+RETURNING_FAULTS = {
+    "alias-update": "UPDATE \"{t}\" t SET x = 1 WHERE pk = 'a'",
+    "alias-delete": "DELETE FROM \"{t}\" t WHERE pk = 'a'",
+    "parameters-update": "UPDATE \"{t}\" SET x = 1 WHERE pk = ?",
+    "parameters-delete": "DELETE FROM \"{t}\" WHERE pk = ?",
+    "table-update": "UPDATE \"{t}_gone\" SET x = 1 WHERE pk = 'a'",
+    "table-delete": "DELETE FROM \"{t}_gone\" WHERE pk = 'a'",
+    "key-update": "UPDATE \"{t}\" SET x = 1 WHERE zz = 'a'",
+    "key-delete": "DELETE FROM \"{t}\" WHERE zz = 'a'",
+    "operand-update": "UPDATE \"{t}\" SET x = 'x' + 1 WHERE pk = 'a'",
+    "operand-delete": "DELETE FROM \"{t}\" WHERE pk = 'a' AND a < true",
+}
+
+
+@pytest.mark.parametrize("tail", ["RETURNING ALL OLD x", "RETURNING ALL OLD * , ALL NEW *"])
+@pytest.mark.parametrize("fault", list(RETURNING_FAULTS))
+def test_a_bad_returning_tail_comes_after_the_other_checks_of_the_statement(
+    dynamodb_client, stable, fault, tail
+):
+    head = RETURNING_FAULTS[fault].format(t=stable)
+    alone = _answers(dynamodb_client, head)
+    with_tail = _answers(dynamodb_client, f"{head} {tail}")
+    if fault.startswith(("key-", "operand-")):
+        # A transaction reports a key fault as a cancellation and an operand
+        # fault when it builds the member; which of those and the tail's
+        # refusal the service reports first there is not measured.
+        alone, with_tail = alone[:2], with_tail[:2]
+    assert with_tail == alone
+    assert all(RETURNING_STAR not in m and RETURNING_MANY not in m for _, m in with_tail)
+
+
+
+def test_a_held_returning_delete_in_a_batch_is_not_a_second_statement_on_its_item(
+    dynamodb_client, stable
+):
+    # The held refusal is a failed translation, so the statement counts for
+    # neither the batch's duplicate-key check nor its writes: a good DELETE of
+    # the same item beside it runs (measured for the other translation faults,
+    # not for this one: the service's answer is not measured).
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "held"}, "x": {"N": "1"}})
+    held = f"DELETE FROM \"{stable}\" WHERE pk = 'held' RETURNING ALL OLD x"
+    good = f"DELETE FROM \"{stable}\" WHERE pk = 'held'"
+    for statements in ([held, good], [good, held]):
+        dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "held"}, "x": {"N": "1"}})
+        responses = dynamodb_client.batch_execute_statement(
+            Statements=[{"Statement": s} for s in statements]
+        )["Responses"]
+        by_statement = dict(zip(statements, responses))
+        assert by_statement[held]["Error"]["Message"] == RETURNING_STAR
+        assert "Error" not in by_statement[good]
+        item = dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "held"}})
+        assert "Item" not in item

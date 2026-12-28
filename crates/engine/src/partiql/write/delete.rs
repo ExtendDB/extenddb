@@ -10,7 +10,10 @@ use extenddb_core::partiql::ast::{DeleteStatement, Returning, WhereExpr};
 use extenddb_core::types::AttributeValue;
 
 use super::expr_builder::ExprBuilder;
-use super::{build_condition, invalid_delete_returning, key_names, reshape, split_key_where};
+use super::{
+    build_condition, invalid_delete_returning, key_names, reshape, returning_refusal,
+    split_key_where,
+};
 use crate::create_table::storage_err_to_dynamo;
 use crate::partiql::authorize::Gate;
 use crate::partiql::{SingleRequest, common};
@@ -33,6 +36,7 @@ pub(super) async fn run_delete(
     }
 
     let parts = build_delete_parts(ctx, delete, &req.parameters).await?;
+    returning_refusal(delete.returning_refusal.as_deref())?;
     gate.pass().await?;
     if let Some(refusal) = parts.condition_key_refusal {
         return Err(DynamoDbError::ValidationException(refusal));

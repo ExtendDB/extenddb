@@ -19,7 +19,7 @@ use extenddb_core::validation::validate_index_key_literal_operands;
 use super::expr_builder::ExprBuilder;
 use super::{
     build_condition, from_wire, full_key_error, index_keys, key_names, reshape, resolve_av,
-    returning_to_return_values, split_key_where,
+    returning_refusal, returning_to_return_values, split_key_where,
 };
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{build_expression_maps, parse_update_expr};
@@ -38,6 +38,7 @@ pub(super) async fn run_update(
     gate: &mut Gate<'_>,
 ) -> Result<DispatchResult, DynamoDbError> {
     let parts = build_update_parts(ctx, update, &req.parameters).await?;
+    returning_refusal(update.returning_refusal.as_deref())?;
     // The item check below reads the item.
     gate.pass().await?;
     // A path into a key attribute among the WHERE's other conditions is

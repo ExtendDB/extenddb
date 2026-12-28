@@ -646,17 +646,176 @@ fn delete_returning_all_old_parses() {
 }
 
 #[test]
-fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
+fn a_bad_returning_clause_is_a_syntax_error() {
+    // Measured on us-east-1 for UPDATE and DELETE alike.
+    let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
+    for tail in [
+        "RETURNING BOGUS *",
+        "RETURNING BOGUS",
+        "RETURNING *",
+        "RETURNING",
+        "RETURNING NEW ALL *",
+        "RETURNING 1 *",
+        "RETURNING \"ALL\" OLD *",
+        "returning all",
+        "RETURNING BOGUS * x",
+        "RETURNING ALL",
+        "RETURNING ALL *",
+        "RETURNING ALL BOGUS *",
+        "RETURNING ALL ALL *",
+        "RETURNING MODIFIED",
+        "RETURNING MODIFIED BOGUS *",
+        "RETURNING NEW *",
+        "RETURNING OLD *",
+        "RETURNING MODIFIED ALL NEW *",
+        "RETURNING MODIFIED ALL OLD *",
+    ] {
+        for head in [
+            "DELETE FROM \"t\" WHERE pk = 'a'",
+            "UPDATE \"t\" SET x = 1 WHERE pk = 'a'",
+            "FROM \"t\" WHERE pk = 'a' SET x = 1",
+        ] {
+            let sql = format!("{head} {tail}");
+            assert_eq!(err(&sql), element, "{sql}");
+        }
+    }
+}
+
+/// The refusal a statement that parses holds for its RETURNING clause.
+fn held(sql: &str) -> Option<String> {
+    match parse(sql).unwrap() {
+        Statement::Update(u) => {
+            assert_eq!(u.returning, None, "{sql}");
+            u.returning_refusal
+        }
+        Statement::Delete(d) => {
+            assert_eq!(d.returning, None, "{sql}");
+            d.returning_refusal
+        }
+        _ => panic!("{sql}"),
+    }
+}
+
+const HEADS: [&str; 2] = [
+    "DELETE FROM \"t\" WHERE pk = 'a'",
+    "UPDATE \"t\" SET x = 1 WHERE pk = 'a'",
+];
+
+#[test]
+fn a_bad_tail_after_a_valid_returning_element_is_a_syntax_error_with_its_text() {
+    // Measured on us-east-1 (#2226 review, #2240), UPDATE and DELETE.
+    let infix = wf("Missing right-hand side expression of infix operator");
+    let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
+    let leftover = wf("Unexpected token after expression");
+    let term = wf("Unexpected term");
+    for (tail, want) in [
+        ("RETURNING ALL NEW * *", &infix),
+        // A `;` after the second `*` is not the end: the service answers
+        // `Unexpected term` (#2226 review at da478d4).
+        ("RETURNING ALL NEW * *;", &term),
+        ("RETURNING ALL OLD * * ;", &term),
+        ("RETURNING ALL OLD * ,", &element),
+        ("RETURNING ALL OLD * ,;", &element),
+        // The element list is read to its end before a second element is
+        // refused: a later element gets its own text.
+        ("RETURNING ALL OLD * , ALL NEW * , x", &element),
+        ("RETURNING ALL OLD * , ALL NEW * *", &infix),
+        ("RETURNING ALL OLD * , ALL NEW * *;", &term),
+        ("RETURNING ALL OLD * , ALL NEW * , ALL OLD * , x", &element),
+        ("RETURNING ALL OLD", &term),
+        ("RETURNING MODIFIED NEW;", &term),
+        ("returning all old ;", &term),
+        // Not measured (the head's answers, kept so a change is seen): words
+        // that are not a plain name, a number or `true` after the element, a
+        // second element that does not start like an element, and a second
+        // element with no `*`.
+        ("RETURNING ALL OLD * , ALL", &leftover),
+        ("RETURNING ALL OLD * , ALL NEW", &leftover),
+        ("RETURNING ALL OLD AND", &leftover),
+        ("RETURNING ALL OLD null", &leftover),
+        ("RETURNING ALL OLD as", &leftover),
+        ("RETURNING ALL OLD * , x", &leftover),
+        ("RETURNING ALL OLD * * x", &leftover),
+        ("RETURNING ALL OLD LIMIT 1", &leftover),
+        ("RETURNING ALL OLD * LIMIT 1", &leftover),
+    ] {
+        for head in HEADS {
+            let sql = format!("{head} {tail}");
+            assert_eq!(err(&sql), *want, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_bad_tail_after_a_valid_returning_element_is_held_without_the_syntax_prefix() {
+    // Measured on us-east-1 (#2226 review at da478d4, #2240): the service
+    // sends these bare, after its other checks of the statement.
+    let star = "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause";
+    let many = "Invalid syntax with multiple returning elements in RETURNING clause";
+    for (tail, want) in [
+        ("RETURNING ALL NEW BOGUS", star),
+        ("RETURNING ALL OLD \"*\"", star),
+        ("RETURNING ALL OLD x", star),
+        ("returning modified new x;", star),
+        ("RETURNING ALL OLD true", star),
+        ("RETURNING ALL OLD 1", star),
+        ("RETURNING ALL OLD x.y", star),
+        ("RETURNING ALL OLD \"\"", star),
+        ("RETURNING ALL OLD * , ALL NEW *", many),
+        ("RETURNING ALL OLD * , all new *", many),
+        ("RETURNING ALL OLD * , ALL OLD *", many),
+        ("RETURNING ALL OLD * , MODIFIED NEW *", many),
+        ("RETURNING ALL OLD *, MODIFIED NEW *", many),
+        ("RETURNING ALL NEW * , ALL NEW * ;", many),
+        ("RETURNING ALL OLD * , ALL NEW * , ALL OLD *", many),
+    ] {
+        for head in HEADS {
+            let sql = format!("{head} {tail}");
+            assert_eq!(held(&sql).as_deref(), Some(want), "{sql}");
+        }
+    }
+    // A valid clause holds nothing.
+    for head in HEADS {
+        for tail in ["RETURNING ALL OLD *", "RETURNING MODIFIED NEW * ;"] {
+            let sql = format!("{head} {tail}");
+            let (returning, refusal) = match parse(&sql).unwrap() {
+                Statement::Update(u) => (u.returning, u.returning_refusal),
+                Statement::Delete(d) => (d.returning, d.returning_refusal),
+                _ => panic!("{sql}"),
+            };
+            assert!(returning.is_some() && refusal.is_none(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_held_returning_refusal_comes_after_the_alias_and_other_deferred_refusals() {
+    // The alias refusal is found while the statement is read and comes first;
+    // the parameter count, the table and the key are the engine's.
+    for sql in [
+        "UPDATE \"t\" t SET a = 1 WHERE pk = 'a' RETURNING ALL OLD x",
+        "UPDATE \"t\" AS t SET a = 1 WHERE pk = 'a' RETURNING ALL OLD * , ALL NEW *",
+        "DELETE FROM \"t\" t WHERE pk = 'a' RETURNING ALL OLD x",
+        "DELETE FROM \"t\" AS t WHERE pk = 'a' RETURNING ALL OLD * , ALL NEW *",
+    ] {
+        assert_eq!(err(sql), "Aliasing is not supported", "{sql}");
+    }
+    // A syntax error before the clause still comes first.
+    assert_eq!(
+        err("DELETE FROM \"t\" WHERE pk = 'a' AND ( RETURNING ALL OLD x"),
+        wf("Unexpected keyword")
+    );
+}
+
+#[test]
+fn a_returning_syntax_error_comes_ahead_of_an_alias_refusal() {
     let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
     for sql in [
-        "DELETE FROM \"t\" WHERE pk = 'a' RETURNING ALL",
-        "DELETE FROM \"t\" WHERE pk = 'a' AND c = 1e126 RETURNING ALL",
+        "DELETE FROM \"t\" AT x WHERE pk = 'a' RETURNING BOGUS *",
+        "UPDATE \"t\" t SET a = 1 WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"ab\" WHERE pk = ? RETURNING BOGUS *",
+        "UPDATE \"ab\" SET a = 1 WHERE pk = ? RETURNING BOGUS *",
     ] {
         assert_eq!(err(sql), element, "{sql}");
     }
-    // An UPDATE's is not measured.
-    assert_eq!(
-        err("UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING ALL"),
-        "Invalid returning clause"
-    );
 }

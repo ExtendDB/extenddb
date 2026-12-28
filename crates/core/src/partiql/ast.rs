@@ -161,6 +161,12 @@ pub struct UpdateStatement {
     /// the assignment target, which the engine reports after the checks of
     /// the WHERE condition (see the parser's `walk`).
     pub set_call_refusal: Option<String>,
+    /// The refusal of a RETURNING clause the service reads to its end and
+    /// then refuses without the syntax prefix (`Expected '*' after ...`, the
+    /// multiple-elements text). The engine reports it after the checks of the
+    /// alias, the parameter count, the table and the key, and `returning` is
+    /// `None` then (see the parser's `walk`).
+    pub returning_refusal: Option<String>,
 }
 
 /// `DELETE FROM <table> WHERE <full key> [AND <condition>] [RETURNING ALL OLD *]`.
@@ -169,6 +175,12 @@ pub struct DeleteStatement {
     pub table: String,
     pub where_clause: WhereExpr,
     pub returning: Option<Returning>,
+    /// The refusal of a RETURNING clause the service reads to its end and
+    /// then refuses without the syntax prefix (`Expected '*' after ...`, the
+    /// multiple-elements text). The engine reports it after the checks of the
+    /// alias, the parameter count, the table and the key, and `returning` is
+    /// `None` then (see the parser's `walk`).
+    pub returning_refusal: Option<String>,
 }
 
 /// The attributes a `SELECT` returns.
