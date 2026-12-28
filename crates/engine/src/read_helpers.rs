@@ -62,6 +62,24 @@ pub fn validate_projection_unused_names(
     )
 }
 
+/// Refuse an empty `AttributesToGet` name with `Empty attribute name`, as the
+/// service does (measured 2026-12-28, us-east-1). A JSON null element reaches
+/// here as an empty name.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` for an empty name.
+pub(crate) fn validate_attributes_to_get_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), DynamoDbError> {
+    if names.into_iter().any(str::is_empty) {
+        return Err(DynamoDbError::ValidationException(
+            "Empty attribute name".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Result of the post-read processing pipeline.
 #[derive(Debug)]
 pub struct PostReadResult {

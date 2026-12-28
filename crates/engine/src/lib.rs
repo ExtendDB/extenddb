@@ -364,6 +364,7 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
         || msg.contains("AttributeValue is empty")
         || msg.contains("AttributeValue has more than one datatypes set")
         || msg.contains("parameter values were invalid")
+        || extenddb_core::serde_helpers::is_null_member_refusal(&msg)
     {
         DynamoDbError::ValidationException(msg)
     } else {

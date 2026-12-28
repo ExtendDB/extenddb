@@ -128,6 +128,14 @@ pub(crate) fn check_request(
         ));
     }
 
+    crate::read_helpers::validate_attributes_to_get_names(
+        input
+            .request_items
+            .values()
+            .flat_map(|ka| ka.attributes_to_get.iter().flatten())
+            .map(String::as_str),
+    )?;
+
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.

@@ -131,6 +131,11 @@ where
     for (key, value) in members {
         if kind == MapKind::Values {
             check_value(&key, &value).map_err(de::Error::custom)?;
+            if value.is_null() {
+                return Err(de::Error::custom(format!(
+                    "{field_name} contains invalid value: {NULL_MEMBER} for key {key}"
+                )));
+            }
         }
         let converted = convert(value).map_err(de::Error::custom)?;
         out.insert(key, converted);
@@ -397,10 +402,133 @@ where
     };
     let mut out = Item::new();
     for (name, value) in raw {
+        if value.is_null() {
+            return Err(de::Error::custom(format!(
+                "{INVALID_START_KEY}: {}",
+                null_member(&name)
+            )));
+        }
         let av = start_key_value(value).map_err(de::Error::custom)?;
         out.insert(name, av);
     }
     Ok(Some(out))
+}
+
+/// The text DynamoDB gives a JSON null in a key or item map, for an attribute
+/// value that is null. Followed by `: <name> is null` for a member of such a map.
+pub const NULL_MEMBER: &str = "The supplied Item contains a null AttributeValue";
+
+/// Read the members of a key or item map. A member of the wrong JSON type
+/// anywhere is a shape fault and comes first. Then DynamoDB refuses the first
+/// member in the order of a Java `HashMap` that is null, or that the attribute
+/// value model refuses, whichever comes first (measured 2026-12-28, us-east-1,
+/// each request twice: a null `a` beside `{}` in `b` names `a`, `{}` in `a`
+/// beside a null `b` names `{}`, and a null beside `{"S": 1}` answers the
+/// shape fault). `null_text` words the refusal of a null member by its name.
+fn read_member_map(
+    raw: Map<String, Value>,
+    null_text: impl Fn(&str) -> String,
+) -> Result<Item, String> {
+    // A map with no null member is read once, in the request's order, as
+    // before: the `B` readings of `read_request` depend on that order.
+    if !raw.values().any(Value::is_null) {
+        return raw
+            .into_iter()
+            .map(|(name, value)| {
+                AttributeValue::deserialize(value)
+                    .map(|read| (name, read))
+                    .map_err(|e| e.to_string())
+            })
+            .collect();
+    }
+    for value in raw.values().filter(|value| !value.is_null()) {
+        check_types(value, |_| Ok(Vec::new()))?;
+    }
+    let mut item = Item::new();
+    for (name, value) in crate::map_order::hash_map_order(raw) {
+        if value.is_null() {
+            return Err(null_text(&name));
+        }
+        let read = AttributeValue::deserialize(value).map_err(|e| e.to_string())?;
+        item.insert(name, read);
+    }
+    Ok(item)
+}
+
+/// Deserialize a key or an item (`Key`, `Item`): a member that is a JSON null
+/// is refused as DynamoDB refuses it, with [`NULL_MEMBER`] and the member name.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a map, or a
+/// member is null or not a valid attribute value.
+pub fn deserialize_item<'de, D>(deserializer: D) -> Result<Item, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Map::<String, Value>::deserialize(deserializer)?;
+    read_member_map(raw, null_member).map_err(de::Error::custom)
+}
+
+/// Deserialize the `Keys` of a `BatchGetItem` table, each as [`deserialize_item`].
+///
+/// # Errors
+///
+/// Returns the deserializer error type when a key is malformed.
+pub fn deserialize_items<'de, D>(deserializer: D) -> Result<Vec<Item>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<Map<String, Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| read_member_map(raw, null_member).map_err(de::Error::custom))
+        .collect()
+}
+
+/// The refusal text of a null member of a map, with the member name.
+fn null_member(name: &str) -> String {
+    format!("{NULL_MEMBER}: {name} is null")
+}
+
+/// Whether `message` is the refusal of a null member of a key, an item or a
+/// start key, which a handler answers as a `ValidationException`.
+#[must_use]
+pub fn is_null_member_refusal(message: &str) -> bool {
+    let message = message
+        .strip_prefix(INVALID_START_KEY)
+        .map_or(message, |rest| rest.trim_start_matches(": "));
+    message.starts_with(NULL_MEMBER)
+}
+
+/// Deserialize `AttributesToGet`. A JSON null element is read as an empty
+/// name, which the handlers refuse with `Empty attribute name`, as DynamoDB
+/// does for a null or an empty element (measured 2026-12-28, us-east-1).
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a list of
+/// strings and nulls.
+pub fn deserialize_attributes_to_get<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let names = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(names.map(|names| names.into_iter().map(Option::unwrap_or_default).collect()))
+}
+
+/// Deserialize `ScanIndexForward`. DynamoDB reads a JSON null as a missing
+/// member, which scans forward (measured 2026-12-28, us-east-1).
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a boolean or null.
+pub fn deserialize_scan_index_forward<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
 }
 
 /// Whether the JSON number token `text`, as written, is a decimal: it has a
@@ -845,3 +973,7 @@ mod tests {
         assert_eq!(check_parameter_types(&parameters), Err(length_2.to_owned()));
     }
 }
+
+#[cfg(test)]
+#[path = "serde_helpers_null_tests.rs"]
+mod null_tests;

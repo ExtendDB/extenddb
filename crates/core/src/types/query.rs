@@ -72,7 +72,11 @@ pub struct QueryInput {
         deserialize_with = "crate::serde_helpers::deserialize_expression_values"
     )]
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    #[serde(rename = "ScanIndexForward", default = "default_true")]
+    #[serde(
+        rename = "ScanIndexForward",
+        default = "default_true",
+        deserialize_with = "crate::serde_helpers::deserialize_scan_index_forward"
+    )]
     pub scan_index_forward: bool,
     #[serde(rename = "Limit")]
     pub limit: Option<i64>,
@@ -96,7 +100,11 @@ pub struct QueryInput {
     #[serde(rename = "QueryFilter")]
     pub query_filter: Option<HashMap<String, Condition>>,
     /// Legacy `AttributesToGet` — desugared to `ProjectionExpression`.
-    #[serde(rename = "AttributesToGet")]
+    #[serde(
+        rename = "AttributesToGet",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_attributes_to_get"
+    )]
     pub attributes_to_get: Option<Vec<String>>,
     /// Logical operator for combining multiple legacy filter conditions.
     #[serde(rename = "ConditionalOperator")]
@@ -169,7 +177,11 @@ pub struct ScanInput {
     #[serde(rename = "ScanFilter")]
     pub scan_filter: Option<HashMap<String, Condition>>,
     /// Legacy `AttributesToGet` — desugared to `ProjectionExpression`.
-    #[serde(rename = "AttributesToGet")]
+    #[serde(
+        rename = "AttributesToGet",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_attributes_to_get"
+    )]
     pub attributes_to_get: Option<Vec<String>>,
     /// Logical operator for combining multiple legacy filter conditions.
     #[serde(rename = "ConditionalOperator")]

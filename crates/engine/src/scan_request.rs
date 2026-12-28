@@ -153,8 +153,15 @@ fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbErro
     validate_parameter_mix(body)
 }
 
-/// The expression and non-expression parameter mix check.
+/// The expression and non-expression parameter mix check, then the
+/// `AttributesToGet` names.
 fn validate_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    validate_parameter_mix_alone(body)?;
+    crate::query_key_values::validate_attributes_to_get_names(body)
+}
+
+/// The parameter mix check of [`validate_parameter_mix`] alone.
+fn validate_parameter_mix_alone(body: &Value) -> Result<(), DynamoDbError> {
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
             ("AttributesToGet", non_empty(body, "AttributesToGet")),
