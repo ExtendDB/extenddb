@@ -208,6 +208,84 @@ async fn update_ttl_disable_during_the_window_is_refused() {
     s.cleanup().await;
 }
 
+/// A DELETING table whose TTL reads ENABLING, as an enable that raced the
+/// DeleteTable mark leaves it (no index is built on a DELETING row), gets the
+/// answers the service gives for an enabled table in the window (measured
+/// 2026-12-28): already enabled, the different AttributeName text, and the
+/// in-use refusal for a disable. It does not get the "being updated" text.
+#[tokio::test]
+async fn an_enabling_ttl_in_the_window_answers_as_enabled() {
+    if base_conn().is_none() {
+        return skip("an_enabling_ttl_in_the_window_answers_as_enabled");
+    }
+    let s = scratch().await;
+    create_table_named(&s, TABLE).await;
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "ttl", true)
+        .await
+        .expect("enable TTL with no index build");
+    start_deleting(&s).await;
+    let ctx = engine_context(&s);
+    let before = s
+        .engine
+        .describe_ttl(ACCOUNT, TABLE)
+        .await
+        .expect("the TTL description");
+    assert_eq!(
+        before.time_to_live_status,
+        extenddb_core::types::TimeToLiveStatus::Enabling,
+        "the row must read ENABLING for this test"
+    );
+
+    let in_use = format!(
+        "Attempt to change a resource which is still in use: Table {TABLE} is being deleted"
+    );
+    let other = "TimeToLive is active on a different AttributeName: current AttributeName is ttl"
+        .to_owned();
+    for (enabled, attribute, in_use_answer, text) in [
+        (false, "ttl", true, in_use.clone()),
+        (
+            true,
+            "ttl",
+            false,
+            "TimeToLive is already enabled".to_owned(),
+        ),
+        (true, "other", false, other.clone()),
+        (false, "other", false, other),
+    ] {
+        let row = format!("{enabled} {attribute}");
+        let out = extenddb_engine::handle_update_time_to_live(
+            json!({"TableName": TABLE,
+                   "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": attribute}}),
+            &ctx,
+        )
+        .await;
+        match out {
+            Err(extenddb_core::error::DynamoDbError::ResourceInUseException(m))
+                if in_use_answer =>
+            {
+                assert_eq!(m, text, "{row}");
+            }
+            Err(extenddb_core::error::DynamoDbError::ValidationException(m)) if !in_use_answer => {
+                assert_eq!(m, text, "{row}");
+            }
+            other => panic!("{row}: {other:?}"),
+        }
+    }
+    drop(ctx);
+    let attr: Option<String> = sqlx::query_scalar(
+        "SELECT ttl_attribute FROM tables WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(&s.catalog)
+    .await
+    .expect("read the TTL attribute");
+    assert_eq!(attr.as_deref(), Some("ttl"), "no catalog write");
+
+    s.cleanup().await;
+}
+
 /// A disable whose status read after the write fails still drops the TTL
 /// index of the ACTIVE table: skipping it, as an enable skips its index
 /// work, left the index on the table. The read fails because

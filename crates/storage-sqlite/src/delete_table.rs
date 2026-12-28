@@ -323,9 +323,9 @@ mod tests {
     }
 
     /// UpdateTimeToLive by the status of `t`'s catalog row, each row on a fresh
-    /// engine. DELETING is admitted beside ACTIVE in both directions, the way
-    /// the service runs its ordinary TTL rules in the window (measured
-    /// 2026-10-25), and the write leaves the status alone. A CREATING table
+    /// engine. DELETING is admitted beside ACTIVE in both directions, for a
+    /// mark that lands after the engine handler's status check, and the write
+    /// leaves the status alone. A CREATING table
     /// keeps `TableNotActive` and a missing one `TableNotFound`, ExtendDB's
     /// current answers: the service answers `ResourceNotFoundException` for a
     /// CREATING table (measured 2026-11-20).

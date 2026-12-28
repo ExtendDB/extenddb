@@ -23,7 +23,7 @@ use crate::serialize_output;
 /// `ACTIVE` or `UPDATING`. Measured: `DELETING` on 2026-10-25 on three tables,
 /// the refusal coming back before and after an `UpdateTimeToLive` inside the
 /// same window; `CREATING` and `UPDATING` on 2026-10-26, five calls each.
-/// `UpdateTimeToLive` has its own refusal, [`refuse_change_while_deleting`].
+/// `UpdateTimeToLive` has its own refusal, see [`table_is_deleting`].
 fn check_describe_status(status: TableStatus) -> Result<(), DynamoDbError> {
     let state = match status {
         TableStatus::Creating => "CREATING",
@@ -117,34 +117,41 @@ fn check_ttl_transition(
     }
 }
 
-/// Refuse an `UpdateTimeToLive` on a `DELETING` table that passed
-/// [`check_ttl_transition`]. The service runs that check first: in the
-/// window a second enable answers `TimeToLive is already enabled`, a request
-/// naming another attribute of an enabled table answers that check's text, and
-/// a disable of a disabled table answers `TimeToLive is already disabled`. A
-/// request that would change the TTL answers `ResourceInUseException` (measured
-/// 2026-12-28, six windows of 4.3 to 9.9 s). The service serves such a change
-/// for a short time after `DeleteTable` returns, which ended between 0.0 and
-/// 2.5 s in those windows; ExtendDB refuses it for the whole window. A failed
-/// status read lets the request go on: the read after the write decides the
+/// Whether `table_name` is `DELETING`, for [`handle_update_time_to_live`].
+///
+/// In the window the service runs the TTL state checks first: a second enable
+/// answers `TimeToLive is already enabled`, a request naming another attribute
+/// of an enabled table answers that check's text, and a disable of a disabled
+/// table answers `TimeToLive is already disabled`. A request that would change
+/// the TTL answers `ResourceInUseException` (measured 2026-12-28, six windows
+/// of 4.3 to 9.9 s). The service serves such a change for a short time after
+/// `DeleteTable` returns, which ended between 0.0 and 2.5 s in those windows;
+/// ExtendDB refuses it for the whole window. A failed status read answers
+/// `false`, so the request goes on and the read after the write decides the
 /// index work, as before.
-async fn refuse_change_while_deleting(
-    table_name: &str,
-    ctx: &OperationContext,
-) -> Result<(), DynamoDbError> {
+async fn table_is_deleting(table_name: &str, ctx: &OperationContext) -> bool {
     match crate::table_lifecycle::read_table_description(table_name, ctx).await {
-        Ok(desc) if desc.table_status == TableStatus::Deleting => Err(
-            DynamoDbError::ResourceInUseException(extenddb_core::error::error_message(
-                extenddb_core::error::ErrorMessageKey::TtlTableBeingDeleted,
-                &[table_name],
-            )),
-        ),
-        Ok(_) => Ok(()),
+        Ok(desc) => desc.table_status == TableStatus::Deleting,
         Err(e) => {
             tracing::warn!("TTL status read failed for {table_name}, the write goes on: {e}");
-            Ok(())
+            false
         }
     }
+}
+
+/// The TTL description the state checks see on a `DELETING` table. The
+/// service reports `ENABLED` and `DISABLED` at once after a change (measured
+/// 2026-12-28), so it has no `ENABLING` or `DISABLING` state in the window to
+/// answer for. ExtendDB can hold one there: an enable whose write lands after
+/// `DeleteTable` marked the row builds no index, so PostgreSQL and Cassandra
+/// read `ENABLING` until the table is gone. Such a row is checked as the state
+/// it moves to.
+fn settled(mut current: TimeToLiveDescription) -> TimeToLiveDescription {
+    current.time_to_live_status = match current.time_to_live_status {
+        TimeToLiveStatus::Enabling | TimeToLiveStatus::Enabled => TimeToLiveStatus::Enabled,
+        TimeToLiveStatus::Disabling | TimeToLiveStatus::Disabled => TimeToLiveStatus::Disabled,
+    };
+    current
 }
 
 /// Handle `UpdateTimeToLive`: enable or disable TTL on a table attribute.
@@ -172,14 +179,25 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    let current = ctx
+    let deleting = table_is_deleting(&input.table_name, ctx).await;
+    let mut current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
         .await
         .map_err(storage_to_dynamo)?;
+    if deleting {
+        current = settled(current);
+    }
 
     check_ttl_transition(&current, &input.time_to_live_specification)?;
-    refuse_change_while_deleting(&input.table_name, ctx).await?;
+    if deleting {
+        return Err(DynamoDbError::ResourceInUseException(
+            extenddb_core::error::error_message(
+                extenddb_core::error::ErrorMessageKey::TtlTableBeingDeleted,
+                &[&input.table_name],
+            ),
+        ));
+    }
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.

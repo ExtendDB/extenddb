@@ -132,20 +132,29 @@ async fn update_ttl_in_the_window_checks_the_state_then_refuses_a_change() {
     }
 }
 
-/// The same enable on an ACTIVE table is served: the refusal keys on the
-/// status.
+/// The same enable on a table in another status gets that status's answer,
+/// never the `DELETING` refusal: the refusal keys on `DELETING` alone. ACTIVE
+/// is served; CREATING keeps the storage refusal it had before the change.
 #[tokio::test]
-async fn update_ttl_on_an_active_table_is_served() {
-    let engine = engine_with_table(false, "ACTIVE").await;
-    let out = extenddb_engine::handle_update_time_to_live(
-        json!({"TableName": TABLE,
-               "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}}),
-        &context(&engine),
-    )
-    .await
-    .expect("UpdateTimeToLive on an ACTIVE table");
-    assert_eq!(
-        out["TimeToLiveSpecification"],
-        json!({"Enabled": true, "AttributeName": "ttl"})
-    );
+async fn update_ttl_in_another_status_is_not_the_deleting_refusal() {
+    let not_active = format!("Table {TABLE} is not in ACTIVE state");
+    for status in ["ACTIVE", "CREATING"] {
+        let engine = engine_with_table(false, status).await;
+        let got = extenddb_engine::handle_update_time_to_live(
+            json!({"TableName": TABLE,
+                   "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}}),
+            &context(&engine),
+        )
+        .await;
+        match (status, got) {
+            ("ACTIVE", Ok(out)) => assert_eq!(
+                out["TimeToLiveSpecification"],
+                json!({"Enabled": true, "AttributeName": "ttl"})
+            ),
+            ("CREATING", Err(DynamoDbError::ResourceInUseException(m))) => {
+                assert_eq!(m, not_active);
+            }
+            (_, other) => panic!("{status}: {other:?}"),
+        }
+    }
 }

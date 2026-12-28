@@ -957,10 +957,11 @@ impl MetadataEngine for CassandraEngine {
                 crate::cassandra_util::get_column(&row, "table_id", "update_ttl_status")?;
             let previous_generation: Option<uuid::Uuid> =
                 row.get_by_name("ttl_generation").ok().flatten();
-            // DELETING is admitted beside ACTIVE: the service runs
-            // UpdateTimeToLive's ordinary rules during the window and the write
-            // lands on the catalog row the delete then removes (measured
-            // 2026-10-25). The other non-ACTIVE statuses keep their refusal.
+            // DELETING is admitted beside ACTIVE: the engine refuses a change on
+            // a DELETING table before this write, so the write reaches such a row
+            // only when DeleteTable marked it after that check. It lands on the
+            // catalog row the delete then removes. The other non-ACTIVE statuses
+            // keep their refusal.
             if status != "ACTIVE" && status != "DELETING" {
                 return Err(StorageError::TableNotActive(table_name));
             }

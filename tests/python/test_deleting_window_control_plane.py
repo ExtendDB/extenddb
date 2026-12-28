@@ -30,7 +30,9 @@ DELETING state: Current table state is DELETING`` (measured 2026-10-25).
 ``ResourceInUseException`` ``Attempt to change a resource which is still in
 use: Table <name> is being deleted``. The service serves such a change for a
 short time after ``DeleteTable`` returns, which ended between 0.0 and 2.5 s in
-six windows (measured 2026-12-28), so that test waits 3 s on the service.
+the measured windows, and the windows lasted 3.9 s or more (measured
+2026-12-28), so that test waits 2.6 s on the service and sends the change
+first.
 
 Against the service these tests run on its natural window. Against ExtendDB on
 PostgreSQL the window is held open the way a slow reader would hold it: an
@@ -449,17 +451,9 @@ class TestDeletingWindowTimeToLiveAndStreamTags:
             _delete_table_after_tag_write(dynamodb_client, name)
             deleted = True
             if not is_extenddb:
-                time.sleep(3.0)
+                time.sleep(2.6)
             values = {"name": name}
             for step in [
-                (
-                    "update_time_to_live",
-                    {
-                        "TableName": "{name}",
-                        "TimeToLiveSpecification": {"Enabled": False, "AttributeName": "ttl"},
-                    },
-                    ("ValidationException", "TimeToLive is already disabled"),
-                ),
                 (
                     "update_time_to_live",
                     {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
@@ -468,6 +462,14 @@ class TestDeletingWindowTimeToLiveAndStreamTags:
                         "Attempt to change a resource which is still in use: "
                         "Table {name} is being deleted",
                     ),
+                ),
+                (
+                    "update_time_to_live",
+                    {
+                        "TableName": "{name}",
+                        "TimeToLiveSpecification": {"Enabled": False, "AttributeName": "ttl"},
+                    },
+                    ("ValidationException", "TimeToLive is already disabled"),
                 ),
                 ("describe_time_to_live", {"TableName": "{name}"}, _DESCRIBE_TTL_REFUSED),
             ]:

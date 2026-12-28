@@ -188,8 +188,9 @@ async fn a_ttl_index_build_refuses_a_deleting_document_only() {
 /// that names no stream its `ResourceNotFoundException` (measured 2026-11-20).
 /// The `DescribeTimeToLive` rows for `DELETING` and `CREATING` match it too,
 /// and so does the `UpdateTimeToLive` refusal (measured 2026-12-28). The
-/// enable runs after the data collection is dropped, as the delete call drops
-/// it before it removes the document, and leaves no collection behind.
+/// enable is sent after the data collection is dropped, as the delete call
+/// drops it before it removes the document; it is refused before any storage
+/// call, so no catalog write lands and no collection is created again.
 #[tokio::test]
 async fn engine_tag_and_ttl_handlers_during_the_window() {
     let Some(f) = Fixture::new().await else {
