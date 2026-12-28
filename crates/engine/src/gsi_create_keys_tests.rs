@@ -375,6 +375,11 @@ fn a_created_index_key_schema_is_refused_by_its_key_types() {
             PRECEDE,
         ),
         (
+            "h1 H, h2 H, h3 H, h4 H, r1 R, h5 H",
+            "h1 h2 h3 h4 r1 h5",
+            PRECEDE,
+        ),
+        (
             "h1 H, r1 R, r2 R, r3 R, r4 R, h2 H, r5 R",
             "h1 r1 r2 r3 r4 r5 h2",
             PRECEDE,
@@ -482,6 +487,14 @@ fn the_key_types_answer_after_the_other_rules_of_their_element() {
     };
     assert_eq!(two(create("gsi2", schema("x H")), false), NOT_HASH);
     assert!(two(create("gsi1597", schema("g R")), true).starts_with(UNDEFINED));
+    let valid_first = json!([
+        create("gsi2", schema("y H")),
+        create("gsi1597", schema("g R"))
+    ]);
+    assert_eq!(
+        message(validate_gsi_updates(&request(valid_first, defined("g y")))),
+        NOT_HASH
+    );
     let mut both = create("gsi2", schema("g H"));
     both["Delete"] = json!({ "IndexName": "gsi3" });
     assert_eq!(two(both, false), NOT_HASH);

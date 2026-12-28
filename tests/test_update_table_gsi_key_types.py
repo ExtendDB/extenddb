@@ -8,7 +8,8 @@ request, on a table name that does not exist. The service walks the key schema
 in order and answers the first fault: a first element that is not HASH, a
 HASH after a RANGE, a fifth HASH, a fifth RANGE. It answers before the table
 is read, after the definition rules of the same Create, and before the stream
-rules of the request and the rules of a later element.
+rules of the request and the rules of a later element. A valid earlier Create
+does not stop the check of a later one.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ def _refusal(client, **kwargs) -> dict:
         ("r R, h1 H, h2 H, h3 H, h4 H, h5 H", NOT_HASH),
         ("h1 H, r1 R, h2 H", PRECEDE),
         ("h1 H, r1 R, h2 H, h3 H, h4 H, h5 H", PRECEDE),
+        ("h1 H, h2 H, h3 H, h4 H, r1 R, h5 H", PRECEDE),
         ("h1 H, r1 R, r2 R, r3 R, r4 R, h2 H, r5 R", PRECEDE),
         ("h1 H, h2 H, h3 H, h4 H, h5 H", HASH_MAX),
         ("h1 H, h2 H, h3 H, h4 H, h5 H, r1 R, h6 H", HASH_MAX),
@@ -115,6 +117,7 @@ def test_the_key_types_answer_before_the_stream_rules_and_a_later_element(
     for extra in (
         {"StreamSpecification": {"StreamEnabled": True}},
         {"GlobalSecondaryIndexUpdates": [_create("g R"), _create("x H", "gsi2")]},
+        {"GlobalSecondaryIndexUpdates": [_create("y H", "gsi2"), _create("g R")]},
         {
             "GlobalSecondaryIndexUpdates": [
                 _create("g R"),
