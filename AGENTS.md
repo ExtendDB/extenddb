@@ -63,7 +63,7 @@ The `TableEngine` trait in `crates/storage/src/lib.rs` defines the storage inter
 - `storage-sqlite` (SQLite) — feature flag `sqlite`, and `sqlite-memory` for dev and CI
 - `storage-mongodb` (MongoDB) — feature flag `mongodb`
 - `storage-cassandra` (Cassandra) — experimental; feature flag `cassandra`
-- `storage-couchbase` (Couchbase) — experimental; feature flag `couchbase`
+- `storage-couchbase` (Couchbase): experimental; feature flag `couchbase`
 
 The trait uses RPITIT (return-position impl Trait in traits) for async methods — no `#[async_trait]` macro.
 

@@ -125,7 +125,7 @@ pub(crate) fn is_backend_data_collection(c: &str) -> bool {
 /// TTL reconciler rebuilds an out-of-date index). FORWARD-ONLY: a pre-v3.2 build has no
 /// dual reader and silently mis-reads the map form (set→list, binary→base64); this marker
 /// is advanced only by `init`/`migrate`, not a serve-only upgrade, so rollback is not
-/// auto-detectable — see "Upgrades" in docs/couchbase-setup.md.
+/// auto-detectable; see "Upgrades" in docs/couchbase-setup.md.
 const CATALOG_VERSION: &str = "3";
 /// [`CATALOG_VERSION`] as a number, for `storage_format::verdict`.
 #[cfg(test)]

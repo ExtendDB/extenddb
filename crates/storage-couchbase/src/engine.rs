@@ -7435,7 +7435,7 @@ impl CouchbaseEngine {
         let n_indexes = input.global_secondary_indexes.iter().flatten().count()
             + input.local_secondary_indexes.iter().flatten().count();
         self.index_budget_check(n_indexes, "CreateTable").await?;
-        // Where this table's items will live — chosen and provisioned per the
+        // Where this table's items will live: chosen and provisioned per the
         // isolation-ladder policy (EXTENDDB_TABLE_ISOLATION); `shared` by
         // default, with a dedicated collection/scope for Tier 2/3. Recorded on
         // the catalog doc below as XScope/XCollection when non-shared. A
@@ -7446,7 +7446,7 @@ impl CouchbaseEngine {
             .await?;
         // Until the catalog row exists, what this call creates in Couchbase
         // (that collection, the indexes below) belongs to a table id nothing
-        // references: any failure drops it again — see [`CreateRollback`].
+        // references: any failure drops it again; see [`CreateRollback`].
         let mut rollback =
             CreateRollback::arm(self, account_id, &input.table_name, &table_id, &placement);
 
