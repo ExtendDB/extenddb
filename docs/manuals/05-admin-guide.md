@@ -752,8 +752,11 @@ reached directly over its endpoint.
 
 Resolved (evaluated against the request value):
 
-- `aws:PrincipalArn`, `aws:PrincipalAccount`, `aws:PrincipalType`,
-  `aws:username` (user caller only), `aws:userid`.
+- `aws:PrincipalArn` (the user's ARN for an IAM user; the role's ARN,
+  `arn:aws:iam::<account>:role/<role>`, for a role session, on a DynamoDB
+  request and on an `AssumeRole` call whose caller is a role session),
+  `aws:PrincipalAccount`, `aws:PrincipalType`, `aws:username` (user caller
+  only), `aws:userid`.
 - `aws:ResourceAccount`.
 - `aws:SourceIp` (connection peer address; `IpAddress` and `NotIpAddress` do
   IPv4 and IPv6 CIDR membership). This is the address of the TCP connection the

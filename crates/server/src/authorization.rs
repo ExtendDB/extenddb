@@ -209,11 +209,13 @@ async fn check_role_authorization(
         wrap_created_at(cache.fetch_role_created_at(account_id, role_name)),
     )?;
 
-    // The service names a role session by its STS ARN, in condition keys and
-    // in a denial alike.
+    // A denial names the session by its STS ARN; aws:PrincipalArn is the role's
+    // ARN, as on the service (see `extenddb_auth::policy::principal_arn`).
     let principal = format!("arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}");
     let mut params = params;
-    params.principal_arn = Some(principal.clone());
+    params.principal_arn = Some(extenddb_auth::policy::principal_arn::role_arn(
+        account_id, role_name,
+    ));
     params.principal_account = Some(account_id.to_owned());
     // A role session's principal type is AssumedRole; the service does not
     // populate aws:username for it, so username stays None (absent).
@@ -530,6 +532,9 @@ mod session_data_tests;
 
 #[cfg(test)]
 mod deny_message_tests;
+
+#[cfg(test)]
+mod principal_arn_tests;
 
 #[cfg(test)]
 mod resource_tag_tests {

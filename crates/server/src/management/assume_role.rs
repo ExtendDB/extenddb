@@ -423,7 +423,9 @@ async fn evaluate_trust_policy(
         // sts:RoleSessionName is the session name on the AssumeRole call; STS
         // populates it for every call.
         session_name: Some(session_name.to_owned()),
-        principal_arn: caller_arn.to_owned(),
+        principal_arn: extenddb_auth::policy::principal_arn::principal_arn_for_caller_arn(
+            caller_arn,
+        ),
         principal_account: caller_account(caller_arn).map(ToOwned::to_owned),
         request_tags,
         region: Some(region.to_owned()),
@@ -1151,6 +1153,9 @@ mod trust_version_tests;
 
 #[cfg(test)]
 mod trust_variable_tests;
+
+#[cfg(test)]
+mod principal_arn_trust_tests;
 
 #[cfg(test)]
 mod tests {
