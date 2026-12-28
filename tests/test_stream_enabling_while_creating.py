@@ -6,13 +6,18 @@
 Measured on the service in us-east-1 on 28 Dec 2026, on two on-demand tables
 keyed on pk (S) with a NEW_IMAGE stream, each request sent while DescribeTable
 read the table CREATING. DescribeStream answered StreamStatus ENABLING with
-Shards [] and no LastEvaluatedShardId, also with Limit 1 and with an
-ExclusiveStartShardId. GetShardIterator TRIM_HORIZON with a well-formed shard
+Shards [] and no LastEvaluatedShardId, also with Limit 1, with Limit 101
+and 1000 (which an ENABLED stream refuses), with an ExclusiveStartShardId, and
+with a ShardFilter CHILD_SHARDS naming a shard id the stream does not have
+(also with Limit 101). GetShardIterator TRIM_HORIZON with a well-formed shard
 id answered ResourceNotFoundException "Requested resource not found: Stream
 does not exist". ListStreams listed the stream. Once the table was ACTIVE,
 DescribeStream answered ENABLED with four shards, and the same
 GetShardIterator answered "Requested resource not found: Shard does not
-exist".
+exist". A GetShardIterator sent while the table was CREATING kept answering
+"Stream does not exist" for 2 to 3 seconds after DescribeTable read ACTIVE
+(measured on 2026-12-28, two tables, three runs), so the test reads it again
+for up to ``AFTER_ACTIVE_S`` seconds.
 
 On ExtendDB the module holds the table CREATING for ``HELD_DELAY_S`` seconds
 through the control_plane_delay_seconds setting, which needs
@@ -24,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 import uuid
 
 import boto3
@@ -41,6 +47,12 @@ SHARD_NOT_FOUND = "Requested resource not found: Shard does not exist"
 # the setting was never written (the settings API has no delete).
 HELD_DELAY_S = "5"
 SERVER_DEFAULT_DELAY_S = "0.25"
+AFTER_ACTIVE_S = 15.0
+LIMIT_ABOVE_MAX = (
+    "ValidationException",
+    "One or more parameter values were invalid: Limit cannot be greater than the maximum: 100",
+)
+CHILDREN_OF_UNKNOWN = {"Type": "CHILD_SHARDS", "ShardId": UNKNOWN_SHARD}
 
 
 @pytest.fixture(scope="module")
@@ -101,6 +113,14 @@ def _while_creating(dynamodb_client, streams_client, name: str) -> dict:
         "arn": arn,
         "plain": streams_client.describe_stream(StreamArn=arn)["StreamDescription"],
         "limit": streams_client.describe_stream(StreamArn=arn, Limit=1)["StreamDescription"],
+        "limit 101": streams_client.describe_stream(StreamArn=arn, Limit=101)["StreamDescription"],
+        "limit 1000": streams_client.describe_stream(StreamArn=arn, Limit=1000)["StreamDescription"],
+        "filter": streams_client.describe_stream(StreamArn=arn, ShardFilter=CHILDREN_OF_UNKNOWN)[
+            "StreamDescription"
+        ],
+        "filter limit 101": streams_client.describe_stream(
+            StreamArn=arn, ShardFilter=CHILDREN_OF_UNKNOWN, Limit=101
+        )["StreamDescription"],
         "start": streams_client.describe_stream(
             StreamArn=arn, ExclusiveStartShardId=UNKNOWN_SHARD
         )["StreamDescription"],
@@ -127,7 +147,7 @@ def test_the_stream_of_a_creating_table_is_enabling_with_no_shards(
             if seen["table"] == "CREATING":
                 break
         assert seen["table"] == "CREATING", seen
-        for key in ("plain", "limit", "start"):
+        for key in ("plain", "limit", "limit 101", "limit 1000", "filter", "filter limit 101", "start"):
             desc = seen[key]
             assert (desc["StreamStatus"], desc["Shards"]) == ("ENABLING", []), (key, desc)
             assert "LastEvaluatedShardId" not in desc, (key, desc)
@@ -139,11 +159,22 @@ def test_the_stream_of_a_creating_table_is_enabling_with_no_shards(
         desc = streams_client.describe_stream(StreamArn=seen["arn"])["StreamDescription"]
         assert desc["StreamStatus"] == "ENABLED", desc
         assert desc["Shards"], desc
+        arn = seen["arn"]
+        assert _error(lambda: streams_client.describe_stream(StreamArn=arn, Limit=101)) == LIMIT_ABOVE_MAX
         assert _error(
-            lambda: streams_client.get_shard_iterator(
-                StreamArn=seen["arn"], ShardId=UNKNOWN_SHARD, ShardIteratorType="TRIM_HORIZON"
-            )
+            lambda: streams_client.describe_stream(StreamArn=arn, ShardFilter=CHILDREN_OF_UNKNOWN)
         ) == ("ResourceNotFoundException", SHARD_NOT_FOUND)
+        deadline = time.monotonic() + AFTER_ACTIVE_S
+        while True:
+            iterator = _error(
+                lambda: streams_client.get_shard_iterator(
+                    StreamArn=arn, ShardId=UNKNOWN_SHARD, ShardIteratorType="TRIM_HORIZON"
+                )
+            )
+            if iterator != ("ResourceNotFoundException", STREAM_NOT_FOUND) or time.monotonic() > deadline:
+                break
+            time.sleep(1)
+        assert iterator == ("ResourceNotFoundException", SHARD_NOT_FOUND)
     finally:
         for name in made:
             try:

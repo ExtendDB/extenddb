@@ -25,7 +25,7 @@
 //! Shard does not exist". A null `ShardFilter` is no filter.
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{DescribeStreamInput, Shard, StreamDescription};
+use extenddb_core::types::{DescribeStreamInput, Shard, StreamDescription, StreamStatus};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SHARD_DOES_NOT_EXIST;
 use serde::Deserialize;
@@ -132,6 +132,11 @@ pub(super) async fn describe(
     let Some(parent) = filter.shard_id.as_deref() else {
         return Err(server_error());
     };
+    // An ENABLING stream lists no shards and refuses no parent (measured in
+    // us-east-1 on 2026-12-28, also with Limit 101, two tables each).
+    if matches!(desc.stream_status, StreamStatus::Enabling) {
+        return Ok(desc);
+    }
     desc.shards = children_of(shards, parent)?;
     Ok(desc)
 }

@@ -8,7 +8,7 @@ use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
     ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
-    stream_record_size_bytes,
+    StreamStatus, stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -87,9 +87,12 @@ pub async fn handle_describe_stream(
         .describe_stream(&ctx.account_id, &input)
         .await
         .map_err(storage_to_dynamo)?;
+    // An ENABLING stream is served at any Limit (measured in us-east-1 on
+    // 2026-12-28 for 101 and 1000, two tables each).
     if input
         .limit
         .is_some_and(|limit| limit > DESCRIBE_STREAM_LIMIT_MAX)
+        && !matches!(desc.stream_status, StreamStatus::Enabling)
     {
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: Limit cannot be greater than \
@@ -949,6 +952,9 @@ mod tests;
 
 #[cfg(all(test, feature = "partiql"))]
 mod describe_limit_tests;
+
+#[cfg(test)]
+mod describe_enabling_tests;
 
 #[cfg(all(test, feature = "partiql"))]
 mod missing_member_tests;
