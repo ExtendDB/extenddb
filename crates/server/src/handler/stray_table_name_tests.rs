@@ -6,8 +6,9 @@
 //! On the service, with `<hot>` provisioned at 1 read and 1 write unit and
 //! `<cold>` on demand, each request below acting on `<cold>` with
 //! `"TableName": "<hot>"` answered 200 with its `ConsumedCapacity` on `<cold>`
-//! only, and a PutItem and a GetItem on `<hot>` then answered 200 (measured
-//! 2026-12-28 in us-east-1, twice each).
+//! only, and answered 200 right after `<hot>` refused a PutItem or a GetItem
+//! with ProvisionedThroughputExceededException (measured 2026-12-28 in
+//! us-east-1, twice each).
 
 use serde_json::{Value, json};
 
@@ -53,7 +54,33 @@ fn stray_requests() -> Vec<(&'static str, Value)> {
             json!({"TableName": HOT,
                 "Statement": format!("SELECT * FROM \"{COLD}\" WHERE pk = 't0'")}),
         ),
+        (
+            "ExecuteTransaction",
+            json!({"TableName": HOT, "TransactStatements": keys.iter()
+                .map(|k| json!({"Statement": format!("SELECT * FROM \"{COLD}\" WHERE pk = '{k}'")}))
+                .collect::<Vec<_>>()}),
+        ),
+        (
+            "ExecuteTransaction",
+            json!({"TableName": HOT, "TransactStatements": keys.iter()
+                .map(|k| json!({"Statement": format!("UPDATE \"{COLD}\" SET w = 1 WHERE pk = '{k}'")}))
+                .collect::<Vec<_>>()}),
+        ),
+        (
+            "BatchExecuteStatement",
+            json!({"TableName": HOT, "Statements": keys.iter()
+                .map(|k| json!({"Statement": format!("SELECT * FROM \"{COLD}\" WHERE pk = '{k}'")}))
+                .collect::<Vec<_>>()}),
+        ),
     ]
+}
+
+/// Write the items the requests read and update, without a stray member.
+async fn seed(state: &std::sync::Arc<crate::AppState>) {
+    let mut seed = stray_requests().swap_remove(0).1;
+    seed.as_object_mut().expect("object").remove("TableName");
+    let (status, answer) = call(state, "TransactWriteItems", seed).await;
+    assert_eq!(status, 200, "seed {COLD}: {answer}");
 }
 
 async fn tables() -> (std::sync::Arc<crate::AppState>, String) {
@@ -75,11 +102,7 @@ async fn a_stray_table_name_is_not_charged() {
     // Fresh tables per request: one PutItem a second is all `HOT` serves.
     for (operation, body) in stray_requests() {
         let (state, _) = tables().await;
-        // The reads find the items they would charge for.
-        let mut seed = stray_requests().swap_remove(0).1;
-        seed.as_object_mut().expect("object").remove("TableName");
-        let (status, answer) = call(&state, "TransactWriteItems", seed).await;
-        assert_eq!(status, 200, "seed {COLD}: {answer}");
+        seed(&state).await;
         let (status, answer) = call(&state, operation, body).await;
         assert_eq!(status, 200, "{operation}: {answer}");
         let (status, answer) = call(
@@ -100,10 +123,12 @@ async fn a_stray_table_name_is_not_charged() {
 }
 
 /// A request is not refused because the table a stray `TableName` names has
-/// no capacity left (#1536).
+/// no capacity left (#1536). The server checks no PartiQL request against any
+/// table, so those rows guard a future check only.
 #[tokio::test]
 async fn a_stray_table_name_is_not_checked() {
     let (state, account_id) = tables().await;
+    seed(&state).await;
     for (operation, body) in stray_requests() {
         state.throttle.consume(&account_id, HOT, 1.0e9, 1.0e9);
         let (status, answer) = call(&state, operation, body).await;
