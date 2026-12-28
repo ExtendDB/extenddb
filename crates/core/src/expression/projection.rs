@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use super::ast::PathElement;
 use super::kind::ExpressionKind;
+use super::parser_common::{MAX_PATH_LEVELS, check_path_levels};
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use super::semantics::check_path_refs;
 use super::syntax_error::{is_operator_or_keyword, syntax_error};
@@ -128,8 +129,9 @@ impl Projection {
     /// them: the `#name` elements and list indexes of a path in written
     /// order (`check_path_refs`, where `list_index` is the first list index
     /// of the expression above 2147483647 as written), then, with
-    /// `reject_overlap`, its overlap with an earlier path (DynamoDB's rule);
-    /// pass `false` for desugared `AttributesToGet`. Measured 2026-12-13:
+    /// `reject_overlap`, a path of more than 32 levels and then its overlap
+    /// with an earlier path (DynamoDB's rule); pass `false` for desugared
+    /// `AttributesToGet`. Measured 2026-12-13:
     /// `#n, l[2147483648]` reports `#n`, `l[2147483648], #n` reports the
     /// index, and `a, a, l[2147483648]` and `a, a, #n` report the overlap of
     /// `a` and `a`.
@@ -142,6 +144,15 @@ impl Projection {
         let mut resolved = Vec::with_capacity(paths.len());
         for path in paths.iter().filter(|path| !path.is_empty()) {
             check_path_refs(path, list_index, maps, ExpressionKind::Projection)?;
+            if reject_overlap && path.len() > MAX_PATH_LEVELS {
+                // Counted once the path's names resolve, before its overlap
+                // with the paths ahead of it.
+                check_path_levels(path.len()).map_err(|msg| {
+                    DynamoDbError::ValidationException(format!(
+                        "Invalid ProjectionExpression: {msg}"
+                    ))
+                })?;
+            }
             let path = resolve_path(path, maps)?;
             if reject_overlap {
                 check_overlap(&resolved, &path)?;

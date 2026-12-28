@@ -863,3 +863,44 @@ mod replay_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update_item(update: &str, condition: &str) -> TransactWriteItem {
+        serde_json::from_value(serde_json::json!({"Update": {
+            "TableName": "t",
+            "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": update,
+            "ConditionExpression": condition,
+            "ExpressionAttributeValues": {":v": {"S": "x"}},
+        }}))
+        .unwrap()
+    }
+
+    fn deep(levels: usize) -> String {
+        (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+    }
+
+    /// The service answers a fault in an Update's condition ahead of every
+    /// update fault, a path of too many levels and a syntax error included
+    /// (#597, measured 2026-11-12; `SET q = :v junk` with `#zz = :v`, measured
+    /// 2026-12-09 in us-east-1, twice). #1543 parses the condition first.
+    #[test]
+    fn an_update_path_of_too_many_levels_yields_to_a_condition_fault() {
+        let limits = LimitsConfig::default();
+        let message = |update: &str, condition: &str| {
+            parse_write_expressions(&update_item(update, condition), &limits)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        let too_deep = format!("SET {} = :v", deep(33));
+        assert!(message(&too_deep, "#zz = :v").is_some_and(|m| m.contains("#zz")));
+        assert!(message(&too_deep, "a = :v").is_some_and(|m| m.contains("nesting levels")));
+        assert!(
+            message("SET q = :v junk", "#zz = :v").is_some_and(|m| m.contains("#zz")),
+            "the condition's fault comes ahead of an update syntax error"
+        );
+    }
+}

@@ -8,10 +8,35 @@ use super::syntax_error::token_text;
 use super::tokenizer::{Token, syntax_error};
 use crate::error::DynamoDbError;
 
+/// The most levels a document path may have: its first attribute and each
+/// attribute or index step after it. The service refuses a path with 33
+/// levels and accepts one with 32 (measured 2026-12-07 on a `SET` and a
+/// `REMOVE` path in `UpdateItem` and PartiQL `UPDATE`, and on a condition, a
+/// filter, a key condition and a projection).
+pub const MAX_PATH_LEVELS: usize = 32;
+
+/// Refuse a document path of more than [`MAX_PATH_LEVELS`] levels, naming its
+/// level count.
+///
+/// # Errors
+///
+/// Returns the service's message, without an expression prefix.
+pub fn check_path_levels(levels: usize) -> Result<(), String> {
+    if levels > MAX_PATH_LEVELS {
+        return Err(format!(
+            "The document path has too many nesting levels; nesting levels: {levels}"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a document path from a token stream.
 ///
-/// Handles `ident`, `#name`, `.attr`, and `[index]` syntax.
-/// Used by both the condition expression parser and the update expression parser.
+/// Handles `ident`, `#name`, `.attr`, and `[index]` syntax. It does not count
+/// levels: the service counts each path once its `#name` elements resolve, in
+/// written order, ahead of every other check but the syntax, so the semantic
+/// passes and `Projection::compile` check the count first.
+/// Used by the condition, update and projection expression parsers.
 ///
 /// An index of two or more digits that starts with `0` is a syntax error (see
 /// [`leading_zero_error`]). An index above 2147483647 parses here. The
