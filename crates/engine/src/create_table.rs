@@ -117,6 +117,11 @@ pub async fn handle_create_table(
     // faults, by member position (#1109). Here the first check that fails
     // answers alone: the `BillingMode` check above, then this one, then the
     // index names and the capacity.
+    //
+    // A key attribute name of more than 255 UTF-8 bytes is refused inside
+    // `validate_create_table_definition`, before the storage call that finds
+    // an existing table of the same name (measured 2026-12-16). The service
+    // answers that tag key before or after it in different requests.
     validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;

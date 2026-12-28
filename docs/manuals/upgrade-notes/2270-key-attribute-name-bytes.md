@@ -1,0 +1,5 @@
+### CreateTable refuses a key attribute name of more than 255 UTF-8 bytes
+
+**What changed** (#2270). `CreateTable` refuses a key attribute name of more than 255 UTF-8 bytes with `ValidationException` `Attribute name size has exceeded the maximum size (in utf-8 bytes) of 255`, as Amazon DynamoDB does (measured 2026-12-16). This covers names of 255 characters or fewer, such as 128 `é` (256 bytes). The check covers the key schemas of the table and of its global and local secondary indexes, and the `SearchSchema` elements of its vector indexes. It answers before a table of the same name is found to exist. The previous release created the table.
+
+**Who is affected.** Clients that create a table with such a name now get `ValidationException`. A table that an earlier release created with such a name keeps working and restores from a backup. `ImportTable` and the global secondary index `Create` of `UpdateTable` still accept such a name. No catalog migration or configuration change is required.
