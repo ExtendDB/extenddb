@@ -32,9 +32,6 @@ const MAP_KEYS: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 255, \
     Member must have length greater than or equal to 3, \
     Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
-const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
-    [Member must have length less than or equal to 1024, \
-    Member must have length greater than or equal to 1]";
 const MAP_KEYS_ARN: &str = "Map keys must satisfy constraint: \
     [Valid resource name or resource arn must be given. Valid resource arn format is \
     'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
@@ -265,7 +262,7 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
         (
             "BatchWriteItem",
             json!({ "RequestItems": { "ab": write(), a1025.as_str(): write() } }),
-            one(&a1025, "requestItems", MAP_KEYS_MEMBER),
+            member(&[&bgi_a], LEN1024),
         ),
         (
             "TransactWriteItems",

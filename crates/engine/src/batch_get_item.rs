@@ -217,7 +217,6 @@ pub(crate) fn check_request(
     }
 
     extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchGetItem",
         input.request_items.keys(),
         limits,
     )?;

@@ -21,12 +21,13 @@
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
 //! it gets that clause, with no value quoted, at the member as the request
-//! names it: `TableName`, `RequestItems.<key>` in `BatchGetItem`, and
+//! names it: `TableName`, `RequestItems.<key>` in `BatchGetItem` and `BatchWriteItem`, and
 //! `TransactItems.<n>.member.<Op>.TableName` with `n` counted from 0.
-//! `BatchWriteItem` gives the map-key sentence with the member's list. The
+//! `BatchWriteItem` gave the map-key sentence on 2026-12-03 and the member
+//! clause on 2026-12-28 (two sends, one and two keys). The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
 //! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
-//! checks give it to a name that does not start with `arn:`. A deployment
+//! checks give it to a table ARN too (measured 2026-12-29). A deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
 //!
@@ -79,12 +80,6 @@ pub const MEMBER_MAX: usize = 1024;
 /// The clauses of the `TableName` member's bounds.
 pub const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
 pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
-
-/// The constraint list of a `BatchWriteItem` `RequestItems` key over the
-/// member's bound (measured 2026-12-03).
-const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
-    [Member must have length less than or equal to 1024, \
-    Member must have length greater than or equal to 1]";
 
 /// The `RequestItems` map-key constraint list for a key that is an ARN.
 pub const MAP_KEYS_ARN: &str = "Map keys must satisfy constraint: \
@@ -190,9 +185,9 @@ pub fn transact_name_location(index: usize, member: &str) -> String {
 
 /// A name over the bound of the `TableName` member and over the
 /// deployment's maximum `max`, so that a name the deployment can create is
-/// never refused for it. A table ARN is left to the code after these checks.
+/// never refused for it.
 fn over_member_bound(name: &str, max: usize) -> bool {
-    !name.starts_with("arn:") && name.chars().count() > MEMBER_MAX.max(max)
+    name.chars().count() > MEMBER_MAX.max(max)
 }
 
 /// The service's message for members outside the `TableName` member's
@@ -228,7 +223,7 @@ pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(),
     Err(member_error([("TableName".to_owned(), constraint)]))
 }
 
-/// A `RequestItems` key of a bad length in `operation`, `BatchGetItem` or
+/// A `RequestItems` key of a bad length in `BatchGetItem` or
 /// `BatchWriteItem`. A key over 1024 characters gets the member's bound (see
 /// the module comment); any other gets the map-key sentence at
 /// `requestItems`. Where the service quotes its rendering of the whole map in
@@ -245,7 +240,6 @@ pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(),
 /// lists the keys over 1024 characters sorted, where the service listed two
 /// of them in either order.
 pub fn validate_request_items_keys<'a>(
-    operation: &str,
     keys: impl IntoIterator<Item = &'a String>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
@@ -260,19 +254,11 @@ pub fn validate_request_items_keys<'a>(
         .copied()
         .filter(|k| over_member_bound(k, limits.max_table_name_length))
         .collect();
-    if let Some(key) = over.first() {
-        return Err(if operation == "BatchWriteItem" {
-            DynamoDbError::ValidationException(validation_error(
-                key,
-                "requestItems",
-                MAP_KEYS_MEMBER,
-            ))
-        } else {
-            member_error(
-                over.iter()
-                    .map(|k| (format!("RequestItems.{k}"), MEMBER_TOO_LONG)),
-            )
-        });
+    if !over.is_empty() {
+        return Err(member_error(
+            over.iter()
+                .map(|k| (format!("RequestItems.{k}"), MEMBER_TOO_LONG)),
+        ));
     }
     let bounds = table_name_bounds(limits);
     let refused = keys.iter().find_map(|key| {

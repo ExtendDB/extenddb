@@ -70,6 +70,7 @@ mod import_export_io;
 mod index_helpers;
 mod index_name_length;
 pub use index_name_length::{check_index_name_length, check_read_index_name};
+mod body_read_fault;
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
 mod int32_member;
@@ -78,6 +79,7 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
+pub use body_read_fault::body_serialization_fault;
 pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
