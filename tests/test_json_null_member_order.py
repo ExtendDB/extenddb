@@ -36,6 +36,8 @@ MIX = (
     "Can not use both expression and non-expression parameters in the same request: "
     "Non-expression parameters: {AttributesToGet} Expression parameters: {ProjectionExpression}"
 )
+# The service quotes its own rendering of the whole map, so the rows check the start.
+MAP_KEYS = "1 validation error detected: Value "
 ABSENT = "extenddb-absent-null-member-order"
 S = {"S": "k"}
 KEY = {"pk": S, "sk": S}
@@ -96,7 +98,7 @@ ROWS = [
     ("scan-null-name-ahead-of-null-start-key", "Scan", {"AttributesToGet": [None], "ExclusiveStartKey": {"pk": None}}, "ValidationException", EMPTY_NAME),
     ("get-short-table-name-ahead-of-empty-name", "GetItem", {"TableName": "a", "Key": KEY, "AttributesToGet": [""]}, "ValidationException", SHORT_NAME),
     ("get-short-table-name-ahead-of-null-name", "GetItem", {"TableName": "a", "Key": KEY, "AttributesToGet": [None]}, "ValidationException", SHORT_NAME),
-    ("batch-get-short-table-name-ahead-of-empty-name", "BatchGetItem", {"RequestItems": {"a": {"Keys": [KEY], "AttributesToGet": [""]}}}, "ValidationException", None),
+    ("batch-get-short-table-name-ahead-of-empty-name", "BatchGetItem", {"RequestItems": {"a": {"Keys": [KEY], "AttributesToGet": [""]}}}, "ValidationException", MAP_KEYS),
     ("get-null-name-missing-table", "GetItem", {"TableName": ABSENT, "Key": KEY, "AttributesToGet": [None]}, "ValidationException", EMPTY_NAME),
     ("query-null-name-missing-table", "Query", {"TableName": ABSENT, "KeyConditions": KEY_CONDITIONS, "AttributesToGet": [None]}, "ValidationException", EMPTY_NAME),
     ("scan-null-name-missing-table", "Scan", {"TableName": ABSENT, "AttributesToGet": [None]}, "ValidationException", EMPTY_NAME),
@@ -129,7 +131,9 @@ def build(table: str, operation: str, body: dict) -> dict:
 def test_null_member_order(dynamodb_client, table, operation, body, error, message):
     status, kind, text = answer(dynamodb_client, operation, build(table, operation, body))
     assert (status, kind) == (400, error), text
-    if message is not None:
+    if message == MAP_KEYS:
+        assert text.startswith(MAP_KEYS) and "at 'requestItems'" in text, text
+    elif message is not None:
         assert text == message
 
 
