@@ -88,6 +88,12 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
     "UpdateTimeToLive",
 ];
 
+/// Whether `operation` acts on the table its top-level `TableName` names
+/// ([`TABLE_NAME_OPERATIONS`]). For any other operation the member is stray.
+pub(crate) fn acts_on_table_name(operation: &str) -> bool {
+    TABLE_NAME_OPERATIONS.contains(&operation)
+}
+
 /// The table name a request's metrics are recorded under, or `None` when the
 /// request names no valid table.
 ///
@@ -105,7 +111,7 @@ pub(crate) fn metric_table_name(
     input: &Value,
     limits: &extenddb_core::limits::LimitsConfig,
 ) -> Option<String> {
-    if !TABLE_NAME_OPERATIONS.contains(&operation) {
+    if !acts_on_table_name(operation) {
         return None;
     }
     let sent = input.get("TableName")?.as_str()?;

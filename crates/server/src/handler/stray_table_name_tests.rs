@@ -1,0 +1,112 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+//! A top-level `TableName` that a batch, transaction or PartiQL request does
+//! not take is ignored by the throttle: the request is not checked against
+//! the table it names, and its units are not taken from that table's buckets.
+//! On the service, with `<hot>` provisioned at 1 read and 1 write unit and
+//! `<cold>` on demand, each request below acting on `<cold>` with
+//! `"TableName": "<hot>"` answered 200 with its `ConsumedCapacity` on `<cold>`
+//! only, and a PutItem and a GetItem on `<hot>` then answered 200 (measured
+//! 2026-12-28 in us-east-1, twice each).
+
+use serde_json::{Value, json};
+
+use super::throttle_wire_tests::{build_state, call, create_table};
+
+const HOT: &str = "stray-hot";
+const COLD: &str = "stray-cold";
+
+fn put(key: &str) -> Value {
+    json!({"pk": {"S": key}, "v": {"S": "x".repeat(9000)}})
+}
+
+/// The requests of the measurement, each on `COLD` with `"TableName": HOT`.
+fn stray_requests() -> Vec<(&'static str, Value)> {
+    let keys: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+    vec![
+        (
+            "TransactWriteItems",
+            json!({"TableName": HOT, "TransactItems": keys.iter()
+                .map(|k| json!({"Put": {"TableName": COLD, "Item": put(k)}}))
+                .collect::<Vec<_>>()}),
+        ),
+        (
+            "TransactGetItems",
+            json!({"TableName": HOT, "TransactItems": keys.iter()
+                .map(|k| json!({"Get": {"TableName": COLD, "Key": {"pk": {"S": k}}}}))
+                .collect::<Vec<_>>()}),
+        ),
+        (
+            "BatchWriteItem",
+            json!({"TableName": HOT, "RequestItems": {COLD: keys.iter()
+                .map(|k| json!({"PutRequest": {"Item": put(k)}}))
+                .collect::<Vec<_>>()}}),
+        ),
+        (
+            "BatchGetItem",
+            json!({"TableName": HOT, "RequestItems": {COLD: {"Keys": keys.iter()
+                .map(|k| json!({"pk": {"S": k}}))
+                .collect::<Vec<_>>()}}}),
+        ),
+        (
+            "ExecuteStatement",
+            json!({"TableName": HOT,
+                "Statement": format!("SELECT * FROM \"{COLD}\" WHERE pk = 't0'")}),
+        ),
+    ]
+}
+
+async fn tables() -> (std::sync::Arc<crate::AppState>, String) {
+    let (state, account_id) = build_state().await;
+    create_table(
+        &state,
+        HOT,
+        json!({"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}),
+    )
+    .await;
+    create_table(&state, COLD, json!({"BillingMode": "PAY_PER_REQUEST"})).await;
+    (state, account_id)
+}
+
+/// A served request takes none of its units from the buckets of the table a
+/// stray `TableName` names (#1688).
+#[tokio::test]
+async fn a_stray_table_name_is_not_charged() {
+    // Fresh tables per request: one PutItem a second is all `HOT` serves.
+    for (operation, body) in stray_requests() {
+        let (state, _) = tables().await;
+        // The reads find the items they would charge for.
+        let mut seed = stray_requests().swap_remove(0).1;
+        seed.as_object_mut().expect("object").remove("TableName");
+        let (status, answer) = call(&state, "TransactWriteItems", seed).await;
+        assert_eq!(status, 200, "seed {COLD}: {answer}");
+        let (status, answer) = call(&state, operation, body).await;
+        assert_eq!(status, 200, "{operation}: {answer}");
+        let (status, answer) = call(
+            &state,
+            "PutItem",
+            json!({"TableName": HOT, "Item": {"pk": {"S": "h"}}}),
+        )
+        .await;
+        assert_eq!(status, 200, "PutItem on {HOT} after {operation}: {answer}");
+        let (status, answer) = call(
+            &state,
+            "GetItem",
+            json!({"TableName": HOT, "Key": {"pk": {"S": "h"}}}),
+        )
+        .await;
+        assert_eq!(status, 200, "GetItem on {HOT} after {operation}: {answer}");
+    }
+}
+
+/// A request is not refused because the table a stray `TableName` names has
+/// no capacity left (#1536).
+#[tokio::test]
+async fn a_stray_table_name_is_not_checked() {
+    let (state, account_id) = tables().await;
+    for (operation, body) in stray_requests() {
+        state.throttle.consume(&account_id, HOT, 1.0e9, 1.0e9);
+        let (status, answer) = call(&state, operation, body).await;
+        assert_eq!(status, 200, "{operation}: {answer}");
+    }
+}
