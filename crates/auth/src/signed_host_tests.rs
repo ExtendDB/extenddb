@@ -1,0 +1,270 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests for the `SignedHeaders` host check of
+//! `BuiltinAuthProvider::authenticate`: its place among the other checks, the
+//! letter case rule and the signature over `:authority`.
+
+use super::tests::{MockCredentialStore, SECRET, make_headers_with_auth, provider, provider_over};
+use super::*;
+use http::{HeaderMap, HeaderValue};
+
+const HOST_TEXT: &str = "'Host' or ':authority' must be a 'SignedHeader' in the AWS Authorization.";
+
+/// How a request is answered, reduced to what the rows below compare.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Host,
+    Unrecognized,
+    Expired,
+    Algorithm,
+    CredentialForm,
+    MissingEqualSign,
+    Mismatch,
+    Served,
+}
+
+fn answer(result: Result<AuthIdentity, DynamoDbError>) -> Answer {
+    match result {
+        Ok(_) => Answer::Served,
+        Err(DynamoDbError::InvalidSignatureException(msg)) if msg == HOST_TEXT => Answer::Host,
+        Err(DynamoDbError::InvalidSignatureException(msg)) if msg.contains("does not match") => {
+            Answer::Mismatch
+        }
+        Err(DynamoDbError::UnrecognizedClientException(msg))
+            if msg.starts_with("Signature expired") =>
+        {
+            Answer::Expired
+        }
+        Err(DynamoDbError::UnrecognizedClientException(_)) => Answer::Unrecognized,
+        Err(DynamoDbError::IncompleteSignature(msg)) if msg.starts_with("Unsupported AWS") => {
+            Answer::Algorithm
+        }
+        Err(DynamoDbError::IncompleteSignature(msg)) if msg.starts_with("Credential must") => {
+            Answer::CredentialForm
+        }
+        Err(DynamoDbError::IncompleteSignature(msg)) if msg.contains("missing equal-sign") => {
+            Answer::MissingEqualSign
+        }
+        other => panic!("unexpected answer: {other:?}"),
+    }
+}
+
+/// Headers of `operation` with an `Authorization` value made from `algorithm`,
+/// `credential` (with `{d}` for the scope date) and `signed`, and a zero
+/// signature. `stale` moves `X-Amz-Date` one hour back.
+fn request(
+    operation: &str,
+    algorithm: &str,
+    credential: &str,
+    signed: &[u8],
+    stale: bool,
+) -> HeaderMap {
+    let mut headers = make_headers_with_auth("AKIAIOSFODNN7EXAMPLE", None);
+    if stale {
+        let then = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let value = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            then.year(),
+            then.month() as u8,
+            then.day(),
+            then.hour(),
+            then.minute(),
+            then.second(),
+        );
+        headers.insert("x-amz-date", HeaderValue::from_str(&value).unwrap());
+    }
+    let date = headers["x-amz-date"].to_str().unwrap()[..8].to_owned();
+    let mut auth = format!(
+        "{algorithm} Credential={}, SignedHeaders=",
+        credential.replace("{d}", &date)
+    )
+    .into_bytes();
+    auth.extend_from_slice(signed);
+    auth.extend_from_slice(format!(", Signature={}", "0".repeat(64)).as_bytes());
+    headers.insert("authorization", HeaderValue::from_bytes(&auth).unwrap());
+    headers.insert(
+        "x-amz-target",
+        HeaderValue::from_str(&format!("DynamoDB_20120810.{operation}")).unwrap(),
+    );
+    headers
+}
+
+/// Operation, algorithm, credential, `SignedHeaders`, stale date, answer.
+type Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [u8],
+    bool,
+    Answer,
+);
+
+/// Each row was measured on the service on 2026-12-25, twice, with an
+/// unknown key and a valid body for the operation.
+#[tokio::test]
+async fn the_host_check_sits_between_the_date_and_the_other_checks() {
+    let alg = "AWS4-HMAC-SHA256";
+    let cred = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb/aws4_request";
+    let four = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb";
+    let rows: [Row; 16] = [
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"x-amz-date",
+            true,
+            Answer::Expired,
+        ),
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"x-amz-date",
+            false,
+            Answer::Host,
+        ),
+        (
+            "DescribeTable",
+            "AWS4-HMAC-SHA512",
+            cred,
+            b"",
+            false,
+            Answer::Host,
+        ),
+        (
+            "DescribeTable",
+            "AWS4-HMAC-SHA512",
+            cred,
+            b"host",
+            false,
+            Answer::Algorithm,
+        ),
+        (
+            "ListTables",
+            "AWS4-HMAC-SHA512",
+            cred,
+            b"",
+            false,
+            Answer::Host,
+        ),
+        ("DescribeTable", alg, four, b"", false, Answer::Host),
+        (
+            "DescribeTable",
+            alg,
+            four,
+            b"host",
+            false,
+            Answer::CredentialForm,
+        ),
+        (
+            "PutItem",
+            "AWS4-HMAC-SHA512",
+            cred,
+            b"",
+            false,
+            Answer::Algorithm,
+        ),
+        ("PutItem", alg, four, b"", false, Answer::Host),
+        ("PutItem", alg, cred, b"HOST", false, Answer::Host),
+        ("PutItem", alg, cred, b":AUTHORITY", false, Answer::Host),
+        ("PutItem", alg, cred, b"host", false, Answer::Unrecognized),
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"HOST",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"host\xa0",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"host\x85",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "DescribeTable",
+            alg,
+            cred,
+            b"\xa0host",
+            false,
+            Answer::MissingEqualSign,
+        ),
+    ];
+    let store = provider_over(MockCredentialStore {
+        credential: None,
+        error: None,
+    });
+    for (operation, algorithm, credential, signed, stale, want) in rows {
+        let headers = request(operation, algorithm, credential, signed, stale);
+        let got = answer(store.authenticate(&headers, b"{}").await);
+        assert_eq!(
+            got, want,
+            "{operation} {algorithm} {credential} {signed:?} {stale}"
+        );
+    }
+}
+
+/// Sign `headers` with `canonical_authority` as the `:authority` line, the
+/// way a client builds it, not with the server's canonical request.
+fn sign_with_authority(headers: &mut HeaderMap, signed: &str, canonical_authority: &str) {
+    let amz = headers["x-amz-date"].to_str().unwrap().to_owned();
+    let date = &amz[..8];
+    let mut lines = String::new();
+    for name in signed.split(';') {
+        let value = if name.eq_ignore_ascii_case(":authority") {
+            canonical_authority.to_owned()
+        } else {
+            headers[name].to_str().unwrap().to_owned()
+        };
+        lines.push_str(&format!("{}:{value}\n", name.to_ascii_lowercase()));
+    }
+    let creq = format!(
+        "POST\n/\n\n{lines}\n{}\n{}",
+        signed.to_ascii_lowercase(),
+        sigv4::canonical::sha256_hex(b"{}")
+    );
+    let scope = format!("{date}/us-east-1/dynamodb/aws4_request");
+    let sts = sigv4::canonical::string_to_sign(&amz, &scope, &creq);
+    let key = sigv4::signing_key::derive_signing_key(SECRET, date, "us-east-1", "dynamodb");
+    let sig = sigv4::signing_key::compute_signature(&key, &sts);
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential=AKIAEXTENDDB00000000/{scope}, SignedHeaders={signed}, Signature={sig}"
+    );
+    headers.insert("authorization", HeaderValue::from_str(&auth).unwrap());
+}
+
+/// Measured on the service on 2026-12-25, twice: a signed `:authority`
+/// carries the Host value. Signed with it the request is served; signed with
+/// an empty value it is refused as a mismatch, also beside a signed `host`.
+#[tokio::test]
+async fn a_signed_authority_carries_the_host_value() {
+    let rows = [
+        (":authority;x-amz-date", "localhost:18443", Answer::Served),
+        (":AUTHORITY;x-amz-date", "localhost:18443", Answer::Served),
+        (
+            ":authority;host;x-amz-date",
+            "localhost:18443",
+            Answer::Served,
+        ),
+        (":authority;x-amz-date", "", Answer::Mismatch),
+        (":authority;host;x-amz-date", "", Answer::Mismatch),
+    ];
+    for (signed, value, want) in rows {
+        let mut headers = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+        sign_with_authority(&mut headers, signed, value);
+        let got = answer(provider(false).authenticate(&headers, b"{}").await);
+        assert_eq!(got, want, "{signed} {value:?}");
+    }
+}

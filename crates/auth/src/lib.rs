@@ -166,7 +166,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // docs/differences-from-dynamodb.md).
         let by_position = sigv4::parse::reads_parts_by_position(headers);
         let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
-        let parsed = sigv4::parse::parse_authorization(auth_header, has_date, by_position)?;
+        let parts = sigv4::parse::split_authorization(auth_header, has_date, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
@@ -180,6 +180,14 @@ impl AuthProvider for BuiltinAuthProvider {
         // Validate timestamp (within 15 minutes). The X-Amz-Date value it
         // returns is what the scope date is compared against.
         let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
+
+        // SignedHeaders must name the host header. The service checks this
+        // after the timestamp and before the algorithm (on the operations
+        // that read the parts by key), the Credential form, the credential
+        // scope and the key lookup (measured 2026-12-25 for an unknown key
+        // and for a known one).
+        sigv4::signed_host::check_signed_host(&parts.signed_headers, by_position)?;
+        let parsed = parts.finish()?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every
@@ -273,6 +281,8 @@ impl AuthProvider for BuiltinAuthProvider {
 
 #[cfg(test)]
 mod scope_tests;
+#[cfg(test)]
+mod signed_host_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

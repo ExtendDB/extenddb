@@ -116,13 +116,10 @@ pub fn verify_signature(
         ));
     }
 
-    // CB-6: Require "host" in SignedHeaders.
-    let signed_lower = parsed.signed_headers.to_ascii_lowercase();
-    if !signed_lower.split(';').any(|h| h == "host") {
-        return Err(DynamoDbError::InvalidSignatureException(
-            "\"Host\" must be a \"SignedHeader\" in the AWS Authorization.".to_owned(),
-        ));
-    }
+    // CB-6: Require "host" in SignedHeaders. The pre-lookup check in
+    // `authenticate` runs it too; this keeps the refusal for a caller that
+    // verifies a signature on its own.
+    super::signed_host::check_signed_host(&parsed.signed_headers, false)?;
 
     // Build canonical request
     let creq = canonical::canonical_request(
@@ -407,7 +404,10 @@ mod tests {
         let err = verify_signature(&parsed, &key(SECRET), "POST", "/", "", &headers, b"{}");
         match err {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
-                assert!(msg.contains("Host"), "Expected 'Host' in message: {msg}");
+                assert_eq!(
+                    msg,
+                    "'Host' or ':authority' must be a 'SignedHeader' in the AWS Authorization."
+                );
             }
             other => panic!("Expected InvalidSignatureException, got: {other:?}"),
         }
