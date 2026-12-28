@@ -918,3 +918,31 @@ fn deep_list(levels: usize) -> Value {
     }
     value
 }
+
+#[test]
+fn update_item_attribute_updates_visit_the_values_in_name_order() {
+    let input = update_with_attribute_updates(json!({
+        "b": {"Action": "PUT", "Value": {"N": "bb"}},
+        "a": {"Action": "PUT", "Value": {"N": "aa"}},
+    }));
+    assert_eq!(
+        refused(update_item_attribute_updates(&input)),
+        format!("1 validation error detected: {NUMERIC}: aa")
+    );
+}
+
+#[test]
+fn placeholder_values_check_the_number_ahead_of_the_depth_of_the_same_value() {
+    // A value of 33 wrappers around a bad number answers the number
+    // (measured 2026-12-28).
+    let mut value = json!({"N": "bob"});
+    for _ in 0..33 {
+        value = json!({"L": [value]});
+    }
+    let values: std::collections::HashMap<String, crate::types::AttributeValue> =
+        serde_json::from_value(json!({":v": value})).unwrap();
+    assert_eq!(
+        refused(single_write_values(&values)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
+}

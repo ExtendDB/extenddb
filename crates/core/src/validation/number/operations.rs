@@ -107,7 +107,7 @@ pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn delete_item_values(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    values_numbers_then_nesting(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
 /// Refuse an `UpdateItem` key holding a number the service cannot read.
@@ -127,7 +127,7 @@ pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    values_numbers_then_nesting(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
 /// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
@@ -317,13 +317,13 @@ pub fn transact_write_item(item: &TransactWriteItem) -> Result<(), DynamoDbError
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    values_numbers_then_nesting(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
 /// Refuse the `ExpressionAttributeValues` of a single-item write that the
 /// body read stopped on, for a key the service refuses after it reads the
-/// values: a value of 33 wrappers or more, then a number it cannot read,
-/// each with the prefix. A key fault comes after both (measured 2026-12-25,
+/// values: for each value, a number it cannot read, then a nesting of 33
+/// wrappers or more, each with the prefix. A key fault comes after both (measured 2026-12-25,
 /// `PutItem`, `DeleteItem` and `UpdateItem`, each request twice, on a table
 /// that exists and on one that does not).
 ///
@@ -331,7 +331,7 @@ pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> 
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn single_write_values(values: &HashMap<String, AttributeValue>) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(Some(values)).map_err(single_write)
+    values_numbers_then_nesting(Some(values)).map_err(single_write)
 }
 
 /// Refuse `UpdateItem` `AttributeUpdates` values holding a number the service
@@ -341,7 +341,9 @@ pub fn single_write_values(values: &HashMap<String, AttributeValue>) -> Result<(
 /// exists and on one that does not): the answers are the same on both. A
 /// number comes ahead of the nesting depth of its own value and ahead of the
 /// `Expected` numbers, the key schema checks and the `ConditionalOperator`
-/// count. A value of 32 wrappers is refused and one of 31 is not. The order
+/// count. A value of 32 wrappers is refused and one of 31 is not (in
+/// `ExpressionAttributeValues` the limit is 33, one wrapper more, because the
+/// placeholder map is itself one level). The order
 /// between two values is not fixed on the service (the same request gave
 /// both answers), so the numbers of all values come first, then the depths,
 /// each in name order.
@@ -451,26 +453,30 @@ fn collect_numbers<'a>(value: &'a AttributeValue, numbers: &mut Vec<&'a str>) {
     }
 }
 
-/// The first fault in an `ExpressionAttributeValues` map: a value of 33
-/// wrappers or more (see `validate_expression_value_nesting_depth`), then a
-/// number the service cannot read. Measured 2026-12-14 on `PutItem`,
-/// `DeleteItem` and `UpdateItem`, each request twice: a value of 33 wrappers
-/// answers the nesting ahead of a table that does not exist, the key checks,
-/// a condition syntax error and a path into a key attribute, and a value of
-/// 32 wrappers in a condition gets no nesting refusal. Beside a malformed
-/// number, the service answered either fault (measured 2026-10-27 and
-/// 2026-12-14).
-fn values_nesting_then_numbers(
+/// The first fault in an `ExpressionAttributeValues` map. Each value is read
+/// in name order, and within one value a number the service cannot read comes
+/// ahead of a nesting of 33 wrappers or more (see
+/// `validate_expression_value_nesting_depth`): a value of 33 wrappers around
+/// a bad number answers the number on `PutItem`, `DeleteItem` and
+/// `UpdateItem`, 24 of 24 sends (measured 2026-12-28). Measured 2026-12-14,
+/// the nesting comes ahead of a table that does not exist, the key checks, a
+/// condition syntax error and a path into a key attribute, and a value of 32
+/// wrappers in a condition gets no nesting refusal. Between two values the
+/// service answered either fault (2026-10-27, 2026-12-14, 2026-12-25), so the
+/// order of the values is ExtendDB's own.
+fn values_numbers_then_nesting(
     values: Option<&HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
     let Some(values) = values else {
         return Ok(());
     };
-    values
-        .values()
-        .try_for_each(crate::validation::validate_expression_value_nesting_depth)
-        .map_err(message)?;
-    value_numbers(EmptyText::WithColon, Some(values))
+    let mut keys: Vec<&String> = values.keys().collect();
+    keys.sort();
+    keys.into_iter().try_for_each(|key| {
+        let value = &values[key];
+        attribute_numbers(EmptyText::WithColon, value)?;
+        crate::validation::validate_expression_value_nesting_depth(value).map_err(message)
+    })
 }
 
 /// The first number in `item` the service cannot read, as its message.

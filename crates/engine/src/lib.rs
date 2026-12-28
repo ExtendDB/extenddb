@@ -405,14 +405,13 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(serde_json::Value::Object(entries)) => Some(entries.len()),
         Some(_) => None,
     };
-    let values = body.get("ExpressionAttributeValues").cloned();
-    read_body(body).map_err(|e| {
+    extenddb_core::types::read_request(|| T::deserialize(&body)).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
             .and_then(|n| {
                 extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
             })
-            .or_else(|| placeholder_key_refusal(&e, values));
+            .or_else(|| placeholder_key_refusal(&e, body.get("ExpressionAttributeValues")));
         refusal.map_or_else(
             || deserialize_error(e),
             expression_helpers::single_item_write_prefix,
@@ -421,27 +420,41 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
 }
 
 /// The refusal for an `ExpressionAttributeValues` key the read stopped on.
-/// The service reads the values first: a value of 33 wrappers or more, then a
-/// number it cannot read, come ahead of the key, and the key fault carries the
+/// The service reads the values first: a number it cannot read, then a value
+/// of 33 wrappers or more, come ahead of the key, and the key fault carries the
 /// single-item write prefix (measured 2026-12-25 on `PutItem`, `DeleteItem`
-/// and `UpdateItem`). A value the model cannot read is refused by the read
-/// itself ahead of the keys, so one that parses here is the only kind left.
+/// and `UpdateItem`). A value with no type descriptor, with two, or with one
+/// the model cannot read is not read by the service at all: it sends the key
+/// fault with no prefix and no number or depth fault, as `None` here does
+/// (measured 2026-12-28). A `B` that does not decode is read, so it keeps the
+/// prefix.
 fn placeholder_key_refusal(
     fault: &serde_json::Error,
-    values: Option<serde_json::Value>,
+    values: Option<&serde_json::Value>,
 ) -> Option<DynamoDbError> {
     let text = fault.to_string();
     if !text.starts_with("ExpressionAttributeValues contains invalid key") {
         return None;
     }
+    let mut unreadable = false;
     let parsed: Option<std::collections::HashMap<String, extenddb_core::types::AttributeValue>> =
         match values {
             Some(serde_json::Value::Object(map)) => map
-                .into_iter()
-                .map(|(key, value)| read_body(value).ok().map(|value| (key, value)))
+                .iter()
+                .map(|(key, value)| {
+                    read_body(value.clone())
+                        .map_err(|e| {
+                            unreadable |= !extenddb_core::types::is_base64_refusal(&e.to_string());
+                        })
+                        .ok()
+                        .map(|value| (key.clone(), value))
+                })
                 .collect(),
             _ => None,
         };
+    if unreadable {
+        return None;
+    }
     let refused = parsed.and_then(|values| {
         extenddb_core::validation::number::operations::single_write_values(&values).err()
     });

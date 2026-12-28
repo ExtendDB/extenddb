@@ -31,6 +31,14 @@ NESTING = (
     + "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit"
 )
 KEY_W = PREFIX + 'ExpressionAttributeValues contains invalid key: Syntax error; key: "w"'
+ACTION_FOO = (
+    PREFIX
+    + "Value 'FOO' at 'attributeUpdates.b.member.action' failed to satisfy constraint: "
+    + "Member must satisfy enum value set: [ADD, DELETE, PUT]"
+)
+USAGE_EAN = PREFIX + "ExpressionAttributeNames can only be specified when using expressions"
+USAGE_EAV = PREFIX + "ExpressionAttributeValues can only be specified when using expressions"
+KEY_W_BARE = KEY_W[len(PREFIX):]
 KEY = {"pk": {"S": "k"}}
 MISSING = "no-such-table-1537"
 
@@ -56,42 +64,53 @@ ATTRIBUTE_UPDATES = [
     (put({"L": [{"N": "bob"}]}), NUMERIC + "bob"),
     (put(deep(32, {"S": "x"})), NESTING),
     (put(deep(33, {"N": "bob"})), NUMERIC + "bob"),
+    ({"b": {"Action": "DELETE", "Value": {"N": "bob"}}}, NUMERIC + "bob"),
+    ({"b": {"Action": "ADD", "Value": {"S": "x"}}}, PREFIX + "One or more parameter values were invalid: ADD action is not supported for the type S"),
+    ({"b": {"Action": "FOO", "Value": {"N": "bob"}}}, ACTION_FOO),
+    ({"b": {"Action": "FOO", "Value": deep(32, {"S": "x"})}}, ACTION_FOO),
 ]
 
 
 @pytest.fixture()
-def table(table_factory):
-    return table_factory()
+def target(table_factory):
+    """The table name for a request: an existing table made on first use, or a missing one."""
+    made = []
+
+    def name(exists: bool) -> str:
+        if not exists:
+            return MISSING
+        if not made:
+            made.append(table_factory())
+        return made[0]
+
+    return name
 
 
 class TestAttributeUpdatesBeforeTheLookup:
     @pytest.mark.parametrize("updates,message", ATTRIBUTE_UPDATES)
     @pytest.mark.parametrize("exists", [False, True])
-    def test_value_fault(self, raw_client, table, updates, message, exists):
+    def test_value_fault(self, raw_client, target, updates, message, exists):
         with pytest.raises(ClientError) as exc:
             raw_client.update_item(
-                TableName=table if exists else MISSING, Key=KEY, AttributeUpdates=updates
+                TableName=target(exists), Key=KEY, AttributeUpdates=updates
             )
         assert_validation(exc.value, message)
 
     @pytest.mark.parametrize("exists", [False, True])
-    def test_a_value_31_wrappers_deep_is_not_refused(self, raw_client, table, exists):
+    def test_a_value_31_wrappers_deep_is_not_refused(self, raw_client, target, exists):
+        request = {"TableName": target(exists), "Key": KEY, "AttributeUpdates": put(deep(31, {"S": "x"}))}
         if exists:
-            raw_client.update_item(
-                TableName=table, Key=KEY, AttributeUpdates=put(deep(31, {"S": "x"}))
-            )
+            raw_client.update_item(**request)
             return
         with pytest.raises(ClientError) as exc:
-            raw_client.update_item(
-                TableName=MISSING, Key=KEY, AttributeUpdates=put(deep(31, {"S": "x"}))
-            )
+            raw_client.update_item(**request)
         assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
     @pytest.mark.parametrize("exists", [False, True])
-    def test_comes_ahead_of_the_expected_number(self, raw_client, table, exists):
+    def test_comes_ahead_of_the_expected_number(self, raw_client, target, exists):
         with pytest.raises(ClientError) as exc:
             raw_client.update_item(
-                TableName=table if exists else MISSING,
+                TableName=target(exists),
                 Key=KEY,
                 AttributeUpdates=put({"N": "aux"}),
                 Expected={"a": {"Value": {"N": "expx"}}},
@@ -99,10 +118,10 @@ class TestAttributeUpdatesBeforeTheLookup:
         assert_validation(exc.value, NUMERIC + "aux")
 
     @pytest.mark.parametrize("exists", [False, True])
-    def test_comes_ahead_of_the_expected_number_for_a_deep_value(self, raw_client, table, exists):
+    def test_comes_ahead_of_the_expected_number_for_a_deep_value(self, raw_client, target, exists):
         with pytest.raises(ClientError) as exc:
             raw_client.update_item(
-                TableName=table if exists else MISSING,
+                TableName=target(exists),
                 Key=KEY,
                 AttributeUpdates=put(deep(33, {"S": "x"})),
                 Expected={"a": {"Value": {"N": "expx"}}},
@@ -111,15 +130,45 @@ class TestAttributeUpdatesBeforeTheLookup:
 
     @pytest.mark.parametrize("exists", [False, True])
     def test_comes_ahead_of_the_key_schema_and_the_conditional_operator(
-        self, raw_client, table, exists
+        self, raw_client, target, exists
     ):
-        name = table if exists else MISSING
+        name = target(exists)
         for kwargs in ({"Key": {}}, {"Key": {"pk": {"N": "1"}}}, {"ConditionalOperator": "AND"}):
             request = {"TableName": name, "Key": KEY, "AttributeUpdates": put({"N": "bob"})}
             request.update(kwargs)
             with pytest.raises(ClientError) as exc:
                 raw_client.update_item(**request)
             assert_validation(exc.value, NUMERIC + "bob")
+
+
+    @pytest.mark.parametrize("exists", [False, True])
+    @pytest.mark.parametrize(
+        "extra,message",
+        [
+            ({"ExpressionAttributeNames": {"#a": "a"}}, USAGE_EAN),
+            ({"ExpressionAttributeValues": {":a": {"N": "1"}}}, USAGE_EAV),
+            ({"ExpressionAttributeValues": {":v": {"N": "bob2"}}}, NUMERIC + "bob2"),
+            (
+                {"ExpressionAttributeNames": {"#a": "a"}, "ExpressionAttributeValues": {":v": {"N": "bob2"}}},
+                NUMERIC + "bob2",
+            ),
+            ({"ExpressionAttributeValues": {":v": deep(33, {"N": "bob2"})}}, NUMERIC + "bob2"),
+        ],
+    )
+    @pytest.mark.parametrize("updates", [put({"N": "bob"}), put(deep(32, {"S": "x"})), put({"N": "1"}) | {"c": {"Action": "FOO", "Value": {"N": "1"}}}])
+    def test_usage_and_placeholder_values_come_first(self, raw_client, target, updates, extra, message, exists):
+        with pytest.raises(ClientError) as exc:
+            raw_client.update_item(TableName=target(exists), Key=KEY, AttributeUpdates=updates, **extra)
+        assert_validation(exc.value, message)
+
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_the_first_bad_value_by_name_wins(self, raw_client, target, exists):
+        # The service names either value across sends (aa 3 of 4, bb 1 of 4,
+        # 2026-12-28); this pins ExtendDB's own choice of the first by name.
+        updates = {"b": {"Action": "PUT", "Value": {"N": "bb"}}, "a": {"Action": "PUT", "Value": {"N": "aa"}}}
+        with pytest.raises(ClientError) as exc:
+            raw_client.update_item(TableName=target(exists), Key=KEY, AttributeUpdates=updates)
+        assert_validation(exc.value, NUMERIC + "aa")
 
 
 def single_write(client, op: str, table: str, values: dict) -> None:
@@ -155,6 +204,13 @@ PLACEHOLDER_KEYS = [
     ({":v": {"N": "1"}, "w": W}, KEY_W),
     ({":v": deep(32, W), "w": W}, KEY_W),
     ({"w": W}, KEY_W),
+    ({":v": deep(33, {"N": "bob"}), "w": W}, NUMERIC + "bob"),
+    ({"w": W, ":v": {}}, KEY_W_BARE),
+    ({":v": {}, "w": W}, KEY_W_BARE),
+    ({"w": W, ":v": {"S": "x", "N": "1"}}, KEY_W_BARE),
+    ({"w": W, ":v": {"S": "x", "N": "bob"}}, KEY_W_BARE),
+    ({"w": W, ":v": {"L": [{}]}}, KEY_W_BARE),
+    ({"w": W, ":e": {}, ":v": {"N": "bob"}}, KEY_W_BARE),
     (
         {":" + "k" * 260: W},
         PREFIX
@@ -167,7 +223,7 @@ class TestPlaceholderKeyFault:
     @pytest.mark.parametrize("values,message", PLACEHOLDER_KEYS)
     @pytest.mark.parametrize("op", ["put_item", "delete_item", "update_item"])
     @pytest.mark.parametrize("exists", [False, True])
-    def test_key_fault(self, raw_client, table, op, values, message, exists):
+    def test_key_fault(self, raw_client, target, op, values, message, exists):
         with pytest.raises(ClientError) as exc:
-            single_write(raw_client, op, table if exists else MISSING, values)
+            single_write(raw_client, op, target(exists), values)
         assert_validation(exc.value, message)
