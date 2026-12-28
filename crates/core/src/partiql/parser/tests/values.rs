@@ -60,6 +60,85 @@ fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
     }
 }
 
+const DUPLICATES_1: &str = "One or more parameter values were invalid: Input collection [1, 1] \
+     contains duplicates! under root";
+
+/// A set written with a member twice is refused in its written place among
+/// the refusals the parser defers, ahead of what is written after it
+/// (measured by the reviewer on PR #2235, 2026-12-17, through the three
+/// operations).
+#[test]
+fn a_set_written_with_a_member_twice_is_refused_ahead_of_what_comes_after_it() {
+    for (sql, refusal) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>>, w = <<1, ?>> WHERE pk = 'a'",
+            DUPLICATES_1,
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk': 'n2', 'v': <<'x', 'x'>>, 'w': <<'y', ?>>}",
+            "One or more parameter values were invalid: Input collection [x, x] \
+             contains duplicates.",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<1, 1>>, a.\"\" = 1 WHERE pk = 'a'",
+            DUPLICATES_1,
+        ),
+        (
+            "UPDATE \"t\" SET v = <<2, 2>>, w = a.b.c[*] WHERE pk = 'a'",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<2, 2>>, w = (x IS MISSING) WHERE pk = 'a'",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root",
+        ),
+    ] {
+        assert_eq!(err(sql), refusal, "{sql}");
+    }
+}
+
+/// An empty bag, a number out of range or a set that repeats only a value
+/// is refused by the walk of the values in written order, so the parser does
+/// not refuse a later set that repeats a member's text (measured 2026-12-15).
+#[test]
+fn a_walk_refusal_written_before_a_repeating_set_is_left_to_the_walk() {
+    for sql in [
+        "UPDATE \"t\" SET v = {'b': <<>>, 'z': <<1, 1>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET v = {'z': <<1.0, 1, 1e200>>, 'a': <<2, 2>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET v = {'z': <<1.0, 1>>, 'a': <<2, 2>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET a = 1e200, v = <<2, 2>> WHERE pk = 'a'",
+        "UPDATE \"t\" SET a = <<5, 5>> WHERE pk = 'a' AND m = <<1.0, 1>>",
+        "UPDATE \"t\" SET a = <<5, 5>> WHERE pk = 'a' AND m = <<>>",
+    ] {
+        assert!(parse(sql).is_ok(), "{sql}");
+    }
+}
+
+/// An earlier deferred SET refusal stays ahead of a WHERE condition that holds
+/// an empty bag, and a `(x IS MISSING)` group after a SET call keeps the
+/// syntax error. These are answers of this head, not measured on the service.
+#[test]
+fn a_held_set_refusal_and_a_group_after_a_set_call_keep_their_answers() {
+    for (sql, refusal) in [
+        (
+            "UPDATE \"t\" SET a.\"\" = 1, v = <<1, 1>> WHERE pk = 'a' AND x = <<>>",
+            "Path component cannot be an empty string",
+        ),
+        (
+            "UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING) WHERE pk = 'a'",
+            "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+        ),
+        (
+            "UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING), v = <<1, 1>> \
+             WHERE pk = 'a'",
+            "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+        ),
+    ] {
+        assert!(err(sql).starts_with(refusal), "{sql}: {}", err(sql));
+    }
+}
+
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;
@@ -253,6 +332,32 @@ fn a_parameter_in_a_bag_is_refused_at_its_position() {
              in bags at 1:{column}:1"
         )
     );
+}
+
+#[test]
+fn a_parameter_after_a_bag_member_is_refused_as_a_parameter() {
+    for sql in [
+        "UPDATE \"t\" SET v = <<1, ?, 1>> WHERE pk = 'h'",
+        "UPDATE \"t\" SET v = <<1, 1, ?>> WHERE pk = 'h'",
+    ] {
+        assert_eq!(err(sql), parameter_in_literal(sql, "root"), "{sql}");
+    }
+}
+
+#[test]
+fn a_parameter_in_a_set_inside_a_map_is_refused_naming_the_member() {
+    for (sql, path) in [
+        (
+            "UPDATE \"t\" SET v = {'k': <<1, ?>>} WHERE pk = 'h'",
+            "root.k",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','w':{'a':{'k':<<'x', ?>>}}}",
+            "root.a.k",
+        ),
+    ] {
+        assert_eq!(err(sql), parameter_in_literal(sql, path), "{sql}");
+    }
 }
 
 #[test]

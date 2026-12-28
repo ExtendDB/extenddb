@@ -6,10 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::limits::{MAX_LITERAL_NESTING, Nest, literal_nesting_refusal};
-use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser};
+use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser, Shape};
 use crate::partiql::ast::Operand;
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
-use crate::partiql::values::decimal_text;
+use crate::partiql::values::{duplicate_bag_message, has_equal_values, number_set_duplicates};
 use crate::types::AttributeValue;
 
 impl Parser {
@@ -29,6 +29,7 @@ impl Parser {
         let open = self.span();
         self.eat(&TokenKind::LBrace);
         let mut map = BTreeMap::new();
+        let mut names = Vec::new();
         if !matches!(self.peek().kind, TokenKind::RBrace) {
             loop {
                 let key = match &self.peek().kind {
@@ -52,6 +53,7 @@ impl Parser {
                     return Err(ParseError::well_formed("Expected : in map literal"));
                 }
                 let val = self.literal_value(&format!("{path}.{key}"))?;
+                names.push(key.clone());
                 map.insert(key, val);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -61,6 +63,13 @@ impl Parser {
         if !self.eat(&TokenKind::RBrace) {
             self.note_unread_operator();
             return Err(ParseError::well_formed("Expected } to close map literal"));
+        }
+        if names.len() > 1 {
+            self.shapes.push(Shape::Map {
+                in_where: self.in_where,
+                path: path.to_owned(),
+                names,
+            });
         }
         Ok(map)
     }
@@ -183,7 +192,17 @@ impl Parser {
                     let at = self.span();
                     self.bump();
                     self.take_param_index();
-                    self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                    // After a member the service names the parameter, and
+                    // as the first member the bag (measured 2026-12-08:
+                    // `<<1, ?, 1>>`, `<<1, 1, ?>>`; `<<?>>` 2026-11-02;
+                    // 2026-12-15: `<<?, 1>>`, `<<?, ?>>`).
+                    if members.is_empty() {
+                        self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                    } else {
+                        self.defer(&format!(
+                            "Unsupported data type: Parameter under key {path} at {at}"
+                        ));
+                    }
                 } else {
                     match self.literal_value(path)? {
                         AttributeValue::S(s) => {
@@ -215,20 +234,42 @@ impl Parser {
         if saw_string && saw_number {
             return Err(ParseError::new(BAG_MEMBER_TYPES));
         }
-        let distinct = if saw_number {
-            numbers.len()
+        if members.is_empty() {
+            self.note_walk_refusal();
         } else {
-            strings.len()
-        };
-        if distinct != members.len() {
-            return Err(ParseError::new(if saw_number {
-                number_set_duplicates(&members, path)
+            // A member written twice is refused in its written place among
+            // the refusals the parser defers. The reviewer measured on
+            // PR #2235 (2026-12-17) that the duplicate text comes ahead of
+            // a parameter, an empty path component, a path component the
+            // condition refuses and `w = (x IS MISSING)` written after it.
+            // An unclosed group is not measured; it answers `Expected
+            // RIGHT_PAREN` here. An empty bag or a number out of range
+            // written before it, or in the set, is the walk's to refuse
+            // first, in written order (see `values`), as is a repeat of a
+            // value in other texts (`<<1, 1.0>>`).
+            let distinct = if saw_number {
+                numbers.len()
             } else {
-                duplicate_bag_message(&members)
-            }));
+                strings.len()
+            };
+            if distinct != members.len() {
+                if !self.walk_refusal_first() {
+                    self.defer_duplicate(&if saw_number {
+                        number_set_duplicates(&members, path)
+                    } else {
+                        duplicate_bag_message(&members)
+                    });
+                }
+            } else if has_equal_values(members.iter()) {
+                self.note_walk_refusal();
+            }
+            self.shapes.push(Shape::Set {
+                in_where: self.in_where,
+                path: path.to_owned(),
+                texts: members,
+            });
         }
         if saw_number {
-            self.number_sets.push((self.in_where, members));
             Ok(AttributeValue::NS(numbers))
         } else {
             Ok(AttributeValue::SS(strings))
@@ -362,27 +403,4 @@ impl Parser {
             "Unsupported data type: Id under key {path} at {at}"
         ));
     }
-}
-
-fn duplicate_bag_message(members: &[String]) -> String {
-    // The service echoes the whole collection in source order, e.g.
-    // `Input collection [a, a] contains duplicates.`
-    format!(
-        "One or more parameter values were invalid: Input collection [{}] contains duplicates.",
-        members.join(", ")
-    )
-}
-
-/// The refusal of a number set with a member written twice, which lists the
-/// members as decimals in the order written and names the set's path
-/// (measured 2026-12-07: `<<1, 1>>` and `<<+1, 1>>` in a SET value and in an
-/// INSERT value are "... Input collection [1, 1] contains duplicates! under
-/// root").
-fn number_set_duplicates(members: &[String], path: &str) -> String {
-    let listed: Vec<String> = members.iter().map(|text| decimal_text(text)).collect();
-    format!(
-        "One or more parameter values were invalid: Input collection [{}] contains duplicates! \
-         under {path}",
-        listed.join(", ")
-    )
 }

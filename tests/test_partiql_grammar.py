@@ -1059,6 +1059,11 @@ def test_a_wrong_type_on_a_key_in_an_or_branch_is_refused(dynamodb_client, stabl
         ("UPDATE \"{t}\" SET w = [?] WHERE pk = 'p'", "root[0]"),
         ("SELECT * FROM \"{t}\" WHERE pk = 'p' AND w = {{'k':?}}", "root.k"),
         ("SELECT * FROM \"{t}\" WHERE pk = 'p' AND w = [?]", "root[0]"),
+        # After a member of a set the service names the parameter (#1666).
+        ("UPDATE \"{t}\" SET v = <<1, ?, 1>> WHERE pk = 'p'", "root"),
+        ("UPDATE \"{t}\" SET v = <<1, 1, ?>> WHERE pk = 'p'", "root"),
+        ("UPDATE \"{t}\" SET v = {{'k': <<1, ?>>}} WHERE pk = 'p'", "root.k"),
+        ("INSERT INTO \"{t}\" VALUE {{'pk':'m8','w':{{'k': <<'x', ?>>}}}}", "root.k"),
     ],
 )
 def test_a_parameter_inside_a_literal(dynamodb_client, stable, template, path):
@@ -1070,10 +1075,12 @@ def test_a_parameter_inside_a_literal(dynamodb_client, stable, template, path):
     )
 
 
-def test_a_parameter_inside_a_bag(dynamodb_client, stable):
-    statement = f"INSERT INTO \"{stable}\" VALUE {{'pk':'m5','w':<<?>>}}"
+@pytest.mark.parametrize("members", ["?", "?, 1", "?, ?"])
+def test_a_parameter_inside_a_bag(dynamodb_client, stable, members):
+    statement = f"INSERT INTO \"{stable}\" VALUE {{'pk':'m5','w':<<{members}>>}}"
     column = statement.index("?") + 1
-    assert _message(dynamodb_client, statement, Parameters=[{"S": "v"}]) == (
+    params = [{"S": "v"}] * statement.count("?")
+    assert _message(dynamodb_client, statement, Parameters=params) == (
         "Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags "
         f"at 1:{column}:1"
     )
