@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `UpdateTimeToLive` while a table is `DELETING`, on the window the parent
-//! module opens. Amazon DynamoDB runs the ordinary TTL rules on a `DELETING`
-//! table (measured 2026-10-25), so the catalog write is admitted beside
-//! `ACTIVE` and refused for the other statuses. The delete removes the data
-//! table with its index, so the engine sends no index DDL for such a table.
+//! module opens. The storage write is admitted beside `ACTIVE` and refused
+//! for the other statuses. The engine handler refuses a change on a
+//! `DELETING` table, as Amazon DynamoDB does (measured 2026-12-28). A mark
+//! that lands after that check is seen by the read after the write, and then
+//! the engine sends no index DDL, because the delete removes the data table
+//! with its index.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,9 +21,9 @@ use super::{
 };
 
 /// UpdateTimeToLive by the status of `TABLE`'s catalog row, on one window,
-/// row after row. DELETING is admitted beside ACTIVE in both directions, the
-/// way the service runs its ordinary TTL rules in the window (measured
-/// 2026-10-25): the write lands on the row and leaves the status alone. A
+/// row after row. DELETING is admitted beside ACTIVE in both directions, for
+/// a mark that lands after the engine handler's status check: the write lands
+/// on the row and leaves the status alone. A
 /// CREATING table keeps `TableNotActive` and a missing one `TableNotFound`,
 /// ExtendDB's current answers: the service answers `ResourceNotFoundException`
 /// for a CREATING table (measured 2026-11-20).
@@ -170,26 +172,38 @@ async fn assert_disabled_without_drop_index(s: &Scratch, built: &[String]) {
 }
 
 /// UpdateTimeToLive disabling TTL during the window, through the engine
-/// handler, sends no DROP INDEX.
+/// handler, is refused as the service refuses it (measured 2026-12-28): no
+/// catalog write and no DROP INDEX.
 #[tokio::test]
-async fn update_ttl_disable_during_the_window_sends_no_drop_index() {
+async fn update_ttl_disable_during_the_window_is_refused() {
     if base_conn().is_none() {
-        return skip("update_ttl_disable_during_the_window_sends_no_drop_index");
+        return skip("update_ttl_disable_during_the_window_is_refused");
     }
     let s = scratch().await;
     let built = table_with_a_ttl_index(&s).await;
     start_deleting(&s).await;
 
     let ctx = engine_context(&s);
-    let out = extenddb_engine::handle_update_time_to_live(disable_ttl(), &ctx)
-        .await
-        .expect("UpdateTimeToLive disable during the window");
-    assert_eq!(
-        out["TimeToLiveSpecification"],
-        json!({"Enabled": false, "AttributeName": "ttl"})
-    );
+    let out = extenddb_engine::handle_update_time_to_live(disable_ttl(), &ctx).await;
     drop(ctx);
-    assert_disabled_without_drop_index(&s, &built).await;
+    let in_use = format!(
+        "Attempt to change a resource which is still in use: Table {TABLE} is being deleted"
+    );
+    assert!(
+        matches!(&out, Err(extenddb_core::error::DynamoDbError::ResourceInUseException(m))
+            if *m == in_use),
+        "UpdateTimeToLive disable during the window: {out:?}"
+    );
+    assert_eq!(ttl_indexes(&s).await, built, "no DROP INDEX was sent");
+    let attr: Option<String> = sqlx::query_scalar(
+        "SELECT ttl_attribute FROM tables WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(&s.catalog)
+    .await
+    .expect("read the TTL attribute");
+    assert_eq!(attr.as_deref(), Some("ttl"), "no catalog write");
 
     s.cleanup().await;
 }

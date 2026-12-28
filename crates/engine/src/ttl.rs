@@ -23,8 +23,7 @@ use crate::serialize_output;
 /// `ACTIVE` or `UPDATING`. Measured: `DELETING` on 2026-10-25 on three tables,
 /// the refusal coming back before and after an `UpdateTimeToLive` inside the
 /// same window; `CREATING` and `UPDATING` on 2026-10-26, five calls each.
-/// `UpdateTimeToLive` has no equivalent refusal, so the gate is on this path
-/// only.
+/// `UpdateTimeToLive` has its own refusal, [`refuse_change_while_deleting`].
 fn check_describe_status(status: TableStatus) -> Result<(), DynamoDbError> {
     let state = match status {
         TableStatus::Creating => "CREATING",
@@ -118,6 +117,36 @@ fn check_ttl_transition(
     }
 }
 
+/// Refuse an `UpdateTimeToLive` on a `DELETING` table that passed
+/// [`check_ttl_transition`]. The service runs that check first: in the
+/// window a second enable answers `TimeToLive is already enabled`, a request
+/// naming another attribute of an enabled table answers that check's text, and
+/// a disable of a disabled table answers `TimeToLive is already disabled`. A
+/// request that would change the TTL answers `ResourceInUseException` (measured
+/// 2026-12-28, six windows of 4.3 to 9.9 s). The service serves such a change
+/// for a short time after `DeleteTable` returns, which ended between 0.0 and
+/// 2.5 s in those windows; ExtendDB refuses it for the whole window. A failed
+/// status read lets the request go on: the read after the write decides the
+/// index work, as before.
+async fn refuse_change_while_deleting(
+    table_name: &str,
+    ctx: &OperationContext,
+) -> Result<(), DynamoDbError> {
+    match crate::table_lifecycle::read_table_description(table_name, ctx).await {
+        Ok(desc) if desc.table_status == TableStatus::Deleting => Err(
+            DynamoDbError::ResourceInUseException(extenddb_core::error::error_message(
+                extenddb_core::error::ErrorMessageKey::TtlTableBeingDeleted,
+                &[table_name],
+            )),
+        ),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::warn!("TTL status read failed for {table_name}, the write goes on: {e}");
+            Ok(())
+        }
+    }
+}
+
 /// Handle `UpdateTimeToLive`: enable or disable TTL on a table attribute.
 ///
 /// When enabling, kicks off creation of a `PostgreSQL` expression index on the
@@ -129,6 +158,8 @@ fn check_ttl_transition(
 /// Returns `ValidationException` if the attribute name is empty, if TTL is
 /// already in the requested state (idempotency check), or if TTL is enabled
 /// on an attribute other than the one the request names.
+/// Returns `ResourceInUseException` if the table is `DELETING` and the
+/// request passed those checks.
 /// Returns `ResourceNotFoundException` if the table does not exist.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
@@ -148,6 +179,7 @@ pub async fn handle_update_time_to_live(
         .map_err(storage_to_dynamo)?;
 
     check_ttl_transition(&current, &input.time_to_live_specification)?;
+    refuse_change_while_deleting(&input.table_name, ctx).await?;
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.
@@ -170,8 +202,8 @@ pub async fn handle_update_time_to_live(
         .map_err(storage_to_dynamo)?;
 
     // The status decides whether the index work below runs at all. It is read
-    // after the write, so a delete that marked the row at any point before
-    // this read is seen here. A mark that lands after this read and before the
+    // again after the write, so a delete that marked the row after the check
+    // above and before this read is seen here. A mark that lands after this read and before the
     // index statements is not: that work then runs on a DELETING table. A
     // missing row means the delete finished after the write and removed the
     // row the write landed on, so there is no index left to change. A failed
