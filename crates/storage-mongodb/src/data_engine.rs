@@ -2265,8 +2265,6 @@ impl MongoEngine {
         new_item: Option<&Item>,
         session: &mut mongodb::ClientSession,
     ) -> Result<(), StorageError> {
-        use extenddb_core::types::StreamViewType;
-
         let source_item = new_item.or(old_item);
         let Some(source) = source_item else {
             return Ok(());
@@ -2288,15 +2286,6 @@ impl MongoEngine {
                     .map(|v| (ks.attribute_name.clone(), v.clone()))
             })
             .collect();
-
-        let new_image = match capture.view_type {
-            StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-            _ => None,
-        };
-        let old_image = match capture.view_type {
-            StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-            _ => None,
-        };
 
         let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
@@ -2333,6 +2322,13 @@ impl MongoEngine {
             .next_sequence_number_in_session(&shard_id, &mut *session)
             .await?;
 
+        // The shard's stream decides the view type, not the capture, which can
+        // come from key info cached before the stream was replaced.
+        let view_type =
+            extenddb_storage::stream_lineage::shard_view_type(&shard_id, capture.view_type);
+        let (old_image, new_image) =
+            extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
+
         // One wall-clock read feeds both the record's ApproximateCreationDateTime
         // and the created_at field, so the two never disagree.
         let created_at = mongodb::bson::DateTime::now();
@@ -2349,7 +2345,7 @@ impl MongoEngine {
                 old_image,
                 sequence_number: seq,
                 size_bytes: size,
-                stream_view_type: capture.view_type,
+                stream_view_type: view_type,
             },
             user_identity: capture.user_identity.clone(),
         };
