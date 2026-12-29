@@ -348,6 +348,7 @@ pub(crate) fn length_left_to_engine(arn: &str, account_id: &str, region: &str) -
 /// (`transactItems.<n>.member.<op>.tableName`). A plain table ARN with a bad
 /// table segment is measured; the other faults take the same constraints as a
 /// top-level `TableName` (derived).
+#[cfg(test)]
 pub(crate) fn check_transact_member_arn(
     arn: &str,
     location: &str,

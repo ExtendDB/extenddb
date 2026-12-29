@@ -552,20 +552,20 @@ fn check_request_items_keys(
 }
 
 /// A `TransactItems` member whose sub-operation names a table outside the
-/// pattern, or by an ARN that the ARN rules refuse. With `list_lengths`
-/// (`TransactWriteItems`) the message lists every action's name outside the
-/// pattern and every name of a bad length, as the service does (measured
-/// 2026-11-13 and 2026-11-14), and the clause of every ARN that the ARN rules
-/// refuse, in member order (measured 2026-11-25 and 2026-12-24). Without
-/// `list_lengths` the first such member is answered alone. Names of a bad
-/// length alone are left to the engine, which checks them
-/// after the request is read. With `list_lengths`, so is a table ARN in the
+/// pattern, or by an ARN that the ARN rules refuse. The message lists every
+/// action's name outside the pattern and every name of a bad length, as the
+/// service does (measured 2026-11-13 and 2026-11-14), and the clause of every
+/// ARN that the ARN rules refuse, in member order (measured 2026-11-25,
+/// 2026-12-24 and, for `TransactGetItems`, 2026-12-28). Names of a bad length
+/// alone are left to the engine, which checks them after the request is read.
+/// With `engine_lengths` (`TransactWriteItems`), so is a table ARN in the
 /// caller's account `account_id` whose table segment has a bad length and is
-/// inside the pattern (`arn_gate::length_left_to_engine`).
+/// inside the pattern (`arn_gate::length_left_to_engine`); beside another
+/// refused member it is listed with the others (measured 2026-12-28).
 fn check_transact_items(
     input: &Value,
     subs: &[&str],
-    list_lengths: bool,
+    engine_lengths: bool,
     account_id: &str,
     region: &str,
 ) -> Result<(), DynamoDbError> {
@@ -589,23 +589,15 @@ fn check_transact_items(
             }
             let location = transact_name_location(i, sub);
             if name.starts_with("arn:") {
-                if list_lengths && arn_gate::length_left_to_engine(name, account_id, region) {
-                    continue;
-                }
-                if !list_lengths {
-                    arn_gate::check_transact_member_arn(name, &location, region)?;
-                } else if let Some(clause) = arn_gate::transact_member_arn_constraint(name, region)
-                {
-                    arn_refused = true;
+                if let Some(clause) = arn_gate::transact_member_arn_constraint(name, region) {
+                    arn_refused |= !(engine_lengths
+                        && arn_gate::length_left_to_engine(name, account_id, region));
                     names.push((name, location, Some(clause)));
                 }
             } else if !in_pattern(name) {
-                if !list_lengths {
-                    return Err(bare_name_error(name, &location));
-                }
                 outside = true;
                 names.push((name, location, None));
-            } else if list_lengths && length_clause(name, NAME_BOUNDS).is_some() {
+            } else if length_clause(name, NAME_BOUNDS).is_some() {
                 names.push((name, location, None));
             }
         }
@@ -1726,6 +1718,45 @@ mod tests {
         for (items, want) in rows {
             let m = message("TransactWriteItems", json!({ "TransactItems": items }));
             assert_eq!(m, Some(want));
+        }
+        // An own account ARN of a bad length beside another refused member is
+        // listed in both operations; `TransactGetItems` lists every member.
+        let arn_len = "Table name of ARN must have length greater than or equal to 3";
+        let long = own(&"a".repeat(256));
+        let arn_max = "Table name of ARN must have length less than or equal to 255";
+        for (op, sub, member) in [
+            ("TransactWriteItems", "Put", "put"),
+            ("TransactGetItems", "Get", "get"),
+        ] {
+            let at = |v: &str, l: usize, c: &str| {
+                format!(
+                    "Value '{v}' at 'transactItems.{l}.member.{member}.tableName' failed to satisfy constraint: {c}"
+                )
+            };
+            let two = |a: String, b: String| format!("2 validation errors detected: {a}; {b}");
+            let item = |t: &str| json!({ sub: { "TableName": t, "Key": {}, "Item": {} } });
+            let rows = [
+                (
+                    vec![item(&own("ab")), item(&w)],
+                    two(at(&own("ab"), 1, arn_len), at(&w, 2, "Invalid AWS region")),
+                ),
+                (
+                    vec![item(&w), item(&long)],
+                    two(at(&w, 1, "Invalid AWS region"), at(&long, 2, arn_max)),
+                ),
+                (
+                    vec![item("ab"), item(&w)],
+                    two(at("ab", 1, len), at(&w, 2, "Invalid AWS region")),
+                ),
+                (
+                    vec![item(&w), item("ab")],
+                    two(at(&w, 1, "Invalid AWS region"), at("ab", 2, len)),
+                ),
+            ];
+            for (items, want) in rows {
+                let m = message(op, json!({ "TransactItems": items }));
+                assert_eq!(m, Some(want), "{op}");
+            }
         }
     }
 
