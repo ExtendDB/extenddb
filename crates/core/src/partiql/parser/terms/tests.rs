@@ -324,6 +324,11 @@ fn a_reserved_word_as_an_insert_key_or_value() {
         wf("Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL"),
     ));
     for (word, expected) in cases {
+        let word = if word.len() % 2 == 0 {
+            word.to_uppercase()
+        } else {
+            word
+        };
         assert_eq!(answer(&item(&format!("{word}: 1"))), expected, "key {word}");
         assert_eq!(
             answer(&item(&format!("'v': {word}"))),
@@ -370,6 +375,47 @@ fn a_reserved_word_in_a_nested_literal() {
         "INSERT INTO \"tbl\" VALUE {'pk': 'p', 'v': index[0]}",
     ] {
         assert_eq!(answer(statement), wf("Unexpected keyword"), "{statement}");
+    }
+}
+
+/// The forms the literal rule leaves with the answer they had before: EXEC,
+/// NOT before an operand (including `true`, `false`, `null`, `missing`, `not`
+/// and `exec`), a call, and the four literal words.
+#[test]
+fn the_words_the_literal_rule_leaves_alone() {
+    let item =
+        |member: &str| format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'sk': 's', {member}}}");
+    let value = wf("Expected a literal value");
+    for form in [
+        "exec",
+        "EXEC",
+        "not 1",
+        "NOT x",
+        "not true",
+        "not false",
+        "not null",
+        "not missing",
+        "not not 1",
+        "not exec",
+        "missing",
+    ] {
+        assert_eq!(
+            answer(&item(&format!("'v': {form}"))),
+            value,
+            "value {form}"
+        );
+    }
+    assert_eq!(
+        answer(&item("'v': count(1)")),
+        "Unsupported data type: count under key root at 1:53:5",
+        "value count(1)"
+    );
+    for form in ["exec", "not 1", "not true", "true", "null", "missing"] {
+        let got = answer(&item(&format!("{form}: 1")));
+        assert!(
+            got.contains("Tuple keys must be of type String. Actual type: Id under root"),
+            "key {form}: {got}"
+        );
     }
 }
 

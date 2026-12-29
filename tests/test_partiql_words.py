@@ -208,6 +208,7 @@ def test_a_reserved_word_as_an_insert_key_or_value(dynamodb_client, stable, word
     assert _answer(dynamodb_client, f"{item}{word}: 1}}") == expected
     assert _answer(dynamodb_client, f"{item}'v': {word}}}") == expected
     assert _answer(dynamodb_client, f"{item}'l': [{word}]}}") == expected
+    assert "Item" not in dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "p"}})
 
 
 def test_a_reserved_word_key_in_a_batch_and_a_transaction(dynamodb_client, stable):
@@ -221,3 +222,4 @@ def test_a_reserved_word_key_in_a_batch_and_a_transaction(dynamodb_client, stabl
         "ValidationException",
         f"Validation failed in TransactStatements[0]: {reason}",
     )
+    assert "Item" not in dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "p"}})

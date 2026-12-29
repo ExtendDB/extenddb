@@ -346,9 +346,6 @@ impl Parser {
         Ok(value)
     }
 
-    /// Whether the current token, the word `word`, is a name standing alone
-    /// inside a literal. A name that starts a path or a call keeps the
-    /// syntax error (see [`Parser::literal_value`]).
     /// Whether the current token is a reserved word where a literal's key or
     /// value starts, not `true`, `false`, `null` or `missing` and not a call.
     /// The service reads the word as a term and answers as it does where a
@@ -364,8 +361,18 @@ impl Parser {
         };
         !matches!(word_class(word), WordClass::Name | WordClass::Literal)
             && !word.eq_ignore_ascii_case("exec")
-            && !(word.eq_ignore_ascii_case("not") && self.term_starts_at(1))
+            && !(word.eq_ignore_ascii_case("not") && self.not_has_operand())
             && self.nth_kind(1) != Some(&TokenKind::LParen)
+    }
+
+    /// Whether the `not` at the cursor is followed by an operand start, which
+    /// includes `true`, `false`, `null`, `missing`, `not` and `exec`.
+    fn not_has_operand(&self) -> bool {
+        self.term_starts_at(1)
+            || matches!(self.nth_kind(1), Some(TokenKind::Ident(w))
+                if word_class(w) == WordClass::Literal
+                    || w.eq_ignore_ascii_case("not")
+                    || w.eq_ignore_ascii_case("exec"))
     }
 
     /// The answer for the reserved word [`Parser::at_reserved_word_in_literal`]
@@ -376,6 +383,9 @@ impl Parser {
             .unwrap_or_else(|| self.term_error())
     }
 
+    /// Whether the current token, the word `word`, is a name standing alone
+    /// inside a literal. A name that starts a path or a call keeps the
+    /// syntax error (see [`Parser::literal_value`]).
     pub(super) fn at_name_in_literal(&self, word: &str) -> bool {
         word_class(word) == WordClass::Name
             && !matches!(
