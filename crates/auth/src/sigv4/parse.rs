@@ -101,8 +101,11 @@ pub fn parse_authorization(
     if by_position && aws4 && names_key_for_position(header) {
         // Measured 2026-12-29 on GetItem and PutItem: DynamoDB refuses another
         // algorithm before it reads the parts. It reads a `Bearer` value by key.
-        if algorithm != "AWS4-HMAC-SHA256" {
-            return Err(unsupported_algorithm(algorithm));
+        // The algorithm it checks here ends at a comma, so it lets
+        // `AWS4-HMAC-SHA256,` through and names `AWS4-X,` as `AWS4-X`.
+        let named = algorithm.split(',').next().unwrap_or(algorithm);
+        if named != "AWS4-HMAC-SHA256" {
+            return Err(unsupported_algorithm(named));
         }
         // Measured 2026-12-02 to 2026-12-08 and 2026-12-29 on the item
         // operations: DynamoDB reads the parts by position from the start of

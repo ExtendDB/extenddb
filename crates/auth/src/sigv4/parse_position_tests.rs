@@ -321,6 +321,32 @@ fn algorithm_separators_and_key_id_form() {
             Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
         ),
         (
+            "AWS4-HMAC-SHA256, Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some(
+                "Authorization header requires 'Signature' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=AiPJAtY3tbYf715lg7VpYnIv9YByYHEd26cbS6cGWUA=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256, Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target",
+            true,
+            Some(
+                "Authorization header requires 'Signature' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=V8ix1T9OqEALPrjNLD5xJOFZnM/gYs6NqtarJpbLPEU=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256, garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=PzH+PirNg+Gt7G7QCKZ2EDaQ+8yvXkl9o64fGxCWBCQ=",
+            ),
+        ),
+        (
+            "AWS4-X, Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
             "AWS4-HMAC-SHA512 Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
             true,
             Some("Unsupported AWS 'algorithm': 'AWS4-HMAC-SHA512'. "),

@@ -115,6 +115,16 @@ _ITEM_HEADERS = [
     pytest.param(f"AWS4-X {_C}, Sx, {_G}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
                  id="algorithm-before-bare-part"),
     pytest.param(f"AWS4-X {_AKID}, junk, {_G}", _INCOMPLETE, _EQ, id="algorithm-without-key-id"),
+    pytest.param(f"{_ALG}, {_C}, {_G}, {_S}", _INCOMPLETE,
+                 "Authorization header requires 'Signature' parameter. Authorization header requires "
+                 "'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) "
+                 "Authorization={hash}", id="comma-after-algorithm"),
+    pytest.param(f"{_ALG}, garbage, {_C}, {_G}", _INCOMPLETE,
+                 "Authorization header requires 'Credential' parameter. Authorization header requires "
+                 "'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) "
+                 "Authorization={hash}", id="comma-after-algorithm-bare-part"),
+    pytest.param(f"AWS4-X, {_C}, {_G}, {_S}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="comma-after-other-algorithm"),
     pytest.param(f"{_ALG} {_KEY_A0}, {_G}, {_S}", _INCOMPLETE, _EQ, id="key-id-split-at-a0"),
 ]
 
