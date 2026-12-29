@@ -560,12 +560,14 @@ class TestRequestChecks:
         date: str | None,
         operation: str = "DescribeTable",
         when: time.struct_time | None = None,
+        extra: tuple[tuple[str, str], ...] = (),
     ) -> tuple[int, dict]:
-        """Send a DescribeTable, PutItem or GetItem of a table that does not exist, or a ListTables.
+        """Send a DescribeTable, PutItem, GetItem or BatchWriteItem of a table that does not exist, or a ListTables.
 
         ``authorization`` goes out one byte per character, and None sends no
         Authorization header. ``date`` names a date header to send with the
         time ``when``, the current time by default: "X-Amz-Date", "Date" or None.
+        ``extra`` holds more headers to send.
         """
         when = when or time.gmtime()
         u = urlparse(self.url)
@@ -580,6 +582,7 @@ class TestRequestChecks:
             headers.append((date, email.utils.formatdate(usegmt=True)))
         if authorization is not None:
             headers.append(("Authorization", authorization))
+        headers.extend(extra)
         body = {"TableName": "no-such-table"}
         if operation == "PutItem":
             body["Item"] = {"pk": {"S": "x"}}
@@ -587,6 +590,8 @@ class TestRequestChecks:
             body["Key"] = {"pk": {"S": "x"}}
         elif operation == "ListTables":
             body = {}
+        elif operation == "BatchWriteItem":
+            body = {"RequestItems": {"no-such-table": [{"PutRequest": {"Item": {"pk": {"S": "x"}}}}]}}
         status, text, _ = self._raw_request("POST", "/", headers, body=json.dumps(body).encode())
         return status, json.loads(text)
 

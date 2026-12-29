@@ -100,14 +100,16 @@ type Row = (
     Answer,
 );
 
-/// Each row was measured on the service on 2026-12-25, twice, with an
-/// unknown key and a valid body for the operation.
+/// Each row was measured on the service on 2026-12-25 or 2026-12-29, twice,
+/// with an unknown key. The body is valid for the operation, except on the
+/// `HOST` rows of PutItem and BatchWriteItem, which give the answer to `{}`:
+/// with a valid body the service refuses `HOST` there.
 #[tokio::test]
 async fn the_host_check_sits_between_the_date_and_the_other_checks() {
     let alg = "AWS4-HMAC-SHA256";
     let cred = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb/aws4_request";
     let four = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb";
-    let rows: [Row; 16] = [
+    let rows: [Row; 21] = [
         (
             "DescribeTable",
             alg,
@@ -166,9 +168,49 @@ async fn the_host_check_sits_between_the_date_and_the_other_checks() {
             Answer::Algorithm,
         ),
         ("PutItem", alg, four, b"", false, Answer::Host),
-        ("PutItem", alg, cred, b"HOST", false, Answer::Host),
+        ("PutItem", alg, cred, b"HOST", false, Answer::Unrecognized),
         ("PutItem", alg, cred, b":AUTHORITY", false, Answer::Host),
         ("PutItem", alg, cred, b"host", false, Answer::Unrecognized),
+        (
+            "BatchWriteItem",
+            "AWS4-HMAC-SHA512",
+            cred,
+            b"",
+            false,
+            Answer::Algorithm,
+        ),
+        (
+            "BatchWriteItem",
+            alg,
+            cred,
+            b":AUTHORITY",
+            false,
+            Answer::Host,
+        ),
+        (
+            "BatchWriteItem",
+            alg,
+            cred,
+            b":authority",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "BatchWriteItem",
+            alg,
+            cred,
+            b"HOST",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "BatchWriteItem",
+            alg,
+            cred,
+            b"host",
+            false,
+            Answer::Unrecognized,
+        ),
         (
             "DescribeTable",
             alg,
@@ -216,13 +258,20 @@ async fn the_host_check_sits_between_the_date_and_the_other_checks() {
     }
 }
 
-/// Sign `headers` with `canonical_authority` as the `:authority` line, the
-/// way a client builds it, not with the server's canonical request.
-fn sign_with_authority(headers: &mut HeaderMap, signed: &str, canonical_authority: &str) {
+/// Sign `headers` over the names `hashed`, in that order, with
+/// `canonical_authority` as the `:authority` line, the way a client builds
+/// it, not with the server's canonical request, and send `signed` as
+/// `SignedHeaders`.
+fn sign_with_authority(
+    headers: &mut HeaderMap,
+    signed: &str,
+    hashed: &str,
+    canonical_authority: &str,
+) {
     let amz = headers["x-amz-date"].to_str().unwrap().to_owned();
     let date = &amz[..8];
     let mut lines = String::new();
-    for name in signed.split(';') {
+    for name in hashed.split(';') {
         let value = if name.eq_ignore_ascii_case(":authority") {
             canonical_authority.to_owned()
         } else {
@@ -232,7 +281,7 @@ fn sign_with_authority(headers: &mut HeaderMap, signed: &str, canonical_authorit
     }
     let creq = format!(
         "POST\n/\n\n{lines}\n{}\n{}",
-        signed.to_ascii_lowercase(),
+        hashed.to_ascii_lowercase(),
         sigv4::canonical::sha256_hex(b"{}")
     );
     let scope = format!("{date}/us-east-1/dynamodb/aws4_request");
@@ -245,26 +294,92 @@ fn sign_with_authority(headers: &mut HeaderMap, signed: &str, canonical_authorit
     headers.insert("authorization", HeaderValue::from_str(&auth).unwrap());
 }
 
-/// Measured on the service on 2026-12-25, twice: a signed `:authority`
-/// carries the Host value. Signed with it the request is served; signed with
-/// an empty value it is refused as a mismatch, also beside a signed `host`.
+/// Measured on the service on 2026-12-25 and 2026-12-29, twice: a signed
+/// `:authority` carries the Host value. Signed with it the request is served;
+/// signed with an empty value it is refused as a mismatch, also beside a
+/// signed `host`. The signature covers the names sorted and once each, so one
+/// over the names as sent, out of order or repeated, is refused.
 #[tokio::test]
 async fn a_signed_authority_carries_the_host_value() {
+    let host = "localhost:18443";
     let rows = [
-        (":authority;x-amz-date", "localhost:18443", Answer::Served),
-        (":AUTHORITY;x-amz-date", "localhost:18443", Answer::Served),
         (
-            ":authority;host;x-amz-date",
-            "localhost:18443",
+            ":authority;x-amz-date",
+            ":authority;x-amz-date",
+            host,
             Answer::Served,
         ),
-        (":authority;x-amz-date", "", Answer::Mismatch),
-        (":authority;host;x-amz-date", "", Answer::Mismatch),
+        (
+            ":AUTHORITY;x-amz-date",
+            ":AUTHORITY;x-amz-date",
+            host,
+            Answer::Served,
+        ),
+        (
+            ":authority;host;x-amz-date",
+            ":authority;host;x-amz-date",
+            host,
+            Answer::Served,
+        ),
+        (
+            ":authority;x-amz-date",
+            ":authority;x-amz-date",
+            "",
+            Answer::Mismatch,
+        ),
+        (
+            ":authority;host;x-amz-date",
+            ":authority;host;x-amz-date",
+            "",
+            Answer::Mismatch,
+        ),
+        (
+            "host;:authority;x-amz-date",
+            "host;:authority;x-amz-date",
+            host,
+            Answer::Mismatch,
+        ),
+        (
+            "host;:authority;x-amz-date",
+            ":authority;host;x-amz-date",
+            host,
+            Answer::Served,
+        ),
+        (
+            "x-amz-date;:authority",
+            "x-amz-date;:authority",
+            host,
+            Answer::Mismatch,
+        ),
+        (
+            "x-amz-date;:authority",
+            ":authority;x-amz-date",
+            host,
+            Answer::Served,
+        ),
+        (
+            ":authority;:authority;x-amz-date",
+            ":authority;:authority;x-amz-date",
+            host,
+            Answer::Mismatch,
+        ),
+        (
+            ":authority;:authority;x-amz-date",
+            ":authority;x-amz-date",
+            host,
+            Answer::Served,
+        ),
+        (
+            ";:authority;x-amz-date;",
+            ":authority;x-amz-date",
+            host,
+            Answer::Served,
+        ),
     ];
-    for (signed, value, want) in rows {
+    for (signed, hashed, value, want) in rows {
         let mut headers = make_headers_with_auth("AKIAEXTENDDB00000000", None);
-        sign_with_authority(&mut headers, signed, value);
+        sign_with_authority(&mut headers, signed, hashed, value);
         let got = answer(provider(false).authenticate(&headers, b"{}").await);
-        assert_eq!(got, want, "{signed} {value:?}");
+        assert_eq!(got, want, "{signed} {hashed} {value:?}");
     }
 }

@@ -167,6 +167,15 @@ impl AuthProvider for BuiltinAuthProvider {
         let by_position = sigv4::parse::reads_parts_by_position(headers);
         let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
         let parts = sigv4::parse::split_authorization(auth_header, has_date, by_position)?;
+        // BatchWriteItem also reads the parts by position for a valid body
+        // (measured 2026-12-29), and there it checks the algorithm before the
+        // host. The parts are read by key here, but the algorithm comes first.
+        let batch_write = headers
+            .get("x-amz-target")
+            .is_some_and(|v| v.as_bytes() == b"DynamoDB_20120810.BatchWriteItem");
+        if batch_write {
+            parts.check_algorithm()?;
+        }
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
@@ -186,7 +195,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // that read the parts by key), the Credential form, the credential
         // scope and the key lookup (measured 2026-12-25 for an unknown key
         // and for a known one).
-        sigv4::signed_host::check_signed_host(&parts.signed_headers, by_position)?;
+        sigv4::signed_host::check_signed_host(&parts.signed_headers, by_position || batch_write)?;
         let parsed = parts.finish()?;
 
         // The credential scope must name this server's region, the dynamodb

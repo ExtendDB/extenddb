@@ -29,8 +29,17 @@ pub fn canonical_request(
     signed_headers: &str,
     body: &[u8],
 ) -> String {
-    // CB-7: Normalize signed header names to lowercase per SigV4 spec.
-    let signed_lower = signed_headers.to_ascii_lowercase();
+    // CB-7: Normalize signed header names to lowercase per SigV4 spec. The
+    // service lists them sorted, once each, without empty names, whatever
+    // the order sent (measured 2026-12-29).
+    let mut names: Vec<String> = signed_headers
+        .split(';')
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let signed_lower = names.join(";");
     let canonical_headers = build_canonical_headers(headers, &signed_lower);
     // The payload hash is computed from the body the server received. The
     // client's x-amz-content-sha256 header is not consulted: a request signed
@@ -72,7 +81,7 @@ pub fn string_to_sign(timestamp: &str, scope: &str, canonical_request: &str) -> 
 /// handle clients that send mixed-case `SignedHeaders` values.
 fn build_canonical_headers(headers: &HeaderMap, signed_headers: &str) -> String {
     let mut result = String::new();
-    // signed_headers is already sorted and semicolon-delimited.
+    // The caller passes the names sorted, once each, and semicolon-delimited.
     // N-1: The caller (`canonical_request`) already lowercases `signed_headers`,
     // but we lowercase again here as defense-in-depth — this function's contract
     // does not require pre-lowercased input.
@@ -153,6 +162,35 @@ mod tests {
         let lines: Vec<&str> = creq.split('\n').collect();
         assert_eq!(lines[3], ":authority:localhost:18443");
         assert_eq!(lines[4], "host:localhost:18443");
+    }
+
+    /// The service lists the names sorted, once each, without empty names
+    /// (measured 2026-12-29).
+    #[test]
+    fn signed_names_are_sorted_once_each() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:18443".parse().unwrap());
+        headers.insert("x-amz-date", "20260415T120000Z".parse().unwrap());
+        for signed in [
+            "host;x-amz-date",
+            "x-amz-date;host",
+            "host;HOST;x-amz-date",
+            ";host;x-amz-date;",
+            "x-amz-date;;Host;x-amz-date",
+        ] {
+            let creq = canonical_request("POST", "/", "", &headers, signed, b"{}");
+            let lines: Vec<&str> = creq.split('\n').collect();
+            assert_eq!(
+                lines[3..7],
+                [
+                    "host:localhost:18443",
+                    "x-amz-date:20260415T120000Z",
+                    "",
+                    "host;x-amz-date"
+                ],
+                "{signed}"
+            );
+        }
     }
 
     #[test]

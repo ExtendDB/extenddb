@@ -10,28 +10,31 @@ use extenddb_core::error::DynamoDbError;
 pub const HOST_NOT_SIGNED: &str =
     "'Host' or ':authority' must be a 'SignedHeader' in the AWS Authorization.";
 
-/// Whether one of the `;` separated names is `host` or `:authority`, in any
-/// ASCII letter case, or in lower case only with `exact_case`.
-fn names_host(signed_headers: &str, exact_case: bool) -> bool {
-    let is = |name: &str, want: &str| {
-        if exact_case {
-            name == want
-        } else {
-            name.eq_ignore_ascii_case(want)
-        }
-    };
-    signed_headers
-        .split(';')
-        .any(|name| is(name, "host") || is(name, ":authority"))
+/// Whether one of the `;` separated names is `host` in any ASCII letter case,
+/// or `:authority` in any ASCII letter case, or in lower case only with
+/// `lower_authority`.
+fn names_host(signed_headers: &str, lower_authority: bool) -> bool {
+    signed_headers.split(';').any(|name| {
+        name.eq_ignore_ascii_case("host")
+            || if lower_authority {
+                name == ":authority"
+            } else {
+                name.eq_ignore_ascii_case(":authority")
+            }
+    })
 }
 
 /// Refuse a `SignedHeaders` that names neither `host` nor `:authority`.
 ///
-/// `exact_case` is true on the operations whose `Authorization` parts are
-/// read by position (`reads_parts_by_position`): there the service matches
-/// the names in lower case only, and elsewhere in any ASCII letter case
-/// (measured 2026-12-25: `HOST` is refused on PutItem and GetItem with a valid
-/// body and accepted on DescribeTable). An empty name, as in `host;` or
+/// `lower_authority` is true on the operations that read the parts by
+/// position for a valid body: the nine of `reads_parts_by_position` and
+/// `BatchWriteItem`. For a valid body the service matches both names in lower
+/// case only there, and for another body, as on the other operations, in any
+/// ASCII letter case (measured 2026-12-25 and 2026-12-29: `HOST` and
+/// `:AUTHORITY` are refused on PutItem and BatchWriteItem with a valid body
+/// and accepted with `{}`). The body is not checked here, so `host` matches in
+/// any case and `:authority` in lower case only: each answer is then the
+/// service's for one of the two bodies. An empty name, as in `host;` or
 /// `;host`, is ignored.
 ///
 /// The service runs this check after the request date check and before the
@@ -44,8 +47,8 @@ fn names_host(signed_headers: &str, exact_case: bool) -> bool {
 ///
 /// Returns `InvalidSignatureException` with [`HOST_NOT_SIGNED`] when no name
 /// is `host` or `:authority`.
-pub fn check_signed_host(signed_headers: &str, exact_case: bool) -> Result<(), DynamoDbError> {
-    if names_host(signed_headers, exact_case) {
+pub fn check_signed_host(signed_headers: &str, lower_authority: bool) -> Result<(), DynamoDbError> {
+    if names_host(signed_headers, lower_authority) {
         Ok(())
     } else {
         Err(DynamoDbError::InvalidSignatureException(
@@ -58,10 +61,12 @@ pub fn check_signed_host(signed_headers: &str, exact_case: bool) -> Result<(), D
 mod tests {
     use super::*;
 
-    /// Rows measured on the service on 2026-12-25, each twice. `any` is the
-    /// answer on DescribeTable, `exact` on PutItem with a valid body: `true`
-    /// is accepted (an unknown key answers `UnrecognizedClientException`),
-    /// `false` gets the host text.
+    /// Rows measured on the service on 2026-12-25 and 2026-12-29, each
+    /// twice. `any` is the answer on DescribeTable, `lower` the one this check
+    /// gives on PutItem: the service's with a valid body, except `HOST`,
+    /// `Host` and `hoSt`, which take its answer with `{}`. `true` is accepted
+    /// (an unknown key answers `UnrecognizedClientException`), `false` gets
+    /// the host text.
     #[test]
     fn host_or_authority_is_named() {
         let rows = [
@@ -79,18 +84,18 @@ mod tests {
             (";host", true, true),
             (":authority", true, true),
             (":authority;x-amz-date", true, true),
-            ("HOST;x-amz-date", true, false),
-            ("x-amz-date;HOST", true, false),
-            ("Host", true, false),
-            ("hoSt", true, false),
+            ("HOST;x-amz-date", true, true),
+            ("x-amz-date;HOST", true, true),
+            ("Host", true, true),
+            ("hoSt", true, true),
             (":AUTHORITY", true, false),
         ];
-        for (signed, any, exact) in rows {
-            for (exact_case, named) in [(false, any), (true, exact)] {
-                match check_signed_host(signed, exact_case) {
-                    Ok(()) => assert!(named, "{signed:?} {exact_case} was accepted"),
+        for (signed, any, lower) in rows {
+            for (lower_authority, named) in [(false, any), (true, lower)] {
+                match check_signed_host(signed, lower_authority) {
+                    Ok(()) => assert!(named, "{signed:?} {lower_authority} was accepted"),
                     Err(DynamoDbError::InvalidSignatureException(msg)) => {
-                        assert!(!named, "{signed:?} {exact_case} was refused");
+                        assert!(!named, "{signed:?} {lower_authority} was refused");
                         assert_eq!(
                             msg,
                             "'Host' or ':authority' must be a 'SignedHeader' in the AWS Authorization."

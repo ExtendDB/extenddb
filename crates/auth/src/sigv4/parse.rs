@@ -241,7 +241,7 @@ pub fn split_authorization(
 
 impl AuthorizationParts {
     /// Measured 2026-11-21: another algorithm is refused.
-    fn check_algorithm(&self) -> Result<(), DynamoDbError> {
+    pub(crate) fn check_algorithm(&self) -> Result<(), DynamoDbError> {
         if self.algorithm == "AWS4-HMAC-SHA256" {
             Ok(())
         } else {

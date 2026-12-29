@@ -68,11 +68,18 @@ class TestSignedHeadersHost:
             pytest.param("PutItem", "{r}/dynamodb/x", _ALG, "", False, "host", id="put-item-credential-form"),
             pytest.param("PutItem", "{r}/dynamodb", "AWS4-HMAC-SHA512", "", False, "algorithm",
                          id="put-item-algorithm-first"),
-            pytest.param("PutItem", "{r}/dynamodb", _ALG, "HOST;x-amz-date", False, "host", id="put-item-upper-case"),
             pytest.param("PutItem", "{r}/dynamodb", _ALG, ":AUTHORITY", False, "host",
                          id="put-item-authority-upper-case"),
             pytest.param("PutItem", "{r}/dynamodb", _ALG, "host", False, "accepted", id="put-item-host"),
             pytest.param("PutItem", "{r}/dynamodb", _ALG, ":authority", False, "accepted", id="put-item-authority"),
+            pytest.param("BatchWriteItem", "{r}/dynamodb", "AWS4-HMAC-SHA512", "", False, "algorithm",
+                         id="batch-write-algorithm-first"),
+            pytest.param("BatchWriteItem", "{r}/dynamodb", _ALG, ":AUTHORITY;x-amz-date", False, "host",
+                         id="batch-write-authority-upper-case"),
+            pytest.param("BatchWriteItem", "{r}/dynamodb", _ALG, ":authority;x-amz-date", False, "accepted",
+                         id="batch-write-authority"),
+            pytest.param("BatchWriteItem", "{r}/dynamodb", _ALG, "host;x-amz-date", False, "accepted",
+                         id="batch-write-host"),
             pytest.param("DescribeTable", "{r}/dynamodb", _ALG, "HOST;x-amz-date", False, "accepted",
                          id="host-upper-case"),
             pytest.param("DescribeTable", "{r}/dynamodb", _ALG, "hoSt", False, "accepted", id="host-mixed-case"),
@@ -91,13 +98,14 @@ class TestSignedHeadersHost:
         ],
     )
     def test_signed_headers_must_name_the_host(self, operation, scope, algorithm, signed, stale, want):
-        # Measured against the service on 2026-12-25, each request twice, with
-        # an unknown key: SignedHeaders must name host or :authority, in any
-        # letter case, and in lower case on the operations that read the parts
-        # by position (a valid PutItem or GetItem body). The bytes A0 and 85
-        # split the pairs as a space does. The check comes after the request
-        # date, before the Credential form, the scope and the key lookup, and
-        # before the algorithm except where the parts are read by position.
+        # Measured against the service on 2026-12-25 and 2026-12-29, each
+        # request twice, with an unknown key: SignedHeaders must name host or
+        # :authority, in any letter case, and in lower case on the operations
+        # that read the parts by position (a valid PutItem, GetItem or
+        # BatchWriteItem body). The bytes A0 and 85 after a name end it as a
+        # space does. The check comes after the request date, before the
+        # Credential form, the scope and the key lookup, and before the
+        # algorithm except where the parts are read by position.
         other = "us-west-2" if self.region != "us-west-2" else "us-east-1"
         scope = scope.format(r=self.region, other=other)
         when = time.gmtime(time.time() - 3600) if stale else time.gmtime()
@@ -121,12 +129,14 @@ class TestSignedHeadersHost:
             # The class differs from the service's, which names the dates.
             assert payload["message"].startswith("Signature expired"), payload
 
-    def _signed_with_authority(self, signed: str, authority: str) -> tuple[int, dict]:
+    def _signed_with_authority(self, signed: str, authority: str, hashed: str | None = None) -> tuple[int, dict]:
         """DescribeTable of a missing table signed with the environment's key.
 
-        The canonical request carries ``authority`` as the value of a signed
-        ``:authority`` and each other signed name's header value.
+        The canonical request lists the names ``hashed`` (``signed`` by
+        default) in that order, and carries ``authority`` as the value of a
+        signed ``:authority`` and each other signed name's header value.
         """
+        hashed = hashed or signed
         access_key, secret_key, token = _env_credentials()
         u = urlparse(self.url)
         amz = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -139,12 +149,13 @@ class TestSignedHeadersHost:
         if token:
             headers["x-amz-security-token"] = token
             signed += ";x-amz-security-token"
+            hashed += ";x-amz-security-token"
         body = json.dumps({"TableName": "no-such-table"}).encode()
         lines = "".join(
             f"{n.lower()}:{authority if n.lower() == ':authority' else headers[n.lower()]}\n"
-            for n in signed.split(";")
+            for n in hashed.split(";")
         )
-        creq = "\n".join(["POST", "/", "", lines, signed.lower(), hashlib.sha256(body).hexdigest()])
+        creq = "\n".join(["POST", "/", "", lines, hashed.lower(), hashlib.sha256(body).hexdigest()])
         scope = f"{amz[:8]}/{self.region}/dynamodb/aws4_request"
         sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(creq.encode()).hexdigest()])
         key = ("AWS4" + secret_key).encode()
@@ -158,19 +169,31 @@ class TestSignedHeadersHost:
         return status, json.loads(text)
 
     @pytest.mark.parametrize(
-        "signed,authority,served",
+        "signed,hashed,authority,served",
         [
-            pytest.param(":authority;x-amz-date", "{host}", True, id="host-value"),
-            pytest.param(":AUTHORITY;x-amz-date", "{host}", True, id="host-value-upper-case"),
-            pytest.param(":authority;host;x-amz-date", "{host}", True, id="beside-host"),
-            pytest.param(":authority;x-amz-date", "", False, id="empty"),
-            pytest.param(":authority;host;x-amz-date", "", False, id="empty-beside-host"),
+            pytest.param(":authority;x-amz-date", None, "{host}", True, id="host-value"),
+            pytest.param(":AUTHORITY;x-amz-date", None, "{host}", True, id="host-value-upper-case"),
+            pytest.param(":authority;host;x-amz-date", None, "{host}", True, id="beside-host"),
+            pytest.param(":authority;x-amz-date", None, "", False, id="empty"),
+            pytest.param(":authority;host;x-amz-date", None, "", False, id="empty-beside-host"),
+            pytest.param("host;:authority;x-amz-date", None, "{host}", False, id="unsorted-as-sent"),
+            pytest.param("host;:authority;x-amz-date", ":authority;host;x-amz-date", "{host}", True,
+                         id="unsorted-sorted"),
+            pytest.param("x-amz-date;:authority", None, "{host}", False, id="last-as-sent"),
+            pytest.param("x-amz-date;:authority", ":authority;x-amz-date", "{host}", True, id="last-sorted"),
+            pytest.param(":authority;:authority;x-amz-date", None, "{host}", False, id="repeated-as-sent"),
+            pytest.param(":authority;:authority;x-amz-date", ":authority;x-amz-date", "{host}", True,
+                         id="repeated-once"),
+            pytest.param(";:authority;x-amz-date;", ":authority;x-amz-date", "{host}", True, id="empty-names"),
         ],
     )
-    def test_signed_authority_carries_the_host_value(self, signed, authority, served):
-        # Measured against the service on 2026-12-25, each request twice: a
-        # signed :authority is canonicalized with the Host value.
-        status, payload = self._signed_with_authority(signed, authority.format(host=urlparse(self.url).netloc))
+    def test_signed_authority_carries_the_host_value(self, signed, hashed, authority, served):
+        # Measured against the service on 2026-12-25 and 2026-12-29, each
+        # request twice: a signed :authority is canonicalized with the Host
+        # value, and the signature covers the names sorted and once each.
+        status, payload = self._signed_with_authority(
+            signed, authority.format(host=urlparse(self.url).netloc), hashed
+        )
         assert status == 400, (status, payload)
         if served:
             assert payload["__type"].endswith("#ResourceNotFoundException"), payload
@@ -190,13 +213,14 @@ class TestSignedHeadersHost:
         # Measured against the service on 2026-12-25, each request twice: a
         # key the service knows gets the host text before the signature is
         # compared, and a zero signature over host or :authority mismatches.
-        access_key, _, _ = _env_credentials()
+        access_key, _, token = _env_credentials()
         today = time.strftime("%Y%m%d", time.gmtime())
         header = (
             f"{_ALG} Credential={access_key}/{today}/{self.region}/dynamodb/aws4_request, "
             f"SignedHeaders={signed}, {_SIG}"
         )
-        status, payload = self._describe(header, "X-Amz-Date")
+        extra = (("X-Amz-Security-Token", token),) if token else ()
+        status, payload = self._describe(header, "X-Amz-Date", extra=extra)
         assert status == 400, (status, payload)
         assert payload["__type"].endswith("#InvalidSignatureException"), payload
         if want is None:
