@@ -243,6 +243,23 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             }
         }
     }
+    // Measured 2026-12-29 (issue-1518 rows F17, F18, F20, F21, F27 to F29): a
+    // ReadCapacityUnits or WriteCapacityUnits of any Update that is absent, not
+    // a number or below 1 answers its member clauses ahead of both
+    // PAY_PER_REQUEST rules below. shortcut: those clauses are not written
+    // here, so such a request keeps the answer it had; revisit when the member
+    // faults of an index Update are checked before this function (#1809).
+    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest)
+        && updates
+            .iter()
+            .filter_map(|u| u.update.as_ref()?.provisioned_throughput.as_ref())
+            .all(|t| {
+                ["ReadCapacityUnits", "WriteCapacityUnits"].iter().all(|m| {
+                    t.get(m)
+                        .and_then(serde_json::Value::as_f64)
+                        .is_some_and(|v| v >= 1.0)
+                })
+            });
     let mut defined =
         crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
     for update in updates {
@@ -262,12 +279,25 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             ));
         }
         if let Some(upd) = &update.update {
+            // Measured 2026-12-29 (rows R1, R3, R7, R9, F16): under
+            // PAY_PER_REQUEST an Update with ProvisionedThroughput is refused
+            // before the table is read, ahead of the WarmThroughput rule
+            // below, in element order.
+            if on_demand && upd.provisioned_throughput.is_some() {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "One or more parameter values were invalid: ProvisionedThroughput cannot not \
+                     be specified for index: {} when BillingMode is PAY_PER_REQUEST",
+                    upd.index_name
+                )));
+            }
             // An Update carrying only WarmThroughput is stored (checked against
             // the index's current values once the table is read). One carrying
-            // a throughput beside it is refused here, in every billing mode;
-            // one without it is refused by [`refuse_bare_updates`] once the
-            // table's billing mode is known.
-            if upd.warm_throughput.is_some() && upd.carries_throughput() {
+            // a throughput beside it is refused here, in every billing mode,
+            // and so is one in a request that sets BillingMode to
+            // PAY_PER_REQUEST (rows R10, F2, F3, F14, F15, F25); one without it
+            // is refused by [`refuse_bare_updates`] once the table's billing
+            // mode is known.
+            if upd.warm_throughput.is_some() && (upd.carries_throughput() || on_demand) {
                 return Err(DynamoDbError::ValidationException(
                     index_warm_throughput_only_operation(&upd.index_name),
                 ));
@@ -285,7 +315,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn input(updates: Value) -> UpdateTableInput {
+    pub(super) fn input(updates: Value) -> UpdateTableInput {
         serde_json::from_value(json!({
             "TableName": "t",
             "AttributeDefinitions": [{ "AttributeName": "g", "AttributeType": "S" }],
@@ -294,14 +324,14 @@ mod tests {
         .unwrap()
     }
 
-    fn message(result: Result<(), DynamoDbError>) -> String {
+    pub(super) fn message(result: Result<(), DynamoDbError>) -> String {
         match result.expect_err("refused") {
             DynamoDbError::ValidationException(m) => m,
             other => panic!("{other:?}"),
         }
     }
 
-    fn create(name: &str) -> Value {
+    pub(super) fn create(name: &str) -> Value {
         json!({ "Create": {
             "IndexName": name,
             "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
@@ -309,7 +339,7 @@ mod tests {
         }})
     }
 
-    fn warm_update(name: &str) -> Value {
+    pub(super) fn warm_update(name: &str) -> Value {
         json!({ "Update": { "IndexName": name, "WarmThroughput": { "ReadUnitsPerSecond": 12000 } } })
     }
 
@@ -396,6 +426,10 @@ mod tests {
             for mode in [None, Some("PROVISIONED"), Some("PAY_PER_REQUEST")] {
                 let mut request = input(json!([{ "Update": update }]));
                 request.billing_mode = mode.map(|m| serde_json::from_value(json!(m)).unwrap());
+                if mode == Some("PAY_PER_REQUEST") && update.get("ProvisionedThroughput").is_some()
+                {
+                    continue;
+                }
                 assert_eq!(
                     message(validate_gsi_updates(&request)),
                     "One or more parameter values were invalid: WarmThroughput must be the only \
@@ -757,3 +791,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gsi_updates_on_demand_tests.rs"]
+mod on_demand_tests;

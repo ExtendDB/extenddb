@@ -25,6 +25,7 @@ STREAM_VIEW_TYPE_REQUIRED = (
 NO_DEFINITION = "Invalid KeySchema: Some index key attribute have no definition"
 STREAM_NO_VIEW = {"StreamEnabled": True}
 WARM = {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000}
+UNITS_5 = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
 
 
 def _validation_message(exc_info) -> str:
@@ -228,6 +229,34 @@ NEVER_CREATED_ROWS = [
         "Some index key attributes are not defined in AttributeDefinitions. "
         "Keys: [g], AttributeDefinitions: [pk]",
         id="create-table-lists-keys-and-definitions",
+    ),
+    # Measured 2026-12-29: under BillingMode PAY_PER_REQUEST an index Update
+    # with ProvisionedThroughput, or with only WarmThroughput, is refused
+    # before the table read, in element order.
+    pytest.param(
+        "update_table",
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexUpdates": [
+                {"Update": {"IndexName": "gsi", "ProvisionedThroughput": UNITS_5}}
+            ],
+        },
+        "One or more parameter values were invalid: ProvisionedThroughput cannot not be "
+        "specified for index: gsi when BillingMode is PAY_PER_REQUEST",
+        id="on-demand-index-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexUpdates": [
+                {"Update": {"IndexName": "gsi1", "WarmThroughput": WARM}},
+                {"Update": {"IndexName": "gsi2", "ProvisionedThroughput": UNITS_5}},
+            ],
+        },
+        "One or more parameter values were invalid: "
+        "WarmThroughput must be the only operation in the request for index: gsi1",
+        id="on-demand-index-warm-throughput-first",
     ),
 ]
 
