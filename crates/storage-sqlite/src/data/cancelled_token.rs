@@ -95,7 +95,11 @@ mod tests {
             .expect("record again");
         let again = stored(&engine).await;
         assert_eq!(again.0, "cancelled:fpA");
-        assert!(again.1 > first.1, "{again:?} {first:?}");
+        assert!(
+            crate::sqlite_util::timestamp_epoch_seconds(&again.1)
+                > crate::sqlite_util::timestamp_epoch_seconds(&first.1),
+            "{again:?} {first:?}"
+        );
 
         check(&engine, "fpA", true).await.expect("commit takes it");
         assert_eq!(stored(&engine).await.0, "fpA");
@@ -109,5 +113,42 @@ mod tests {
             .await
             .expect("record after commit");
         assert_eq!(stored(&engine).await.0, "fpA");
+    }
+
+    async fn age(engine: &SqliteEngine, seconds: i64) {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
+        sqlx::query("UPDATE idempotency_tokens SET created_at = ? WHERE token = 'tok'")
+            .bind(crate::sqlite_util::format_timestamp(at))
+            .execute(&engine.pool)
+            .await
+            .expect("age the row");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_token_refuses_other_parameters_for_ten_minutes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine =
+            crate::test_engine::file_engine(&dir.path().join("w.sqlite"), 1, 0, ACCOUNT).await;
+        let record =
+            |fp: &'static str| engine.record_cancelled_idempotency_token_impl(ACCOUNT, "tok", fp);
+        record("fpA").await.expect("record");
+        age(&engine, 599).await;
+        assert!(matches!(
+            check(&engine, "fpB", true).await,
+            Err(StorageError::IdempotentMismatch)
+        ));
+        age(&engine, 601).await;
+        check(&engine, "fpB", true)
+            .await
+            .expect("the window is over");
+        assert_eq!(stored(&engine).await.0, "fpB");
+
+        // A record gives way to a row older than the window, and not to a
+        // live row of other parameters.
+        age(&engine, 601).await;
+        record("fpC").await.expect("record over an expired row");
+        assert_eq!(stored(&engine).await.0, "cancelled:fpC");
+        record("fpD").await.expect("record over a live row");
+        assert_eq!(stored(&engine).await.0, "cancelled:fpC");
     }
 }

@@ -2955,7 +2955,7 @@ fn update_operand_size(
 /// the [`update_operand_size`] of its operand. A name repeated in one path
 /// counts once, and again in each other clause. A `REMOVE` or `DELETE` clause
 /// counts nothing, and so do the key and the placeholder names.
-fn update_statement_size(
+pub fn update_statement_size(
     actions: &[crate::expression::UpdateAction],
     maps: &crate::expression::ExpressionMaps,
 ) -> Result<usize, DynamoDbError> {

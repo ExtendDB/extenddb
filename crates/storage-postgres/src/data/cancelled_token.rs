@@ -18,6 +18,18 @@ impl PostgresEngine {
         token: &str,
         fingerprint: &str,
     ) -> Result<(), StorageError> {
+        record_cancelled(&self.data_pool, account_id, token, fingerprint).await
+    }
+}
+
+/// Store the token with the cancelled form of `fingerprint` on `pool`.
+pub(super) async fn record_cancelled(
+    pool: &sqlx::PgPool,
+    account_id: &str,
+    token: &str,
+    fingerprint: &str,
+) -> Result<(), StorageError> {
+    {
         sqlx::query(
             r"INSERT INTO idempotency_tokens (account_id, token, fingerprint)
               VALUES ($1, $2, $3)
@@ -29,9 +41,13 @@ impl PostgresEngine {
         .bind(account_id)
         .bind(token)
         .bind(extenddb_storage::cancelled_fingerprint(fingerprint))
-        .execute(&self.data_pool)
+        .execute(pool)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "cancelled_token_tests.rs"]
+mod tests;

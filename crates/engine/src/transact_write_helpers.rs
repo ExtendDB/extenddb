@@ -278,6 +278,20 @@ impl PreparedOp {
         }
     }
 
+    /// Whether this is an `Update` whose statement alone exceeds the item size
+    /// limit. The service refuses such a call as a whole, so the write that
+    /// ExtendDB cancels for it keeps no token.
+    pub(crate) fn statement_exceeds_item_size(&self, limits: &LimitsConfig) -> bool {
+        match self {
+            Self::Update { actions, maps, .. } => {
+                !maps.finished_item_sizing
+                    && extenddb_core::validation::update_statement_size(actions, maps)
+                        .is_ok_and(|bytes| bytes > limits.max_item_size_bytes)
+            }
+            _ => false,
+        }
+    }
+
     /// The per-item cancellation reason for an `Update` that names a key
     /// attribute in one of its actions, or `None`. The service reports it as a
     /// `ValidationError` reason, not as a top-level exception (measured).

@@ -22,17 +22,25 @@ use super::*;
 
 /// Answers the writes it receives from `script`, in order, and succeeds once
 /// the script is used up. Records `table/pk` for every write received.
-pub(super) struct Scripted {
+pub(crate) struct Scripted {
     script: Mutex<VecDeque<Result<(), StorageError>>>,
     writes: Mutex<Vec<String>>,
+    /// `token/fingerprint` of every cancelled token it was asked to keep.
+    kept: Mutex<Vec<String>>,
 }
 
 impl Scripted {
-    pub(super) fn new(script: Vec<Result<(), StorageError>>) -> Self {
+    pub(crate) fn new(script: Vec<Result<(), StorageError>>) -> Self {
         Self {
             script: Mutex::new(script.into()),
             writes: Mutex::new(Vec::new()),
+            kept: Mutex::new(Vec::new()),
         }
+    }
+
+    /// `token/fingerprint` of every cancelled token it was asked to keep.
+    pub(crate) fn kept(&self) -> Vec<String> {
+        self.kept.lock().unwrap().clone()
     }
 
     /// `table/pk` of every write received, in order.
@@ -159,10 +167,15 @@ impl DataEngine for Scripted {
         unused()
     }
 
+    /// Records the call and fails, as a storage that cannot keep the token.
     fn record_cancelled_idempotency_token(
         &self,
-        _idempotency: IdempotencyKey<'_>,
+        idempotency: IdempotencyKey<'_>,
     ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        self.kept
+            .lock()
+            .unwrap()
+            .push(format!("{}/{}", idempotency.token, idempotency.fingerprint));
         unused()
     }
 

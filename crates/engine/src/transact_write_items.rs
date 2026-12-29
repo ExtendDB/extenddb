@@ -181,6 +181,18 @@ pub(crate) async fn handle_compared_transact_write_items(
         ));
     }
 
+    // The fingerprint keyed by the client request token. Only a send that
+    // reaches a cancellation after the key pass computes it.
+    let fingerprint_of = || {
+        compute_fingerprint(
+            compared.as_ref().unwrap_or(&body),
+            input.client_request_token.as_deref().unwrap_or_default(),
+            input.return_consumed_capacity,
+            input.return_item_collection_metrics,
+            &ctx.limits,
+        )
+    };
+
     let mut seen_targets: HashSet<String> = HashSet::with_capacity(prepared.len());
     for op in &prepared {
         if !seen_targets.insert(op.canonical_target()) {
@@ -192,10 +204,16 @@ pub(crate) async fn handle_compared_transact_write_items(
 
     // A value an Update stores that is as deep as an item may not hold is a
     // ValidationError reason on that item (see `stored_value_nesting_reasons`).
+    // The service keeps the token of this cancellation (measured 2026-12-29).
     if let Some(reasons) = stored_value_nesting_reasons(&prepared) {
-        return Err(storage_err_to_dynamo(
+        return Err(keep_token_of_cancelled(
+            &*ctx.storage,
+            &ctx.account_id,
+            input.client_request_token.as_deref(),
+            fingerprint_of,
             extenddb_storage::error::StorageError::TransactionCanceled(reasons),
-        ));
+        )
+        .await);
     }
 
     // Build storage operations
@@ -223,15 +241,7 @@ pub(crate) async fn handle_compared_transact_write_items(
     let fingerprint = input
         .client_request_token
         .as_deref()
-        .map(|t| {
-            compute_fingerprint(
-                compared.as_ref().unwrap_or(&body),
-                t,
-                input.return_consumed_capacity,
-                input.return_item_collection_metrics,
-                &ctx.limits,
-            )
-        })
+        .map(|_| fingerprint_of())
         .unwrap_or_default();
 
     // Idempotency token validation (REQ-TRANSACT-003).
@@ -316,24 +326,22 @@ pub(crate) async fn handle_compared_transact_write_items(
                 IDEMPOTENT_MISMATCH_MESSAGE.to_owned(),
             ));
         }
-        Err(e @ extenddb_storage::error::StorageError::TransactionCanceled(_)) => {
-            // The service keeps the token of a send the write cancelled: a
-            // later send with other parameters answers the mismatch, and one
-            // with the same parameters runs again. A cancellation decided by
-            // the key pass above keeps no token (measured 2026-12-29).
-            if let Some(t) = token.as_deref() {
-                let key = extenddb_storage::IdempotencyKey {
-                    account_id: ctx.account_id.as_ref(),
-                    token: t,
-                    fingerprint: fingerprint.as_str(),
-                };
-                if let Err(err) = ctx.storage.record_cancelled_idempotency_token(key).await {
-                    tracing::warn!(error = %err, "could not keep the token of a cancelled transaction");
-                }
-            }
-            return Err(storage_err_to_dynamo(e));
+        Err(e) => {
+            // An Update sized past the limit by its statement alone is a
+            // top-level refusal on the service, which keeps no token (#937).
+            let refused = prepared
+                .iter()
+                .any(|p| p.statement_exceeds_item_size(&ctx.limits));
+            let token = input.client_request_token.as_deref().filter(|_| !refused);
+            return Err(keep_token_of_cancelled(
+                &*ctx.storage,
+                &ctx.account_id,
+                token,
+                || fingerprint.clone(),
+                e,
+            )
+            .await);
         }
-        Err(e) => return Err(storage_err_to_dynamo(e)),
     };
 
     // The PostgreSQL, SQLite and MongoDB backends write stream records inside
@@ -436,6 +444,35 @@ pub(crate) async fn handle_compared_transact_write_items(
 /// token, so it was deleted and created again since the first send. A table
 /// with the same time as the token is kept, and a token without a time
 /// leaves out no table.
+/// The answer to a failed write. The service keeps the token of a send that a
+/// condition or a stored value cancelled: a later send with other parameters
+/// answers the mismatch, and one with the same parameters runs again. A
+/// cancellation decided by the key pass keeps no token (measured 2026-12-29).
+/// A failure to keep the token is logged and the cancellation is still the
+/// answer. shortcut: the record is a statement after the rollback, so a crash
+/// between the two leaves the token free; fine until the write can store it.
+async fn keep_token_of_cancelled<S: extenddb_storage::DataEngine + ?Sized>(
+    storage: &S,
+    account_id: &str,
+    token: Option<&str>,
+    fingerprint: impl FnOnce() -> String,
+    e: extenddb_storage::error::StorageError,
+) -> DynamoDbError {
+    if let (Some(t), extenddb_storage::error::StorageError::TransactionCanceled(_)) = (token, &e) {
+        let token = crate::transact_write_helpers::stored_token(t);
+        let fingerprint = fingerprint();
+        let key = extenddb_storage::IdempotencyKey {
+            account_id,
+            token: &token,
+            fingerprint: &fingerprint,
+        };
+        if let Err(err) = storage.record_cancelled_idempotency_token(key).await {
+            tracing::warn!(error = %err, "could not keep the token of a cancelled transaction");
+        }
+    }
+    storage_err_to_dynamo(e)
+}
+
 fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
     token_created.is_some_and(|token| table_created > token)
 }
@@ -880,3 +917,7 @@ mod replay_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transact_write_items/keep_token_tests.rs"]
+mod keep_token_tests;

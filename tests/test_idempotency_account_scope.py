@@ -295,3 +295,39 @@ def test_cross_account_same_token_different_payload_not_rejected(two_account_cli
                 wait_for_deleted(c, table)
             except Exception:
                 pass
+
+
+def test_cross_account_cancelled_token_does_not_refuse_another_account(two_account_clients):
+    """A token that a condition cancelled in account A is free in account B."""
+    client_a, client_b = two_account_clients
+    table = f"idem-{uuid.uuid4().hex[:8]}"
+    token = f"tok-{uuid.uuid4().hex[:12]}"
+    _simple_table(client_a, table)
+    _simple_table(client_b, table)
+    try:
+        with pytest.raises(ClientError) as exc:
+            client_a.transact_write_items(
+                ClientRequestToken=token,
+                TransactItems=[
+                    {
+                        "ConditionCheck": {
+                            "TableName": table,
+                            "Key": {"pk": {"S": "absent"}},
+                            "ConditionExpression": "attribute_exists(pk)",
+                        }
+                    }
+                ],
+            )
+        assert exc.value.response["Error"]["Code"] == "TransactionCanceledException"
+        _put(client_b, table, token, "payload-b")
+        b_item = client_b.get_item(
+            TableName=table, Key={"pk": {"S": "k"}}, ConsistentRead=True
+        ).get("Item")
+        assert b_item is not None and b_item["v"]["S"] == "payload-b"
+    finally:
+        for c in (client_a, client_b):
+            try:
+                c.delete_table(TableName=table)
+                wait_for_deleted(c, table)
+            except Exception:
+                pass
