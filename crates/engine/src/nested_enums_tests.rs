@@ -8,6 +8,7 @@
 //! `SSESpecification` the service refuses (measured on 2026-11-13,
 //! 2026-11-14, 2026-11-18, 2026-12-14, 2026-12-18 and 2026-12-19).
 
+use crate::nested_enums::{Shape, TABLE, UPDATE_TABLE, wrong_type};
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
@@ -1058,6 +1059,18 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             "TableClass": "BOGUS",
             "ReplicaUpdates": [{"Disassociate": {"RegionName": 5}}],
         })),
+        // A member that the typed read takes as any JSON value, or does not
+        // read, answers on its own too (#1660; measured 2026-12-28).
+        plain(json!({"ResourcePolicy": 5})),
+        plain(json!({"ResourcePolicy": {"Tags": [1]}})),
+        plain(json!({"GlobalTableSourceArn": {"a": 1}})),
+        sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": {"a": 1}})),
+        sse(json!({"Enabled": true, "SSEType": {"a": 1}})),
+        update(json!({"ReplicaUpdates": [{"Create": {"RegionName": {"a": 1}}}]})),
+        update(json!({"ReplicaUpdates": [{"Update": {"RegionName": 5}}]})),
+        update(json!({"GlobalTableWitnessUpdates": [{"Create": {"RegionName": 5}}]})),
+        update(json!({"SSESpecification": {"Enabled": true, "KMSMasterKeyId": {"a": 1}}})),
+        update(json!({"MultiRegionConsistency": {"a": 1}})),
         // A TableName that is not a string answers ahead of a BillingMode
         // fault.
         (
@@ -1143,5 +1156,25 @@ async fn sse_enabled_string_is_stored_as_read() {
             }
             other => panic!("{operation} answered {other:?} to {shown}"),
         }
+    }
+}
+
+/// A null element of a list is not a member of the wrong JSON type: the
+/// service reads past it and answers a later check (measured 2026-12-29), so
+/// the check leaves it to them (#1660). A scalar element is still refused.
+#[test]
+fn a_null_list_element_is_not_a_wrong_type() {
+    let model: &[&[(&str, Shape)]] = &[TABLE, UPDATE_TABLE];
+    for element in [json!(null), json!({"IndexName": "g"})] {
+        let body = json!({"ReplicaUpdates": [
+            {"Create": {"RegionName": "us-west-2", "GlobalSecondaryIndexes": [null, element]}}
+        ]});
+        assert!(wrong_type(&body, model).is_none(), "{body}");
+    }
+    for element in [json!(5), json!("x"), json!([1])] {
+        let body = json!({"ReplicaUpdates": [
+            {"Create": {"RegionName": "us-west-2", "GlobalSecondaryIndexes": [null, element]}}
+        ]});
+        assert!(wrong_type(&body, model).is_some(), "{body}");
     }
 }

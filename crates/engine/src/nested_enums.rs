@@ -263,16 +263,14 @@ impl EnumFaults {
         faults.member_types(body, UPDATE_TABLE)
     }
 
-    /// The record, or, when it replaced a value or the body holds a
-    /// [`table_class_fault`], the `SerializationException` of a member of the
-    /// wrong JSON type (see [`wrong_type`]), which the service answers first
-    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
-    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
-    /// not hold.
+    /// The record, or the `SerializationException` of a member of the wrong
+    /// JSON type (see [`wrong_type`]), which the service answers first. The
+    /// typed read takes some members as any JSON value and does not read
+    /// others, so the check runs on every body (#1660), and beside a
+    /// [`table_class_fault`] or a replaced value it also comes first
+    /// (measured 2026-12-18 and 2026-12-19). `members` are the members of the
+    /// body that [`TABLE`] does not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() && table_class_fault(body).is_none() {
-            return Ok(self);
-        }
         wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
     }
 
@@ -356,7 +354,8 @@ impl EnumFaults {
 /// The `SerializationException` for the first member, at any depth, that the
 /// service refuses while it reads the body: a member of the model written
 /// with a JSON type other than its own (see [`Shape`]). `model` holds the
-/// members of the structure that `value` is. A null member is absent. The
+/// members of the structure that `value` is. A null member is absent, and a
+/// null element of a list is read past (measured 2026-12-29). The
 /// service gives no message for a JSON array in place of a structure,
 /// `Unexpected field type` for a string in place of a list or a structure,
 /// `Start of structure or map found where not expected` for an object in
@@ -379,9 +378,12 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
                 None
             }
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
-                .iter()
-                .find_map(|element| wrong_type(element, &[inner])),
+            (&List(inner), Value::Array(list))
+                if list.iter().all(|v| v.is_object() || v.is_null()) =>
+            {
+                list.iter()
+                    .find_map(|element| wrong_type(element, &[inner]))
+            }
             _ => Some(crate::serialization_exception(name.clone())),
         }
     })
