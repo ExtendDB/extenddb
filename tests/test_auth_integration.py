@@ -612,6 +612,23 @@ class TestRBAC:
                 "__type": "com.amazon.coral.service#ExpiredTokenException",
                 "message": "The security token included in the request is expired",
             }
+            # An absent token header gets the invalid-token answer with a
+            # trailing period; an empty or whitespace-only header gets the
+            # no-period message. Neither gets ExpiredTokenException.
+            for token_header, message in [
+                (None, "The security token included in the request is invalid."),
+                ("", "The security token included in the request is invalid"),
+                (" ", "The security token included in the request is invalid"),
+            ]:
+                resp = signed_post(
+                    self.endpoint, creds["access_key_id"], creds["secret_access_key"], self.region,
+                    operation, body, creds["session_token"], token_header=token_header,
+                )
+                assert resp.status_code == 400, resp.text
+                assert resp.json() == {
+                    "__type": "com.amazon.coral.service#UnrecognizedClientException",
+                    "message": message,
+                }, f"token header {token_header!r}"
         finally:
             self.mgmt.delete_role(self.account_id, role)
 # ---------------------------------------------------------------------------

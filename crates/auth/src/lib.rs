@@ -210,8 +210,7 @@ impl AuthProvider for BuiltinAuthProvider {
                 let presented_any = headers.contains_key("x-amz-security-token");
                 let presented_value = headers
                     .get("x-amz-security-token")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|token| !token.trim().is_empty());
+                    .is_some_and(|v| !v.as_bytes().trim_ascii().is_empty());
                 if !presented_any {
                     return Err(DynamoDbError::UnrecognizedClientException(
                         "The security token included in the request is invalid.".to_owned(),

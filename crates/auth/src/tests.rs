@@ -144,6 +144,37 @@ async fn expired_session_with_empty_token_header_returns_unrecognized_client() {
     }
 }
 
+/// A non-empty token header that is not visible ASCII is still a presented
+/// token: an expired session gets ExpiredTokenException, not the no-token
+/// answer. The byte check on the header value keeps that distinction.
+#[tokio::test]
+async fn expired_session_with_non_ascii_token_header_returns_expired_token_exception() {
+    let store = MockCredentialStore {
+        credential: None,
+        error: Some("The security token included in the request is expired"),
+    };
+    let provider = provider_over(store);
+    let mut headers = signed_headers("ASIAEXTENDDB00000000", "us-east-1", None, b"{}");
+    headers.insert(
+        "x-amz-security-token",
+        HeaderValue::from_bytes(b"tok\xe9").expect("a header value with a byte above 0x7f"),
+    );
+    assert!(
+        headers["x-amz-security-token"].to_str().is_err(),
+        "the test header must not be readable as a string"
+    );
+
+    match provider.authenticate(&headers, b"{}").await {
+        Err(DynamoDbError::ExpiredTokenException(msg)) => {
+            assert!(
+                msg.contains("expired"),
+                "Expected 'expired' in message: {msg}"
+            );
+        }
+        other => panic!("Expected ExpiredTokenException, got: {other:?}"),
+    }
+}
+
 /// The cache-hit expiry check gives the same answer for an empty header.
 #[tokio::test]
 async fn expired_cached_session_with_empty_token_header_returns_unrecognized_client() {
@@ -168,6 +199,37 @@ async fn expired_cached_session_with_empty_token_header_returns_unrecognized_cli
                 panic!("token {token:?}: Expected UnrecognizedClientException, got: {other:?}")
             }
         }
+    }
+}
+
+/// The cache-hit expiry check also keeps ExpiredTokenException for a
+/// non-empty token header that is not visible ASCII.
+#[tokio::test]
+async fn expired_cached_session_with_non_ascii_token_header_returns_expired_token_exception() {
+    let mut session = credential(true);
+    session.expires_at = Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(1));
+    let provider = provider_over(MockCredentialStore {
+        credential: Some(session),
+        error: None,
+    });
+    let mut headers = signed_headers("ASIAEXTENDDB00000000", "us-east-1", None, b"{}");
+    headers.insert(
+        "x-amz-security-token",
+        HeaderValue::from_bytes(b"tok\xe9").expect("a header value with a byte above 0x7f"),
+    );
+    assert!(
+        headers["x-amz-security-token"].to_str().is_err(),
+        "the test header must not be readable as a string"
+    );
+
+    match provider.authenticate(&headers, b"{}").await {
+        Err(DynamoDbError::ExpiredTokenException(msg)) => {
+            assert!(
+                msg.contains("expired"),
+                "Expected 'expired' in message: {msg}"
+            );
+        }
+        other => panic!("Expected ExpiredTokenException, got: {other:?}"),
     }
 }
 

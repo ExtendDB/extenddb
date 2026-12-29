@@ -33,6 +33,9 @@ def client_post(client, operation: str, body: Any) -> tuple[int, dict]:
     return resp.status_code, json.loads(resp.content.decode("utf-8", "replace") or "{}")
 
 
+_UNSET = object()
+
+
 def signed_post(
     endpoint: str,
     access_key: str,
@@ -41,6 +44,7 @@ def signed_post(
     operation: str,
     body: Any,
     session_token: str | None = None,
+    token_header: object = _UNSET,
 ) -> requests.Response:
     """POST ``body`` as JSON to ``operation`` under the DynamoDB JSON-1.0 protocol.
 
@@ -60,11 +64,19 @@ def signed_post(
     request = AWSRequest(method="POST", url=endpoint, data=payload, headers=headers)
     credentials = Credentials(access_key, secret_key, session_token)
     SigV4Auth(credentials, "dynamodb", region).add_auth(request)
+    headers_out = dict(request.headers)
+    if token_header is not _UNSET:
+        headers_out = {
+            k: v for k, v in headers_out.items()
+            if k.lower() != "x-amz-security-token"
+        }
+        if token_header is not None:
+            headers_out["X-Amz-Security-Token"] = token_header
     # D4: the self-signed certificate from `extenddb init` cannot be verified.
     return requests.post(
         endpoint,
         data=payload,
-        headers=dict(request.headers),
+        headers=headers_out,
         verify=not endpoint.startswith("https://"),
         timeout=30,
     )
