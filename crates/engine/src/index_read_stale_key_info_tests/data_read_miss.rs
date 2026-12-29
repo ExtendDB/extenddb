@@ -236,6 +236,12 @@ impl DataEngine for DataReadMiss {
     ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
         self.inner.transact_write_items(ops, idempotency)
     }
+    fn record_cancelled_idempotency_token(
+        &self,
+        idempotency: IdempotencyKey<'_>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.inner.record_cancelled_idempotency_token(idempotency)
+    }
     fn cleanup_expired_idempotency_tokens(
         &self,
         max_age_seconds: i64,

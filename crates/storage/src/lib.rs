@@ -85,7 +85,9 @@ pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
 pub use read_rows::{ReadRow, ReadRowsResult};
-pub use transact::{IdempotencyKey, TransactGetOp, TransactWriteImages, TransactWriteOp};
+pub use transact::{
+    IdempotencyKey, TransactGetOp, TransactWriteImages, TransactWriteOp, cancelled_fingerprint,
+};
 pub use vector_filter::VectorItemFilter;
 
 pub use server_components::{
@@ -667,6 +669,19 @@ pub trait DataEngine: Send + Sync {
         idempotency: Option<IdempotencyKey<'_>>,
     ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>>;
 
+    /// Keep the token of a `transact_write_items` call that answered
+    /// [`StorageError::TransactionCanceled`], stored with
+    /// [`cancelled_fingerprint`] of its fingerprint. A token that already has
+    /// a live row keeps that row. The row expires as a committed token does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Internal`] when the write fails.
+    fn record_cancelled_idempotency_token(
+        &self,
+        idempotency: IdempotencyKey<'_>,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
     /// Delete idempotency tokens older than the given age in seconds.
     fn cleanup_expired_idempotency_tokens(
         &self,
@@ -1098,6 +1113,12 @@ mod vector_opt_out_tests {
             _idempotency: Option<IdempotencyKey<'_>>,
         ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+        fn record_cancelled_idempotency_token(
+            &self,
+            _idempotency: IdempotencyKey<'_>,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
         }
         fn cleanup_expired_idempotency_tokens(
             &self,

@@ -159,6 +159,13 @@ impl DataEngine for Scripted {
         unused()
     }
 
+    fn record_cancelled_idempotency_token(
+        &self,
+        _idempotency: IdempotencyKey<'_>,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unused()
+    }
+
     fn cleanup_expired_idempotency_tokens(
         &self,
         _max_age_seconds: i64,

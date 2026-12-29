@@ -395,6 +395,21 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    fn record_cancelled_idempotency_token(
+        &self,
+        idempotency: IdempotencyKey<'_>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let (a, t, f) = (
+            idempotency.account_id.to_owned(),
+            idempotency.token.to_owned(),
+            idempotency.fingerprint.to_owned(),
+        );
+        Box::pin(async move {
+            self.record_cancelled_idempotency_token_impl(&a, &t, &f)
+                .await
+        })
+    }
+
     fn cleanup_expired_idempotency_tokens(
         &self,
         max_age_seconds: i64,
@@ -2558,6 +2573,15 @@ impl MongoEngine {
                         })
                     });
 
+                    // The token of a cancelled send with these parameters
+                    // is free: this attempt takes it over in place.
+                    let cancelled = extenddb_storage::cancelled_fingerprint(key.fingerprint);
+                    let (existing, took_cancelled) = match existing {
+                        Some(d) if d.get_str("fingerprint") == Ok(cancelled.as_str()) => {
+                            (None, true)
+                        }
+                        other => (other, false),
+                    };
                     if let Some(existing_doc) = existing {
                         let stored_fp = existing_doc.get_str("fingerprint").unwrap_or_default();
                         return Err(if stored_fp == key.fingerprint {
@@ -2575,16 +2599,42 @@ impl MongoEngine {
                     // us to the insert. On E11000, resolve the winner by
                     // re-reading outside the session — same replay/mismatch
                     // logic as the pre-check path.
-                    let insert_res = idem_coll
-                        .insert_one(doc! {
-                            "account_id": key.account_id,
-                            "token": key.token,
-                            "fingerprint": key.fingerprint,
-                            "created_at": mongodb::bson::DateTime::now(),
-                        })
-                        .session(&mut session)
-                        .await;
-                    if let Err(e) = insert_res {
+                    let new_doc = doc! {
+                        "account_id": key.account_id,
+                        "token": key.token,
+                        "fingerprint": key.fingerprint,
+                        "created_at": mongodb::bson::DateTime::now(),
+                    };
+                    if took_cancelled {
+                        // A send that changed the row since the read makes
+                        // the next attempt read it again.
+                        match idem_coll
+                            .replace_one(
+                                doc! {
+                                    "account_id": key.account_id,
+                                    "token": key.token,
+                                    "fingerprint": cancelled.as_str(),
+                                },
+                                new_doc,
+                            )
+                            .session(&mut session)
+                            .await
+                        {
+                            Ok(r) if r.matched_count == 1 => {}
+                            Ok(_) => {
+                                return Ok(AttemptOutcome::Retry(
+                                    "the cancelled idempotency token changed during the attempt"
+                                        .to_owned(),
+                                ));
+                            }
+                            Err(e) if is_transient_write_conflict(&e) => {
+                                return Ok(AttemptOutcome::Retry(e.to_string()));
+                            }
+                            Err(e) => return Err(StorageError::Internal(e.to_string())),
+                        }
+                    } else if let Err(e) =
+                        idem_coll.insert_one(new_doc).session(&mut session).await
+                    {
                         if is_duplicate_key(&e) {
                             let winner = idem_coll
                                 .find_one(doc! {
@@ -2612,6 +2662,14 @@ impl MongoEngine {
                             if winner.is_none() {
                                 return Ok(AttemptOutcome::Retry(
                                     "the idempotency token expired during the attempt".to_owned(),
+                                ));
+                            }
+                            if winner.as_ref().and_then(|d| d.get_str("fingerprint").ok())
+                                == Some(cancelled.as_str())
+                            {
+                                return Ok(AttemptOutcome::Retry(
+                                    "a cancelled send stored the idempotency token during the attempt"
+                                        .to_owned(),
                                 ));
                             }
                             return Err(

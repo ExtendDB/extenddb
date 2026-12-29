@@ -25,6 +25,18 @@ pub struct IdempotencyKey<'a> {
     pub fingerprint: &'a str,
 }
 
+/// The fingerprint a backend stores for a token whose request was cancelled.
+/// The service keeps the parameters of a cancelled `TransactWriteItems` or
+/// `ExecuteTransaction` under its token: a later send with other parameters
+/// answers `IdempotentParameterMismatchException`, and a send with the same
+/// parameters runs again (measured 2026-12-29). A check that finds this value
+/// for its own fingerprint takes the token as free and stores its own
+/// fingerprint when it commits. Any other request reads it as a mismatch.
+#[must_use]
+pub fn cancelled_fingerprint(fingerprint: &str) -> String {
+    format!("cancelled:{fingerprint}")
+}
+
 /// The images one `TransactWriteItems` member left behind, as `(old, new)`:
 /// the item before the member ran and the item after. A `ConditionCheck`, and
 /// a member that wrote nothing, report `(None, None)`. The engine rates the

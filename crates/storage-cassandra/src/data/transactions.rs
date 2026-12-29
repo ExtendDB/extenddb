@@ -1346,13 +1346,35 @@ impl CassandraEngine {
         .await?
         {
             let stored_fp: String = get_column(&row, "fingerprint", "check_idempotency_token")?;
-            return if stored_fp == fingerprint {
-                Err(StorageError::IdempotentReplay {
-                    created_at: token_created_at(&row),
-                })
-            } else {
-                Err(StorageError::IdempotentMismatch)
-            };
+            // The token of a cancelled send with these parameters is free.
+            // When another send changed the row first, the insert below
+            // reads what it left.
+            let cancelled = extenddb_storage::cancelled_fingerprint(fingerprint);
+            if stored_fp != cancelled {
+                return if stored_fp == fingerprint {
+                    Err(StorageError::IdempotentReplay {
+                        created_at: token_created_at(&row),
+                    })
+                } else {
+                    Err(StorageError::IdempotentMismatch)
+                };
+            }
+            let take_query = format!(
+                "UPDATE {keyspace}.idempotency_tokens_by_account \
+                 SET fingerprint = ?, created_at = ? \
+                 WHERE account_id = ? AND \"token\" = ? IF fingerprint = ?"
+            );
+            let now = crate::cassandra_util::now_millis();
+            if crate::cassandra_util::apply_lwt(
+                &self.session,
+                &take_query,
+                cdrs_tokio::query_values!(fingerprint, now, account_id, token, cancelled.as_str()),
+                "check_idempotency_token take cancelled",
+            )
+            .await?
+            {
+                return Ok(());
+            }
         }
 
         // Reserve with LWT to handle concurrent requests racing on the same token.

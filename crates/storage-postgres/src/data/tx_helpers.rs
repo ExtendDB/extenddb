@@ -494,6 +494,9 @@ pub(super) async fn check_idempotency_token_in_tx(
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
+    // The token of a cancelled send with these parameters is free, and the
+    // upsert takes it.
+    let cancelled = extenddb_storage::cancelled_fingerprint(fingerprint);
     // `created_at` is read as `TableKeyInfo::creation_date_time` is read
     // (`ddl.rs`): epoch seconds of the `TIMESTAMPTZ`, microseconds.
     let row: Option<(String, bool, f64)> = sqlx::query_as(
@@ -503,6 +506,7 @@ pub(super) async fn check_idempotency_token_in_tx(
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
                 WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
+                   OR idempotency_tokens.fingerprint = $4
             RETURNING fingerprint, TRUE AS inserted,
                 EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
@@ -519,9 +523,27 @@ pub(super) async fn check_idempotency_token_in_tx(
     .bind(account_id)
     .bind(token)
     .bind(fingerprint)
+    .bind(&cancelled)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)?;
+
+    // The upsert waited on a send that took the cancelled token and found
+    // the row changed, while the select still sees the cancelled row of the
+    // statement's snapshot. A new statement reads the row that send left.
+    let row = match row {
+        Some((stored, false, _)) if stored == cancelled => sqlx::query_as(
+            "SELECT fingerprint, FALSE, EXTRACT(EPOCH FROM created_at)::FLOAT8 \
+             FROM idempotency_tokens WHERE account_id = $1 AND token = $2 \
+             AND created_at > NOW() - INTERVAL '10 minutes'",
+        )
+        .bind(account_id)
+        .bind(token)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?,
+        row => row,
+    };
 
     match row {
         Some((_, true, _)) | None => Ok(()),

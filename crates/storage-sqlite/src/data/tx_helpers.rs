@@ -302,7 +302,11 @@ pub(super) async fn check_idempotency_token_in_tx(
     .await
     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-    if let Some((stored_fp, created_at)) = existing {
+    // The token of a cancelled send with these parameters is free: the
+    // upsert below takes it.
+    if let Some((stored_fp, created_at)) = existing
+        .filter(|(stored, _)| *stored != extenddb_storage::cancelled_fingerprint(fingerprint))
+    {
         return if stored_fp == fingerprint {
             // Epoch seconds, as `TableKeyInfo::creation_date_time` holds them;
             // `None` for text that does not parse (the helper answers 0).

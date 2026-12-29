@@ -316,6 +316,23 @@ pub(crate) async fn handle_compared_transact_write_items(
                 IDEMPOTENT_MISMATCH_MESSAGE.to_owned(),
             ));
         }
+        Err(e @ extenddb_storage::error::StorageError::TransactionCanceled(_)) => {
+            // The service keeps the token of a send the write cancelled: a
+            // later send with other parameters answers the mismatch, and one
+            // with the same parameters runs again. A cancellation decided by
+            // the key pass above keeps no token (measured 2026-12-29).
+            if let Some(t) = token.as_deref() {
+                let key = extenddb_storage::IdempotencyKey {
+                    account_id: ctx.account_id.as_ref(),
+                    token: t,
+                    fingerprint: fingerprint.as_str(),
+                };
+                if let Err(err) = ctx.storage.record_cancelled_idempotency_token(key).await {
+                    tracing::warn!(error = %err, "could not keep the token of a cancelled transaction");
+                }
+            }
+            return Err(storage_err_to_dynamo(e));
+        }
         Err(e) => return Err(storage_err_to_dynamo(e)),
     };
 
