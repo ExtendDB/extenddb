@@ -196,7 +196,8 @@ pub struct RequestParams {
     /// (`RequestContext::build` sets it to `true` for one). `None` leaves the
     /// key absent; a PartiQL read by key sets `false`.
     pub full_table_scan: Option<bool>,
-    /// The caller ARN (`aws:PrincipalArn`), when known.
+    /// The `aws:PrincipalArn` value, when known: the user's ARN, or the role's
+    /// ARN for a role session (see `principal_arn_for_caller_arn`).
     pub principal_arn: Option<String>,
     /// The caller's account id (`aws:PrincipalAccount`), when known.
     pub principal_account: Option<String>,
@@ -269,7 +270,8 @@ pub struct RequestContext {
     pub full_table_scan: Option<bool>,
     /// The enclosing operation for batch/transact sub-operations.
     pub enclosing_operation: Option<String>,
-    /// The caller ARN (`aws:PrincipalArn`), when known.
+    /// The `aws:PrincipalArn` value, when known: the user's ARN, or the role's
+    /// ARN for a role session (see `principal_arn_for_caller_arn`).
     pub principal_arn: Option<String>,
     /// The caller's account id (`aws:PrincipalAccount`), when known.
     pub principal_account: Option<String>,
@@ -531,7 +533,8 @@ pub struct AssumeRoleContext {
     /// The session name provided on the `AssumeRole` call
     /// (`sts:RoleSessionName`). STS populates this for every `AssumeRole`.
     pub session_name: Option<String>,
-    /// The caller ARN (`aws:PrincipalArn`).
+    /// The `aws:PrincipalArn` value: the user's ARN, or the role's ARN for a
+    /// role session (see `principal_arn_for_caller_arn`).
     pub principal_arn: String,
     /// The caller's account id (`aws:PrincipalAccount`), the account field of
     /// the caller ARN. `None` when the ARN has no account field.
