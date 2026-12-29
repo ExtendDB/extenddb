@@ -353,10 +353,15 @@ pub(crate) fn check_transact_member_arn(
     location: &str,
     region: &str,
 ) -> Result<(), DynamoDbError> {
-    match table_arn_fault(arn, false, region) {
+    match transact_member_arn_constraint(arn, region) {
         None => Ok(()),
-        Some(fault) => Err(one_error(arn, location, arn_constraint(fault))),
+        Some(constraint) => Err(one_error(arn, location, constraint)),
     }
+}
+
+/// The clause that [`check_transact_member_arn`] gives for `arn`, if any.
+pub(crate) fn transact_member_arn_constraint(arn: &str, region: &str) -> Option<&'static str> {
+    table_arn_fault(arn, false, region).map(arn_constraint)
 }
 
 /// `SourceTableArn` of `RestoreTableToPointInTime` and `TableArn` of
@@ -889,7 +894,7 @@ mod tests {
     /// cross-account answer.
     #[test]
     fn a_known_account_gets_the_segment_answer_first() {
-        let k = "975306274793";
+        let k = "444455556666";
         let rows = [
             (
                 format!("arn:aws:dynamodb:us-west-2:{k}:table/t794"),

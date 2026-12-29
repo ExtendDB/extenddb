@@ -168,6 +168,53 @@ def test_transaction_members_give_the_segment_at_their_location(raw_client, tabl
             arn, check, constraint)
 
 
+def test_a_limit_below_one_is_answered_before_any_arn_fault(raw_client, table):
+    n, r, o, a = table["name"], table["region"], table["other"], table["account"]
+    want = (
+        "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
+        "Member must have value greater than or equal to 1"
+    )
+    for arn in [
+        f"arn:aws:dynamodb:{o}:{a}:table/{n}",
+        f"arn:aws:dynamodb:{o}:{a}:table/ab",
+        f"arn:aws-cn:dynamodb:{r}:{a}:table/{n}",
+        f"arn:aws:dynamodb::{a}:table/{n}",
+        f"arn:aws:s3:{o}:{a}:table/{n}",
+        f"arn:aws:dynamodb:{o}:{a}:table/{n}/index/i1",
+        f"arn:aws:dynamodb:{r}:{a}:table/a*b",
+        f"arn:aws:dynamodb:{r}:12345:table/{n}",
+        "arn:bogus",
+    ]:
+        assert _message(lambda: raw_client.scan(TableName=arn, Limit=0)) == want, arn
+        assert _message(lambda: raw_client.query(
+            TableName=arn, Limit=0, KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues={":p": {"S": "a"}})) == want, arn
+
+
+def test_every_faulty_transaction_member_is_listed_in_order(raw_client, table):
+    r, o, a = table["region"], table["other"], table["account"]
+    other = f"arn:aws:dynamodb:{o}:{a}:table/ab"
+    cn = f"arn:aws-cn:dynamodb:{r}:{a}:table/ab"
+    short = "Member must have length greater than or equal to 3"
+
+    def at(value, i, constraint):
+        return (f"Value '{value}' at 'transactItems.{i}.member.put.tableName' "
+                f"failed to satisfy constraint: {constraint}")
+
+    def put(name):
+        return {"Put": {"TableName": name, "Item": KEY}}
+
+    for items, clauses in [
+        ([put("ab"), put(other)], [at("ab", 1, short), at(other, 2, "Invalid AWS region")]),
+        ([put(other), put("ab")], [at(other, 1, "Invalid AWS region"), at("ab", 2, short)]),
+        ([put(other), put("ab"), put(cn)], [
+            at(other, 1, "Invalid AWS region"), at("ab", 2, short),
+            at(cn, 3, "Invalid AWS partition")]),
+    ]:
+        want = f"{len(clauses)} validation errors detected: " + "; ".join(clauses)
+        assert _message(lambda: raw_client.transact_write_items(TransactItems=items)) == want
+
+
 def test_batch_keys_get_the_map_key_list(raw_client, table):
     for arn, _, _ in _cases(table):
         for call in [
