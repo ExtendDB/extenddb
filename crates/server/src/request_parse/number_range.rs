@@ -3,6 +3,10 @@
 
 //! Capacity figures past the range of a 64-bit float in a request body.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+
 use crate::request_syntax::number_byte;
 
 /// The members whose figure [`saturate_capacity_figures`] reads. Each is read
@@ -23,9 +27,12 @@ const MAX_EXPONENT: i64 = 2_147_483_647;
 /// significant digit. Below [`MAX_EXPONENT`] it reads the largest figure of
 /// the token's sign (`1e400`, `1e2147483646`, `0.1e2147483647`,
 /// `1.7976931348623158e308`, a 1 followed by 400 zeros), and from it on it
-/// reads 0 (`1e2147483647`, `10e2147483646`, `-1.5e2147483647`). The largest
-/// float stands for the largest figure, since the capacity reader saturates
-/// it. A token past [`MAX_EXPONENT`] as written is left for the parse to
+/// reads 0 (`1e2147483647`, `10e2147483646`, `-1.5e2147483647`). A token
+/// whose integer part is 0 never reaches that exponent, but it reads as 0 when
+/// it is longer than 100 characters and its fraction starts with 23 or more
+/// zeros (measured 2026-12-29, both bounds, with exponents 400 and
+/// 2147483647). The largest float stands for the largest figure, since the
+/// capacity reader saturates it. A token past [`MAX_EXPONENT`] as written is left for the parse to
 /// refuse, as the service refuses it.
 fn capacity_text(token: &[u8]) -> Option<&'static str> {
     let negative = token.first() == Some(&b'-');
@@ -48,33 +55,36 @@ fn capacity_text(token: &[u8]) -> Option<&'static str> {
         [b'e' | b'E', digits @ ..] => std::str::from_utf8(digits).ok()?.parse::<i64>().ok()?,
         _ => return None,
     };
-    if exponent.abs() > MAX_EXPONENT || serde_json::from_slice::<serde_json::Number>(token).is_ok()
+    if exponent.unsigned_abs() > MAX_EXPONENT.unsigned_abs()
+        || serde_json::from_slice::<serde_json::Number>(token).is_ok()
     {
         return None;
     }
-    // The exponent of the first significant digit. serde_json refuses no zero.
-    let leading = if int == b"0" {
-        let k = frac.iter().position(|&b| b != b'0')?;
-        exponent - 1 - i64::try_from(k).ok()?
+    let zero = if int == b"0" {
+        // serde_json refuses no zero, so a digit past the zeros is there.
+        let zeros = frac.iter().position(|&b| b != b'0')?;
+        token.len() > 100 && zeros >= 23
     } else {
-        exponent + i64::try_from(int_len - 1).ok()?
+        // The exponent of the first significant digit.
+        exponent + i64::try_from(int_len - 1).ok()? >= MAX_EXPONENT
     };
-    Some(match (leading >= MAX_EXPONENT, negative) {
+    Some(match (zero, negative) {
         (true, _) => "0",
         (false, false) => "1.7976931348623157e308",
         (false, true) => "-1.7976931348623157e308",
     })
 }
 
-/// Whether the JSON string literal `key` (with its quotes) names one of the
-/// [`CAPACITY_MEMBERS`]. A key with an escape is decoded as the parse reads it.
-fn is_capacity_key(key: &[u8]) -> bool {
+/// The name the JSON string literal `key` (with its quotes) holds. A key with
+/// an escape is decoded as the parse reads it.
+fn member_name(key: &[u8]) -> Cow<'_, [u8]> {
     let inner = &key[1..key.len() - 1];
-    if inner.contains(&b'\\') {
-        serde_json::from_slice::<String>(key).is_ok_and(|k| CAPACITY_MEMBERS.contains(&k.as_str()))
-    } else {
-        CAPACITY_MEMBERS.iter().any(|m| m.as_bytes() == inner)
+    if inner.contains(&b'\\')
+        && let Ok(name) = serde_json::from_slice::<String>(key)
+    {
+        return Cow::Owned(name.into_bytes());
     }
+    Cow::Borrowed(inner)
 }
 
 /// The index just past the string literal that opens at `start`, or `None`
@@ -100,6 +110,12 @@ fn string_end(body: &[u8], start: usize) -> Option<usize> {
 /// strings change, and the pass never recurses. The copy holds at most about
 /// 1.8 times the body: the shortest token rewritten, `1e309` after a 20 byte
 /// key, grows by 17 bytes.
+///
+/// A body that repeats a member name in one object is `None` too: the service
+/// refuses it with `Duplicate key found in payload` (measured 2026-12-29,
+/// us-east-1, a repeated name beside `1e400` in the same object, in another
+/// object and at the top level), and the parse would read the last value. The
+/// pass keeps a 64-bit hash of each name of each open object.
 pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     // The index of the first byte not yet copied to `out`.
@@ -107,6 +123,9 @@ pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
     // The last string literal, while only whitespace follows it, and whether
     // a `:` came after it.
     let mut key: Option<(usize, usize, bool)> = None;
+    // The names seen in each open object, or `None` for an open array.
+    let mut open: Vec<Option<HashSet<u64>>> = Vec::new();
+    let hasher = RandomState::new();
     let mut i = 0;
     while i < body.len() {
         let b = body[i];
@@ -122,10 +141,21 @@ pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
         }
         if b == b':' {
             key = key.filter(|k| !k.2).map(|(s, e, _)| (s, e, true));
+            if let (Some((s, e, _)), Some(Some(seen))) = (key, open.last_mut())
+                && !seen.insert(hasher.hash_one(&*member_name(&body[s..e])))
+            {
+                return None;
+            }
             i += 1;
             continue;
         }
         let after_key = key.take();
+        match b {
+            b'{' => open.push(Some(HashSet::new())),
+            b'[' => open.push(None),
+            b'}' | b']' => drop(open.pop()),
+            _ => {}
+        }
         if !number_byte(b) {
             i += 1;
             continue;
@@ -135,7 +165,12 @@ pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
             .position(|&b| !number_byte(b))
             .map_or(body.len(), |n| i + n);
         let text = after_key
-            .filter(|&(s, e, colon)| colon && is_capacity_key(&body[s..e]))
+            .filter(|&(s, e, colon)| {
+                colon
+                    && CAPACITY_MEMBERS
+                        .iter()
+                        .any(|m| m.as_bytes() == &*member_name(&body[s..e]))
+            })
             .and_then(|_| capacity_text(&body[i..end]));
         if let Some(text) = text {
             let out = out.get_or_insert_with(Vec::new);
@@ -199,6 +234,26 @@ mod tests {
             ("100e2147483645", "0"),
             ("12345e2147483643", "0"),
         ];
+        let long = |sign: &str, zeros: usize, len: usize, exp: &str| {
+            let head = format!("{sign}0.{}1", "0".repeat(zeros));
+            format!("{head}{}{exp}", "0".repeat(len - head.len() - exp.len()))
+        };
+        let long_cases = [
+            (long("", 86, 100, "e2147483647"), MAX),
+            (long("", 87, 101, "e2147483647"), "0"),
+            (long("", 23, 100, "e400"), MAX),
+            (long("", 23, 101, "e400"), "0"),
+            (long("", 22, 101, "e400"), MAX),
+            (long("", 22, 200, "e400"), MAX),
+            (long("", 23, 200, "e400"), "0"),
+            (long("", 23, 111, "e+400"), "0"),
+            (long("-", 23, 100, "e400"), MIN),
+            (long("-", 23, 101, "e400"), "0"),
+        ];
+        let cases = cases
+            .iter()
+            .map(|&(n, t)| (n.to_owned(), t))
+            .chain(long_cases);
         for (number, text) in cases {
             for member in CAPACITY_MEMBERS {
                 let body = format!(r#"{{"A":"{number}","P":{{"{member}" : {number}}}}}"#);
@@ -232,6 +287,9 @@ mod tests {
             "0.1e2147483648",
             "1e0002147483648",
             "1e99999999999999999999",
+            "1e-9223372036854775808",
+            "-1e-9223372036854775808",
+            "1e9223372036854775807",
         ] {
             let body = format!(r#"{{"WriteCapacityUnits":{number}}}"#);
             assert_eq!(saturated(&body), None, "{number}");
@@ -266,5 +324,33 @@ mod tests {
             saturated("{\"A\\\\\":1,\"ReadCapacityUnits\"\n:\t1e400}").as_deref(),
             Some("{\"A\\\\\":1,\"ReadCapacityUnits\"\n:\t1.7976931348623157e308}")
         );
+    }
+
+    #[test]
+    fn a_body_that_repeats_a_member_name_in_one_object_is_left_alone() {
+        let pt = r#""ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5}"#;
+        for body in [
+            r#"{"P":{"ReadCapacityUnits":1e400,"ReadCapacityUnits":5}}"#.to_owned(),
+            r#"{"P":{"ReadCapacityUnits":5,"ReadCapacityUnits":1e400}}"#.to_owned(),
+            r#"{"P":{"ReadCapacityUnits":1e400,"Read\u0043apacityUnits":5}}"#.to_owned(),
+            r#"{"P":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5,"WriteCapacityUnits":6}}"#
+                .to_owned(),
+            format!("{{{pt},{pt}}}"),
+            format!(r#"{{"TableName":"t","TableName":"t",{pt}}}"#),
+            format!(r#"{{{pt},"S":{{"StreamEnabled":true,"StreamEnabled":true}}}}"#),
+            format!(r#"{{{pt},"G":[{{"Update":{{"IndexName":"g","IndexName":"g"}}}}]}}"#),
+            format!(r#"{{{pt},"S":{{"E":true}},"B":"P","B":"P"}}"#),
+        ] {
+            assert_eq!(saturated(&body), None, "{body}");
+        }
+        // The same name in sibling or nested objects is no repeat.
+        for body in [
+            format!(r#"{{{pt},"G":[{{"Update":{{"IndexName":"g",{pt}}}}}]}}"#),
+            format!(r#"{{"A":[{{"N":"pk"}},{{"N":"sk"}}],{pt}}}"#),
+            format!(r#"{{"S":{{"S":{{"S":1}}}},{pt}}}"#),
+        ] {
+            let want = body.replace("1e400", MAX);
+            assert_eq!(saturated(&body).as_deref(), Some(want.as_str()), "{body}");
+        }
     }
 }

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A capacity figure past the range of a 64-bit float in a request body,
 //! driven through `handle_request`: each row is the whole body Amazon DynamoDB
-//! answered in us-east-1 on 2026-12-25 or 2026-12-28 (each request sent
-//! twice, the same answer both times).
+//! answered in us-east-1 on 2026-12-25, 2026-12-28 or 2026-12-29 (each
+//! request sent twice, the same answer both times).
 
 use serde_json::{Value, json};
 
@@ -58,6 +58,30 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
     let min = minimum("-9223372036854775808", "writeCapacityUnits");
     let zero = minimum("0", "writeCapacityUnits");
     let refused = json!({"__type": "com.amazon.coral.service#SerializationException"});
+    // A token over 100 characters with integer part 0 and 23 zeros or more
+    // at the start of its fraction.
+    let long = |sign: &str, zeros: usize, len: usize| {
+        let head = format!("{sign}0.{}1", "0".repeat(zeros));
+        format!("{head}{}e400", "0".repeat(len - head.len() - 4))
+    };
+    let (long_zero, long_max) = (long("", 23, 101), long("", 23, 100));
+    let (long_22, long_neg) = (long("", 22, 101), long("-", 23, 101));
+    let long_neg_min = long("-", 23, 100);
+    let pt = r#""ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5}"#;
+    let repeats = [
+        update_member("1e400", "ReadCapacityUnits", "5"),
+        update_member("5", "ReadCapacityUnits", "1e400"),
+        update_member("1e400", "Read\\u0043apacityUnits", "5"),
+        format!(r#"{{"TableName":"{MISSING}",{pt},{pt}}}"#),
+        format!(r#"{{"TableName":"{MISSING}","TableName":"{MISSING}",{pt}}}"#),
+        format!(
+            r#"{{"TableName":"{MISSING}",{pt},"StreamSpecification":{{"StreamEnabled":true,"StreamEnabled":true}}}}"#
+        ),
+    ];
+    let siblings = format!(
+        r#"{{"TableName":"{MISSING}",{pt},"GlobalSecondaryIndexUpdates":[{{"Update":{{"IndexName":"gix",{}}}}}]}}"#,
+        pt.replace("1e400", "5")
+    );
     let rows: Vec<(&str, String, &Value)> = vec![
         ("UpdateTable", update("5", "1e400"), &wcu),
         ("UpdateTable", update("5", "1E400"), &wcu),
@@ -75,6 +99,19 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
         ("UpdateTable", update("5", "1e2147483647"), &zero),
         ("UpdateTable", update("5", "1E2147483647"), &zero),
         ("UpdateTable", update("5", "10e2147483646"), &zero),
+        ("UpdateTable", update("5", &long_zero), &zero),
+        ("UpdateTable", update("5", &long_neg), &zero),
+        ("UpdateTable", update("5", &long_max), &wcu),
+        ("UpdateTable", update("5", &long_22), &wcu),
+        ("UpdateTable", update("5", &long_neg_min), &min),
+        ("UpdateTable", update("5", "1e2147483648"), &refused),
+        // The retry reads this body, which a debug build once panicked on.
+        (
+            "DescribeTable",
+            r#"{"TableName":"t","X":{"WriteCapacityUnits":1e-9223372036854775808},}"#.to_owned(),
+            &refused,
+        ),
+        ("UpdateTable", siblings.clone(), &rcu),
         (
             "UpdateTable",
             update_member("5", "Write\\u0043apacityUnits", "1e400"),
@@ -112,6 +149,9 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
             &refused,
         ),
     ];
+    let rows = rows
+        .into_iter()
+        .chain(repeats.into_iter().map(|b| ("UpdateTable", b, &refused)));
     for (operation, body, want) in rows {
         let (status, answer) = call_raw(&state, operation, body.clone()).await;
         let shown = &body[..body.len().min(160)];

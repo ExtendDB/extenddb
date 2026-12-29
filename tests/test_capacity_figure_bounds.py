@@ -247,12 +247,22 @@ def zero(unit: str = "write") -> str:
 
 Z400 = "1" + "0" * 400
 
+
+def long_token(sign: str, zeros: int, length: int) -> str:
+    """A token of `length` characters with integer part 0 and `zeros` zeros
+    at the start of its fraction."""
+    head = f"{sign}0.{'0' * zeros}1"
+    return head + "0" * (length - len(head) - 4) + "e400"
+
+
 # (read token, write token, error, text pattern) for UpdateTable on a table
 # that does not exist, written as raw JSON because json.dumps cannot write a
 # number past the float range. Measured in us-east-1 on 2026-12-25 and
 # 2026-12-28, each request twice: past the float range the service reads the
 # largest figure of the token's sign, or 0 once the value's exponent reaches
-# 2147483647, and refuses a written exponent past 2147483647.
+# 2147483647, and refuses a written exponent past 2147483647. Measured on
+# 2026-12-29: a token over 100 characters with integer part 0 and 23 zeros or
+# more at the start of its fraction reads as 0.
 RAW_ROWS = [
     ("5", "1e400", INVALID, bounds(MAX)),
     ("5", "1E400", INVALID, bounds(MAX)),
@@ -266,6 +276,11 @@ RAW_ROWS = [
     ("5", "10e2147483646", INVALID, zero()),
     ("10e2147483646", "5", INVALID, zero("read")),
     ("1e400", "1e400", INVALID, bounds(MAX, "ReadCapacityUnits")),
+    ("5", long_token("", 23, 101), INVALID, zero()),
+    ("5", long_token("-", 23, 101), INVALID, zero()),
+    ("5", long_token("", 23, 100), INVALID, bounds(MAX)),
+    ("5", long_token("", 22, 101), INVALID, bounds(MAX)),
+    ("5", long_token("-", 23, 100), INVALID, minimum(-MAX - 1)),
     # The service adds the message "Bad number format" (#2927).
     ("5", "1e2147483648", "SerializationException", r"(Bad number format)?"),
     ("5", "+1e400", "SerializationException", ""),
@@ -285,3 +300,32 @@ def test_capacity_figure_past_the_float_range(target, read, write, error, text):
     assert answer["__type"].endswith("#" + error), answer
     message = answer.get("message", answer.get("Message", ""))
     assert re.fullmatch(text, message), message
+
+
+# Bodies that repeat a member name beside a figure past the float range, as
+# (members after TableName). Measured in us-east-1 on 2026-12-29, each request
+# twice: the service refuses each with "Duplicate key found in payload" (#1844).
+PT = '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":7}'
+REPEATS = [
+    '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"ReadCapacityUnits":6,"WriteCapacityUnits":7}',
+    '"ProvisionedThroughput":{"ReadCapacityUnits":6,"ReadCapacityUnits":1e400,"WriteCapacityUnits":7}',
+    '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"Read\\u0043apacityUnits":6,"WriteCapacityUnits":7}',
+    PT + "," + PT.replace("1e400", "6"),
+    PT + ',"StreamSpecification":{"StreamEnabled":false,"StreamEnabled":false}',
+]
+
+
+@pytest.mark.parametrize("members", REPEATS)
+def test_a_repeated_member_beside_a_figure_past_the_float_range_is_refused(
+    dynamodb_client, target, provisioned_table, members,
+):
+    post = target[0]
+    resp = post("UpdateTable", f'{{"TableName":"{provisioned_table}",{members}}}'.encode())
+    assert resp.status_code == 400, resp.text
+    answer = resp.json()
+    assert answer["__type"].endswith("#SerializationException"), answer
+    message = answer.get("message", answer.get("Message", ""))
+    assert re.fullmatch(r"(Duplicate key found in payload)?", message), message
+    table = dynamodb_client.describe_table(TableName=provisioned_table)["Table"]
+    throughput = table["ProvisionedThroughput"]
+    assert (throughput["ReadCapacityUnits"], throughput["WriteCapacityUnits"]) == (5, 7)
