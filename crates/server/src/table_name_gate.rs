@@ -1612,12 +1612,8 @@ mod tests {
         let put = |t: &str| json!({ "Put": { "TableName": t, "Item": {} } });
         let del = |t: &str| json!({ "Delete": { "TableName": t, "Key": {} } });
         let n256 = "n".repeat(256);
-        // Measured 2026-12-03: a name over 1024 characters is answered alone.
+        // A name over 1024 characters is answered ahead of this gate (table_name_member_bound).
         let a1025 = "a".repeat(1025);
-        let over =
-            "1 validation error detected: Value at 'TransactItems.1.member.Delete.TableName' \
-            failed to satisfy constraint: Member must have length less than or equal to 1024"
-                .to_owned();
         let rows = [
             (
                 "DescribeTable",
@@ -1641,17 +1637,6 @@ mod tests {
                 "TransactWriteItems",
                 json!({ "TransactItems": [put("ab"), del(&n256)] }),
                 None,
-            ),
-            (
-                "TransactWriteItems",
-                json!({ "TransactItems": [put("bad name"), del(&a1025)] }),
-                Some(over.clone()),
-            ),
-            (
-                "TransactWriteItems",
-                json!({ "TransactItems": [put("arn:aws:s3:us-east-1:123456789012:table/abc"),
-                    del(&a1025)] }),
-                Some(over),
             ),
             (
                 "TransactWriteItems",
