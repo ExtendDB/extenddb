@@ -126,6 +126,15 @@ mod tests {
                 json!({"TableName": 5, "BackupName": "bk", "X": 5}),
                 "NUMBER_VALUE cannot be converted to String",
             ),
+            // A null member, read as absent, is skipped too.
+            (
+                json!({"TableName": null, "BackupName": 5}),
+                "NUMBER_VALUE cannot be converted to String",
+            ),
+            (
+                json!({"BackupName": null, "TableName": 5}),
+                "NUMBER_VALUE cannot be converted to String",
+            ),
         ];
         for (body, text) in rows {
             assert_eq!(answer(&body).as_deref(), Some(text), "{body}");

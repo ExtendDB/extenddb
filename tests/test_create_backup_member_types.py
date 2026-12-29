@@ -42,7 +42,10 @@ def target(dynamodb_client):
         resp = signed_post(
             endpoint, access_key, secret_key, region, "CreateBackup", body, token,
         )
-        return answer(resp)
+        status, code, _ = answer(resp)
+        doc = resp.json()
+        # None when the answer has no message key, as DynamoDB sends for an array.
+        return status, code, doc.get("Message", doc.get("message"))
 
     return endpoint, region, post
 
@@ -57,8 +60,8 @@ def test_a_member_of_another_json_type_gets_the_text_of_its_type(target):
         (False, "FALSE_VALUE cannot be converted to String"),
         ({}, STRUCTURE),
         ({"S": "x"}, STRUCTURE),
-        ([], ""),
-        (["x"], ""),
+        ([], None),
+        (["x"], None),
     ]
     for value, text in values:
         for body in (
@@ -103,6 +106,8 @@ def test_the_type_fault_comes_before_every_other_check(target):
         ({"X": {}, "TableName": MISSING, "BackupName": False},
          "FALSE_VALUE cannot be converted to String"),
         ({"TableName": 5, "BackupName": "bk1553", "X": 5}, NUMBER),
+        ({"TableName": None, "BackupName": 5}, NUMBER),
+        ({"BackupName": None, "TableName": 5}, NUMBER),
     ]
     for body, text in rows:
         assert post(body) == (*SERIALIZATION, text), body
@@ -136,7 +141,7 @@ def test_the_type_fault_comes_before_the_policy_decision(target):
         rows = [
             (b'{"TableName": -5, "BackupName": "bk1553"}', NUMBER),
             (b'{"TableName": -0.0, "BackupName": "bk1553"}', DECIMAL),
-            (f'{{"TableName": "{MISSING}", "BackupName": [[]]}}'.encode(), ""),
+            (f'{{"TableName": "{MISSING}", "BackupName": [[]]}}'.encode(), None),
             (b'{"X": {}, "TableName": 5, "BackupName": "bk1553"}', NUMBER),
         ]
         for body, text in rows:
