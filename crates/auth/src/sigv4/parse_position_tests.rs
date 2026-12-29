@@ -279,3 +279,266 @@ fn item_operation_reads_by_position_only_with_a_key_id() {
         assert_eq!(got.as_deref(), Some(want), "{header:?}");
     }
 }
+
+/// Measured 2026-12-29 in us-east-1 on GetItem (`true`) and DescribeTable
+/// (`false`), each request twice, with the same answer each time. `None` is a
+/// header the service parses: it then refuses the scope date.
+#[test]
+fn algorithm_separators_and_key_id_form() {
+    let rows = [
+        (
+            "Bearer Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, garbage",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'P9TyPgnHDoFXJA5hDs7O8j9Hd5cVOU1WTghnCsdpk6Q='.",
+            ),
+        ),
+        (
+            "Bearer Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some("Missing Authentication Token"),
+        ),
+        (
+            "bearer Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, garbage",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'aCyT/3L26gAG52qHQWTxGnOsa4V5pR4/+ziXGnStDzk='.",
+            ),
+        ),
+        (
+            "AWS4-X Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Sx, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-HMAC-SHA512 Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-HMAC-SHA512'. "),
+        ),
+        (
+            "AWS4-X Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, junk, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'aHdsMQX+1+hIoVtQw1B9NNotsMuHFGtsd+G1EoItoc4='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKIA\u{a0}OSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'GyAddRUbchRV7KyUxDF5fnzuCxFoR6LsyyWUvlywUMU='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKIA\u{85}OSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '5apDDePCObbSwOOIfOnu1oSHhkkDB83HAG3luAPxRmU='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{a0}garbage",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'egOZ7q98ziunOn192NY3uGb1arlPYknCMbuOFn6cx7g='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{85}garbage",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '4L+msKrFZmKWBEMCLtyj/5XafI8rJxGQ7W6MqKTPsTk='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{a1}garbage",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request\u{a0}SignedHeaders=host;x-amz-target\u{a0}Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, \u{a0}\u{a0}, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, \u{a0}\u{85}, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, x\u{a0}=v",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'aGCfWif+s8/lQCIixGe0kVdN/mQxEYjP3QSpkywH3E0='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, \u{a0}=v",
+            true,
+            Some(
+                "Invalid key=value pair (missing key) in Authorization header (hashed with SHA-256 and encoded with Base64): '+DU0sSMiI0uWJ2bQG+uw1Hr/y5vgPze7m0nw6CEHyRg='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAIOSFODNN7EXAMPLE",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'z2/pxh3tmTsYT/E+VFi+y35Yb4iHpKkQanHQ03njMK4='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAIOSFODNN7EXAMPL",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'KQvDsytui6E2y5i/CiSVkucATIUcEn3W5sRbYOEP5Uc='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAIOSFODNN7EXAMPLE/",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'Signature' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=p38B9rSdFYNJns8/XZHO1hf1D7cTCI04KZ5AUnLzeLI=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA0OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'BJl7yh4v/7OjymMyCBuTdv47j67/0KDYKOQZVFTb7h8='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA1OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'WoeC85jilfXAxJ7Hs6nVGfBNf59fnJi4YmFX2DnQ3Nw='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA8OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'NXG9/fEQ0UcF32hchwHpAHSVrlCB8/R2ypyc3sGQxOw='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA9OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '5HNmCkaMPZX+u6/VEB+RyT3PAQ3l+Vyn4nBnyL3wIxY='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAZOSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=/ul2CCw4g7FIqbhwawZ151WclO48bdUQLTsofCG8zYk=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAAOSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=B3siifwynewVY6HItPK1CGMreCU0Yo+UY8WZg1psZG8=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIABOSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=MoEa4xAjoUU8DzWrAphSXepWWtC4PHRW6boxwMU69+c=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIAQOSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=I1enb80qFBMCsPBAbyHGTRnkuS+Tk23i3GmKTDoq75c=",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA@OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '/GkJN/gZtVq0xCyZJf6gthM9wyxln2LWmNWjS7dreSk='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage, Credential=AKIA[OSFODNN7EXAMPLE/20261228, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'fOv5qtmt7JaFCcVUt1lQFmzBtuIV9Ygzy5gu+Lj/Ios='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{a0}garbage",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'egOZ7q98ziunOn192NY3uGb1arlPYknCMbuOFn6cx7g='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{85}garbage",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '4L+msKrFZmKWBEMCLtyj/5XafI8rJxGQ7W6MqKTPsTk='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000\u{a1}garbage",
+            false,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request\u{a0}SignedHeaders=host;x-amz-target\u{a0}Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, \u{a0}\u{a0}, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 Credential=AKID/20261228/us-east-1/dynamodb/aws4_request, \u{a0}\u{85}, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, x\u{a0}=v",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'aGCfWif+s8/lQCIixGe0kVdN/mQxEYjP3QSpkywH3E0='.",
+            ),
+        ),
+        (
+            "AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000, \u{a0}=v",
+            false,
+            Some(
+                "Invalid key=value pair (missing key) in Authorization header (hashed with SHA-256 and encoded with Base64): '+DU0sSMiI0uWJ2bQG+uw1Hr/y5vgPze7m0nw6CEHyRg='.",
+            ),
+        ),
+    ];
+    for (header, by_position, want) in rows {
+        let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
+        let got = parse_authorization(&bytes, true, by_position)
+            .err()
+            .map(|e| e.message().to_owned());
+        assert_eq!(got.as_deref(), want, "{header:?} {by_position}");
+    }
+}

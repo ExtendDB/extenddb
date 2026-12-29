@@ -4,12 +4,13 @@
 """Which Authorization headers the item operations read by position.
 
 Measured against the service in us-east-1 on 2026-12-28 and 2026-12-29 with
-PutItem and GetItem and a valid body, each request twice, with the same
+a valid body on the nine item operations, each request twice, with the same
 answer each time. The item operations read the parts by position only when
-the first ``Credential=`` that follows a space is followed by a key ID and a
-``/``: ``AKIA``, ``ASIA`` or ``APKA``, a letter or a digit from 2 to 7, then
-any 15 characters. They read other headers by key, as the other operations
-do. The headers carry no valid signature, so no credentials are needed.
+the value starts with ``AWS4-`` and the first ``Credential=`` that follows a
+space is followed by a key ID and a ``/``: ``AKIA``, ``ASIA`` or ``APKA``, an
+uppercase letter or a digit from 2 to 7, then any 15 characters. They read
+other headers by key, as the other operations do, and a read by key splits
+the parts at the bytes A0 and 85 too. The headers carry no valid signature, so no credentials are needed.
 """
 
 from __future__ import annotations
@@ -80,6 +81,57 @@ _ROWS = [
 ]
 
 
+_KEY_DOC = {"pk": {"S": "x"}}
+_BODIES = {
+    "PutItem": {"TableName": "no-such-table", "Item": _KEY_DOC},
+    "GetItem": {"TableName": "no-such-table", "Key": _KEY_DOC},
+    "DeleteItem": {"TableName": "no-such-table", "Key": _KEY_DOC},
+    "UpdateItem": {"TableName": "no-such-table", "Key": _KEY_DOC},
+    "Query": {
+        "TableName": "no-such-table",
+        "KeyConditionExpression": "pk = :v",
+        "ExpressionAttributeValues": {":v": _KEY_DOC["pk"]},
+    },
+    "Scan": {"TableName": "no-such-table"},
+    "BatchGetItem": {"RequestItems": {"no-such-table": {"Keys": [_KEY_DOC]}}},
+    "TransactGetItems": {"TransactItems": [{"Get": {"TableName": "no-such-table", "Key": _KEY_DOC}}]},
+    "TransactWriteItems": {"TransactItems": [{"Delete": {"TableName": "no-such-table", "Key": _KEY_DOC}}]},
+    "DescribeTable": {"TableName": "no-such-table"},
+    "ListTables": {},
+}
+_ITEM_OPERATIONS = list(_BODIES)[:9]
+
+_INCOMPLETE = "IncompleteSignatureException"
+_AKID = "Credential=AKID/20261228/us-east-1/dynamodb/aws4_request"
+_KEY_A0 = "Credential=AKIA\u00a0OSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request"
+
+# Full headers, measured on GetItem and PutItem 2026-12-29.
+_ITEM_HEADERS = [
+    pytest.param(f"Bearer {_C}, {_S}, {_G}, garbage", _INCOMPLETE, _EQ, id="bearer-by-key"),
+    pytest.param(f"Bearer {_C}, {_G}, {_S}", "MissingAuthenticationTokenException",
+                 "Missing Authentication Token", id="bearer-swapped"),
+    pytest.param(f"AWS4-X {_C}, {_G}, {_S}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="algorithm-before-parts"),
+    pytest.param(f"AWS4-X {_C}, Sx, {_G}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="algorithm-before-bare-part"),
+    pytest.param(f"AWS4-X {_AKID}, junk, {_G}", _INCOMPLETE, _EQ, id="algorithm-without-key-id"),
+    pytest.param(f"{_ALG} {_KEY_A0}, {_G}, {_S}", _INCOMPLETE, _EQ, id="key-id-split-at-a0"),
+]
+
+# Full headers, measured on GetItem, PutItem, DescribeTable and ListTables 2026-12-29.
+_SEPARATOR_HEADERS = [
+    pytest.param(f"{_ALG} {_AKID}, {_S}, {_G}\u00a0garbage", _EQ, id="a0-separator"),
+    pytest.param(f"{_ALG} {_AKID}, {_S}, {_G}\u0085garbage", _EQ, id="85-separator"),
+    pytest.param(f"{_ALG} {_S}, {_G}, x\u00a0=v", _EQ, id="a0-before-equal-sign"),
+    pytest.param(
+        f"{_ALG} {_S}, {_G}, \u00a0=v",
+        "Invalid key=value pair (missing key) in Authorization header "
+        "(hashed with SHA-256 and encoded with Base64): '{hash}'.",
+        id="a0-then-equal-sign",
+    ),
+]
+
+
 @pytest.fixture
 def url(endpoint_url):
     if endpoint_url and not os.environ.get("EXTENDDB_ADMIN_USER", "").strip():
@@ -97,18 +149,18 @@ def _send(url: str, local: bool, operation: str, authorization: str) -> tuple[in
     if local:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    key = {"pk": {"S": "x"}}
-    body = json.dumps(
-        {"TableName": "no-such-table", "Item" if operation == "PutItem" else "Key": key}
-    ).encode()
-    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=30)
+    body = json.dumps(_BODIES[operation]).encode()
+    if u.scheme == "http":
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=30)
+    else:
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=30)
     conn.putrequest("POST", "/", skip_host=True, skip_accept_encoding=True)
     for name, value in [
         ("Host", u.netloc),
         ("X-Amz-Target", f"DynamoDB_20120810.{operation}"),
         ("Content-Type", "application/x-amz-json-1.0"),
         ("X-Amz-Date", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())),
-        ("Authorization", authorization),
+        ("Authorization", authorization.encode("latin-1")),
         ("Content-Length", str(len(body))),
     ]:
         conn.putheader(name, value)
@@ -119,7 +171,7 @@ def _send(url: str, local: bool, operation: str, authorization: str) -> tuple[in
     return resp.status, json.loads(text)
 
 
-@pytest.mark.parametrize("operation", ["PutItem", "GetItem"])
+@pytest.mark.parametrize("operation", _ITEM_OPERATIONS)
 @pytest.mark.parametrize("pairs,want", _ROWS)
 def test_item_operation_reads_by_position_only_with_a_key_id(url, operation, pairs, want):
     header = f"{_ALG} {pairs}"
@@ -128,3 +180,23 @@ def test_item_operation_reads_by_position_only_with_a_key_id(url, operation, pai
     assert payload["__type"].endswith("#IncompleteSignatureException"), payload
     digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
     assert payload["message"] == want.format(hash=digest), payload
+
+
+def _check(url, operation, header, kind, want):
+    status, payload = _send(*url, operation, header)
+    assert status == 400, (status, payload)
+    assert payload["__type"].endswith("#" + kind), payload
+    digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
+    assert payload["message"].strip() == want.format(hash=digest), payload
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "GetItem"])
+@pytest.mark.parametrize("header,kind,want", _ITEM_HEADERS)
+def test_item_operation_algorithm_and_key_id(url, operation, header, kind, want):
+    _check(url, operation, header, kind, want)
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "GetItem", "DescribeTable", "ListTables"])
+@pytest.mark.parametrize("header,want", _SEPARATOR_HEADERS)
+def test_read_by_key_splits_at_a0_and_85(url, operation, header, want):
+    _check(url, operation, header, _INCOMPLETE, want)

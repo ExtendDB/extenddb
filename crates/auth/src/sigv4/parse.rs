@@ -98,7 +98,12 @@ pub fn parse_authorization(
         ))
     };
 
-    if by_position && names_key_for_position(header) {
+    if by_position && aws4 && names_key_for_position(header) {
+        // Measured 2026-12-29 on GetItem and PutItem: DynamoDB refuses another
+        // algorithm before it reads the parts. It reads a `Bearer` value by key.
+        if algorithm != "AWS4-HMAC-SHA256" {
+            return Err(unsupported_algorithm(algorithm));
+        }
         // Measured 2026-12-02 to 2026-12-08 and 2026-12-29 on the item
         // operations: DynamoDB reads the parts by position from the start of
         // the value. It refuses a part with no key wherever it sits, and a part
@@ -126,15 +131,12 @@ pub fn parse_authorization(
             return Err(invalid_pair("missing equal-sign"));
         }
     } else {
-        // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
-        // tabs. Measured 2026-12-19 and 2026-12-29: the item operations read a
-        // value that names no key ID for the read by position in the same way,
-        // and skip a part that holds only the bytes A0 and 85.
-        let blank = |part: &str| {
-            part.is_empty()
-                || (by_position && part.chars().all(|ch| matches!(ch, '\u{a0}' | '\u{85}')))
-        };
-        for part in rest.split([',', ' ', '\t']).filter(|part| !blank(part)) {
+        // Measured 2026-11-21 and 2026-12-29: DynamoDB splits the pairs at
+        // commas, spaces, tabs and the bytes A0 and 85, on every operation.
+        for part in rest
+            .split([',', ' ', '\t', '\u{a0}', '\u{85}'])
+            .filter(|part| !part.is_empty())
+        {
             match part.split_once('=') {
                 Some(("Credential", val)) => credential = Some(val),
                 Some(("SignedHeaders", val)) => signed_headers = Some(val),
@@ -191,9 +193,7 @@ pub fn parse_authorization(
     }
     // Measured 2026-11-21: then another algorithm is refused.
     if algorithm != "AWS4-HMAC-SHA256" {
-        return Err(incomplete(&format!(
-            "Unsupported AWS 'algorithm': '{algorithm}'. "
-        )));
+        return Err(unsupported_algorithm(algorithm));
     }
 
     // Credential = access_key/date/region/service/aws4_request
@@ -249,7 +249,7 @@ pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
 /// 15 characters. Otherwise it reads them by key, as the other operations do.
 /// So a `Credential=` after a comma, a tab or another character is not
 /// looked at, and neither is a later one.
-fn names_key_for_position(header: &str) -> bool {
+pub(crate) fn names_key_for_position(header: &str) -> bool {
     header.find(" Credential=").is_some_and(|at| {
         let key: Vec<char> = header[at + " Credential=".len()..]
             .chars()
@@ -263,6 +263,10 @@ fn names_key_for_position(header: &str) -> bool {
             && matches!(key[4], 'A'..='Z' | '2'..='7')
             && key[20] == '/'
     })
+}
+
+fn unsupported_algorithm(algorithm: &str) -> DynamoDbError {
+    incomplete(&format!("Unsupported AWS 'algorithm': '{algorithm}'. "))
 }
 
 fn incomplete(msg: &str) -> DynamoDbError {

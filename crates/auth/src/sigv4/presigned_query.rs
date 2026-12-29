@@ -14,7 +14,7 @@
 use extenddb_core::error::DynamoDbError;
 use http::HeaderMap;
 
-use super::parse::reads_parts_by_position;
+use super::parse::{names_key_for_position, reads_parts_by_position};
 
 /// The message of the refusal on the item operations, when the header names
 /// an access key ID the service recognises.
@@ -23,14 +23,6 @@ pub const FOUND_BOTH: &str =
 
 /// The query parameter that marks a request signed in the query string.
 const ALGORITHM_PARAMETER: &[u8] = b"X-Amz-Algorithm";
-
-/// The four-letter prefixes of an access key ID on which the refusal of an
-/// item operation carries [`FOUND_BOTH`]. Measured 2026-12-12 with each prefix
-/// followed by sixteen letters: these carry it, and `ABIA`, `AEIA`, `AAAA`,
-/// `AKIB`, `BKIA`, `XKIA` and `A3T7` do not.
-const KEY_PREFIXES: [&str; 11] = [
-    "AKIA", "ASIA", "AIDA", "AROA", "AGPA", "AIPA", "ANPA", "ANVA", "APKA", "ASCA", "ACCA",
-];
 
 /// Refuse a request that carries an `Authorization` header and an
 /// `X-Amz-Algorithm` query parameter.
@@ -44,25 +36,25 @@ const KEY_PREFIXES: [&str; 11] = [
 /// refusal.
 ///
 /// Where the refusal carries [`FOUND_BOTH`] (one of the operations whose
-/// header parts are read by position, with a header that names a recognised
-/// access key ID, see `names_recognised_key`), the name is matched as sent.
+/// header parts are read by position, with a header that names a key ID
+/// for the read by position, see `names_key_for_position`), the name is matched as sent.
 /// Elsewhere it is matched after percent-decoding, in upper or lower case hex
 /// (`X%2DAmz%2DAlgorithm`, `X%2dAmz%2dAlgorithm`), and the refusal has no
 /// message. Measured 2026-12-12: on GetItem and PutItem with a valid body and
-/// a recognised key, an encoded name is not the parameter, and the request
+/// such a key ID, an encoded name is not the parameter, and the request
 /// goes on to authentication (an unknown key answers
 /// `UnrecognizedClientException`); on ListTables, DescribeTable, and GetItem
-/// with a header that names no recognised key, it is refused.
+/// with a header that names no key ID for the read by position, it is refused.
 ///
 /// Where the name is matched after percent-decoding, a query string with a
 /// `%` that is not followed by two hex digits, in any parameter name or value,
 /// is refused with `InvalidQueryStringException` and no message instead.
 /// Measured 2026-12-14 on ListTables and DescribeTable with a valid header,
-/// and on GetItem with a header that names no recognised key, each request
+/// and on GetItem with a header that names no key ID for the read by position, each request
 /// twice: `X-Amz-Algorithm=x%`, `X-Amz-Algorithm=x%4`, `X-Amz-Algorithm=x%zz`
 /// and `foo=%zz&X-Amz-Algorithm=AWS4-HMAC-SHA256` get it, and
 /// `X-Amz-Algorithm=%41` gets `InvalidSignatureException`. On GetItem and
-/// PutItem with a recognised key, `X-Amz-Algorithm=x%` gets [`FOUND_BOTH`].
+/// PutItem with such a key ID, `X-Amz-Algorithm=x%` gets [`FOUND_BOTH`].
 ///
 /// A header whose algorithm starts with `aws4-` in another letter case than
 /// `AWS4-` is left to the header parse: the service answers it with
@@ -87,7 +79,13 @@ pub fn refuse_header_with_presigned_query(
     if algorithm_in_another_case(&header) {
         return Ok(());
     }
-    if reads_parts_by_position(headers) && names_recognised_key(&header) {
+    // Measured 2026-12-29 on GetItem, PutItem and Scan, each request twice:
+    // the refusal carries the message when the item operation reads the
+    // header by position, so `AIDA` and a fifth character `0` do not.
+    if reads_parts_by_position(headers)
+        && header.starts_with("AWS4")
+        && names_key_for_position(&header)
+    {
         if query_names_algorithm(query, false) {
             return Err(DynamoDbError::InvalidSignatureException(
                 FOUND_BOTH.to_owned(),
@@ -161,47 +159,6 @@ fn algorithm_in_another_case(header: &str) -> bool {
     header
         .get(..5)
         .is_some_and(|start| start.eq_ignore_ascii_case("aws4-") && start != "AWS4-")
-}
-
-/// Whether the header names an access key ID that the service recognises.
-///
-/// Measured 2026-12-12 on GetItem with a valid body: the refusal carries
-/// [`FOUND_BOTH`] when the algorithm (the header up to its first space)
-/// starts with `AWS4` and one of the comma-separated parts after it, wherever
-/// it sits, is `Credential=` followed by a key ID and a `/`. The other parts
-/// may be missing or malformed. The key ID is one of [`KEY_PREFIXES`] followed
-/// by sixteen or seventeen uppercase letters and digits. The service also
-/// refuses some key IDs of that form that hold digits (`AKIA` then fifteen
-/// `Z` and a `1`) without the message, by a rule the measurements do not
-/// settle. The key IDs ExtendDB issues (`AKIAEXTENDDB` or `ASIAEXTENDDB` and
-/// eight letters and digits) have the form and carried the message in every
-/// measurement.
-fn names_recognised_key(header: &str) -> bool {
-    let Some((algorithm, parts)) = header.split_once(' ') else {
-        return false;
-    };
-    algorithm.starts_with("AWS4")
-        && parts
-            .split(',')
-            .filter_map(|part| part.trim_ascii().strip_prefix("Credential="))
-            .any(|credential| {
-                credential
-                    .split_once('/')
-                    .is_some_and(|(key, _)| recognised_key(key))
-            })
-}
-
-/// Whether `key` is one of [`KEY_PREFIXES`] followed by sixteen or seventeen
-/// uppercase ASCII letters and digits.
-fn recognised_key(key: &str) -> bool {
-    KEY_PREFIXES.iter().any(|prefix| {
-        key.strip_prefix(prefix).is_some_and(|rest| {
-            matches!(rest.len(), 16 | 17)
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        })
-    })
 }
 
 #[cfg(test)]

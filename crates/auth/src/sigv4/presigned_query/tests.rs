@@ -344,60 +344,69 @@ fn the_name_matcher_decodes_only_when_asked() {
     }
 }
 
+/// Measured 2026-12-29 on GetItem, PutItem and Scan with
+/// `X-Amz-Algorithm=AWS4-HMAC-SHA256`, each request twice: the refusal
+/// carries the message for the key IDs the read by position takes, and has
+/// no message for the others.
 #[test]
-fn recognised_key_ids() {
-    let z16 = "Z".repeat(16);
-    for key in [
-        format!("AKIA{z16}"),
-        format!("AKIA{}", "A".repeat(16)),
-        format!("AKIA{}", "Z".repeat(17)),
-        format!("ASIA{z16}"),
-        format!("ASIA{}", "2".repeat(16)),
-        format!("AKIA{}", "7".repeat(16)),
-        format!("AKIA{}1", "A".repeat(15)),
-        format!("AKIA{}0", "A".repeat(15)),
-        format!("AKIA{}{}", "A".repeat(8), "1".repeat(8)),
-        "AKIAABCDEFGH23456789".to_owned(),
-        "AKIAEXTENDDBABCDEFG9".to_owned(),
-        "AKIAEXTENDDB00000000".to_owned(),
-        "ASIAEXTENDDBK3J9Q0Z1".to_owned(),
-        "AKIADEVTEAMKEY000001".to_owned(),
-    ]
-    .into_iter()
-    .chain(
-        [
-            "AIDA", "AROA", "AGPA", "AIPA", "ANPA", "ANVA", "APKA", "ASCA", "ACCA",
-        ]
-        .iter()
-        .map(|prefix| format!("{prefix}{z16}")),
-    ) {
-        assert!(recognised_key(&key), "{key}");
-    }
-    for key in [
-        "x".repeat(16),
-        "x".repeat(15),
-        "A".repeat(16),
-        "A".repeat(15),
-        "AKIA".to_owned(),
-        "A".repeat(128),
-        "B".repeat(20),
-        "AKIA_ZZZZZZZZZZZZZZZ".to_owned(),
-        "AKIA-ZZZZZZZZZZZZZZZ".to_owned(),
-        "AKIA.ZZZZZZZZZZZZZZZ".to_owned(),
-        "1234567890123456".to_owned(),
-        format!("AKIA{}", "Z".repeat(15)),
-        format!("AKIA{}", "Z".repeat(18)),
-        format!("AKIA{}", "Z".repeat(36)),
-        format!("AKIA{}", "z".repeat(16)),
-        format!("akia{z16}"),
-    ]
-    .into_iter()
-    .chain(
-        ["ABIA", "AEIA", "AAAA", "AKIB", "BKIA", "XKIA", "A3T7"]
-            .iter()
-            .map(|prefix| format!("{prefix}{z16}")),
-    ) {
-        assert!(!recognised_key(&key), "{key}");
+fn item_operations_name_both_for_a_key_id_for_the_read_by_position() {
+    let query = Some("X-Amz-Algorithm=AWS4-HMAC-SHA256");
+    let header = |key: &str| {
+        format!(
+            "AWS4-HMAC-SHA256 Credential={key}/20261229/us-east-1/dynamodb/aws4_request, \
+             SignedHeaders=host;x-amz-target, Signature={}",
+            "0".repeat(64)
+        )
+    };
+    let lead = "AWS4-HMAC-SHA256 garbage, \
+        Credential=AKIAIOSFODNN7EXAMPLE/20261229/us-east-1/dynamodb/aws4_request, \
+        SignedHeaders=host;x-amz-target";
+    let second = "AWS4-HMAC-SHA256 k=v, \
+        Credential=AKIAIOSFODNN7EXAMPLE/20261229/us-east-1/dynamodb/aws4_request";
+    let tab = "AWS4-HMAC-SHA256\t\
+        Credential=AKIAIOSFODNN7EXAMPLE/20261229/us-east-1/dynamodb/aws4_request, \
+        SignedHeaders=host;x-amz-target, Signature=0";
+    for operation in ["GetItem", "PutItem", "Scan"] {
+        for key in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AKIA2OSFODNN7EXAMPLE",
+            "AKIAEXTENDDBABCD1234",
+        ] {
+            assert_eq!(
+                answer(operation, Some(&header(key)), query),
+                Some(FOUND_BOTH.to_owned()),
+                "{operation} {key}"
+            );
+        }
+        for header in [lead, second] {
+            assert_eq!(
+                answer(operation, Some(header), query),
+                Some(FOUND_BOTH.to_owned()),
+                "{operation} {header}"
+            );
+        }
+        for key in [
+            "AIDAIOSFODNN7EXAMPLE",
+            "AROAIOSFODNN7EXAMPLE",
+            "ACCAIOSFODNN7EXAMPLE",
+            "AKIA1OSFODNN7EXAMPLE",
+            "AKIA8OSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLEX",
+            "AKIAIOSFODNN7EXAMPL",
+            "akiaiosfodnn7example",
+        ] {
+            assert_eq!(
+                answer(operation, Some(&header(key)), query),
+                Some(String::new()),
+                "{operation} {key}"
+            );
+        }
+        assert_eq!(
+            answer(operation, Some(tab), query),
+            Some(String::new()),
+            "{operation} tab"
+        );
     }
 }
 
