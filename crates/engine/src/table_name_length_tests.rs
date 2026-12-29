@@ -213,8 +213,8 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
     let a_key = json!({ "pk": { "S": "a" } });
     let keys = || json!({ "Keys": [{ "pk": { "S": "a" } }] });
     let write = || json!([{ "PutRequest": { "Item": { "pk": { "S": "a" } } } }]);
-    let bgi_a = format!("RequestItems.{a1025}");
-    let bgi_b = format!("RequestItems.{b1025}");
+    let key_a = format!("RequestItems.{a1025}");
+    let key_b = format!("RequestItems.{b1025}");
     // 85 U+1F600: 340 bytes and 85 characters.
     let arn_e85 = format!(
         "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
@@ -247,12 +247,12 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
         (
             "BatchGetItem",
             json!({ "RequestItems": { b1025.as_str(): keys(), a1025.as_str(): keys() } }),
-            member(&[&bgi_a, &bgi_b], LEN1024),
+            member(&[&key_a, &key_b], LEN1024),
         ),
         (
             "BatchGetItem",
             json!({ "RequestItems": { "ab": keys(), a1025.as_str(): keys() } }),
-            member(&[&bgi_a], LEN1024),
+            member(&[&key_a], LEN1024),
         ),
         (
             "BatchGetItem",
@@ -262,7 +262,7 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
         (
             "BatchWriteItem",
             json!({ "RequestItems": { "ab": write(), a1025.as_str(): write() } }),
-            member(&[&bgi_a], LEN1024),
+            member(&[&key_a], LEN1024),
         ),
         (
             "TransactWriteItems",

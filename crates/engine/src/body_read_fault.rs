@@ -18,14 +18,24 @@ use serde_json::Value;
 /// read into an input type. The service checks the JSON type of every member
 /// ahead of the constraints of the values (measured 2026-12-28 with a
 /// `TableName` over 1024 characters and another member of the wrong type), and
-/// a refusal that comes from a value, such as an enum fault, is not one.
+/// a refusal that comes from a value (an enum fault, a missing member) is not
+/// one.
 #[must_use]
 pub fn body_serialization_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     fn read<T: serde::de::DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
         let fault = crate::read_body::<T>(body.clone())
             .err()
             .map(crate::deserialize_error)?;
-        matches!(fault, DynamoDbError::SerializationException(_)).then_some(fault)
+        // A member that is missing or an enum variant that is unknown is a
+        // fault of a value, which the bound precedes.
+        match &fault {
+            DynamoDbError::SerializationException(m)
+                if !m.contains("missing field") && !m.contains("unknown variant") =>
+            {
+                Some(fault)
+            }
+            _ => None,
+        }
     }
     match operation {
         "GetItem" => read::<GetItemInput>(body),

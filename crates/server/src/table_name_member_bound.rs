@@ -21,6 +21,9 @@
 //! The service lists other constraint clauses beside the bound (`Limit` 0, a
 //! count over its maximum). This check answers the bound alone (#3012).
 //!
+//! A table ARN of another account, in the control plane operations, goes on to
+//! the authorization refusal (measured 2026-12-29).
+//!
 //! A deployment whose maximum name length is above 1024 can create longer
 //! names, so for it the bound is that maximum. An operation that does not
 //! model a top-level `TableName` ignores a stray one, as the service does.
@@ -62,6 +65,7 @@ pub(crate) fn check_member_bound(
     operation: &str,
     input: &Value,
     limits: &LimitsConfig,
+    account_id: &str,
 ) -> Result<(), DynamoDbError> {
     let max = MEMBER_MAX.max(limits.max_table_name_length);
     let refusal = match operation {
@@ -82,7 +86,12 @@ pub(crate) fn check_member_bound(
             _ => Ok(()),
         },
         _ if QUOTED_OPERATIONS.contains(&operation) => match name_of(input) {
-            Some(name) if name.encode_utf16().count() > max => {
+            // A table ARN of another account is refused by authorization first.
+            Some(name)
+                if name.encode_utf16().count() > max
+                    && !extenddb_core::arn::parse(name)
+                        .is_some_and(|r| r.account != account_id) =>
+            {
                 Err(DynamoDbError::ValidationException(validation_error(
                     name,
                     "tableName",
@@ -127,7 +136,7 @@ mod tests {
     const ITEM: &str = "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length less than or equal to 1024";
 
     fn run(operation: &str, body: &Value, limits: &LimitsConfig) -> Option<String> {
-        match check_member_bound(operation, body, limits) {
+        match check_member_bound(operation, body, limits, "123456789012") {
             Ok(()) => None,
             Err(
                 DynamoDbError::ValidationException(m) | DynamoDbError::SerializationException(m),
@@ -295,6 +304,59 @@ mod tests {
         );
         let enum_fault = json!({ "TableName": long, "Item": {}, "ReturnValues": "BAD" });
         assert_eq!(run("PutItem", &enum_fault, &limits).as_deref(), Some(ITEM));
+    }
+
+    #[test]
+    fn a_member_that_is_missing_or_an_unknown_variant_does_not_preempt_the_bound() {
+        let long = "a".repeat(1025);
+        let limits = LimitsConfig::default();
+        let cases = [
+            ("CreateTable", json!({ "TableName": long })),
+            (
+                "CreateTable",
+                json!({ "TableName": long, "BillingMode": "BAD", "KeySchema": [] }),
+            ),
+            (
+                "UpdateTable",
+                json!({ "TableName": long, "BillingMode": "BAD" }),
+            ),
+            ("UpdateTimeToLive", json!({ "TableName": long })),
+        ];
+        for (op, body) in cases {
+            assert_eq!(run(op, &body, &limits), Some(quoted(&long)), "{op}");
+        }
+        for op in ["PutItem", "GetItem", "DeleteItem"] {
+            let body = json!({ "TableName": long });
+            assert_eq!(run(op, &body, &limits).as_deref(), Some(ITEM), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_table_arn_of_another_account_goes_to_authorization_on_the_quoted_operations() {
+        let limits = LimitsConfig::default();
+        let name = format!(
+            "arn:aws:dynamodb:us-west-2:111122223333:table/{}",
+            "x".repeat(1100)
+        );
+        let own = format!(
+            "arn:aws:dynamodb:us-west-2:123456789012:table/{}",
+            "x".repeat(1100)
+        );
+        for op in QUOTED_OPERATIONS {
+            assert_eq!(answer(op, &name), None, "{op}");
+            assert_eq!(answer(op, &own), Some(quoted(&own)), "{op}");
+        }
+        for op in ITEM_OPERATIONS {
+            assert_eq!(answer(op, &name).as_deref(), Some(ITEM), "{op}");
+        }
+        assert!(
+            run(
+                "BatchGetItem",
+                &json!({ "RequestItems": { name.as_str(): {} } }),
+                &limits
+            )
+            .is_some()
+        );
     }
 
     #[test]

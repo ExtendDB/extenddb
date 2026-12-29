@@ -198,7 +198,12 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
-    crate::table_name_member_bound::check_member_bound(operation, input, &state.limits)?;
+    crate::table_name_member_bound::check_member_bound(
+        operation,
+        input,
+        &state.limits,
+        account_id,
+    )?;
     crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);

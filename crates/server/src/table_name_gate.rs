@@ -180,10 +180,7 @@ pub(crate) fn check_table_name_chars(
         "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            check_transact_items(input, &subs, true, account_id).or_else(|e| {
-                transact_member_bound(input, &subs)?;
-                Err(e)
-            })
+            check_transact_items(input, &subs, true, account_id)
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
@@ -578,28 +575,6 @@ fn check_transact_items(
         return Err(bare_names_error(&names, false));
     }
     Ok(())
-}
-
-/// The names over 1024 characters in the `TransactItems` members `subs`. The
-/// service answers them alone, ahead of a name outside the pattern and an ARN
-/// that the ARN rules refuse (measured 2026-12-03), so they replace the
-/// answer of [`check_transact_items`] when it refuses the request. As there,
-/// the bounds are the service's.
-fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbError> {
-    let items = input.get("TransactItems").and_then(Value::as_array);
-    extenddb_core::validation::table_name_length::check_transact_member_bound(
-        items
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .flat_map(|(i, item)| {
-                subs.iter().filter_map(move |sub| {
-                    let name = item.get(sub)?.get("TableName")?.as_str()?;
-                    Some((i, *sub, name))
-                })
-            }),
-        NAME_BOUNDS.1,
-    )
 }
 
 #[cfg(test)]
