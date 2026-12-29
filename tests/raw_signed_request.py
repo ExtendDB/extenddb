@@ -14,7 +14,10 @@ the error type and the message of the response.
 from __future__ import annotations
 
 import json
+import ssl
+from http.client import HTTPConnection, HTTPSConnection
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 from botocore.auth import SigV4Auth
@@ -73,13 +76,58 @@ def signed_post(
         if token_header is not None:
             headers_out["X-Amz-Security-Token"] = token_header
     # D4: the self-signed certificate from `extenddb init` cannot be verified.
+    verify = not endpoint.startswith("https://")
+    # requests (urllib3) refuses a header value with leading whitespace before
+    # sending it; the " " row needs a sender that puts the value on the wire.
+    if any(isinstance(v, str) and v != v.strip(" \t") for v in headers_out.values()):
+        return _http_client_post(endpoint, payload, headers_out, verify)
     return requests.post(
         endpoint,
         data=payload,
         headers=headers_out,
-        verify=not endpoint.startswith("https://"),
+        verify=verify,
         timeout=30,
     )
+
+
+class _RawResponse:
+    """The status, body and JSON answer of a request sent with http.client."""
+
+    def __init__(self, status_code: int, content: bytes) -> None:
+        self.status_code = status_code
+        self.content = content
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", "replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+def _http_client_post(
+    endpoint: str, payload: bytes, headers: dict, verify: bool
+) -> _RawResponse:
+    """Send a request whose header values requests refuses, such as a single space."""
+    parts = urlsplit(endpoint)
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    if parts.scheme == "https":
+        context = ssl.create_default_context() if verify else ssl._create_unverified_context()
+        conn: HTTPConnection = HTTPSConnection(parts.hostname, parts.port or 443, timeout=30, context=context)
+    else:
+        conn = HTTPConnection(parts.hostname, parts.port or 80, timeout=30)
+    try:
+        conn.putrequest("POST", path)
+        for key, value in headers.items():
+            conn.putheader(key, value)
+        conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders(payload)
+        resp = conn.getresponse()
+        return _RawResponse(resp.status, resp.read())
+    finally:
+        conn.close()
 
 
 def answer(resp: requests.Response) -> tuple[int, str, str]:

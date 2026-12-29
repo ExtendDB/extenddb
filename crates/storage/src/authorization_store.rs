@@ -65,10 +65,12 @@ pub trait AuthorizationStore: Send + Sync {
     /// or not it has expired: authentication refuses a request signed with an
     /// expired session's key before authorization reads the session's data,
     /// so this read does not check the expiry again. Authentication answers
-    /// `ExpiredTokenException`, or `UnrecognizedClientException` when it
-    /// finds the key in neither the credential cache nor the store (the
-    /// `MongoDB` store's TTL index on `iam_sessions.expires_at` deletes
-    /// expired sessions). A key that authentication accepted and that this
+    /// `ExpiredTokenException` for an expired session that presents a token,
+    /// or `UnrecognizedClientException` when the request presents no token
+    /// header or an empty or ASCII-whitespace-only one, or when it finds the
+    /// key in neither the credential cache nor the store (the `MongoDB`
+    /// store's TTL index on `iam_sessions.expires_at` deletes expired
+    /// sessions). A key that authentication accepted and that this
     /// read finds no session for (the session was removed in between) is
     /// refused by authorization, not judged without the session's data.
     fn fetch_session_data(
