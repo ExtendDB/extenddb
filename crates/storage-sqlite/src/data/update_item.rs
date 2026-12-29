@@ -117,6 +117,15 @@ impl SqliteEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
+        // The local index entries the update changes follow the index key checks.
+        validation::validate_update_entries_size(
+            old.as_ref(),
+            &item,
+            &key_info.key_schema,
+            &key_info.local_secondary_indexes,
+            self.max_item_size_bytes,
+        )
+        .map_err(|e| StorageError::Validation(e.to_string()))?;
 
         // REMOVE and DELETE on a key that holds no item change nothing: the
         // service writes no item and emits no stream record (issue #478). The

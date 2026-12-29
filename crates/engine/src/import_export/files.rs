@@ -197,7 +197,7 @@ pub(super) async fn import_table(
             error_count += 1;
             continue;
         }
-        if let Err(e) = validate_item_size(&item, ctx.limits.max_item_size_bytes) {
+        if let Err(e) = validate_item_size(&item, &[], ctx.limits.max_item_size_bytes) {
             tracing::warn!(
                 import_arn = ?import_arn,
                 table_name = ?table_name,

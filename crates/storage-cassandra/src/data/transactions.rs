@@ -881,8 +881,16 @@ impl CassandraEngine {
 
                 // Validate item size
                 const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
-                validation::validate_item_size(&item, MAX_ITEM_SIZE_BYTES)
+                validation::validate_item_size(&item, &[], MAX_ITEM_SIZE_BYTES)
                     .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
+                validation::validate_update_entries_size(
+                    existing.as_ref(),
+                    &item,
+                    &key_info.key_schema,
+                    &key_info.local_secondary_indexes,
+                    MAX_ITEM_SIZE_BYTES,
+                )
+                .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
 
                 // For new items, check partition_max_delete_timestamp
                 if existing.is_none() {

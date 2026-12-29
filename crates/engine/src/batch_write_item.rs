@@ -667,8 +667,14 @@ fn validate_request(
             &key_info.attribute_definitions,
         )?;
         validate_item_nesting_depth(&put.item)?;
-        validate_item_size(&put.item, limits.max_item_size_bytes)?;
+        validate_item_size(&put.item, &[], limits.max_item_size_bytes)?;
         validate_key_sizes(&put.item, &key_info.key_schema, limits)?;
+        // The local index entries follow the table key sizes.
+        validate_item_size(
+            &put.item,
+            &key_info.local_secondary_indexes,
+            limits.max_item_size_bytes,
+        )?;
         extenddb_core::validation::validate_vector_write(
             &put.item,
             &key_info.vector_indexes,

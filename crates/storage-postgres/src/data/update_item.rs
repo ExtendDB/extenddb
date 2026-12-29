@@ -199,6 +199,9 @@ impl PostgresEngine {
                 Err(e) => return Err(e),
             }
 
+            // The item before the update, for its local index entries.
+            let before = (!key_info.local_secondary_indexes.is_empty() && old_json.is_some())
+                .then(|| item.clone());
             // Apply update actions and validate the resulting image against the
             // table's vector indexes: vector validity is a property of the stored
             // value, and expression-form checks cannot cover if_not_exists /
@@ -240,6 +243,16 @@ impl PostgresEngine {
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
                 refuse_nul_index_keys(&item, &indexes)?;
             }
+            // The local index entries the update changes follow the index key
+            // checks.
+            validation::validate_update_entries_size(
+                before.as_ref(),
+                &item,
+                &key_info.key_schema,
+                &key_info.local_secondary_indexes,
+                self.max_item_size_bytes,
+            )
+            .map_err(|e| StorageError::Validation(e.to_string()))?;
 
             // REMOVE and DELETE on a key that holds no row change nothing: the
             // service writes no item and emits no stream record (issue #478).

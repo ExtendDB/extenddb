@@ -5,6 +5,7 @@ pub mod index_budget;
 mod key_attribute_names;
 mod key_definitions;
 mod key_size;
+mod local_index_size;
 pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
@@ -1770,6 +1771,7 @@ pub fn validate_put_item(
     limits: &LimitsConfig,
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
+    local_indexes: &[crate::types::IndexInfo],
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
 
@@ -1787,7 +1789,7 @@ pub fn validate_put_item(
     // ahead of the table lookup, so the handler runs it before this.
     validate_item_keys(&input.item, key_schema, attr_defs)?;
 
-    let size = item_size_bytes(&input.item);
+    let size = local_index_size::sized_item_bytes(&input.item, local_indexes);
     if size > limits.max_item_size_bytes {
         return Err(DynamoDbError::ValidationException(
             "Item size has exceeded the maximum allowed size".to_owned(),
@@ -2954,16 +2956,18 @@ fn check_key_size(
     Ok(())
 }
 
-/// Validate that an item does not exceed the maximum allowed size.
-///
-/// Called by the storage layer after applying update expressions to ensure
-/// the resulting item is within the 400 KB limit.
+/// Validate that an item, with its entries in `local_indexes`, does not exceed
+/// the maximum allowed size.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` if the item exceeds the limit.
-pub fn validate_item_size(item: &Item, max_bytes: usize) -> Result<(), DynamoDbError> {
-    let size = item_size_bytes(item);
+pub fn validate_item_size(
+    item: &Item,
+    local_indexes: &[crate::types::IndexInfo],
+    max_bytes: usize,
+) -> Result<(), DynamoDbError> {
+    let size = local_index_size::sized_item_bytes(item, local_indexes);
     if size > max_bytes {
         return Err(DynamoDbError::ValidationException(
             "Item size has exceeded the maximum allowed size".to_owned(),
@@ -3080,6 +3084,31 @@ pub fn validate_transact_update_item_size(
     max_bytes: usize,
 ) -> Result<(), DynamoDbError> {
     if item_size_bytes(finished) > max_bytes {
+        return Err(DynamoDbError::ValidationException(
+            ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Size the finished item of an update with the entries in `local_indexes`
+/// that the update changes, with the update wording. The service runs this
+/// after the index key checks of the finished item. `old` is the item before
+/// the update, `None` for a new item.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` when the finished item and its
+/// changed entries exceed `max_bytes`.
+pub fn validate_update_entries_size(
+    old: Option<&Item>,
+    finished: &Item,
+    table_key: &[KeySchemaElement],
+    local_indexes: &[crate::types::IndexInfo],
+    max_bytes: usize,
+) -> Result<(), DynamoDbError> {
+    let entries = local_index_size::changed_entries_size(old, finished, table_key, local_indexes);
+    if item_size_bytes(finished) + entries > max_bytes {
         return Err(DynamoDbError::ValidationException(
             ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
         ));

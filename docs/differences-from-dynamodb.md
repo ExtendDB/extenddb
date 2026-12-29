@@ -292,6 +292,16 @@ In TransactWriteItems, an `Update` whose finished item passes the limit gets a
 with `ValidationException` before the transaction runs (measured on 2026-12-10
 and 2026-12-12). ExtendDB checks only the finished item there (#937).
 
+On a table with local secondary indexes, each index entry of the item counts
+toward the limit too (measured on 2026-12-29). An item has an entry only when it
+holds the index sort key. An `ALL` entry is the whole item. When a write puts
+the whole item, a `KEYS_ONLY` entry is the table partition key and the index
+sort key, and an `INCLUDE` entry adds each projected attribute that the item
+holds; a key attribute named in `NonKeyAttributes` counts again. An update
+counts only the entries that it changes. Such an entry holds the table key, the
+index sort key and the projected attributes, each once. A global secondary index
+adds nothing.
+
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
 | `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. A transacted `Update` whose statement passes the limit runs, where the service refuses it (#937). Cassandra sizes every update on the finished item against a fixed 409,600 bytes. MongoDB applies no item-size limit on updates. |

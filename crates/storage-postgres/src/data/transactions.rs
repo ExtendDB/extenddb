@@ -809,6 +809,18 @@ async fn execute_transact_write_op(
                         NUL_IN_KEY,
                     )));
                 }
+                // The local index entries the update changes follow the index
+                // key checks.
+                validation::validate_update_entries_size(
+                    base,
+                    &item,
+                    &key_info.key_schema,
+                    &key_info.local_secondary_indexes,
+                    max_item_size_bytes,
+                )
+                .map_err(|e| {
+                    TxnOpError::Cancel(CancellationReason::validation_error(e.to_string()))
+                })?;
                 Ok(item)
             };
             // Evaluate condition against empty item if non-existent (DynamoDB semantics)
