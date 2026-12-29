@@ -136,7 +136,7 @@ impl BuiltinAuthProvider {
         }
     }
 
-    /// Skip the ±15 minute `X-Amz-Date` check; the signature is still verified.
+    /// Skip the `X-Amz-Date` clock check; the signature is still verified.
     /// A captured request can then be replayed at any time: dev-mode only.
     #[must_use]
     pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
@@ -177,7 +177,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // Neither check reads the stored credential, so running them first
         // leaves the S-5 timing argument below unchanged.
         //
-        // Validate timestamp (within 15 minutes). The X-Amz-Date value it
+        // Validate timestamp (within 15 minutes, 5 for an item operation). The X-Amz-Date value it
         // returns is what the scope date is compared against.
         let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
 

@@ -17,6 +17,51 @@ use super::signing_key;
 /// Maximum allowed clock skew between client and server (±15 minutes).
 const MAX_CLOCK_SKEW_SECS: i64 = 15 * 60;
 
+/// Maximum allowed clock skew for the ten item operations (±5 minutes).
+///
+/// Measured 2026-12-29 in us-east-1 on signed requests that name a table that
+/// does not exist, each sent twice: `PutItem`, `GetItem`, `DeleteItem`,
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `BatchWriteItem`,
+/// `TransactGetItems` and `TransactWriteItems` accept a date 298 s from the
+/// clock and refuse one 305 s from it; every other operation accepts a date
+/// 14 minutes from the clock.
+const ITEM_OPERATION_CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+/// The allowed clock skew for the request, by the operation `X-Amz-Target`
+/// names.
+///
+/// shortcut: the service uses the shorter window only for a request whose
+/// body is valid for the operation (a `GetItem` with body `{}` is accepted 6
+/// minutes from the clock and answers its `ValidationException`). The body is
+/// not read here, so an invalid body gets the shorter window too. Revisit
+/// with the same fix as the `Authorization` parse in `parse.rs`.
+fn max_clock_skew_secs(headers: &HeaderMap) -> i64 {
+    let item_operation = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+        .is_some_and(|operation| {
+            matches!(
+                operation,
+                "PutItem"
+                    | "GetItem"
+                    | "DeleteItem"
+                    | "UpdateItem"
+                    | "Query"
+                    | "Scan"
+                    | "BatchGetItem"
+                    | "BatchWriteItem"
+                    | "TransactGetItems"
+                    | "TransactWriteItems"
+            )
+        });
+    if item_operation {
+        ITEM_OPERATION_CLOCK_SKEW_SECS
+    } else {
+        MAX_CLOCK_SKEW_SECS
+    }
+}
+
 /// The scope complaint for a date that is not the `YYYYMMDD` prefix of
 /// `X-Amz-Date`, with the trailing period and space the service sends.
 pub(crate) const SCOPE_DATE_COMPLAINT: &str =
@@ -156,11 +201,12 @@ pub fn verify_signature(
     Ok(())
 }
 
-/// Validate the request timestamp is within ±15 minutes of now.
+/// Validate the request timestamp is within ±15 minutes of now, or ±5 minutes
+/// for an item operation.
 ///
 /// Returns the `X-Amz-Date` value, which the caller passes to `check_scope`.
 ///
-/// `ignore_clock_skew` skips the ±15 minute comparison, not the format check.
+/// `ignore_clock_skew` skips the clock comparison, not the format check.
 ///
 /// # Errors
 ///
@@ -191,7 +237,7 @@ pub fn validate_timestamp(
     }
 
     let skew = (now - request_epoch).abs();
-    if skew > MAX_CLOCK_SKEW_SECS {
+    if skew > max_clock_skew_secs(headers) {
         return Err(DynamoDbError::UnrecognizedClientException(
             "Signature expired: the signature is too old or the request date is too far in the future.".to_owned(),
         ));
@@ -278,6 +324,95 @@ mod tests {
             validate_timestamp(&make_headers("20210101T000000z"), true),
             Err(DynamoDbError::IncompleteSignature(_))
         ));
+    }
+
+    /// Headers dated `offset_secs` from now, naming `operation` of the
+    /// `DynamoDB_20120810` service.
+    fn headers_for(operation: &str, offset_secs: i64) -> HeaderMap {
+        let t = time::OffsetDateTime::now_utc() + time::Duration::seconds(offset_secs);
+        let date = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        let mut h = make_headers(&date);
+        h.insert(
+            "x-amz-target",
+            format!("DynamoDB_20120810.{operation}").parse().unwrap(),
+        );
+        h
+    }
+
+    const ITEM_OPERATIONS: [&str; 10] = [
+        "PutItem",
+        "GetItem",
+        "DeleteItem",
+        "UpdateItem",
+        "Query",
+        "Scan",
+        "BatchGetItem",
+        "BatchWriteItem",
+        "TransactGetItems",
+        "TransactWriteItems",
+    ];
+
+    #[test]
+    fn an_item_operation_refuses_a_date_over_five_minutes_from_now() {
+        for operation in ITEM_OPERATIONS {
+            for offset in [-360, 360] {
+                assert!(
+                    matches!(
+                        validate_timestamp(&headers_for(operation, offset), false),
+                        Err(DynamoDbError::UnrecognizedClientException(_))
+                    ),
+                    "{operation} at {offset} s"
+                );
+            }
+            for offset in [-290, 290] {
+                assert!(
+                    validate_timestamp(&headers_for(operation, offset), false).is_ok(),
+                    "{operation} at {offset} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn another_operation_keeps_the_fifteen_minute_window() {
+        for operation in [
+            "DescribeTable",
+            "ListTables",
+            "ExecuteStatement",
+            "NoSuchOperation",
+        ] {
+            assert!(
+                validate_timestamp(&headers_for(operation, 840), false).is_ok(),
+                "{operation} 14 minutes ahead"
+            );
+            assert!(
+                validate_timestamp(&headers_for(operation, -840), false).is_ok(),
+                "{operation} 14 minutes back"
+            );
+            assert!(
+                validate_timestamp(&headers_for(operation, 960), false).is_err(),
+                "{operation} 16 minutes ahead"
+            );
+        }
+        assert!(validate_timestamp(&make_headers("20210101T000000Z"), false).is_err());
+    }
+
+    #[test]
+    fn a_target_of_another_service_keeps_the_fifteen_minute_window() {
+        let mut h = headers_for("GetItem", 840);
+        h.insert(
+            "x-amz-target",
+            "DynamoDBStreams_20120810.GetItem".parse().unwrap(),
+        );
+        assert!(validate_timestamp(&h, false).is_ok());
     }
 
     #[test]
