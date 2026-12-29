@@ -321,6 +321,10 @@ impl Parser {
         let before = self.first_value_state();
         let args = self.call_args();
         let bag_in_args = self.first_value_state().0 != before.0;
+        // The call comes ahead of a refusal of its arguments that the parse
+        // read past (measured 2026-12-29: `list_append(l, [-b])` and
+        // `size(<<'a','a'>>)` name the call).
+        self.forget_values_since(&before);
         self.restore_first_value(before);
         if let Err(e) = args
             && (e.is_syntax() || !bag_in_args)

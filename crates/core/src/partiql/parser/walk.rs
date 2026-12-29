@@ -135,7 +135,7 @@ use super::{
     EXISTS_OUTSIDE_TRANSACTION, IN_OPERANDS, PARAMETER_COUNT_MISMATCH, PResult, ParseError, Parser,
     Statement,
 };
-use crate::partiql::ast::Operand;
+use crate::partiql::ast::{ArithOp, Operand};
 use crate::partiql::from_path;
 use crate::partiql::values::{EMPTY_BAG, SetTokens, set_value_refusal};
 
@@ -177,6 +177,12 @@ pub(super) struct Findings {
     /// value, which the service refuses ahead of an empty bag written after
     /// it.
     set_repeated_in_where: bool,
+    /// The refusal of the first such number set in the condition. The
+    /// engine reports it after the parse, ahead of the refusals of the SET
+    /// values (measured 2026-12-29: `SET x = -0.0 WHERE ... v = <<1, 1.0>>`
+    /// gets the set), so the parser reports it when it would report one of
+    /// those.
+    where_repeated_set: Option<String>,
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
@@ -194,6 +200,13 @@ pub(super) struct Findings {
     /// breaks an item number rule. The engine reports that number once the
     /// statement parses.
     value_rule_number: bool,
+    /// The refusal of the first arithmetic on a literal that is not a number
+    /// (see [`Parser::note_arithmetic`]). It comes after the other refusals
+    /// of the values.
+    arithmetic_type_refusal: Option<String>,
+    /// The same text, kept when the arithmetic is read; it becomes the
+    /// refusal only when a sign is read after it.
+    arithmetic_type_candidate: Option<String>,
     /// Whether arithmetic on a literal, or on a `?` bound to a value, that is
     /// not a number was read before the operator count of the SET values (see
     /// [`Parser::note_arithmetic`]).
@@ -231,6 +244,10 @@ enum Part {
     Values,
     AfterWhere,
 }
+
+/// What [`Parser::first_value_state`] saves: the first value, whether a
+/// number broke an item number rule, and the first refusal of the values.
+pub(super) type FirstValueState = (Option<String>, bool, Option<String>);
 
 fn keep_first(slot: &mut Option<String>, message: &str) {
     if slot.is_none() {
@@ -280,9 +297,22 @@ impl Parser {
     /// 301st operator gets the sign's text), and its walk meets the arguments
     /// of a call before the call (measured 2026-11-02, see the module
     /// comment), so this check does not count them.
+    ///
+    /// Arithmetic on a value that is not a number, read before the sign with
+    /// no other refusal of the values ahead of it, is reported first: the
+    /// translation reports it then (measured 2026-12-29: `SET a = 'x' + 1, w
+    /// = -b` and `SET w = -('x' + 1)` get the operand type, `SET w = -b, a =
+    /// 'x' + 1` and `SET w = 'x' + -b` the sign).
     pub(super) fn defer_sign(&mut self, message: &str) {
         if self.part() == Part::Values && self.value_operators - self.open_operators > MAX_OPERATORS
         {
+            return;
+        }
+        if self.part() == Part::Values
+            && self.found.values.is_none()
+            && self.found.arithmetic_type_first
+        {
+            self.found.arithmetic_type_refusal = self.found.arithmetic_type_candidate.clone();
             return;
         }
         if self.part() == Part::Values && self.found.values.is_none() {
@@ -290,6 +320,37 @@ impl Parser {
             self.found.values_is_sign = true;
         } else {
             self.defer(message);
+        }
+    }
+
+    /// Keep a refusal of a literal that the parse reads past. In the SET and
+    /// VALUE parts a number that breaks an item number rule written before
+    /// it comes first, and is left to the engine (measured 2026-12-29:
+    /// `{'v': 1e126, 'w': -b}` and `SET x = 1e126, w = <<'a','a'>>` get the
+    /// overflow).
+    pub(super) fn defer_value_refusal(&mut self, message: &str) {
+        if self.part() != Part::Values || !self.found.value_rule_number {
+            self.defer(message);
+        }
+    }
+
+    /// Forget the refusals of the values kept since `state`: a call that the
+    /// statement refuses as a whole comes ahead of its arguments' own.
+    pub(super) fn forget_values_since(&mut self, state: &FirstValueState) {
+        self.found.values.clone_from(&state.2);
+    }
+
+    /// Put `new` in place of the refusal `old` of the part being read, when
+    /// `old` is the one kept.
+    pub(super) fn replace_deferred(&mut self, old: &str, new: String) {
+        let slot = match self.part() {
+            Part::BeforeWhere => &mut self.found.before_where,
+            Part::Where => &mut self.found.walk,
+            Part::Values => &mut self.found.values,
+            Part::AfterWhere => &mut self.found.after_where,
+        };
+        if slot.as_deref() == Some(old) {
+            *slot = Some(new);
         }
     }
 
@@ -342,7 +403,7 @@ impl Parser {
     /// 400 and 1000 groups, and at 151 and 300 calls round as many groups).
     /// Past 301 operators of the SET value the count is reported too; the
     /// service's answer there is not measured.
-    pub(super) fn note_arithmetic(&mut self, left: &Operand, right: &Operand) {
+    pub(super) fn note_arithmetic(&mut self, left: &Operand, op: ArithOp, right: &Operand) {
         let not_a_number = |operand: &Operand| match operand {
             Operand::Parameter(index) => self.parameter_not_numbers.get(*index) == Some(&true),
             operand => operand.not_a_number(&[]).is_some(),
@@ -356,6 +417,22 @@ impl Parser {
             && (not_a_number(left) || not_a_number(right))
         {
             self.found.arithmetic_type_first = true;
+            // A literal is named here, so that the statement is refused
+            // before the caller's permissions are checked, as the service
+            // does; a `?` is left to the translation.
+            if self.found.arithmetic_type_candidate.is_none()
+                && let Some(value) = left.not_a_number(&[]).or_else(|| {
+                    (!matches!(left, Operand::Parameter(_)))
+                        .then(|| right.not_a_number(&[]))
+                        .flatten()
+                })
+            {
+                let symbol = if op == ArithOp::Add { "+" } else { "-" };
+                self.found.arithmetic_type_candidate = Some(format!(
+                    "Incorrect operand type for operator or function; operator or function: {symbol}, operand type: {}",
+                    crate::expression::attribute_type_code(value)
+                ));
+            }
         }
     }
 
@@ -385,15 +462,23 @@ impl Parser {
 
     /// What [`Parser::note_first_value`] has kept, to hand back to
     /// [`Parser::restore_first_value`].
-    pub(super) fn first_value_state(&self) -> (Option<String>, bool) {
-        (self.found.value_first.clone(), self.found.value_rule_number)
+    pub(super) fn first_value_state(&self) -> FirstValueState {
+        (
+            self.found.value_first.clone(),
+            self.found.value_rule_number,
+            self.found.values.clone(),
+        )
     }
 
     /// Forget what [`Parser::note_first_value`] kept since `state`: the
     /// arguments of a call the statement refuses as a whole do not count.
-    pub(super) fn restore_first_value(&mut self, state: (Option<String>, bool)) {
+    pub(super) fn restore_first_value(&mut self, state: FirstValueState) {
         if self.found.value_first != state.0 {
-            (self.found.value_first, self.found.value_rule_number) = state;
+            (
+                self.found.value_first,
+                self.found.value_rule_number,
+                self.found.values,
+            ) = state;
         }
     }
 
@@ -477,9 +562,15 @@ impl Parser {
                 }
                 Some(refusal) => keep_first(&mut self.found.values, &refusal),
                 None => {
+                    // The service takes a number of 39 to 41 digits and
+                    // rounds it (measured 2026-12-29), so it does not come
+                    // ahead of a refusal written after it.
                     self.found.value_rule_number =
                         crate::partiql::number::literal_number_refusal(&number.text, path)
-                            .is_some();
+                            .is_some_and(|refusal| {
+                                !refusal
+                                    .starts_with(crate::partiql::number::TOO_MANY_DIGITS_MESSAGE)
+                            });
                 }
             },
             _ => {}
@@ -495,6 +586,7 @@ impl Parser {
     pub(super) fn note_repeated_number_set(&mut self, refusal: String) {
         if self.in_where {
             self.found.set_repeated_in_where = true;
+            keep_first(&mut self.found.where_repeated_set, &refusal);
         } else if self.in_values {
             self.note_first_value(refusal);
         }
@@ -575,7 +667,15 @@ impl Parser {
             // form that no mark names, such as a CASE in a list, keeps its
             // syntax error. Neither is measured. Upgrade when the parser
             // reads every SET value the service reads (#887).
-            Err(e) if e.is_syntax() => {
+            // A token the statement cannot end with after a RETURNING clause
+            // comes after the refusals of the values (measured 2026-12-29:
+            // `SET a = <<1,1>> WHERE ... RETURNING ALL OLD a` is the bag).
+            Err(e)
+                if e.is_syntax()
+                    && !(self.returning_read
+                        && e.message.ends_with("Unexpected token after expression")
+                        && (found.values.is_some() || found.value_first.is_some())) =>
+            {
                 return match found.values {
                     Some(call) if found.values_is_set_call && found.unread_value => {
                         Err(ParseError::new(call))
@@ -586,6 +686,7 @@ impl Parser {
             Ok(Statement::Exists(_)) if self.refuse_exists => {
                 return Err(ParseError::new(EXISTS_OUTSIDE_TRANSACTION));
             }
+            Err(_) if self.returning_read => Part::AfterWhere,
             Err(_) => self.part(),
             Ok(_) => Part::AfterWhere,
         };
@@ -613,7 +714,14 @@ impl Parser {
         if reached >= Part::Values {
             // A refusal the parse stops at, or one the parser keeps, is
             // reported after the first empty bag or call written ahead of it.
-            let values = match (found.value_first, found.values) {
+            let values = match (
+                found.value_first,
+                found.values.or_else(|| {
+                    (!found.value_rule_number && found.set_number.is_none())
+                        .then(|| found.arithmetic_type_refusal.clone())
+                        .flatten()
+                }),
+            ) {
                 (Some(first), values) if values.is_some() || result.is_err() => Some(first),
                 (_, Some(sign)) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
                 // A refusal that stopped the parse after the call comes after
@@ -623,6 +731,17 @@ impl Parser {
                     None
                 }
                 (_, values) => values,
+            };
+            // The checks of the condition made once the statement parses
+            // come ahead of those refusals (measured 2026-12-29: `SET x =
+            // -0.0 WHERE ... v = v` and `SET x = <<'a','a'>> WHERE ... v =
+            // <<1, 1.0>>` get the condition's refusal).
+            let values = match values {
+                Some(values) if result.is_ok() && condition => found
+                    .where_repeated_set
+                    .or_else(|| found.distinct_operand.clone())
+                    .or(Some(values)),
+                values => values,
             };
             refusal = refusal.or(values);
         }

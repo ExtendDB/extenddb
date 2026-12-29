@@ -464,6 +464,7 @@ impl Parser {
         if !self.eat_keyword("RETURNING") {
             return Ok(None);
         }
+        self.returning_read = true;
         let modified = self.eat_keyword("MODIFIED");
         if !modified && !self.eat_keyword("ALL") {
             return Err(Self::returning_element());

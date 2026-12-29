@@ -45,14 +45,17 @@ impl Parser {
                         )));
                     }
                 };
-                if map.contains_key(&key) {
-                    self.refuse_duplicate_key(&key, path, &open);
-                }
+                let duplicate = map.contains_key(&key);
                 self.bump();
                 if !self.eat(&TokenKind::Colon) {
                     return Err(ParseError::well_formed("Expected : in map literal"));
                 }
                 let val = self.literal_value(&format!("{path}.{key}"))?;
+                // The refusal of the value is read first (measured
+                // 2026-12-29: `{'w': 1, 'w': -b}` is the sign).
+                if duplicate {
+                    self.refuse_duplicate_key(&key, path, &open);
+                }
                 map.insert(key, val);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -89,10 +92,8 @@ impl Parser {
                         )));
                     }
                 };
-                if pairs.iter().any(|(name, _)| *name == key) {
-                    let second = self.span();
-                    self.refuse_duplicate_key(&key, LITERAL_ROOT, &second);
-                }
+                let second = self.span();
+                let duplicate = pairs.iter().any(|(name, _)| *name == key);
                 self.bump();
                 if !self.eat(&TokenKind::Colon) {
                     return Err(ParseError::well_formed("Expected : in item value"));
@@ -102,6 +103,9 @@ impl Parser {
                     self.bump();
                     Operand::Parameter(self.take_param_index())
                 } else if let Some(refusal) = self.function_as_item_value() {
+                    if duplicate {
+                        self.refuse_duplicate_key(&key, LITERAL_ROOT, &second);
+                    }
                     return Err(refusal);
                 } else if let TokenKind::Ident(name) = &self.peek().kind
                     && self.at_name_in_literal(name)
@@ -119,6 +123,9 @@ impl Parser {
                 } else {
                     Operand::Literal(self.literal_value(LITERAL_ROOT)?)
                 };
+                if duplicate {
+                    self.refuse_duplicate_key(&key, LITERAL_ROOT, &second);
+                }
                 pairs.push((key, val));
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -177,6 +184,10 @@ impl Parser {
         // echoes the whole collection ("Input collection [a, a] ...").
         let mut members: Vec<String> = Vec::new();
         let empty = matches!(self.peek().kind, TokenKind::RDoubleAngle);
+        // A number that breaks an item number rule written before the bag
+        // comes ahead of its refusal; one of its own members does not.
+        let rule_before = self.first_value_state().1;
+        let mut signed = false;
         if !matches!(self.peek().kind, TokenKind::RDoubleAngle) {
             loop {
                 // A parameter as a member parses and is refused at its
@@ -186,6 +197,27 @@ impl Parser {
                     self.bump();
                     self.take_param_index();
                     self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                } else if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus)
+                    && self.signed_number_ends[self.pos].is_none()
+                {
+                    // A sign before a member that is not a number is refused
+                    // at the sign, and the operand is read (measured
+                    // 2026-12-29: `<<-b>>` is the bag text at the sign,
+                    // `<<1, -b>>` is `Neg` at the sign, `<<-)>>` a syntax
+                    // error).
+                    let at = self.span();
+                    let refusal = if members.is_empty() {
+                        format!("{BAG_MEMBER_TYPES} at {at}")
+                    } else {
+                        let name = if matches!(self.peek().kind, TokenKind::Plus) {
+                            "Pos"
+                        } else {
+                            "Neg"
+                        };
+                        format!("Unsupported data type: {name} under key {path} at {at}")
+                    };
+                    self.refuse_sign_operand(&refusal, path, false)?;
+                    signed = true;
                 } else {
                     match self.literal_value(path)? {
                         AttributeValue::S(s) => {
@@ -223,20 +255,45 @@ impl Parser {
                 self.note_first_value(EMPTY_BAG.to_owned());
             }
         }
-        if saw_string && saw_number {
-            return Err(ParseError::new(BAG_MEMBER_TYPES));
-        }
         let distinct = if saw_number {
             numbers.len()
         } else {
             strings.len()
         };
-        if distinct != members.len() {
-            return Err(ParseError::new(if saw_number {
+        let refusal = if saw_string && saw_number {
+            Some(BAG_MEMBER_TYPES.to_owned())
+        } else if distinct != members.len() {
+            Some(if saw_number {
                 number_set_duplicates(&members, path)
             } else {
                 duplicate_bag_message(&members)
-            }));
+            })
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            // In the SET and VALUE parts the parse reads on: the service
+            // reports the faults of the WHERE condition first, and the
+            // refusals of the values in written order (measured 2026-12-29:
+            // `SET w = <<'a','a'>> WHERE ... v = <<>>` is the empty bag).
+            if !self.in_values || self.in_where {
+                return Err(ParseError::new(refusal));
+            }
+            self.note_first_value(refusal.clone());
+            // A number that breaks a rule in the bag itself comes ahead of a
+            // repeated member, not ahead of a bag of two types (measured
+            // 2026-12-29: `<<1, 1, 1e126>>` is the overflow, `<<'a', 1e126>>`
+            // the bag type).
+            let rule_wins = rule_before || (!saw_string && self.first_value_state().1);
+            if !rule_wins {
+                self.defer(&refusal);
+            }
+            // A stand-in the engine accepts as a set, in case a number
+            // written before the bag is the refusal that is reported.
+            return Ok(bag_stand_in(saw_number && !saw_string, numbers, strings));
+        }
+        if signed {
+            return Ok(bag_stand_in(saw_number && !saw_string, numbers, strings));
         }
         if saw_number {
             // A set with a member twice in value (`<<1.50, 1.5>>`) is refused
@@ -287,6 +344,7 @@ impl Parser {
                 self.bump();
                 Ok(AttributeValue::S(s))
             }
+            TokenKind::Plus | TokenKind::Minus => self.signed_literal(path),
             TokenKind::LBrace => Ok(AttributeValue::M(self.map_literal(path)?)),
             TokenKind::LBracket => Ok(AttributeValue::L(self.list_literal(path)?)),
             TokenKind::LDoubleAngle => self.bag_literal(path),
@@ -318,6 +376,104 @@ impl Parser {
             }
             _ => Err(ParseError::well_formed("Expected a literal value")),
         }
+    }
+
+    /// A sign before a value that is not a number, at `path`: the operand is
+    /// read and the sign is refused at its position, naming it in lower case
+    /// at the root of the value and capitalized inside it (measured
+    /// 2026-12-29: `{'w': -b}` is `neg under key root`, `{'m': {'k': +b}}`
+    /// is `Pos under key root.k`, `[-b]` is `Neg under key root[0]`, also as
+    /// a SET value and in a WHERE literal). A second sign is read as part of
+    /// the operand (`- -b` names the first), `--b` is a comment.
+    fn signed_literal(&mut self, path: &str) -> PResult<AttributeValue> {
+        let at = self.span();
+        let name = match (self.peek().kind.clone(), path == LITERAL_ROOT) {
+            (TokenKind::Plus, true) => "pos",
+            (TokenKind::Plus, false) => "Pos",
+            (_, true) => "neg",
+            (_, false) => "Neg",
+        };
+        let refusal = format!("Unsupported data type: {name} under key {path} at {at}");
+        self.refuse_sign_operand(&refusal, path, true)?;
+        Ok(AttributeValue::Null)
+    }
+
+    /// Read the sign at the current token, and the operand after it, and keep
+    /// `refusal` for the sign. An Ion literal operand is refused instead, at
+    /// its position (measured 2026-12-29: ``-`1` `` is the Ion text). In the
+    /// SET and VALUE parts, an arithmetic operator written after the operand
+    /// is refused instead, named at the operator (measured 2026-12-29:
+    /// `{'w': -b + 1}` is `plus under key root at 1:80:1`, nested `Times`).
+    fn refuse_sign_operand(&mut self, refusal: &str, path: &str, arithmetic: bool) -> PResult<()> {
+        self.bump();
+        while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            self.bump();
+        }
+        let operand_at = self.span();
+        if let TokenKind::Ion(text) = self.peek().kind.clone() {
+            self.bump();
+            self.defer_value_refusal(&format!(
+                "Ion Literals are not supported: {} under key {path} at {operand_at}",
+                super::terms::ion_type_name(&text)
+            ));
+        } else {
+            // An Ion literal in parentheses is refused as the Ion literal.
+            let mut ahead = self.pos;
+            while self
+                .tokens
+                .get(ahead)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+            {
+                ahead += 1;
+            }
+            if !self
+                .tokens
+                .get(ahead)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Ion(_)))
+            {
+                self.defer_value_refusal(refusal);
+            }
+            self.sign_operand()?;
+        }
+        while arithmetic && self.in_values && !self.in_where {
+            let name = match self.peek().kind {
+                TokenKind::Plus => "plus",
+                TokenKind::Minus => "minus",
+                TokenKind::Star => "times",
+                TokenKind::Slash => "divide",
+                TokenKind::Percent => "modulo",
+                TokenKind::Concat => "concat",
+                _ => break,
+            };
+            let name = if path == LITERAL_ROOT {
+                name.to_owned()
+            } else {
+                let mut chars = name.chars();
+                chars.next().map_or_else(String::new, |c| {
+                    c.to_ascii_uppercase().to_string() + chars.as_str()
+                })
+            };
+            let at = self.span();
+            self.replace_deferred(
+                refusal,
+                format!("Unsupported data type: {name} under key {path} at {at}"),
+            );
+            self.bump();
+            while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                self.bump();
+            }
+            self.sign_operand()?;
+        }
+        Ok(())
+    }
+
+    /// The operand after a sign: a number or an atom without a sign.
+    fn sign_operand(&mut self) -> PResult<()> {
+        if self.signed_number().is_none() {
+            let at = self.span();
+            self.unsigned_atom(&at)?;
+        }
+        Ok(())
     }
 
     /// A literal value in parentheses at `path`, with the current token on
@@ -381,6 +537,22 @@ impl Parser {
         self.defer(&format!(
             "Unsupported data type: Id under key {path} at {at}"
         ));
+    }
+}
+
+/// The value of a bag the parser refused and read past: a set the engine
+/// accepts, never stored since the statement is refused.
+fn bag_stand_in(
+    numbers_only: bool,
+    numbers: BTreeSet<String>,
+    strings: BTreeSet<String>,
+) -> AttributeValue {
+    if numbers_only {
+        AttributeValue::NS(numbers)
+    } else if strings.is_empty() {
+        AttributeValue::SS(BTreeSet::from(["a".to_owned()]))
+    } else {
+        AttributeValue::SS(strings)
     }
 }
 
