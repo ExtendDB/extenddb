@@ -179,3 +179,42 @@ fn batch_write_item_answers_the_same() {
         .extend(enum_member.as_object().unwrap().clone());
     assert_eq!(answer("batch", body), "serialization");
 }
+
+#[test]
+fn over_the_total_a_b_text_without_padding_still_comes_first() {
+    // Measured rows of TestBatchTotalCountOrder: over the total, the service
+    // reads the values again in request order, and `YQ` ahead of the type
+    // fault answers the length text.
+    let filler = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|i| json!({"PutRequest": {"Item": {"pk": {"S": format!("f{i}")}}}}))
+            .collect()
+    };
+    let text = |requests: Vec<Value>| {
+        let body = json!({"RequestItems": {TABLE: requests, "oracle-1104-missing-b": filler(13)}});
+        block_on(async {
+            let ctx = context(None).await;
+            match crate::batch_write_item::handle_batch_write_item(body, &ctx).await {
+                Err(DynamoDbError::SerializationException(text)) => text,
+                Err(other) => format!("{other:?}"),
+                Ok(_) => "ok".to_owned(),
+            }
+        })
+    };
+    let padding = "Base64 encoded length is expected a multiple of 4 bytes but found: 2";
+    for members in [
+        r#""b": {"B": "YQ"}, "v": {"S": 1}"#,
+        r#""b": {"B": "YQ"}, "v": {"SS": [1]}"#,
+    ] {
+        let mut requests = filler(12);
+        requests.push(put_request(members));
+        assert_eq!(text(requests), padding, "{members}");
+    }
+    let mut next_put = filler(11);
+    next_put.push(put_request(r#""b": {"B": "YQ"}"#));
+    next_put.push(put_request(r#""v": {"S": 1}"#));
+    assert_eq!(text(next_put), padding);
+    let mut type_first = filler(12);
+    type_first.push(put_request(r#""a": {"S": 1}, "b": {"B": "YQ"}"#));
+    assert_ne!(text(type_first), padding);
+}
