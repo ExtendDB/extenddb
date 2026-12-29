@@ -6,9 +6,10 @@ Measured on DynamoDB (us-east-1, 2026-12-18, each request twice):
   `{N,HD,DOUBLE,FLOAT}`. The service's order of the names varies, so the tests
   compare the set. It does so for a sum of literals, a sum that reads attributes,
   and a difference, and before the condition of the request.
-- ExecuteStatement names five types, `{HD, N, FLOAT, DOUBLE, INT}` on a GSI
-  made by CreateTable (43 of 43 samples; on a GSI added by UpdateTable it names
-  six, #2678, which these tests do not cover). ExecuteTransaction and BatchExecuteStatement name six, with DECIMAL.
+- ExecuteStatement names five types, `{HD, N, FLOAT, DOUBLE, INT}`, or six with
+  DECIMAL. The service chooses by table, on a GSI made by CreateTable and on one
+  added by UpdateTable alike, and keeps its choice for the life of the table.
+  ExtendDB names five. ExecuteTransaction and BatchExecuteStatement name six, with DECIMAL.
 - With more than one faulty index key, an UpdateExpression request reports the
   first index in byte order of the names, each index's key attributes in key
   schema order, whatever the order of the actions and the kind of operand. A
@@ -28,7 +29,7 @@ import time
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 HEAD = "One or more parameter values were invalid: Type mismatch for Index Key "
 UPDATE_SET = {"N", "HD", "DOUBLE", "FLOAT"}
@@ -229,4 +230,7 @@ class TestPartiQLUpdate:
         statement = "UPDATE \"{table}\" SET sa = na + 1 WHERE pk = 'k'"
         attr, expected, _, names, index = _parse(_partiql_message(dynamodb_client, arith_table, statement, surface))
         assert (attr, expected, index) == ("sa", "S", "gsi_b")
-        assert names == types
+        if surface == "statement" and _is_real_dynamodb():
+            assert names in (types, types | {"DECIMAL"})
+        else:
+            assert names == types

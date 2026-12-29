@@ -2553,9 +2553,8 @@ pub enum IndexKeyDialect {
     /// indexes are walked in name order, each one's key attributes in key
     /// schema order, whatever the order of the actions.
     UpdateExpression,
-    /// `ExecuteStatement`: five names, no `DECIMAL`. The service names six on
-    /// a GSI that `UpdateTable` added (#2678); ExtendDB keeps no record of how
-    /// a GSI was created and names five on every index.
+    /// `ExecuteStatement`: five names, no `DECIMAL`. The service names five or
+    /// six by table, whichever way a GSI was made; ExtendDB names five.
     ExecuteStatement,
     /// `ExecuteTransaction` and `BatchExecuteStatement`: six names.
     PartiqlWrite,
