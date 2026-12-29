@@ -228,18 +228,7 @@ pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
         .is_some_and(|operation| {
-            matches!(
-                operation,
-                "PutItem"
-                    | "GetItem"
-                    | "DeleteItem"
-                    | "UpdateItem"
-                    | "Query"
-                    | "Scan"
-                    | "BatchGetItem"
-                    | "TransactGetItems"
-                    | "TransactWriteItems"
-            )
+            operation != "BatchWriteItem" && super::item_body::ITEM_OPERATIONS.contains(&operation)
         })
 }
 

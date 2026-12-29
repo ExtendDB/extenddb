@@ -583,7 +583,7 @@ fn dev_mode_banner_lines(
     ];
     if ignore_clock_skew {
         lines.push(format!(
-            "  WARNING: {} is set: the 15-minute X-Amz-Date window is off, so a captured \
+            "  WARNING: {} is set: the X-Amz-Date window (15 minutes, 5 for an item operation) is off, so a captured \
              signed request can be replayed at any time. Keep this server on loopback.",
             dev_credentials::ENV_IGNORE_CLOCK_SKEW,
         ));

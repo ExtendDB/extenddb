@@ -13,6 +13,17 @@ DescribeLimits, DescribeEndpoints, DescribeTimeToLive, ExecuteStatement,
 ListTagsOfResource, DescribeContinuousBackups, DeleteTable and UpdateTable)
 accepts a date 14 minutes from the clock.
 
+The 5 minute window applies only when the body reads as the operation's input
+(every member of the JSON type its shape gives it, every required member
+present, every attribute value well formed). A body that fails that read keeps
+15 minutes and answers its own error. A body that reads and fails a later
+check (a table name that is too short, an unknown member, an empty Key) gets
+5 minutes. Measured on 2026-12-29, each request twice, 360 seconds from the
+clock.
+
+The refusal text is not pinned beyond its first words: the class and the full
+text differ from the service and are tracked in #805.
+
 These tests need a key that exists, so they run against extenddb with builtin
 auth and the management API.
 
@@ -57,6 +68,33 @@ _OTHER_BODIES = {
     "DescribeTimeToLive": {"TableName": _T},
     "ListTables": {},
     "DescribeLimits": {},
+    "BatchExecuteStatement": {"Statements": [{"Statement": f"SELECT * FROM {_T}"}]},
+    "ExecuteTransaction": {"TransactStatements": [{"Statement": f"SELECT * FROM {_T}"}]},
+    "ExecuteStatement": {"Statement": f"SELECT * FROM {_T}"},
+}
+# Bodies that fail the typed read of the operation: 15 minutes.
+_UNTYPED_BODIES = {
+    "empty attribute value": ("GetItem", {"TableName": _T, "Key": {"pk": {}}}),
+    "two descriptors": ("GetItem", {"TableName": _T, "Key": {"pk": {"S": "x", "N": "1"}}}),
+    "unknown descriptor": ("PutItem", {"TableName": _T, "Item": {"pk": {"Z": "x"}}}),
+    "wrong member type": ("GetItem", {"TableName": 5, "Key": _X}),
+    "string for a boolean": ("GetItem", {"TableName": _T, "Key": _X, "ConsistentRead": "yes"}),
+    "binary that is not base64": ("PutItem", {"TableName": _T, "Item": {"pk": {"B": "x"}}}),
+    "missing required member": ("GetItem", {}),
+    "missing nested member": (
+        "TransactGetItems",
+        {"TransactItems": [{"Get": {"TableName": _T}}]},
+    ),
+    "empty batch write": ("BatchWriteItem", {}),
+    "float limit": ("Query", {"TableName": _T, "Limit": 1.5}),
+}
+# Bodies that read and fail a later check: 5 minutes.
+_TYPED_BODIES = {
+    "short table name": ("GetItem", {"TableName": "ab", "Key": _X}),
+    "unknown member": ("GetItem", {"TableName": _T, "Key": _X, "NoSuchMember": 1}),
+    "empty key": ("GetItem", {"TableName": _T, "Key": {}}),
+    "zero limit": ("Query", {"TableName": _T, "Limit": 0}),
+    "empty request items": ("BatchGetItem", {"RequestItems": {}}),
 }
 
 
@@ -124,8 +162,8 @@ class TestItemOperations:
     ):
         status, answer = _send(known_key, operation, _ITEM_BODIES[operation], offset)
         assert status == 400
-        # The key has no policy, so a request that authenticates is denied.
-        assert answer.get("__type", "").endswith("AccessDeniedException"), answer
+        # Whatever the key's policy answers, the clock check let it through.
+        assert not _message(answer).startswith("Signature"), answer
 
 
 @pytest.mark.parametrize("operation", list(_OTHER_BODIES))
@@ -135,3 +173,33 @@ def test_another_operation_keeps_the_fifteen_minute_window(
 ):
     status, answer = _send(known_key, operation, _OTHER_BODIES[operation], offset)
     assert not _message(answer).startswith("Signature"), answer
+
+
+@pytest.mark.parametrize("offset", [-360, 360])
+@pytest.mark.parametrize("name", list(_UNTYPED_BODIES))
+def test_an_item_operation_with_an_untyped_body_keeps_the_fifteen_minute_window(
+    known_key, name, offset  # noqa: F811
+):
+    operation, body = _UNTYPED_BODIES[name]
+    _, answer = _send(known_key, operation, body, offset)
+    assert not _message(answer).startswith("Signature"), answer
+
+
+@pytest.mark.parametrize("offset", [-360, 360])
+@pytest.mark.parametrize("name", list(_TYPED_BODIES))
+def test_an_item_operation_with_a_typed_body_that_fails_later_gets_five_minutes(
+    known_key, name, offset  # noqa: F811
+):
+    operation, body = _TYPED_BODIES[name]
+    status, answer = _send(known_key, operation, body, offset)
+    assert status == 400
+    assert _message(answer).startswith(("Signature expired", "Signature not yet current")), answer
+
+
+@pytest.mark.parametrize("offset", [960, -960])
+def test_an_item_operation_with_an_untyped_body_is_refused_past_fifteen_minutes(
+    known_key, offset  # noqa: F811
+):
+    operation, body = _UNTYPED_BODIES["empty attribute value"]
+    _, answer = _send(known_key, operation, body, offset)
+    assert _message(answer).startswith("Signature"), answer

@@ -177,9 +177,10 @@ impl AuthProvider for BuiltinAuthProvider {
         // Neither check reads the stored credential, so running them first
         // leaves the S-5 timing argument below unchanged.
         //
-        // Validate timestamp (within 15 minutes, 5 for an item operation). The X-Amz-Date value it
-        // returns is what the scope date is compared against.
-        let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
+        // Validate timestamp (within 15 minutes, 5 for an item operation with
+        // a typed body). The X-Amz-Date value it returns is what the scope
+        // date is compared against.
+        let timestamp = sigv4::verify::validate_timestamp(headers, body, self.ignore_clock_skew)?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every
