@@ -194,11 +194,6 @@ fn own_account_names_and_name_fields_are_not_refused() {
             None,
             "{value}"
         );
-        assert_eq!(
-            find("TagResource", &json!({ "ResourceArn": value }), A),
-            None,
-            "{value}"
-        );
     }
     assert_eq!(
         find("ListStreams", &json!({ "TableName": FOREIGN }), A),
@@ -209,6 +204,50 @@ fn own_account_names_and_name_fields_are_not_refused() {
     let input = json!({ "TableCreationParameters": { "TableName": FOREIGN } });
     assert_eq!(find("ImportTable", &input, A), None);
     assert_eq!(find("ListTables", &json!({}), A), None);
+}
+
+/// A tag operation's account is read from the ARN's fourth field whatever the
+/// service and resource parts hold, so another account's shapes are refused
+/// before any resource shape check (measured 2026-12-28, #1243); the caller's own
+/// shapes, and a string with fewer than five fields, are not.
+#[test]
+fn a_tag_arn_is_read_for_its_account_first() {
+    for arn in [
+        "arn:aws:dynamodb:us-east-1:111122223333:table/t/",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/bad!name",
+        "arn:aws:dynamodb:us-east-1:111122223333:banana/x",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/t/stream/",
+        "arn:aws:s3:us-east-1:111122223333:x",
+        "arn:aws:s3:::bucket",
+        "arn:aws:dynamodb:us-east-1:abc:table/t",
+    ] {
+        let account = arn.split(':').nth(4).unwrap();
+        for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            assert_eq!(
+                find(op, &json!({ "ResourceArn": arn }), A),
+                Some(OtherAccount::Resource {
+                    action: op.to_owned(),
+                    resource: arn.to_owned(),
+                    account: account.to_owned(),
+                }),
+                "{op} {arn}"
+            );
+        }
+    }
+    for arn in [
+        OWN,
+        "arn:aws:s3:us-east-1:444455556666:x",
+        "arn:aws:dynamodb:us-east-1:444455556666:banana/x",
+        "arn:aws:dynamodb:us-east-1:table/t",
+        "t",
+        "",
+    ] {
+        assert_eq!(
+            find("TagResource", &json!({ "ResourceArn": arn }), A),
+            None,
+            "{arn}"
+        );
+    }
 }
 
 /// Tables in more than one account, the caller's bare name included, are

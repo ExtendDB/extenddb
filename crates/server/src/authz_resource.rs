@@ -613,10 +613,10 @@ pub(crate) fn validate_tag_resource_arn_shape(arn: &str) -> Result<(), DynamoDbE
              provided, only table or stream is accepted. Provided resource arn: {arn}"
         ))),
         None => {
-            // Not a table/... resource. A DynamoDB-service ARN is reported as
-            // not a DynamoDB resource; a foreign-service ARN is left to
-            // authorization, which denies it (measured live).
-            if arn_fields(arn).map(|f| f.service) == Some(SERVICE) {
+            // Not a table/... resource: not a DynamoDB resource, whatever the
+            // service field says (measured 2026-12-28, #1243). A string without
+            // five fields is left to the engine, which denies it.
+            if arn_fields(arn).is_some() {
                 Err(DynamoDbError::ValidationException(format!(
                     "One or more parameter values were invalid: Provided Arn is not a \
                      DynamoDB resource arn: {arn}"
@@ -1216,9 +1216,20 @@ mod tests {
             Err(DynamoDbError::ValidationException(ref m))
                 if m.contains("Provided Arn is not a DynamoDB resource arn")
         ));
-        // A foreign-service ARN whose resource is not a table passes the shape
-        // check and is left to authorization (which denies it).
-        assert!(validate_tag_resource_arn_shape("arn:aws:s3:::mybucket").is_ok());
+        // A resource that is not a table is not a DynamoDB resource, whatever
+        // the service field says (measured 2026-12-28, #1243).
+        for arn in [
+            "arn:aws:s3:us-east-1:444455556666:x",
+            "arn:aws:sns:us-east-1:444455556666:topic",
+        ] {
+            assert!(matches!(
+                validate_tag_resource_arn_shape(arn),
+                Err(DynamoDbError::ValidationException(ref m))
+                    if m.ends_with(&format!("Provided Arn is not a DynamoDB resource arn: {arn}"))
+            ));
+        }
+        // A string without five fields is left to the engine.
+        assert!(validate_tag_resource_arn_shape("arn:aws:dynamodb:us-east-1:table/x").is_ok());
         // A table ARN whose partition, service, or region is this deployment's
         // or not passes the shape check; the engine handler validates those
         // fields after authorization.

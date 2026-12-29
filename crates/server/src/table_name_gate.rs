@@ -187,6 +187,11 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // Another account's ARN is refused for its account first, before
+                // its segments or the tags are read (#1243).
+                if extenddb_core::arn::fields(arn).is_some_and(|f| f.account != account_id) {
+                    return Ok(());
+                }
                 arn_gate::check_tag_resource_arn(arn, || {
                     crate::request_tags::validate_request_tags(operation, input)
                 })
@@ -1035,6 +1040,12 @@ mod tests {
             );
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+            // Another account's ARN is left to the account refusal, which
+            // runs first on the service (measured 2026-12-28, #1243).
+            let foreign = ARN.replace("123456789012", "111111111111");
+            assert!(message(op, json!({ "ResourceArn": foreign })).is_none());
+            let foreign = stream.replace("123456789012", "111111111111");
+            assert!(message(op, json!({ "ResourceArn": foreign })).is_none());
         }
     }
 
