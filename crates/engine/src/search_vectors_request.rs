@@ -22,30 +22,32 @@ pub(super) const MAX_TOP_K: i64 = 100;
 pub(super) const MAX_SEARCH_VECTOR_LENGTH: usize = 4096;
 /// `SearchVectors` request body.
 ///
-/// The fields of the required members are declared in the order in which the
-/// service names the first missing one: `IndexName`, `SearchVector`,
-/// `TableName`, `TopK` (measured on 2026-12-07 in us-east-1). serde names the
-/// first missing field in declaration order, so the order here is the answer.
+/// The fields are declared in the alphabetical order of their member names.
+/// serde names the first missing field in declaration order, and the service
+/// names the first missing one of `IndexName`, `SearchVector`, `TableName`,
+/// `TopK` in that order (measured on 2026-12-07 in us-east-1). serde also
+/// reads a JSON array body by position in declaration order, as the service
+/// does in this order (measured on 2026-12-25 in us-east-1).
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct SearchVectorsInput {
+    #[serde(rename = "ExpressionAttributeNames")]
+    pub(super) expression_attribute_names: Option<HashMap<String, String>>,
+    #[serde(rename = "ExpressionAttributeValues")]
+    pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     #[serde(rename = "IndexName")]
     pub(super) index_name: String,
+    #[serde(rename = "ProjectionExpression")]
+    pub(super) projection_expression: Option<String>,
+    #[serde(rename = "ReturnConsumedCapacity", default)]
+    pub(super) return_consumed_capacity: Option<String>,
+    #[serde(rename = "SearchConditionExpression")]
+    pub(super) search_condition_expression: Option<String>,
     #[serde(rename = "SearchVector")]
     pub(super) search_vector: Vec<AttributeValue>,
     #[serde(rename = "TableName")]
     pub(super) table_name: String,
     #[serde(rename = "TopK")]
     pub(super) top_k: i64,
-    #[serde(rename = "SearchConditionExpression")]
-    pub(super) search_condition_expression: Option<String>,
-    #[serde(rename = "ProjectionExpression")]
-    pub(super) projection_expression: Option<String>,
-    #[serde(rename = "ExpressionAttributeNames")]
-    pub(super) expression_attribute_names: Option<HashMap<String, String>>,
-    #[serde(rename = "ExpressionAttributeValues")]
-    pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    #[serde(rename = "ReturnConsumedCapacity", default)]
-    pub(super) return_consumed_capacity: Option<String>,
 }
 
 /// Read the body. serde reads the members in key order (as written with
@@ -166,6 +168,37 @@ fn is_missing_member(msg: &str) -> bool {
     REQUIRED
         .iter()
         .any(|member| msg == format!("missing field `{member}`"))
+}
+
+/// The members of `SearchVectorsInput`, in the order it declares them.
+const MEMBERS: [&str; 9] = [
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "IndexName",
+    "ProjectionExpression",
+    "ReturnConsumedCapacity",
+    "SearchConditionExpression",
+    "SearchVector",
+    "TableName",
+    "TopK",
+];
+
+/// A body that is an array of nine values, as the object that names each
+/// value by its position in [`MEMBERS`], `null`s kept. The service reads such
+/// a body as that object, ahead of its name checks and its authorization
+/// (measured 2026-12-25). Any other body is returned as it is, and an array
+/// of another length gets the read error of [`read`].
+pub(super) fn array_as_object(body: Value) -> Value {
+    match body {
+        Value::Array(values) if values.len() == MEMBERS.len() => Value::Object(
+            MEMBERS
+                .iter()
+                .map(|member| (*member).to_owned())
+                .zip(values)
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// The members that `SearchVectorsInput` requires, in the order it declares

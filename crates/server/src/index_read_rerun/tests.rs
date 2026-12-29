@@ -88,7 +88,9 @@ async fn two_servers() -> (Arc<AppState>, Arc<AppState>, Arc<dyn CatalogStore>) 
 
 /// Server `a` with `dev_mode`, developer-mode server `b` on the same
 /// in-memory catalog, the catalog, and the account.
-async fn servers(dev_mode: bool) -> (Arc<AppState>, Arc<AppState>, Arc<dyn CatalogStore>, String) {
+pub(crate) async fn servers(
+    dev_mode: bool,
+) -> (Arc<AppState>, Arc<AppState>, Arc<dyn CatalogStore>, String) {
     let config = extenddb_storage_sqlite::SqliteConfig {
         path: ":memory:".to_owned(),
         pool_size: 1,
@@ -116,7 +118,11 @@ async fn servers(dev_mode: bool) -> (Arc<AppState>, Arc<AppState>, Arc<dyn Catal
 }
 
 /// `operation` with `body` on `state`: the status and the response body.
-async fn call(state: &Arc<AppState>, operation: &str, body: &Value) -> (StatusCode, Value) {
+pub(crate) async fn call(
+    state: &Arc<AppState>,
+    operation: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -218,7 +224,7 @@ fn assert_not_found(status: StatusCode, answer: &Value, operation: &str) {
     );
 }
 
-fn error_type(answer: &Value) -> &str {
+pub(crate) fn error_type(answer: &Value) -> &str {
     answer["__type"]
         .as_str()
         .and_then(|t| t.rsplit('#').next())

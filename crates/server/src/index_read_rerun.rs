@@ -39,4 +39,4 @@ pub(crate) fn wanted(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

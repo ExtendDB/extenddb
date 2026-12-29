@@ -49,6 +49,8 @@ mod request_syntax;
 mod request_tags;
 mod response;
 mod run_to_completion;
+#[cfg(test)]
+mod search_vectors_array_tests;
 mod serve;
 mod table_name_gate;
 mod throttle_helpers;
