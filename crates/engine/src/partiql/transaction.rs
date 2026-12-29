@@ -107,8 +107,16 @@ pub(super) async fn run(
     // member of the other kind are refused for themselves).
     let mut reads = None;
     for (i, (req, stmt)) in parsed.iter().enumerate() {
+        // The members before this one are checked in full first, so an
+        // earlier member's operand refusal wins over this member's form
+        // refusals (RETURNING, a read of an index, a read without the full
+        // key). shortcut: rechecks the earlier members on every turn (4950
+        // operand checks for 100 members); make it incremental if they get
+        // costly.
+        check_operands(&parsed[..i])?;
         check_member(ctx, i, stmt, req).await?;
         if *reads.get_or_insert(stmt.is_read()) != stmt.is_read() {
+            check_operands(&parsed[..=i])?;
             return Err(DynamoDbError::ValidationException(
                 "ExecuteTransaction API does not support both read and write operations in the same request."
                     .to_owned(),
@@ -116,6 +124,7 @@ pub(super) async fn run(
         }
     }
     if let Some(refusal) = refusal {
+        check_operands(&parsed)?;
         return Err(refusal);
     }
 
@@ -156,7 +165,7 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     let req = SingleRequest::from_body(obj)?;
     let stmt =
         parse_for_request(&req.statement, &req.parameters).map_err(|e| positional(&e.message))?;
-    super::check_statement(&stmt, &req.parameters, &req.statement)
+    super::check_statement_before_operands(&stmt, &req.parameters, &req.statement)
         .map_err(|message| positional(&message))?;
     if let Statement::Select(select) = &stmt {
         super::select::check_projection(select).map_err(|message| positional(&message))?;
@@ -164,6 +173,27 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     super::check_parameter_count(&stmt, req.parameters.len())
         .map_err(|message| positional(&message))?;
     Ok((req, stmt))
+}
+
+/// The operand-type refusal of the first of `members` that has one, naming its
+/// position. The service checks each member in full before the next, so a
+/// member's arithmetic refusal comes ahead of every refusal of a later
+/// member and after the condition and update expression refusals of the
+/// earlier ones (measured 2026-12-18, see `run_write`). A request refused
+/// before `run_write` (a read and a write mixed, a later member's form or
+/// parse refusal) does not reach the earlier members' condition and update
+/// expression refusals: it reports an earlier member's operand refusal, or
+/// else the later member's refusal.
+fn check_operands(members: &[(SingleRequest, Statement)]) -> Result<(), DynamoDbError> {
+    members
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, (req, stmt))| check_operand(i, req, stmt))
+}
+
+/// The operand-type refusal of the member at position `i`, if it has one.
+fn check_operand(i: usize, req: &SingleRequest, stmt: &Statement) -> Result<(), DynamoDbError> {
+    super::check_operand_types(stmt, &req.parameters).map_err(|message| member_refusal(i, &message))
 }
 
 /// The service's refusal of the member at position `i`: `message` after the
@@ -372,6 +402,10 @@ async fn run_write(
     let mut cancelled = false;
 
     for (i, (req, stmt)) in parsed.iter().enumerate() {
+        // Ahead of the member's table, which the service reads after it
+        // (measured 2026-12-13), and after the refusals of the members before
+        // it, which were built in their turn.
+        check_operand(i, req, stmt)?;
         if let Some(reason) = member_reason(ctx, stmt, req).await? {
             reasons.push(reason);
             cancelled = true;

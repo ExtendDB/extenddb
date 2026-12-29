@@ -41,10 +41,11 @@ fn overlap_answer(sql: &str) -> Option<String> {
 }
 
 #[test]
-fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_thread() {
+fn arithmetic_on_a_string_within_the_operator_count_is_refused_by_the_statement_checks_on_a_request_thread()
+ {
     // A literal, or a `?` bound to a value, that is not a number leaves the
     // operator count unreported (see the parser's `walk`), so the statement
-    // reaches the translation past the count. The first two hold 479
+    // checks reach the operand past the count. The first two hold 479
     // operators: 300 nested calls, the `+` and 178 nested calls, which the
     // length limit holds. The third is the deepest the parser lets through:
     // 300 nested calls, each the left operand of a `+ 1`, round the string.
@@ -55,8 +56,9 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
     // operand of a `1 +`. The last puts an operator in a SET value before the
     // `?` 32 deep: the parser bounds the operators of the value that holds
     // the string on their own, and the translation of that value starts at
-    // its root. The translation refuses the string at its operator, on a
-    // thread with the 2 MiB stack of a server worker thread.
+    // its root. The statement checks refuse the string at its operator, on a
+    // thread with the 2 MiB stack of a server worker thread, ahead of the
+    // table lookup.
     let calls = |n: usize| format!("{}1{}", "if_not_exists(a,".repeat(n), ")".repeat(n));
     let beside = |string: &str| {
         format!(
@@ -119,16 +121,7 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
                 let statement =
                     extenddb_core::partiql::parser::parse_for_execute_statement(&sql, &params)
                         .unwrap();
-                crate::partiql::check_statement(&statement, &params, &sql).unwrap();
-                let Statement::Update(update) = &statement else {
-                    panic!("expected an UPDATE");
-                };
-                let mut builder = ExprBuilder::default();
-                update
-                    .sets
-                    .iter()
-                    .try_for_each(|action| builder.operand(&action.value, &params).map(drop))
-                    .map_err(|e| e.message().to_owned())
+                crate::partiql::check_statement(&statement, &params, &sql)
             })
             .unwrap()
             .join()
