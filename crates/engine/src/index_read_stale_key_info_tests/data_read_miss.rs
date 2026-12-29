@@ -6,7 +6,9 @@
 //! Query or Scan: the data reads and the parallel Scan start key check answer
 //! `IndexNotFound`, and the table read answers `TableNotFound`. The index
 //! lookup still finds the index. While `table_read_error` holds an error, the
-//! table read answers it.
+//! table read answers it. While `ttl_refused` is set, `update_ttl` answers
+//! `ConditionFailed` and writes nothing, as a backend does when its conditional
+//! write is refused.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,18 +26,20 @@ use extenddb_storage::*;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
-pub(super) struct DataReadMiss {
+pub(crate) struct DataReadMiss {
     pub(super) inner: Arc<dyn StorageEngine>,
     pub(super) gone: AtomicBool,
     pub(super) table_read_error: Mutex<Option<StorageError>>,
+    pub(crate) ttl_refused: AtomicBool,
 }
 
 impl DataReadMiss {
-    pub(super) fn new(inner: Arc<dyn StorageEngine>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<dyn StorageEngine>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             gone: AtomicBool::new(false),
             table_read_error: Mutex::new(None),
+            ttl_refused: AtomicBool::new(false),
         })
     }
 
@@ -259,6 +263,9 @@ impl MetadataEngine for DataReadMiss {
         attribute_name: &str,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
+        if self.ttl_refused.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(StorageError::ConditionFailed(None)) });
+        }
         self.inner
             .update_ttl(account_id, table_name, attribute_name, enabled)
     }

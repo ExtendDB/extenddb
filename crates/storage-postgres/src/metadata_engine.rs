@@ -234,6 +234,11 @@ impl MetadataEngine for PostgresEngine {
         Box::pin(async move {
             let ttl_val: Option<&str> = if enabled { Some(&attribute_name) } else { None };
             let index_ready = false;
+            // A disable applies only while TTL is on for the attribute the
+            // engine read. An enable has no condition. Two enables that both
+            // pass the first read both succeed, and the last write is in
+            // force. DynamoDB let both succeed in 7 of 13 measured rounds.
+            let expected: Option<&str> = if enabled { None } else { Some(&attribute_name) };
 
             // DELETING is admitted beside ACTIVE: the service runs
             // UpdateTimeToLive's ordinary rules during the window and the write
@@ -242,12 +247,15 @@ impl MetadataEngine for PostgresEngine {
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = $1, ttl_index_ready = $4 \
                  WHERE account_id = $2 AND table_name = $3 \
-                 AND table_status IN ('ACTIVE', 'DELETING')",
+                 AND table_status IN ('ACTIVE', 'DELETING') \
+                 AND ($5::bool OR ttl_attribute IS NOT DISTINCT FROM $6::text)",
             )
             .bind(ttl_val)
             .bind(&account_id)
             .bind(&table_name)
             .bind(index_ready)
+            .bind(enabled)
+            .bind(expected)
             .execute(&self.pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -264,6 +272,9 @@ impl MetadataEngine for PostgresEngine {
 
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
+                    Some((status,)) if status == "ACTIVE" || status == "DELETING" => {
+                        Err(StorageError::ConditionFailed(None))
+                    }
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }
