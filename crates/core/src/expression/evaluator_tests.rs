@@ -199,14 +199,28 @@ fn begins_with_false() {
 }
 
 #[test]
-fn begins_with_rejects_number_operand() {
-    let item = simple_item();
-    let mut values = HashMap::new();
-    values.insert("p".into(), AttributeValue::N("1".into()));
-    let result = eval("begins_with(name, :p)", &item, HashMap::new(), values);
-    assert!(result.is_err());
-    let msg = result.unwrap_err().to_string();
-    assert!(msg.contains("operand type: N"));
+fn begins_with_a_stored_prefix_of_another_type_is_false() {
+    let mut item = simple_item();
+    item.insert("n".into(), AttributeValue::N("1".into()));
+    item.insert(
+        "l".into(),
+        AttributeValue::L(vec![AttributeValue::S("A".into())]),
+    );
+    for expr in ["begins_with(name, n)", "begins_with(name, l)"] {
+        assert!(
+            !eval(expr, &item, HashMap::new(), HashMap::new()).unwrap(),
+            "{expr}"
+        );
+    }
+    assert!(
+        eval(
+            "NOT begins_with(name, n)",
+            &item,
+            HashMap::new(),
+            HashMap::new()
+        )
+        .unwrap()
+    );
 }
 
 #[test]
