@@ -79,6 +79,7 @@ mod list_tables;
 mod nested_enums;
 mod older_form;
 pub use older_form::check_older_form_members;
+pub use transact_write_helpers::validate_client_request_token;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;

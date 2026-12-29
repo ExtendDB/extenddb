@@ -228,6 +228,30 @@ def test_every_faulty_transaction_member_is_listed_in_order(raw_client, table):
             assert _message(lambda: call(TransactItems=items)) == want, (op, names)
 
 
+def test_the_member_count_and_token_come_before_member_faults(raw_client, table):
+    o, a = table["other"], table["account"]
+    other = f"arn:aws:dynamodb:{o}:{a}:table/ab"
+    put = {"Put": {"TableName": other, "Item": KEY}}
+    get = {"Get": {"TableName": other, "Key": KEY}}
+    count = "failed to satisfy constraint: Member must have length less than or equal to 100"
+    for call, item in [
+        (raw_client.transact_write_items, put),
+        (raw_client.transact_get_items, get),
+    ]:
+        # The service quotes no value here, ExtendDB quotes the member list.
+        message = _message(lambda: call(TransactItems=[item] * 101))
+        assert message.startswith("1 validation error detected: Value "), message
+        assert message.endswith(count), message
+    for token, constraint in [("", "greater than or equal to 1"), ("a" * 37, "less than or equal to 36")]:
+        want = (
+            "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy "
+            f"constraint: Member must have length {constraint}"
+        )
+        for items in [[put], [{"Put": {"TableName": "a*b", "Item": KEY}}]]:
+            assert _message(lambda: raw_client.transact_write_items(
+                TransactItems=items, ClientRequestToken=token)) == want, token
+
+
 def test_batch_keys_get_the_map_key_list(raw_client, table):
     for arn, _, _ in _cases(table):
         for call in [

@@ -499,7 +499,7 @@ pub(crate) fn validate_value_map_nesting(
 /// the PartiQL request checks count them. Measured on 2026-11-23: 36 `é`
 /// (72 bytes) pass and 37 do not, and `_`, a space, a tab, U+0001 and
 /// U+0000 pass.
-pub(crate) fn validate_client_request_token(token: &str) -> Result<(), DynamoDbError> {
+pub fn validate_client_request_token(token: &str) -> Result<(), DynamoDbError> {
     match length_constraint(token, MAX_CLIENT_REQUEST_TOKEN) {
         None => Ok(()),
         Some(constraint) => Err(DynamoDbError::ValidationException(format!(

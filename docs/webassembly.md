@@ -282,7 +282,10 @@ before the **accounts** answer, except that on the ten control-plane
 operations of **table ARNs** the account of a `TableName` ARN comes first
 (after a partition, vendor or region fault when this deployment holds that
 account), and on `RestoreTableFromBackup` the account of the `BackupArn` comes before
-the **table names** check of the `TargetTableName`. The **member types**
+the **table names** check of the `TargetTableName`. On `TransactGetItems`
+and `TransactWriteItems` the member count, and on `TransactWriteItems` a
+`ClientRequestToken` of a bad length, come before the checks of names and
+ARNs. The **member types**
 check comes before the other checks of the members it reads and before the
 **accounts** answer. For
 an ARN in another account that the server's catalog holds, the **tag

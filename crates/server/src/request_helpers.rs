@@ -198,6 +198,17 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
+    // The service answers a transaction's member count, then a
+    // `ClientRequestToken` of a bad length, ahead of every member's name or
+    // ARN (measured 2026-12-28).
+    if matches!(operation, "TransactGetItems" | "TransactWriteItems") {
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
+    }
+    if operation == "TransactWriteItems"
+        && let Some(token) = input.get("ClientRequestToken").and_then(Value::as_str)
+    {
+        extenddb_engine::validate_client_request_token(token)?;
+    }
     crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);
