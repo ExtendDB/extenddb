@@ -225,6 +225,22 @@ def test_a_value_fault_of_another_member_does_not_join_the_bound(name):
     refused("Query", {"TableName": name, "Select": "BAD", **ITEM["Query"]}, ITEM_TEXT)
 
 
+@pytest.mark.parametrize("name", ["a" * 1025, "a" * 1024 + "!"], ids=["letters", "bang"])
+def test_a_missing_member_or_an_unknown_variant_does_not_preempt_the_bound(name):
+    refused("CreateTable", {"TableName": name, "BillingMode": "PAY_PER_REQUEST"}, quoted(name))
+    refused("CreateTable", {"TableName": name, **QUOTED["CreateTable"], "BillingMode": "BAD"}, quoted(name))
+    refused("UpdateTable", {"TableName": name, "BillingMode": "BAD"}, quoted(name))
+    refused("UpdateTimeToLive", {"TableName": name}, quoted(name))
+    refused("PutItem", {"TableName": name}, ITEM_TEXT)
+
+
+@pytest.mark.parametrize("region", ["us-east-1", "us-west-2"])
+@pytest.mark.parametrize("operation", QUOTED)
+def test_a_table_arn_of_another_account_is_refused_by_authorization(operation, region):
+    arn = f"arn:aws:dynamodb:{region}:111122223333:table/" + "a" * 1000
+    assert answer(operation, {"TableName": arn, **QUOTED[operation]})[:2] == (400, "AccessDeniedException")
+
+
 @pytest.fixture(scope="module")
 def denied_client():
     """A user in the test account that no policy allows anything."""
