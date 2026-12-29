@@ -5,7 +5,8 @@
 //! [`crate::gsi_updates::validate_gsi_updates`]. Every expected sentence was
 //! measured against Amazon DynamoDB on 2026-12-09, except the rows of
 //! `the_repeated_name_rule_and_the_length_rule_answer_in_request_order`, which
-//! were measured on 2026-12-10 (see the module docs).
+//! were measured on 2026-12-10 (see the module docs), and the key type rows
+//! from `schema` on, which were measured on 2026-12-28.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -411,7 +412,10 @@ fn a_created_index_key_schema_is_refused_by_its_key_types() {
             json!([create("gsi1597", schema(keys))]),
             defined(definitions),
         );
-        assert_eq!(message(validate_gsi_updates(&input)), *expected, "{keys}");
+        match validate_gsi_updates(&input) {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, *expected, "{keys}"),
+            other => panic!("{keys}: {other:?}"),
+        }
     }
     for keys in [
         "h1 H, h2 H, h3 H, h4 H",
@@ -427,8 +431,9 @@ fn a_created_index_key_schema_is_refused_by_its_key_types() {
 }
 
 /// The key types answer after every other rule of the `Create` and of the
-/// elements before it, and before the rules of a later element (measured
-/// 2026-12-28, twice per row).
+/// elements before it, and before a later element's undefined key, two
+/// actions and WarmThroughput rule (measured 2026-12-28, twice per row). A
+/// later element's member rules answer first, as the last row shows.
 #[test]
 fn the_key_types_answer_after_the_other_rules_of_their_element() {
     const UNDEFINED: &str = "One or more parameter values were invalid: Some index key \
@@ -509,5 +514,27 @@ fn the_key_types_answer_after_the_other_rules_of_their_element() {
         "1 validation error detected: Value 'a' at 'globalSecondaryIndexUpdates.2.member.delete.\
          indexName' failed to satisfy constraint: Member must have length greater than or equal \
          to 3"
+    );
+}
+
+/// The key types of a `Create` answer before the request's stream rules
+/// (measured 2026-12-28, twice): `StreamEnabled` without a view type beside a
+/// `Create` keyed `[g RANGE]` gets the key type sentence.
+#[tokio::test]
+async fn the_key_types_answer_before_the_stream_rules() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    let body = json!({
+        "TableName": "missing",
+        "AttributeDefinitions": defined("g").unwrap(),
+        "GlobalSecondaryIndexUpdates": [create("gsi1597", schema("g R"))],
+        "StreamSpecification": { "StreamEnabled": true },
+    });
+    let err = crate::handle_update_table(body, &ctx)
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (err.error_type(), err.message()),
+        ("ValidationException", NOT_HASH)
     );
 }

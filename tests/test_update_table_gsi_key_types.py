@@ -8,8 +8,10 @@ request, on a table name that does not exist. The service walks the key schema
 in order and answers the first fault: a first element that is not HASH, a
 HASH after a RANGE, a fifth HASH, a fifth RANGE. It answers before the table
 is read, after the definition rules of the same Create, and before the stream
-rules of the request and the rules of a later element. A valid earlier Create
-does not stop the check of a later one.
+rules of the request. A later element's member rules answer first: an index
+name length, a Create throughput below 1, an empty Create key schema. The key
+types answer before a later element's undefined key and its two actions. A
+valid earlier Create does not stop the check of a later one.
 """
 
 from __future__ import annotations
