@@ -78,8 +78,8 @@
 //! first. A repeated key name of an LSI or of an earlier GSI answers first
 //! when the two elements have one key type. A HASH and a RANGE of one name
 //! answer "Both the Hash Key and the Range Key element in the KeySchema have
-//! the same name" first on DynamoDB, and ExtendDB answers this sentence (#1073,
-//! #1596).
+//! the same name" first on DynamoDB, and ExtendDB answers the PAY_PER_REQUEST
+//! sentence instead (#1073, #1596).
 //! Two local secondary indexes of one name answer "Duplicate index name"
 //! first on DynamoDB (measured 2026-12-28, 2 of 2), and ExtendDB does not
 //! (#2976). An empty key schema of a GSI is a member constraint on DynamoDB
