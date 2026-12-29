@@ -38,6 +38,9 @@ impl Parser {
                     // `{'a': 1,}` are "Unexpected term", in a condition, a
                     // SET value and brackets)
                     _ if self.at_closing_token() => return Err(self.term_error()),
+                    _ if self.at_reserved_word_in_literal() => {
+                        return Err(self.reserved_word_error());
+                    }
                     _ => {
                         return Err(ParseError::new(format!(
                             "Tuple keys must be of type String. Actual type: Id under root at {}",
@@ -82,6 +85,9 @@ impl Parser {
                     // "Unexpected term" in ExecuteStatement, a batch and a
                     // transaction)
                     _ if self.at_closing_token() => return Err(self.term_error()),
+                    _ if self.at_reserved_word_in_literal() => {
+                        return Err(self.reserved_word_error());
+                    }
                     _ => {
                         return Err(ParseError::new(format!(
                             "Tuple keys must be of type String. Actual type: Id under root at {}",
@@ -294,6 +300,9 @@ impl Parser {
                 self.refuse_name_in_literal(path);
                 Ok(AttributeValue::Null)
             }
+            TokenKind::Ident(_) if self.at_reserved_word_in_literal() => {
+                Err(self.reserved_word_error())
+            }
             TokenKind::Ident(name) => {
                 let l = name.to_ascii_lowercase();
                 self.bump();
@@ -340,6 +349,33 @@ impl Parser {
     /// Whether the current token, the word `word`, is a name standing alone
     /// inside a literal. A name that starts a path or a call keeps the
     /// syntax error (see [`Parser::literal_value`]).
+    /// Whether the current token is a reserved word where a literal's key or
+    /// value starts, not `true`, `false`, `null` or `missing` and not a call.
+    /// The service reads the word as a term and answers as it does where a
+    /// term starts (measured 2026-12-29 for 246 words as an INSERT key and
+    /// value, and for 23 of them as a nested map key and value, a list and bag
+    /// member, a SET value and a WHERE literal: `{and: 1}` is "Unexpected
+    /// operator", `{'v': create}` "Unexpected token following CREATE" and
+    /// `[index]` "Unexpected keyword"). EXEC, which reads the next token as a
+    /// name, and NOT before an operand start longer forms and are left out.
+    fn at_reserved_word_in_literal(&self) -> bool {
+        let TokenKind::Ident(word) = &self.peek().kind else {
+            return false;
+        };
+        !matches!(word_class(word), WordClass::Name | WordClass::Literal)
+            && !word.eq_ignore_ascii_case("exec")
+            && !(word.eq_ignore_ascii_case("not") && self.term_starts_at(1))
+            && self.nth_kind(1) != Some(&TokenKind::LParen)
+    }
+
+    /// The answer for the reserved word [`Parser::at_reserved_word_in_literal`]
+    /// found. Only EXEC reads on without an error, and it is left out there.
+    fn reserved_word_error(&mut self) -> ParseError {
+        self.reserved_word_term()
+            .err()
+            .unwrap_or_else(|| self.term_error())
+    }
+
     pub(super) fn at_name_in_literal(&self, word: &str) -> bool {
         word_class(word) == WordClass::Name
             && !matches!(
