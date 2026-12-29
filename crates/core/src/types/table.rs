@@ -893,6 +893,9 @@ impl TableDescription {
     ///   `ItemCount`, `ProvisionedThroughput`, `TableArn`, `TableName`,
     ///   `TableSizeBytes` and `TableStatus`. Neither later stage is
     ///   reproduced.
+    /// - A PAY_PER_REQUEST table reports `ReadCapacityUnits` and
+    ///   `WriteCapacityUnits` 0, for the table and every GSI. See
+    ///   [`Self::zero_on_demand_units`].
     /// - [`OnDemandThroughput::UNSET`] is omitted: the service reports no
     ///   `OnDemandThroughput` for a table whose ceilings went when it went
     ///   PROVISIONED, or once a request set both to -1 (measured 2026-12-15).
@@ -914,6 +917,7 @@ impl TableDescription {
             summary.restore_in_progress = true;
         }
         self.populate_warm_throughput(super::epoch_seconds_now());
+        self.zero_on_demand_units();
         if self.table_status == TableStatus::Deleting {
             // The service sends no `LastIncreaseDateTime` in DeleteTable's
             // answer after a raise (measured in us-east-1 on 2026-11-19).
@@ -972,6 +976,30 @@ impl TableDescription {
     /// `BillingModeSummary`. Reached through [`Self::prepare_for_response`].
     fn populate_table_throughput_mode_summary(&mut self) {
         self.table_throughput_mode_summary = self.billing_mode_summary.as_ref().map(Into::into);
+    }
+
+    /// Report units 0 and 0 for a PAY_PER_REQUEST table and its GSIs. The
+    /// service does so from the UpdateTable answer that switches the table to
+    /// PAY_PER_REQUEST on, and keeps the change times of the units (measured
+    /// in us-east-1 on 2026-12-28). Backends keep the stored units through the
+    /// switch. The DELETING entry of an UpdateTable GSI `Delete` is added
+    /// after this runs and follows the same rule (`list_deleting_indexes`).
+    fn zero_on_demand_units(&mut self) {
+        if !self
+            .billing_mode_summary
+            .as_ref()
+            .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest)
+        {
+            return;
+        }
+        let gsis = self.global_secondary_indexes.iter_mut().flatten();
+        let units = gsis
+            .filter_map(|gsi| gsi.provisioned_throughput.as_mut())
+            .chain(std::iter::once(&mut self.provisioned_throughput));
+        for pt in units {
+            pt.read_capacity_units = 0;
+            pt.write_capacity_units = 0;
+        }
     }
 }
 

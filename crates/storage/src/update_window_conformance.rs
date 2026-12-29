@@ -27,6 +27,9 @@
 //! - A -1 is stored as absent.
 //! - A `PROVISIONED` table that holds ceilings holds none once it switches to
 //!   `PAY_PER_REQUEST`.
+//! - A switch to `PAY_PER_REQUEST` keeps the stored units and the
+//!   `LastIncreaseDateTime` of an earlier raise. SQLite, PostgreSQL and
+//!   Cassandra always kept both; the check pins MongoDB, which cleared them.
 
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
@@ -155,6 +158,58 @@ pub async fn run(
     );
     set_delay("0").await;
     on_demand_ceilings(engine, account_id, prefix).await;
+    raise_kept_through_a_switch(engine, account_id, prefix).await;
+}
+
+/// A switch to `PAY_PER_REQUEST` keeps the stored units and the
+/// `LastIncreaseDateTime` of an earlier raise, on a table named `<prefix>s`.
+/// The service reports the stamp through the switch (measured in us-east-1 on
+/// 2026-12-28); the engine reports the units of an on-demand table as 0.
+async fn raise_kept_through_a_switch(engine: &dyn TableEngine, account_id: &str, prefix: &str) {
+    let table = format!("{prefix}s");
+    create(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}}),
+    )
+    .await;
+    let raise =
+        json!({"ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 11}});
+    update(engine, account_id, &table, &raise)
+        .await
+        .expect("a raise");
+    let raised = describe(engine, account_id, &table)
+        .await
+        .provisioned_throughput;
+    assert!(
+        raised.last_increase_date_time.is_some(),
+        "the raise stamps the record"
+    );
+    update(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .await
+    .expect("a switch to PAY_PER_REQUEST");
+    let stored = describe(engine, account_id, &table)
+        .await
+        .provisioned_throughput;
+    let units = |pt: &extenddb_core::types::ProvisionedThroughputDescription| {
+        (
+            pt.read_capacity_units,
+            pt.write_capacity_units,
+            pt.last_increase_date_time,
+        )
+    };
+    assert_eq!(
+        units(&stored),
+        units(&raised),
+        "after the switch to PAY_PER_REQUEST"
+    );
 }
 
 /// The on-demand checks of the module doc, on tables named `<prefix>o` and

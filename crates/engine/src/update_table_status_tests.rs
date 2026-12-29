@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `TableStatus` an `UpdateTable` answers, what the table serves while
-//! that status lasts, and the `LastIncreaseDateTime` a raise stamps, against
-//! the SQLite backend in process. The expected answers are Amazon DynamoDB's,
-//! measured in us-east-1 on 2026-11-13, 2026-11-14, 2026-11-16, 2026-11-17,
-//! 2026-11-19 and 2026-12-18 on tables keyed on one S attribute.
+//! that status lasts, the `LastIncreaseDateTime` a raise stamps, and the units
+//! of an on-demand table, against the SQLite backend in process. The expected
+//! answers are Amazon DynamoDB's, measured in us-east-1 on 2026-11-13,
+//! 2026-11-14, 2026-11-16, 2026-11-17, 2026-11-19, 2026-12-18 and 2026-12-28
+//! on tables keyed on one S attribute.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -416,4 +417,95 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
             "row {i}: DeleteTable"
         );
     }
+}
+
+/// `ReadCapacityUnits` and `WriteCapacityUnits` of the table and of each
+/// GSI in `desc`.
+fn reported_units(desc: &Value) -> Vec<(Value, Value)> {
+    let pt = |d: &Value| {
+        let pt = &d["ProvisionedThroughput"];
+        (
+            pt["ReadCapacityUnits"].clone(),
+            pt["WriteCapacityUnits"].clone(),
+        )
+    };
+    let gsis = desc["GlobalSecondaryIndexes"].as_array().cloned();
+    std::iter::once(pt(desc))
+        .chain(gsis.iter().flatten().map(pt))
+        .collect()
+}
+
+/// A switch to PAY_PER_REQUEST reports units 0 and 0 for the table and its
+/// GSI in the response, while UPDATING and once ACTIVE, and keeps the
+/// `LastIncreaseDateTime` of a raise before it. A switch back reports the
+/// units it sets; the GSI's switch back needs an index `Update` (#716).
+/// The index a GSI `Delete` lists as DELETING, and DeleteTable, report 0 and
+/// 0 too; DeleteTable lists no GSI. Measured in us-east-1 on 2026-12-28, two
+/// tables per sequence: PROVISIONED 5/7 raised to 9/11, switched to
+/// PAY_PER_REQUEST and back to 3/4; 7/2 with a GSI at 1/9, switched; 5/7
+/// with a GSI at 3/4, switched, then the GSI deleted; 4/5 switched, then
+/// deleted.
+#[tokio::test]
+async fn an_on_demand_table_reports_zero_units_and_keeps_the_raise() {
+    let (ctx, settings) = context().await;
+    create(&ctx, "odt", &provisioned(5, 7)).await;
+    update(&ctx, "odt", &units(9, 11)).await.expect("a raise");
+    let raised =
+        describe(&ctx, "odt").await["ProvisionedThroughput"]["LastIncreaseDateTime"].clone();
+    assert!(raised.is_f64(), "{raised}");
+    let mut body = request("odgsi", &provisioned(7, 2));
+    body["KeySchema"] = json!([{"AttributeName": KEY, "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([
+        {"AttributeName": KEY, "AttributeType": "S"},
+        {"AttributeName": "g", "AttributeType": "S"}
+    ]);
+    body["GlobalSecondaryIndexes"] = json!([{
+        "IndexName": "gsi",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 9}
+    }]);
+    call(&ctx, "CreateTable", body).await.expect("CreateTable");
+
+    let zero = (json!(0), json!(0));
+    set_delay(&settings, "1").await;
+    for (table, count) in [("odt", 1), ("odgsi", 2)] {
+        let response = update(&ctx, table, &on_demand()).await.expect("the switch");
+        let right_after = describe(&ctx, table).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let settled = describe(&ctx, table).await;
+        assert_eq!(settled["TableStatus"], "ACTIVE", "{table}");
+        for desc in [&response["TableDescription"], &right_after, &settled] {
+            assert_eq!(
+                reported_units(desc),
+                vec![zero.clone(); count],
+                "{table}: {desc}"
+            );
+        }
+        if table == "odt" {
+            for desc in [&response["TableDescription"], &right_after, &settled] {
+                let at = &desc["ProvisionedThroughput"]["LastIncreaseDateTime"];
+                assert_eq!(at, &raised, "{desc}");
+            }
+        }
+    }
+
+    let back = provisioned(3, 4);
+    let response = update(&ctx, "odt", &back).await.expect("the switch back");
+    assert_eq!(
+        reported_units(&response["TableDescription"]),
+        [(json!(3), json!(4))]
+    );
+    let dropped = json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gsi"}}]});
+    let response = update(&ctx, "odgsi", &dropped).await.expect("the Delete");
+    let entry = &response["TableDescription"]["GlobalSecondaryIndexes"][0];
+    assert_eq!(entry["IndexStatus"], "DELETING", "{response}");
+    assert_eq!(
+        reported_units(&response["TableDescription"]),
+        [zero.clone(), zero.clone()]
+    );
+    let deleted = call(&ctx, "DeleteTable", json!({"TableName": "odgsi"}))
+        .await
+        .expect("DeleteTable");
+    assert_eq!(reported_units(&deleted["TableDescription"]), [zero]);
 }
