@@ -189,9 +189,12 @@ impl AuthProvider for BuiltinAuthProvider {
         // A session key that presents no token gets UnrecognizedClientException
         // whether or not the session has expired: the service answers
         // ExpiredTokenException only when a token is presented (measured
-        // 2026-12-19, see #2586). The lookup answers ExpiredTokenException for
-        // an expired session, so a request without the token header is turned
-        // into the invalid-token answer here.
+        // 2026-12-19, see #2586). An empty or whitespace-only token header is
+        // not a token either (measured 2026-12-28, #2586): the service answers
+        // the no-period invalid-token message, like the unexpired path does
+        // for a token that does not match. The lookup answers
+        // ExpiredTokenException for an expired session, so these requests are
+        // turned into the invalid-token answer here.
         let resolved = match self
             .credentials
             .lookup(&parsed.access_key_id, &parsed.date)
@@ -203,12 +206,23 @@ impl AuthProvider for BuiltinAuthProvider {
                     "The security token included in the request is invalid.".to_owned(),
                 ));
             }
-            Err(DynamoDbError::ExpiredTokenException(_))
-                if !headers.contains_key("x-amz-security-token") =>
-            {
-                return Err(DynamoDbError::UnrecognizedClientException(
-                    "The security token included in the request is invalid.".to_owned(),
-                ));
+            Err(DynamoDbError::ExpiredTokenException(msg)) => {
+                let presented_any = headers.contains_key("x-amz-security-token");
+                let presented_value = headers
+                    .get("x-amz-security-token")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|token| !token.trim().is_empty());
+                if !presented_any {
+                    return Err(DynamoDbError::UnrecognizedClientException(
+                        "The security token included in the request is invalid.".to_owned(),
+                    ));
+                }
+                if !presented_value {
+                    return Err(DynamoDbError::UnrecognizedClientException(
+                        "The security token included in the request is invalid".to_owned(),
+                    ));
+                }
+                return Err(DynamoDbError::ExpiredTokenException(msg));
             }
             Err(error) => return Err(error),
         };

@@ -115,6 +115,62 @@ async fn expired_session_without_token_returns_unrecognized_client() {
     }
 }
 
+/// Measured 2026-12-28: an empty token header is not a token. An expired
+/// session that sends `X-Amz-Security-Token:` with an empty value gets the
+/// no-period invalid-token message, as the unexpired path does, not
+/// ExpiredTokenException.
+#[tokio::test]
+async fn expired_session_with_empty_token_header_returns_unrecognized_client() {
+    for token in ["", " "] {
+        let store = MockCredentialStore {
+            credential: None,
+            error: Some("The security token included in the request is expired"),
+        };
+        let provider = provider_over(store);
+        let headers = signed_headers("ASIAEXTENDDB00000000", "us-east-1", Some(token), b"{}");
+
+        let result = provider.authenticate(&headers, b"{}").await;
+        match result {
+            Err(DynamoDbError::UnrecognizedClientException(msg)) => {
+                assert_eq!(
+                    msg, "The security token included in the request is invalid",
+                    "token {token:?}"
+                );
+            }
+            other => {
+                panic!("token {token:?}: Expected UnrecognizedClientException, got: {other:?}")
+            }
+        }
+    }
+}
+
+/// The cache-hit expiry check gives the same answer for an empty header.
+#[tokio::test]
+async fn expired_cached_session_with_empty_token_header_returns_unrecognized_client() {
+    for token in ["", " "] {
+        let mut session = credential(true);
+        session.expires_at = Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(1));
+        let provider = provider_over(MockCredentialStore {
+            credential: Some(session),
+            error: None,
+        });
+        let headers = signed_headers("ASIAEXTENDDB00000000", "us-east-1", Some(token), b"{}");
+
+        let result = provider.authenticate(&headers, b"{}").await;
+        match result {
+            Err(DynamoDbError::UnrecognizedClientException(msg)) => {
+                assert_eq!(
+                    msg, "The security token included in the request is invalid",
+                    "token {token:?}"
+                );
+            }
+            other => {
+                panic!("token {token:?}: Expected UnrecognizedClientException, got: {other:?}")
+            }
+        }
+    }
+}
+
 /// The same answer comes from the cache-hit expiry check: a session whose
 /// `expires_at` has passed answers UnrecognizedClientException to a request
 /// that carries no token header.
