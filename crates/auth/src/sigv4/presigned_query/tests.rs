@@ -402,6 +402,16 @@ fn item_operations_name_both_for_a_key_id_for_the_read_by_position() {
                 "{operation} {key}"
             );
         }
+        let euro = header("AKIAIOSFODNN7EXAMPL\u{20ac}");
+        assert_eq!(
+            answer_with_bytes(
+                operation,
+                euro.as_bytes(),
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256"
+            ),
+            Some(String::new()),
+            "{operation} euro"
+        );
         assert_eq!(
             answer(operation, Some(tab), query),
             Some(String::new()),

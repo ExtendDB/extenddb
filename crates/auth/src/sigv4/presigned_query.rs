@@ -73,9 +73,10 @@ pub fn refuse_header_with_presigned_query(
     let (Some(header), Some(query)) = (headers.get("authorization"), query) else {
         return Ok(());
     };
-    // The service reads the header's bytes whatever they hold, so a byte
-    // outside visible ASCII must not hide the algorithm or the key.
-    let header = String::from_utf8_lossy(header.as_bytes());
+    // The service reads each byte of the header as a Latin-1 character, as
+    // `parse_authorization` does, so a byte outside visible ASCII neither
+    // hides the algorithm or the key nor shortens the key ID.
+    let header: String = header.as_bytes().iter().copied().map(char::from).collect();
     if algorithm_in_another_case(&header) {
         return Ok(());
     }
