@@ -6,9 +6,15 @@
 The undefined placeholder, unused name and value, projection and filter
 syntax and ``ScanFilter`` comparison operator checks come ahead of the
 ``Select`` enum, and the ``Select`` enum comes ahead of the Segment pairing
-and the table lookup. Every expected text was measured on Amazon DynamoDB on
-2026-12-29 (us-east-1, a table that does not exist, each request sent twice
-with the same answer both times).
+and the table lookup. A body that does not deserialize without its
+``Select`` answers the ``Select`` enum. The ``Select`` combination checks come
+after the unused name and value checks. Every expected text was measured on
+Amazon DynamoDB on 2026-12-29 (us-east-1, a table that does not exist, each
+request sent twice with the same answer both times).
+
+The service answers these faults ahead of the IAM decision: a table ARN in
+another account gets the same answers. The denied caller of the last test is
+a user created through the management API, so that test is ExtendDB only.
 
 Run:
   EXTENDDB_TEST_ENDPOINT=https://localhost:18443 \\
@@ -18,10 +24,14 @@ Run:
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from botocore.exceptions import ClientError
 
-TABLE = "extenddb-test-no-such-table"
+from test_empty_expression_authorization import denied_client  # noqa: F401
+
+TABLE = f"extenddb-test-no-such-table-{uuid.uuid4().hex[:12]}"
 V = {":v": {"S": "x"}}
 UNDEF = (
     "Invalid FilterExpression: An expression attribute value used in "
@@ -52,6 +62,14 @@ ROWS = [
      "ConditionalOperator cannot be used without Filter or Expected"),
     ("undefined-value-and-segment-pairing",
      {"FilterExpression": "a = :undef", "Segment": 5, "TotalSegments": 2}, UNDEF),
+    ("names-alone", {"ExpressionAttributeNames": {"#n": "x"}},
+     "ExpressionAttributeNames can only be specified when using expressions"),
+    ("values-alone", {"ExpressionAttributeValues": V},
+     "ExpressionAttributeValues can only be specified when using expressions"),
+    ("operator-count",
+     {"FilterExpression": " AND ".join(["a = :v"] * 301), "ExpressionAttributeValues": V,
+      "Segment": 5, "TotalSegments": 2},
+     "Invalid FilterExpression: The expression contains too many operators; operator count: 601"),
 ]
 
 
@@ -88,8 +106,52 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
                  id="valid-projection-and-segment"),
     pytest.param({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}},
                  id="valid-scan-filter"),
+    pytest.param({"ProjectionExpression": "a", "ConsistentRead": "yes"}, id="string-consistent-read"),
+    pytest.param({"ProjectionExpression": "a", "Limit": 1.5}, id="fractional-limit"),
+    pytest.param({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"NS": []}}},
+                 id="empty-set-start-key"),
+    pytest.param({"FilterExpression": "#n = :v", "ExpressionAttributeValues": V,
+                  "ExpressionAttributeNames": {"#n": None}}, id="null-name"),
+    pytest.param({"FilterExpression": "a = :v",
+                  "ExpressionAttributeValues": {":v": {"S": "x", "N": "1"}}}, id="unreadable-value"),
 ])
 def test_select_enum_is_reported(dynamodb_client_no_validation, extra):
     assert _scan_error(
         dynamodb_client_no_validation, TableName=TABLE, Select="bad", **extra,
     ) == ("ValidationException", SELECT_ENUM)
+
+
+UNUSED_W = "Value provided in ExpressionAttributeValues unused in expressions: keys: {:w}"
+UNUSED_U = "Value provided in ExpressionAttributeNames unused in expressions: keys: {#u}"
+
+
+@pytest.mark.parametrize("extra,expected", [
+    pytest.param({"Select": "SPECIFIC_ATTRIBUTES", "FilterExpression": "a = :v",
+                  "ExpressionAttributeValues": {**V, ":w": {"S": "y"}}}, UNUSED_W, id="specific"),
+    pytest.param({"Select": "ALL_PROJECTED_ATTRIBUTES", "FilterExpression": "a = :v",
+                  "ExpressionAttributeValues": {**V, ":w": {"S": "y"}}}, UNUSED_W, id="projected"),
+    pytest.param({"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "a",
+                  "ExpressionAttributeNames": {"#u": "x"}}, UNUSED_U, id="all-and-projection"),
+    pytest.param({"Select": "COUNT", "ProjectionExpression": "a",
+                  "ExpressionAttributeNames": {"#u": "x"}}, UNUSED_U, id="count-and-projection"),
+    pytest.param({"Select": "SPECIFIC_ATTRIBUTES", "Segment": 5, "TotalSegments": 2},
+                 "1 validation error detected: Must specify the AttributesToGet or "
+                 "ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES",
+                 id="specific-ahead-of-segment-pairing"),
+])
+def test_unused_check_ahead_of_select_combination(dynamodb_client_no_validation, extra, expected):
+    assert _scan_error(dynamodb_client_no_validation, TableName=TABLE, **extra) == (
+        "ValidationException", expected)
+
+
+@pytest.mark.parametrize("extra,expected", [
+    pytest.param({"FilterExpression": "a = :undef"}, UNDEF, id="undefined-value"),
+    pytest.param({"ExpressionAttributeValues": V},
+                 "ExpressionAttributeValues can only be specified when using expressions",
+                 id="values-alone"),
+    pytest.param({"FilterExpression": "a = :v", "ExpressionAttributeValues": V}, SELECT_ENUM,
+                 id="valid-filter"),
+])
+def test_answers_ahead_of_authorization(denied_client, extra, expected):  # noqa: F811
+    assert _scan_error(denied_client, TableName=TABLE, Select="bad", **extra) == (
+        "ValidationException", expected)

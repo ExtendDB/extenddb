@@ -9,6 +9,7 @@
 //! test pins this module's hand-off, not a service text.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
@@ -29,7 +30,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
 }
 
 fn check(body: &Value) -> Option<String> {
-    message(validate_scan_request_body(body))
+    message(validate_scan_request_body(body, &LimitsConfig::default()))
 }
 
 /// A Scan whose filter reads `:n = {"N": "bob"}`.
@@ -383,7 +384,7 @@ fn a_shape_fault_anywhere_in_the_body_is_reported_first() {
     for body in shape_faults {
         assert!(
             matches!(
-                validate_scan_request_body(&body),
+                validate_scan_request_body(&body, &LimitsConfig::default()),
                 Err(DynamoDbError::SerializationException(_))
             ),
             "{body}"
@@ -675,43 +676,54 @@ fn unicode_decimal_digits_pass_the_number_check() {
     }
 }
 
-/// Measured 2026-12-29 (us-east-1, each request twice): an invalid `Select`
-/// waits for the checks of the expression members, so the request-time
-/// checks leave it to the handler.
+/// Measured 2026-12-29 (us-east-1, each request twice): beside an invalid
+/// `Select`, a fault of the expression members answers first, and a body
+/// whose expression members pass, or that does not deserialize without its
+/// `Select`, answers the `Select` enum.
 #[test]
-fn an_invalid_select_waits_for_the_expression_checks() {
-    for member in [
-        json!({"FilterExpression": "a = :undef"}),
-        json!({"ProjectionExpression": "a,,b"}),
-        json!({"ScanFilter": {}}),
-        json!({"ConditionalOperator": "AND"}),
-        json!({"ExpressionAttributeNames": {"#n": "x"}}),
+fn an_invalid_select_answers_after_the_expression_checks() {
+    for (member, expected) in [
+        (
+            json!({"FilterExpression": "a = :undef"}),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :undef",
+        ),
+        (
+            json!({"ProjectionExpression": "a,,b"}),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\"",
+        ),
+        (
+            json!({"ConditionalOperator": "AND"}),
+            "ConditionalOperator cannot be used without Filter or Expected",
+        ),
+        (
+            json!({"ExpressionAttributeNames": {"#n": "x"}}),
+            "ExpressionAttributeNames can only be specified when using expressions",
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            "ExpressionAttributeValues can only be specified when using expressions",
+        ),
     ] {
         let mut body = json!({"TableName": "t", "Select": "NOPE"});
         body.as_object_mut()
             .unwrap()
             .extend(member.as_object().unwrap().clone());
-        assert!(check(&body).is_none(), "{body}");
-        let mut split = body.clone();
-        let deferred = super::defer_select_to_expression_checks(&mut split);
-        assert!(split.get("Select").is_none(), "{body}");
-        assert_eq!(
-            message(super::validate_deferred_select(deferred.as_ref())).as_deref(),
-            Some(SELECT_ENUM)
-        );
+        assert_eq!(check(&body).as_deref(), Some(expected), "{body}");
     }
-    // Nothing to wait for: the check stays at request time.
-    assert_eq!(
-        check(&json!({"TableName": "t", "Select": "NOPE"})).as_deref(),
-        Some(SELECT_ENUM)
-    );
-    assert_eq!(
-        check(&json!({"TableName": "t", "Select": "NOPE", "Segment": 5, "TotalSegments": 2}))
-            .as_deref(),
-        Some(SELECT_ENUM)
-    );
-    // A valid Select stays in the body for the deserializer.
-    let mut valid = json!({"TableName": "t", "Select": "COUNT", "FilterExpression": "a = :v"});
-    assert!(super::defer_select_to_expression_checks(&mut valid).is_none());
-    assert_eq!(valid["Select"], "COUNT");
+    for member in [
+        json!({}),
+        json!({"Segment": 5, "TotalSegments": 2}),
+        json!({"FilterExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+        json!({"ProjectionExpression": "a"}),
+        json!({"ProjectionExpression": "a", "ConsistentRead": "yes"}),
+        json!({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
+        json!({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}, "ConditionalOperator": "XOR"}),
+        json!({"FilterExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}, "AttributesToGet": []}),
+    ] {
+        let mut body = json!({"TableName": "t", "Select": "NOPE"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(member.as_object().unwrap().clone());
+        assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
+    }
 }

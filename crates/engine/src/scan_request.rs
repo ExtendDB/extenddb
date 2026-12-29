@@ -38,20 +38,23 @@
 //! the values. Here the range checks above come first, then
 //! `unreadable_value_checks`.
 //!
-//! On the service the undefined placeholder, unused value, unused name,
-//! projection and filter syntax and `ScanFilter` operator checks also come
-//! ahead of the `Select` enum and the table lookup (measured 2026-11-19,
-//! 2026-11-23 and 2026-12-29: `{"Select": "bad", "FilterExpression": "a =
-//! :undef"}` answers the undefined placeholder text). The `Segment` pairing
-//! comes after the `Select` enum. A body that carries one of those members
-//! keeps its invalid `Select` for the handler, which checks it after those
-//! checks and ahead of the pairing, the `IndexName`, `ConsistentRead`,
-//! `Select` with `ProjectionExpression` and `ExclusiveStartKey` checks.
+//! On the service the checks of the expression members (the values size,
+//! the parameter usage, `ConditionalOperator`, the filter and projection
+//! syntax and references, the operator count, the `ScanFilter` operators,
+//! the unused names and values) also come ahead of the `Select` enum, the
+//! table lookup and the IAM decision (measured 2026-11-19, 2026-11-23 and
+//! 2026-12-29: `{"Select": "bad", "FilterExpression": "a = :undef"}` answers
+//! the undefined placeholder text, also for a caller who may not read the
+//! table). The `Segment` pairing comes after the `Select` enum. So for an
+//! invalid `Select` this module runs those checks first, with the handler's
+//! code (see `scan::check_expressions`), and answers their fault. For a
+//! valid `Select` the handler runs them after the IAM decision.
 //!
 //! A member of the wrong JSON type is reported ahead of all of these, as a
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ScanInput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -81,14 +84,17 @@ use crate::query_key_values::{
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    scan_request_checks(body)
+pub fn validate_scan_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    scan_request_checks(body, limits)
         .map_err(|check| shape_fault_first::<ScanInput>(&readable_for_shape_check(body), check))
 }
 
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
-fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     validate_ranges(body)?;
 
     let values = body
@@ -120,58 +126,28 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
 
     // An empty FilterExpression is reported ahead of `Select`, after the
     // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
-    if crate::expression_helpers::empty::select_waits_for_empty_filter(body)
-        || select_waits_for_expression_checks(body)
-    {
+    if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
         return Ok(());
     }
-    validate_select(body)
+    let Err(select) = validate_select(body) else {
+        return Ok(());
+    };
+    Err(expression_fault(body, limits).unwrap_or(select))
 }
 
-/// The members whose checks the service makes ahead of the `Select` enum.
-const AHEAD_OF_SELECT: [&str; 6] = [
-    "FilterExpression",
-    "ProjectionExpression",
-    "ScanFilter",
-    "ConditionalOperator",
-    "ExpressionAttributeNames",
-    "ExpressionAttributeValues",
-];
-
-/// Whether `body` carries a member whose checks come ahead of the `Select`
-/// enum on the service (measured 2026-12-29: an invalid `Select` beside a
-/// `ProjectionExpression` syntax fault, an unused name, an undefined
-/// placeholder, a filter syntax fault, an operator count or a `ScanFilter`
-/// comparison operator fault answers that fault, and the `Segment` pairing
-/// comes after `Select`). Such a body keeps its `Select` for the handler; see
-/// [`defer_select_to_expression_checks`]. A body with a value the service
-/// cannot read as one type keeps the order of `unreadable_value_checks`.
-fn select_waits_for_expression_checks(body: &Value) -> bool {
-    body.get("Select").is_some_and(Value::is_string)
-        && AHEAD_OF_SELECT.iter().any(|name| present(body, name))
-        && !body
-            .get("ExpressionAttributeValues")
-            .and_then(Value::as_object)
-            .is_some_and(|values| values.values().any(unreadable))
-}
-
-/// Take an invalid `Select` out of `body` when
-/// [`select_waits_for_expression_checks`] holds, and return it for
-/// [`validate_deferred_select`]. A valid `Select` stays in the body.
-pub(crate) fn defer_select_to_expression_checks(body: &mut Value) -> Option<Value> {
-    if !select_waits_for_expression_checks(body) {
-        return None;
-    }
-    let select = serde_json::json!({ "Select": body.get("Select")?.clone() });
-    validate_select(&select).err()?;
-    body.as_object_mut()?.remove("Select");
-    Some(select)
-}
-
-/// The `Select` enum check of a body that [`defer_select_to_expression_checks`]
-/// took the `Select` out of.
-pub(crate) fn validate_deferred_select(select: Option<&Value>) -> Result<(), DynamoDbError> {
-    select.map_or(Ok(()), validate_select)
+/// The fault of the expression checks of a body with an invalid `Select`,
+/// which the service reports ahead of the `Select` enum (measured
+/// 2026-12-29). A body that does not deserialize without its `Select` keeps
+/// the `Select` answer, as the service gives it ahead of those faults.
+fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
+    let mut rest = body.clone();
+    let members = rest.as_object_mut()?;
+    members.remove("Select");
+    // shortcut: the `AttributesToGet` checks the service makes ahead of
+    // `Select` are not made here (#3046), so it keeps the `Select` answer.
+    members.remove("AttributesToGet");
+    let input: ScanInput = crate::read_body(rest).ok()?;
+    crate::scan::check_expressions(&input, limits).err()
 }
 
 fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
