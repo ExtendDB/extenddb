@@ -17,6 +17,9 @@ use crate::harness::{
 
 /// Seconds the server allows between `X-Amz-Date` and its clock.
 pub const SKEW_WINDOW: i64 = 15 * 60;
+/// Seconds the server allows for the ten item operations, which the accepted
+/// cases are drawn within because the corpus signs `PutItem` and others.
+pub const ITEM_SKEW_WINDOW: i64 = 5 * 60;
 /// Seconds kept between a case and the window's edge, so the time a slow run
 /// spends between signing and checking cannot move a case across it.
 pub const MARGIN: i64 = 60;

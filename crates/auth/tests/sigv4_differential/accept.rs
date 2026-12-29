@@ -6,7 +6,7 @@
 
 use crate::corpus::{self, ENDPOINTS, REGIONS, SDK_HEADERS};
 use crate::harness::{Key, SERVER_REGION, Shape, Tally, check_accepted, sign};
-use crate::mutate::{MARGIN, SKEW_WINDOW};
+use crate::mutate::{ITEM_SKEW_WINDOW, MARGIN};
 
 fn accept(shape: &Shape, what: &str, tally: &mut Tally, category: &'static str) {
     if let Err(err) = check_accepted(&sign(shape)) {
@@ -162,7 +162,7 @@ fn large_bodies_verify() {
 /// A client clock ahead of or behind the server's, inside the skew window.
 #[test]
 fn clock_offsets_inside_the_window_verify() {
-    let edge = SKEW_WINDOW - MARGIN;
+    let edge = ITEM_SKEW_WINDOW - MARGIN;
     let mut tally = Tally::default();
     for key in Key::ALL {
         for offset in [-edge, -60, 0, 60, edge] {
