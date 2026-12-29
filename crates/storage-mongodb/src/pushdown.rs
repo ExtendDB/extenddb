@@ -18,8 +18,8 @@
 //!
 //! - `attribute_exists(path)`, `attribute_not_exists(path)`
 //! - `attribute_type(path, :t)` for any type tag
-//! - `begins_with(path, :prefix)` where `:prefix` is `S`
-//! - `contains(path, :val)` where `:val` is `S`
+//! - `begins_with(path, :prefix)` where `:prefix` is `S`, except as below
+//! - `contains(path, :val)` where `:val` is `S`, except as below
 //! - `path <op> :v` where `:v` is `S`, or `:v` is `B` and op is `Eq` / `Ne`
 //! - `AND`, `OR` of pushable subexpressions
 //! - `NOT attribute_exists(path)` / `NOT attribute_not_exists(path)` only
@@ -45,6 +45,10 @@
 //!   64 levels deep (`MAX_LOGICAL_DEPTH`, a margin below the depth at which
 //!   MongoDB refuses the compiled filter: 99 levels with equality leaves,
 //!   98 with `contains` leaves)
+//! - A `begins_with` or `contains` operand that holds U+0000, or whose
+//!   escaped pattern (with `^` for `begins_with`) is longer than 16,384
+//!   bytes (`MAX_REGEX_PATTERN_BYTES`), because MongoDB refuses such a
+//!   `$regex` with error 2 or 51091
 
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
 use extenddb_core::types::AttributeValue;

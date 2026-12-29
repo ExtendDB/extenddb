@@ -535,8 +535,8 @@ provably in agreement with `evaluate_condition`:
   whose value is one of the 10 valid DDB type tags
   (`S`, `N`, `B`, `BOOL`, `NULL`, `L`, `M`, `SS`, `NS`, `BS`). Without
   the whitelist a malicious `:t` could produce a `$`-prefixed pseudo-field.
-- `begins_with(path, :S)`: string-only.
-- `contains(path, :S)`: string-only.
+- `begins_with(path, :S)`: string-only, except the operand below.
+- `contains(path, :S)`: string-only, except the operand below.
 - `path <op> :S` for any comparator: string operands are stored
   verbatim, lex order matches wire order.
 - `path = :B` / `path <> :B`: binary equality only. Ordering
@@ -558,7 +558,10 @@ condition whose `AND`, `OR` and `NOT` nest more than 64 levels deep. The
 compiler emits one `$and`, `$or` or `$nor` level per operator, and MongoDB
 refuses a filter nested past its BSON depth limit: measured on mongo:7, the
 merged filter runs with 98 nested levels and fails with 99 (97 and 98 with
-`contains` leaves).
+`contains` leaves). Also not pushable: a `begins_with` or `contains` operand
+that holds U+0000, or whose escaped pattern (with `^` for `begins_with`) is
+longer than 16,384 bytes (`MAX_REGEX_PATTERN_BYTES`), because MongoDB refuses
+such a `$regex` with error 2 or 51091.
 
 Property tests (`tests/pushdown_parity.rs`) generate random items, whose
 attributes can hold maps and lists nested two deep with members named
