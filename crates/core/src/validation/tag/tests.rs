@@ -371,3 +371,77 @@ fn a_null_untag_key_is_refused_in_its_place() {
         assert!(validate_tag_keys_member(&body).is_ok(), "body {body}");
     }
 }
+
+#[test]
+fn a_repeated_key_is_refused_after_the_checks_of_its_own_tag() {
+    let dup =
+        |key: &str| format!("Duplicate Tag Keys provided as input: Duplicate Tag Key found {key}");
+    let tags = [
+        tag("owner", "p"),
+        tag("env", "a"),
+        tag("owner", "s"),
+        tag("env", "b"),
+    ];
+    assert_eq!(message(validate_tags(&tags).unwrap_err()), dup("owner"));
+    assert_eq!(
+        message(validate_tags(&[tag("d", "1"), tag("d", "2"), tag("k!", "x")]).unwrap_err()),
+        dup("d")
+    );
+    assert_eq!(
+        message(validate_tags(&[tag("d", "1"), tag("d", "v!")]).unwrap_err()),
+        "The Tag Value provided is invalid, Value: v!"
+    );
+    assert_eq!(
+        message(validate_tags(&[tag("aws:x", "1"), tag("aws:x", "2")]).unwrap_err()),
+        "Tag Key cannot be prefixed with aws:, Key: aws:x"
+    );
+    assert!(validate_tags(&[tag("d", "1"), tag("D", "2"), tag("d ", "3")]).is_ok());
+
+    let keys = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        message(validate_tag_keys(&keys(&["b", "a", "a", "b"])).unwrap_err()),
+        "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: a"
+    );
+    assert_eq!(
+        message(validate_tag_keys(&keys(&["k!", "d", "d"])).unwrap_err()),
+        "The Tag Key provided is invalid, Key: k!"
+    );
+    assert!(validate_tag_keys(&keys(&["d", "D"])).is_ok());
+}
+
+#[test]
+fn the_member_validators_check_a_repeated_key_in_request_order() {
+    use serde_json::json;
+    let m0 = json!({"Key": "m0", "Value": "v"});
+    assert_eq!(
+        message(
+            validate_tags_member(&json!({"Tags": [m0, m0, {"Key": "k"}]})).expect_err("refused")
+        ),
+        "Duplicate Tag Keys provided as input: Duplicate Tag Key found m0"
+    );
+    assert_eq!(
+        message(validate_tags_member(&json!({"Tags": [{"Key": "m0"}, m0]})).expect_err("refused")),
+        "The Tag Value provided is invalid, Value: null"
+    );
+    assert_eq!(
+        message(
+            validate_tag_keys_member(&json!({"TagKeys": ["a", "a", null]})).expect_err("refused")
+        ),
+        "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: a"
+    );
+}
+
+#[test]
+fn a_tag_written_as_an_array_is_left_to_the_typed_read() {
+    use serde_json::json;
+    for tags in [
+        json!([["k", null]]),
+        json!([[null, "v"]]),
+        json!([{"Key": "k"}, ["k2", "v"]]),
+    ] {
+        assert!(
+            validate_tags_member(&json!({"Tags": tags})).is_ok(),
+            "tags {tags}"
+        );
+    }
+}

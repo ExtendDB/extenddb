@@ -74,10 +74,46 @@ TAG_CASES = [
     ("long-s-prefix-no-value", [{"Key": "aw\u017f:x"}], VALUE_NULL),
     ("51-tags-last-no-value", [{"Key": f"m{i}", "Value": "v"} for i in range(50)] + [{"Key": "m50"}], VALUE_NULL),
     ("no-value-then-null-tag", [{"Key": "k"}, None], VALUE_NULL),
+    ("repeated-key-then-no-value", [{"Key": "m0", "Value": "v"}, {"Key": "m0", "Value": "v"}, {"Key": "k"}],
+     "Duplicate Tag Keys provided as input: Duplicate Tag Key found m0"),
+    ("no-value-after-a-first-key", [{"Key": "m0"}, {"Key": "m0", "Value": "v"}], VALUE_NULL),
+]
+
+# A tag written as an array is not a tag: SerializationException.
+ARRAY_TAGS = [
+    ("array-null-value", [["k", None]]),
+    ("array-null-key", [[None, "v"]]),
+    ("array-after-an-object", [{"Key": "k"}, ["k2", "v"]]),
 ]
 
 
 class TestTagResource:
+    @pytest.mark.parametrize("tags", [c[1] for c in ARRAY_TAGS], ids=[c[0] for c in ARRAY_TAGS])
+    def test_a_tag_written_as_an_array(self, dynamodb_client, tag_table, tags):
+        got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": tag_table, "Tags": tags}))
+        assert got[:2] == (400, "SerializationException"), got
+
+    @pytest.mark.parametrize(
+        "tags,member",
+        [
+            ([{"Key": "k"}], "tags.1.member.value"),
+            ([{"Value": "v"}], "tags.1.member.key"),
+            ([{"Key": "a", "Value": "v"}, {"Key": "k", "Value": None}], "tags.2.member.value"),
+        ],
+        ids=["no-value", "no-key", "second-null-value"],
+    )
+    def test_on_a_stream_arn(self, dynamodb_client, tag_table, tags, member):
+        stream = f"{tag_table}/stream/2020-01-01T00:00:00.000"
+        got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": stream, "Tags": tags}))
+        assert got == validation(
+            f"1 validation error detected: Value null at '{member}' failed to satisfy constraint: "
+            "Member must not be null")
+
+    def test_untag_on_a_stream_arn_keeps_the_key_text(self, dynamodb_client, tag_table):
+        stream = f"{tag_table}/stream/2020-01-01T00:00:00.000"
+        got = refusal(*client_post(dynamodb_client, "UntagResource", {"ResourceArn": stream, "TagKeys": [None]}))
+        assert got == validation(KEY_NULL)
+
     @pytest.mark.parametrize("tags,expected", [c[1:] for c in TAG_CASES], ids=[c[0] for c in TAG_CASES])
     def test_refused_in_its_place(self, dynamodb_client, tag_table, tags, expected):
         got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": tag_table, "Tags": tags}))
@@ -136,6 +172,21 @@ class TestTagResource:
         got = refusal(*client_post(dynamodb_client, operation, {"ResourceArn": bad, **members}))
         assert got == validation(expected)
 
+    @pytest.mark.parametrize(
+        "operation,members",
+        [
+            ("TagResource", {"Tags": [{"Value": "v"}]}),
+            ("UntagResource", {"TagKeys": [None]}),
+        ],
+        ids=["no-key", "null-untag-key"],
+    )
+    def test_another_account_with_a_table_segment_outside_the_pattern(self, dynamodb_client, tag_table, operation,
+                                                                      members):
+        fields = (tag_table.rsplit("/", 1)[0] + "/bad name!").split(":")
+        fields[4] = "123456789012" if fields[4] != "123456789012" else "222233334444"
+        got = refusal(*client_post(dynamodb_client, operation, {"ResourceArn": ":".join(fields), **members}))
+        assert got == (400, "AccessDeniedException", "Access is denied")
+
 
 UNTAG_CASES = [
     ("null-key", [None], KEY_NULL),
@@ -193,6 +244,26 @@ TYPE_FAULTS_AFTER_TAGS = [
     ("gsi-string", {"GlobalSecondaryIndexes": "x"}),
     ("sse-enabled-number", {"SSESpecification": {"Enabled": 5}}),
     ("key-name-number", {"KeySchema": [{"AttributeName": 5, "KeyType": "HASH"}]}),
+    ("sse-specification-number", {"SSESpecification": 5}),
+    ("sse-specification-string", {"SSESpecification": "x"}),
+    ("sse-specification-array", {"SSESpecification": []}),
+    ("sse-specification-bool", {"SSESpecification": True}),
+    ("sse-type-number", {"SSESpecification": {"Enabled": True, "SSEType": 5}}),
+    ("kms-key-number", {"SSESpecification": {"Enabled": True, "KMSMasterKeyId": 5}}),
+    ("resource-policy-number", {"ResourcePolicy": 5}),
+    ("resource-policy-array", {"ResourcePolicy": []}),
+    ("resource-policy-object", {"ResourcePolicy": {}}),
+    ("resource-policy-bool", {"ResourcePolicy": True}),
+    ("global-table-source-arn-number", {"GlobalTableSourceArn": 5}),
+    ("billing-mode-object", {"BillingMode": {}}),
+    ("table-throughput-mode-object", {"TableThroughputMode": {}}),
+    ("provisioned-throughput-array", {"ProvisionedThroughput": []}),
+    ("stream-specification-array", {"StreamSpecification": []}),
+    ("on-demand-throughput-array", {"OnDemandThroughput": []}),
+    ("warm-throughput-array", {"WarmThroughput": []}),
+    ("gsi-on-demand-throughput-string",
+     {"GlobalSecondaryIndexes": [{"IndexName": "i", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                                  "Projection": {"ProjectionType": "ALL"}, "OnDemandThroughput": "x"}]}),
 ]
 
 

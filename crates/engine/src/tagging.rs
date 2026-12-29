@@ -9,8 +9,8 @@ use extenddb_core::types::{
     UntagResourceInput,
 };
 use extenddb_core::validation::{
-    validate_folded_tag_prefix, validate_tag_keys, validate_tag_keys_member, validate_tags,
-    validate_tags_member,
+    validate_folded_tag_prefix, validate_stream_tags_member, validate_tag_keys,
+    validate_tag_keys_member, validate_tags, validate_tags_member,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -319,7 +319,7 @@ fn unread_tags_refusal(
         (Some(arn), Err(refusal)) => {
             validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)
                 .err()
-                .unwrap_or(refusal)
+                .unwrap_or_else(|| validate_stream_tags_member(body).err().unwrap_or(refusal))
         }
         _ => crate::deserialize_error(e),
     }

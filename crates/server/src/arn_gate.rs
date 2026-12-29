@@ -71,7 +71,7 @@
 use extenddb_core::arn::{ArnFields, SubResource, fields, parse};
 use extenddb_core::error::DynamoDbError;
 pub(crate) use extenddb_core::validation::table_name_length::MAP_KEYS_ARN;
-use extenddb_core::validation::table_name_length::arn_length_clause;
+use extenddb_core::validation::table_name_length::{ARN_PATTERN_CLAUSE, arn_length_clause};
 
 pub(crate) const PATTERN: &str = "[a-zA-Z0-9_.-]+";
 
@@ -229,9 +229,7 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
         ArnFault::Vendor => "Invalid vendor code",
         ArnFault::Region => "Invalid AWS region",
         ArnFault::Length(clause) => clause,
-        ArnFault::TableSegment => {
-            "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        }
+        ArnFault::TableSegment => ARN_PATTERN_CLAUSE,
         ArnFault::Account => "Invalid subscriber ID",
     }
 }
@@ -380,11 +378,14 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
 /// 2026-11-20 for `TagResource` and `UntagResource`).
 pub(crate) fn check_tag_resource_arn(
     arn: &str,
+    account_id: &str,
     check_tags: impl FnOnce() -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     check_stream_arn(arn)?;
     match parse(arn) {
-        Some(res) if res.sub.is_none() && !in_pattern(&res.table) => {
+        // A table in another account is denied by the cross-account refusal,
+        // which the service gives ahead of the tags and the table segment.
+        Some(res) if res.sub.is_none() && !in_pattern(&res.table) && res.account == account_id => {
             check_tags()?;
             Err(validation(format!(
                 "Invalid TableArn: Invalid ResourceArn provided as input {arn}"
@@ -1137,25 +1138,27 @@ mod tests {
             );
         }
         assert_eq!(
-            message(check_tag_resource_arn(&bad, || Ok(()))).unwrap(),
+            message(check_tag_resource_arn(&bad, ACCT, || Ok(()))).unwrap(),
             format!("Invalid TableArn: Invalid ResourceArn provided as input {bad}")
         );
         assert_eq!(
-            message(check_tag_resource_arn(&stream, || Ok(()))).unwrap(),
+            message(check_tag_resource_arn(&stream, ACCT, || Ok(()))).unwrap(),
             "Invalid StreamArn"
         );
-        assert!(check_tag_resource_arn(&format!("{bad}/index/i"), || Ok(())).is_ok());
+        assert!(check_tag_resource_arn(&format!("{bad}/index/i"), ACCT, || Ok(())).is_ok());
         // The request's tags are reported before a bad table segment, and a
         // bad stream ARN before the tags. A good ARN leaves them to the engine.
         let tags = || Err(validation("bad tag".to_owned()));
         assert_eq!(
-            message(check_tag_resource_arn(&bad, tags)).unwrap(),
+            message(check_tag_resource_arn(&bad, ACCT, tags)).unwrap(),
             "bad tag"
         );
         assert_eq!(
-            message(check_tag_resource_arn(&stream, tags)).unwrap(),
+            message(check_tag_resource_arn(&stream, ACCT, tags)).unwrap(),
             "Invalid StreamArn"
         );
-        assert!(check_tag_resource_arn(&table("ok"), tags).is_ok());
+        assert!(check_tag_resource_arn(&table("ok"), ACCT, tags).is_ok());
+        // Another account's ARN is left to the cross-account refusal.
+        assert!(check_tag_resource_arn(&bad, "210987654321", tags).is_ok());
     }
 }

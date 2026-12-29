@@ -4,6 +4,8 @@
 //! Tag key and value validation, shared by `TagResource`, `UntagResource` and
 //! `CreateTable.Tags`.
 
+use std::collections::HashSet;
+
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::DynamoDbError;
@@ -104,15 +106,26 @@ fn validate_tag_value(value: &str) -> Result<(), DynamoDbError> {
 }
 
 /// Validate the tags of a `TagResource` or `CreateTable` request. Tags are
-/// checked in request order, and the key of a tag before its value (measured).
+/// checked in request order: the key of a tag, then its value, then whether
+/// an earlier tag has the same key, compared with case (measured 2026-12-24,
+/// ahead of the ARN region, the table lookup, IAM and every other
+/// `CreateTable` check after the table name).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first key or value that is invalid.
+/// Returns `ValidationException` for the first key or value that is invalid
+/// or the first key that repeats.
 pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::with_capacity(tags.len());
     for tag in tags {
         validate_tag_key(&tag.key)?;
         validate_tag_value(&tag.value)?;
+        if !seen.insert(tag.key.as_str()) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found {}",
+                tag.key
+            )));
+        }
     }
     Ok(())
 }
@@ -190,13 +203,15 @@ pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbErr
     };
     let mut tags = Vec::with_capacity(entries.len());
     for entry in entries.iter().filter(|entry| !entry.is_null()) {
+        // A sequence also reads as a tag; only an object is one (measured 2026-12-28).
         match RequestTag::deserialize(entry) {
-            Ok(tag) => tags.push(tag),
-            Err(_) => return Ok(()),
+            Ok(tag) if entry.is_object() => tags.push(tag),
+            _ => return Ok(()),
         }
     }
     let before_null = entries.iter().take_while(|entry| !entry.is_null()).count();
-    for tag in tags.into_iter().take(before_null) {
+    let mut seen = HashSet::with_capacity(tags.len());
+    for tag in tags.iter().take(before_null) {
         validate_read_tag_key(tag.key.as_deref())?;
         tag.value.as_deref().map_or_else(
             || {
@@ -206,6 +221,67 @@ pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbErr
             },
             validate_tag_value,
         )?;
+        if let Some(key) = tag.key.as_deref().filter(|key| !seen.insert(*key)) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `arn` names a stream of a table, by its resource part alone, so a
+/// stream ARN with a bad table segment counts.
+fn names_a_stream(arn: &str) -> bool {
+    crate::arn::fields(arn).is_some_and(|fields| {
+        let mut parts = fields.resource.split('/');
+        parts.next() == Some("table") && parts.nth(1) == Some("stream")
+    })
+}
+
+/// Validate the `Tags` member of a raw `TagResource` body that names a stream
+/// of a table. The service refuses a tag with an absent or null `Key` or
+/// `Value` there with its model constraint, naming the 1-based position of the
+/// tag, ahead of the stream ARN checks (measured 2026-12-28). A body that does
+/// not name a stream, or holds no such tag, passes.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for the first absent or null member.
+pub fn validate_stream_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
+    let named_by_stream = input
+        .get("ResourceArn")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(names_a_stream);
+    let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    if !named_by_stream {
+        return Ok(());
+    }
+    let present = |entry: &serde_json::Value, member: &str| {
+        entry.get(member).is_some_and(serde_json::Value::is_string)
+    };
+    for (index, entry) in entries
+        .iter()
+        .take_while(|entry| !entry.is_null())
+        .enumerate()
+    {
+        if !entry.is_object() {
+            return Ok(());
+        }
+        for (member, name) in [("Key", "key"), ("Value", "value")] {
+            if entry.get(member).is_none_or(serde_json::Value::is_null) {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "1 validation error detected: Value null at 'tags.{}.member.{name}' \
+                     failed to satisfy constraint: Member must not be null",
+                    index + 1
+                )));
+            }
+            if !present(entry, member) {
+                return Ok(());
+            }
+        }
     }
     Ok(())
 }
@@ -222,21 +298,34 @@ pub fn validate_tag_keys_member(input: &serde_json::Value) -> Result<(), DynamoD
     let Some(Ok(keys)) = input.get("TagKeys").map(Vec::<Option<String>>::deserialize) else {
         return Ok(());
     };
-    for key in keys {
+    let mut seen = HashSet::with_capacity(keys.len());
+    for key in &keys {
         validate_read_tag_key(key.as_deref())?;
+        if let Some(key) = key.as_deref().filter(|key| !seen.insert(*key)) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: {key}"
+            )));
+        }
     }
     Ok(())
 }
 
 /// Validate the tag keys of an `UntagResource` request. The service applies the
-/// same key rules there as on `TagResource` (measured).
+/// same key rules there as on `TagResource`, and refuses a repeated key in the
+/// same pass with its own wording (measured 2026-12-24).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first key that is invalid.
+/// Returns `ValidationException` for the first key that is invalid or repeats.
 pub fn validate_tag_keys(keys: &[String]) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::with_capacity(keys.len());
     for key in keys {
         validate_tag_key(key)?;
+        if !seen.insert(key.as_str()) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: {key}"
+            )));
+        }
     }
     Ok(())
 }

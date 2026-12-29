@@ -69,15 +69,25 @@ pub async fn handle_create_table(
     // wrong JSON type written after it, which the service answers first
     // (measured 2026-12-24). A read without `Tags` finds that member.
     if parsed.is_err() && validate_tags_member(&body).is_err() {
-        let mut rest = body.clone();
-        if let Some(members) = rest.as_object_mut() {
-            members.remove("Tags");
+        // `Tags` is taken out of the body for the reads and put back, which
+        // avoids a second copy of a large request.
+        let tags = body
+            .as_object_mut()
+            .and_then(|members| members.remove("Tags"));
+        let rest_read = CreateTableInput::deserialize(&body).map_err(input_error);
+        // Members the typed input holds untyped or leaves out, and enum members
+        // the read cannot type, pass that read; the model walk finds them.
+        let walk = crate::nested_enums::EnumFaults::create_table_wrong_type(&body);
+        if let (Some(tags), Some(members)) = (tags, body.as_object_mut()) {
+            members.insert("Tags".to_owned(), tags);
         }
-        if let Err(DynamoDbError::SerializationException(msg)) =
-            CreateTableInput::deserialize(&rest).map_err(input_error)
+        if let Err(DynamoDbError::SerializationException(msg)) = rest_read
             && is_type_fault(&msg)
         {
             return Err(DynamoDbError::SerializationException(msg));
+        }
+        if let Some(fault) = walk {
+            return Err(fault);
         }
         // That read passes an `SSESpecification` `Enabled` that is neither a
         // boolean nor a string (#1547), which the service refuses as a type
