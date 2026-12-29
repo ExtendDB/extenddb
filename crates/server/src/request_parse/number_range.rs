@@ -115,7 +115,9 @@ fn string_end(body: &[u8], start: usize) -> Option<usize> {
 /// refuses it with `Duplicate key found in payload` (measured 2026-12-29,
 /// us-east-1, a repeated name beside `1e400` in the same object, in another
 /// object and at the top level), and the parse would read the last value. The
-/// pass keeps a 64-bit hash of each name of each open object.
+/// pass keeps a 64-bit hash of each name of each open object. With one
+/// object of the shortest distinct names, the whole check peaked at 3.7 times
+/// the body (`request_parse_memory_tests`).
 pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     // The index of the first byte not yet copied to `out`.

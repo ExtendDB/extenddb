@@ -320,6 +320,24 @@ fn the_retry_of_capacity_figures_holds_a_bounded_copy() {
     assert_copies_within("capacity figures, retry", &body, CAPACITY_RETRY_FACTOR);
 }
 
+#[test]
+fn the_retry_of_capacity_figures_in_one_wide_object_holds_a_bounded_copy() {
+    // The names of an open object are kept as hashes to find a repeat: the
+    // shortest distinct names, one after another in one object.
+    let mut body = b"{\"ReadCapacityUnits\":1e309".to_vec();
+    let mut n = 0u32;
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(format!(",\"{n:x}\":0").as_bytes());
+        n += 1;
+    }
+    body.extend_from_slice(b",\"z\":01}");
+    assert_copies_within(
+        "capacity figure in a wide object, retry",
+        &body,
+        CAPACITY_RETRY_FACTOR,
+    );
+}
+
 /// An authentication provider that knows no caller.
 pub(crate) struct NoCaller;
 
