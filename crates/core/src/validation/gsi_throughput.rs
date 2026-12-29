@@ -27,8 +27,9 @@
 //!   reports before the local secondary index faults and the GSIs listed
 //!   before this one.
 //! - After the faults of the local secondary indexes, in this order: their
-//!   key schema, their count, a table without a range key, an undefined key,
-//!   and their projection. A key attribute named twice in an LSI answers
+//!   count, a table without a range key, then each LSI in turn with its key
+//!   schema, an undefined key, a name an earlier LSI has, and its projection
+//!   (the order among them measured on 2026-12-29). A key attribute named twice in an LSI answers
 //!   before its key schema checks (measured on 2026-12-08, recorded in
 //!   `tests/test_key_schema_repeated_attribute.py`). On 2026-12-10, beside a
 //!   GSI without throughput, an LSI `[pk HASH, pk HASH]` got the repeated-name
@@ -41,8 +42,10 @@
 //!   sentence. Its place against the other faults in this list is not
 //!   measured.
 //! - After the faults of each GSI listed before it, index by index: its key
-//!   schema shape, an undefined key, and its projection. A key attribute named
-//!   twice in such a GSI answers before this sentence (measured on 2026-12-10,
+//!   schema shape, an undefined key, a name an LSI or an earlier GSI has
+//!   (measured on 2026-12-29, 2 of 2 each), and its projection. A key
+//!   attribute named twice in such a GSI answers before this sentence
+//!   (measured on 2026-12-10,
 //!   with a GSI whose key schema is two HASH elements of one name, a valid GSI
 //!   key shape, recorded in `tests/test_provisioned_gsi_throughput.py`) and
 //!   before its own shape checks (measured on 2026-12-08, recorded in
@@ -56,8 +59,9 @@
 //! - Before the faults of the index it names: its key schema shape, a key
 //!   attribute with no definition, a key attribute named twice, and its
 //!   projection.
-//! - Before an unused attribute definition, a repeated index name, the GSI
-//!   count, the stream specification, and the account's throughput limits.
+//! - Before an unused attribute definition, a name that the index it names
+//!   or a later index repeats, the GSI count, the stream specification, and
+//!   the account's throughput limits.
 //!
 //! The service also reports some faults first that ExtendDB does not check at
 //! all, so ExtendDB answers this sentence for them: a table
@@ -65,10 +69,7 @@
 //! not JSON, and more than 20 `NonKeyAttributes` on one index.
 
 use super::vector_members::validate_vector_index_member_constraints;
-use super::{
-    check_projection, validate_gsi_key_schema_list, validate_index_key_definitions,
-    validate_local_index_faults,
-};
+use super::{validate_global_index_faults, validate_local_index_faults};
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
 use crate::types::{BillingMode, CreateTableInput};
@@ -97,7 +98,7 @@ pub(super) fn validate_gsi_throughput_specified(
         return Ok(());
     };
     // An empty GSI key schema is a member constraint the service reports
-    // before this rule; `validate_gsi_key_schemas` answers it, as before.
+    // before this rule; `validate_empty_gsi_key_schema` answers it, as before.
     if gsis.iter().any(|g| g.key_schema.is_empty()) {
         return Ok(());
     }
@@ -105,19 +106,7 @@ pub(super) fn validate_gsi_throughput_specified(
     validate_vector_index_member_constraints(input)?;
 
     validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
-
-    // Each GSI listed before it, in turn: its key schema shape, its key
-    // definitions, its projection.
-    let recorded = !refuse_repeated_key_attribute;
-    for gsi in &gsis[..position] {
-        validate_gsi_key_schema_list(
-            input,
-            std::slice::from_ref(gsi),
-            refuse_repeated_key_attribute,
-        )?;
-        validate_index_key_definitions(&gsi.key_schema, &input.attribute_definitions, recorded)?;
-        check_projection(&gsi.projection)?;
-    }
+    validate_global_index_faults(input, &gsis[..position], refuse_repeated_key_attribute)?;
 
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: ProvisionedThroughput is not specified \
@@ -408,6 +397,32 @@ mod tests {
             "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
              NonKeyAttributes is not specified"
         );
+    }
+
+    // Measured on 2026-12-29, 2 of 2 each, and recorded in
+    // `tests/test_create_table_index_fault_order.py`.
+    #[test]
+    fn an_earlier_gsi_s_shared_name_comes_first() {
+        let duplicate = "One or more parameter values were invalid: Duplicate index name: dup";
+        let two_gsis = table(json!([
+            gsi("dup", hash("g"), true),
+            gsi("dup", hash("h"), true),
+            gsi("gsiC", hash("g"), false)
+        ]));
+        assert_eq!(message(two_gsis), duplicate, "two earlier GSIs");
+        let mut include = gsi("dup", hash("g"), true);
+        include["Projection"] = json!({ "ProjectionType": "INCLUDE" });
+        let mut with_lsi = table(json!([include, gsi("gsiB", hash("h"), false)]));
+        with_lsi["KeySchema"] = json!([
+            { "AttributeName": "pk", "KeyType": "HASH" },
+            { "AttributeName": "h", "KeyType": "RANGE" },
+        ]);
+        with_lsi["LocalSecondaryIndexes"] = json!([{
+            "IndexName": "dup",
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }, { "AttributeName": "g", "KeyType": "RANGE" }],
+            "Projection": { "ProjectionType": "KEYS_ONLY" },
+        }]);
+        assert_eq!(message(with_lsi), duplicate, "an LSI and an earlier GSI");
     }
 
     #[test]

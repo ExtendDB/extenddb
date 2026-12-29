@@ -22,11 +22,11 @@
 //! runs the first three on the table's key schema in
 //! `validate_create_table_definition`, after the tag key check and the
 //! keySchema length and before the key schema shape checks, with rule 2 only
-//! outside the multi-part table key preview. After every shape check it runs rule 4 on the
-//! table's key schema, then rules 1 and 4 on each LSI's and each GSI's in turn.
-//! The service checks each index's definitions before that index's shape
-//! (measured 2026-11-25), so a request with both faults in one index gets the
-//! shape sentence here. A restore runs `CreateTable`'s checks without rules 1
+//! outside the multi-part table key preview. After the table's shape checks it runs rule 4
+//! on the table's key schema, then rules 1 and 4 on each LSI's and each GSI's
+//! in turn, each after that index's shape checks. The service checks each
+//! index's definitions before that index's shape (measured 2026-11-25), so a
+//! request with both faults in one index gets the shape sentence here. A restore runs `CreateTable`'s checks without rules 1
 //! and 3, which earlier releases did not apply (`validate_recorded_table`).
 //!
 //! A key schema that names one attribute in two elements, other than a HASH
