@@ -148,7 +148,7 @@ pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
 pub use query::{handle_query, refuse_duplicate_key_condition};
-pub use request_limits::check_request_item_counts;
+pub use request_limits::{check_request_item_counts, transact_write_type_fault};
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
@@ -378,24 +378,6 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T, serde_json::Error> {
     extenddb_core::types::read_request(|| serde_json::from_value(body))
-}
-
-/// Whether a `TransactGetItems` or `TransactWriteItems` body reads as its typed
-/// input, as the handler reads it. The service refuses a body that does not
-/// read with a `SerializationException` ahead of the member count and the
-/// `ClientRequestToken` length, so the server runs those two checks only when
-/// this is true. Any other operation gives false.
-#[must_use]
-pub fn transact_body_reads(operation: &str, body: &serde_json::Value) -> bool {
-    match operation {
-        "TransactGetItems" => {
-            read_body::<extenddb_core::types::TransactGetItemsInput>(body.clone()).is_ok()
-        }
-        "TransactWriteItems" => {
-            read_body::<extenddb_core::types::TransactWriteItemsInput>(body.clone()).is_ok()
-        }
-        _ => false,
-    }
 }
 
 /// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.

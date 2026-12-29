@@ -252,11 +252,34 @@ def test_the_member_count_and_token_come_before_member_faults(raw_client, table)
                 TransactItems=items, ClientRequestToken=token)) == want, token
 
 
-def test_a_body_that_does_not_read_is_a_serialization_error_before_count_and_token(raw_client, table):
-    for items in [[{"Put": {"TableName": 5, "Item": KEY}}], ["x"]]:
+def test_a_value_of_another_json_type_comes_before_the_token_only(raw_client, table):
+    o, a = table["other"], table["account"]
+    put = {"Put": {"TableName": f"arn:aws:dynamodb:{o}:{a}:table/ab", "Item": KEY}}
+    token = "a" * 37
+    for kwargs in [
+        {"TransactItems": [{"Put": {"TableName": table["name"], "Item": {"pk": {"S": 5}}}}]},
+        {"TransactItems": [put], "ReturnConsumedCapacity": 5},
+    ]:
         with pytest.raises(ClientError) as exc:
-            raw_client.transact_write_items(TransactItems=items, ClientRequestToken="a" * 37)
-        assert exc.value.response["Error"]["Code"] == "SerializationException", items
+            raw_client.transact_write_items(ClientRequestToken=token, **kwargs)
+        assert exc.value.response["Error"]["Code"] == "SerializationException", kwargs
+    want = (
+        "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy "
+        "constraint: Member must have length less than or equal to 36"
+    )
+    for kwargs in [
+        {"TransactItems": [put], "ReturnConsumedCapacity": "NOPE"},
+        {"TransactItems": [{"Put": {**put["Put"], "Item": {"pk": {"B": "!"}}}}]},
+    ]:
+        assert _message(lambda: raw_client.transact_write_items(
+            ClientRequestToken=token, **kwargs)) == want, kwargs
+    count = "failed to satisfy constraint: Member must have length less than or equal to 100"
+    for kwargs in [
+        {"TransactItems": [{"Put": {**put["Put"], "Item": {"pk": {}}}}] * 101},
+        {"TransactItems": [put] * 101, "ReturnConsumedCapacity": "total"},
+    ]:
+        message = _message(lambda: raw_client.transact_write_items(**kwargs))
+        assert message.endswith(count), kwargs
 
 
 def test_batch_keys_get_the_map_key_list(raw_client, table):

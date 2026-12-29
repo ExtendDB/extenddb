@@ -610,6 +610,66 @@ static BATCH_WRITE: Member = Member::Struct(&[
     ("ReturnItemCollectionMetrics", Member::Text),
 ]);
 
+/// An attribute value as a `TransactWriteItems` body holds it. The service
+/// answers a `ClientRequestToken` of a bad length ahead of a `B` text or a `BS`
+/// member it does not decode, such as `!` (measured 2026-12-29).
+static TRANSACT_ATTRIBUTE_VALUE: Member = Member::Union(&[
+    ("S", Member::Text),
+    ("N", Member::Text),
+    ("B", Member::Text),
+    ("SS", Member::List(&Member::Text)),
+    ("NS", Member::List(&Member::Text)),
+    ("BS", Member::List(&Member::Text)),
+    ("M", Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
+    ("L", Member::List(&TRANSACT_ATTRIBUTE_VALUE)),
+    ("NULL", Member::Flag),
+    ("BOOL", Member::Flag),
+]);
+
+/// The members a `TransactWriteItems` operation reads besides its key or item.
+macro_rules! transact_write_member {
+    ($($key:literal => $value:expr),*) => {
+        Member::Struct(&[
+            $(($key, $value),)*
+            ("TableName", Member::Text),
+            ("ConditionExpression", Member::Text),
+            ("ExpressionAttributeNames", Member::Map(&Member::Text)),
+            ("ExpressionAttributeValues", Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
+            ("ReturnValuesOnConditionCheckFailure", Member::Text),
+        ])
+    };
+}
+
+static TRANSACT_WRITE: Member = Member::Struct(&[
+    (
+        "TransactItems",
+        Member::List(&Member::Struct(&[
+            (
+                "ConditionCheck",
+                transact_write_member!("Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
+            ),
+            (
+                "Put",
+                transact_write_member!("Item" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
+            ),
+            (
+                "Delete",
+                transact_write_member!("Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
+            ),
+            (
+                "Update",
+                transact_write_member!(
+                    "Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE),
+                    "UpdateExpression" => Member::Text
+                ),
+            ),
+        ])),
+    ),
+    ("ReturnConsumedCapacity", Member::Text),
+    ("ReturnItemCollectionMetrics", Member::Text),
+    ("ClientRequestToken", Member::Text),
+]);
+
 /// serde's error for the first value in `value` of another JSON type than
 /// `member`, or the refusal of [`decode_member`] for a `Binary` text, in the
 /// order the body holds its members. A null is an absent member, and a string
@@ -734,6 +794,20 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
         .then_some(DynamoDbError::SerializationException(String::new()))
 }
 
+/// The `SerializationException` for a `TransactWriteItems` body that holds a
+/// value of another JSON type than its member's, as [`other_type`] reads it.
+/// The service answers it ahead of a `ClientRequestToken` of a bad length and
+/// of every member's name or ARN, and answers the token first for every other
+/// fault, such as a
+/// value outside an enum, an unknown or null member, or an attribute value of
+/// no type or of two types, or a `B` text it does not decode (measured
+/// 2026-12-29).
+#[must_use]
+pub fn transact_write_type_fault(body: &Value) -> Option<DynamoDbError> {
+    read_request(|| other_type(body, &TRANSACT_WRITE, &mut Seen::default()))
+        .map(crate::serialization_exception)
+}
+
 #[cfg(test)]
 #[path = "request_limits_binary_tests.rs"]
 mod binary_tests;
@@ -788,6 +862,46 @@ mod tests {
 
     fn names(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("t{i:03}")).collect()
+    }
+
+    #[test]
+    fn transact_write_type_faults_are_values_of_another_json_type() {
+        let put =
+            |item: Value| json!({"TransactItems": [{"Put": {"TableName": "t", "Item": item}}]});
+        for body in [
+            json!({"TransactItems": "x"}),
+            json!({"TransactItems": {"a": 1}}),
+            json!({"TransactItems": ["x"]}),
+            json!({"TransactItems": [{"Put": {"TableName": 5, "Item": {}}}]}),
+            put(json!({"pk": {"S": 5}})),
+            json!({"TransactItems": [], "ReturnConsumedCapacity": 5}),
+        ] {
+            assert!(
+                matches!(
+                    transact_write_type_fault(&body),
+                    Some(DynamoDbError::SerializationException(_))
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            put(json!({"pk": {"S": "a"}})),
+            put(json!({"pk": {}})),
+            put(json!({"pk": {"S": "a", "N": "1"}})),
+            put(json!({"pk": {"X": 1}})),
+            put(json!({"pk": {"S": null}})),
+            put(json!({"pk": {"BOOL": "true"}})),
+            put(json!({"pk": {"NULL": false}})),
+            put(json!({"pk": {"NS": ["1", "1"]}})),
+            put(json!({"pk": {"SS": []}})),
+            put(json!({"pk": {"B": "!"}})),
+            put(json!({"pk": {"BS": ["!"]}})),
+            json!({"TransactItems": [{"Put": {"TableName": "t", "Bogus": 1}}]}),
+            json!({"TransactItems": [], "ReturnConsumedCapacity": "NOPE"}),
+            json!({"TransactItems": [], "ReturnItemCollectionMetrics": null}),
+        ] {
+            assert!(transact_write_type_fault(&body).is_none(), "{body}");
+        }
     }
 
     #[test]

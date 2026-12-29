@@ -201,13 +201,16 @@ pub(crate) async fn authorize_request(
     // The service answers a transaction's member count, then a
     // `ClientRequestToken` of a bad length, ahead of every member's name or
     // ARN (measured 2026-12-28).
-    // A body that does not read as the typed input is left to the handler,
-    // which answers SerializationException ahead of both checks.
-    if extenddb_engine::transact_body_reads(operation, input) {
+    // A write body with a value of another JSON type gets its
+    // SerializationException after the count and ahead of the token.
+    if matches!(operation, "TransactGetItems" | "TransactWriteItems") {
         extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
-        if let Some(token) = input.get("ClientRequestToken").and_then(Value::as_str)
-            && operation == "TransactWriteItems"
-        {
+    }
+    if operation == "TransactWriteItems" {
+        if let Some(fault) = extenddb_engine::transact_write_type_fault(input) {
+            return Err(fault);
+        }
+        if let Some(token) = input.get("ClientRequestToken").and_then(Value::as_str) {
             extenddb_engine::validate_client_request_token(token)?;
         }
     }
