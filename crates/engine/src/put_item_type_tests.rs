@@ -190,8 +190,8 @@ fn over_the_total_a_b_text_without_padding_still_comes_first() {
             .map(|i| json!({"PutRequest": {"Item": {"pk": {"S": format!("f{i}")}}}}))
             .collect()
     };
-    let text = |requests: Vec<Value>| {
-        let body = json!({"RequestItems": {TABLE: requests, "oracle-1104-missing-b": filler(13)}});
+    let answer = |first: Vec<Value>, second: Vec<Value>| {
+        let body = json!({"RequestItems": {TABLE: first, "oracle-1104-missing-b": second}});
         block_on(async {
             let ctx = context(None).await;
             match crate::batch_write_item::handle_batch_write_item(body, &ctx).await {
@@ -201,20 +201,44 @@ fn over_the_total_a_b_text_without_padding_still_comes_first() {
             }
         })
     };
+    let last = |requests: &[Value]| {
+        let mut first = filler(13 - requests.len());
+        first.extend_from_slice(requests);
+        first
+    };
     let padding = "Base64 encoded length is expected a multiple of 4 bytes but found: 2";
-    for members in [
-        r#""b": {"B": "YQ"}, "v": {"S": 1}"#,
-        r#""b": {"B": "YQ"}, "v": {"SS": [1]}"#,
+    let delete_key = json!({"DeleteRequest": {"Key": {"pk": {"S": 1}}}});
+    for requests in [
+        vec![put_request(r#""b": {"B": "YQ"}, "v": {"S": 1}"#)],
+        vec![put_request(r#""b": {"B": "YQ"}, "v": {"SS": [1]}"#)],
+        vec![
+            put_request(r#""b": {"B": "YQ"}"#),
+            put_request(r#""v": {"S": 1}"#),
+        ],
+        vec![put_request(r#""b": {"B": "YQ"}"#), delete_key.clone()],
+        vec![put_request(
+            r#""m": {"M": {"a": {"B": "YQ"}, "b": {"NS": [1]}}}"#,
+        )],
+        vec![put_request(r#""l": {"L": [{"B": "YQ"}, {"S": 1}]}"#)],
     ] {
-        let mut requests = filler(12);
-        requests.push(put_request(members));
-        assert_eq!(text(requests), padding, "{members}");
+        assert_eq!(answer(last(&requests), filler(13)), padding, "{requests:?}");
     }
-    let mut next_put = filler(11);
-    next_put.push(put_request(r#""b": {"B": "YQ"}"#));
-    next_put.push(put_request(r#""v": {"S": 1}"#));
-    assert_eq!(text(next_put), padding);
-    let mut type_first = filler(12);
-    type_first.push(put_request(r#""a": {"S": 1}, "b": {"B": "YQ"}"#));
-    assert_ne!(text(type_first), padding);
+    // In request order across the tables: `YQ` in the first table ahead of a
+    // type fault in the second answers the length text, and the other way
+    // round the type text.
+    let yq = last(&[put_request(r#""b": {"B": "YQ"}"#)]);
+    let wrong = last(&[put_request(r#""v": {"S": 1}"#)]);
+    assert_eq!(answer(yq.clone(), wrong.clone()), padding);
+    assert_ne!(answer(wrong, yq), padding);
+    let type_first = last(&[put_request(r#""a": {"S": 1}, "b": {"B": "YQ"}"#)]);
+    assert_ne!(answer(type_first, filler(13)), padding);
+}
+
+#[test]
+fn a_type_fault_in_the_second_table_is_read() {
+    let body = json!({"RequestItems": {
+        TABLE: [put_request(r#""a": {"S": "x"}"#)],
+        "oracle-1104-missing-b": [put_request(r#""a": {}, "b": {"NS": [1]}"#)],
+    }});
+    assert_eq!(answer("batch", body), "serialization");
 }
