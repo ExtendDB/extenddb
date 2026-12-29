@@ -296,7 +296,7 @@ const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "
 
 /// Whether the service reads the string `text` as a boolean (see
 /// [`boolean_text`]).
-pub(crate) fn reads_as_boolean(text: &str) -> bool {
+pub fn reads_as_boolean(text: &str) -> bool {
     boolean_text(text).is_ok()
 }
 

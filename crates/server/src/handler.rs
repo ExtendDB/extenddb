@@ -520,6 +520,20 @@ async fn serve_request(
     if operation == "ExecuteStatement" {
         crate::request_parse::mark_integer_members(body, &mut input);
     }
+    // The service reads an UpdateContinuousBackups body in written order and
+    // answers its first member of another JSON type, or a repeated member,
+    // ahead of every check after the body parse (see
+    // `continuous_backups_members`).
+    if operation == "UpdateContinuousBackups"
+        && let Err(error) = crate::continuous_backups_members::check(body)
+    {
+        record_refused_request(&state.metrics, &error, &account_id, operation);
+        return Err(Refused {
+            error,
+            account_id: Some(account_id.to_string()),
+            table_name: metric_table_name(operation, &input, &state.limits),
+        });
+    }
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service

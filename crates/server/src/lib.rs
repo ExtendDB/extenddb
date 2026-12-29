@@ -14,6 +14,7 @@ pub mod authz_cache;
 pub(crate) mod authz_resource;
 pub mod backup_store;
 pub mod console;
+mod continuous_backups_members;
 pub mod dev_credentials;
 pub(crate) mod dev_host_guard;
 pub mod extensions;
