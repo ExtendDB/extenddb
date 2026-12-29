@@ -39,11 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures. Batch requests carry no
-/// top-level `TableName`, so this returns `None` for them. TransactGetItems
-/// and TransactWriteItems ignore a stray top-level `TableName` of any type
-/// (#1535), so this returns it for them when it is a string; callers must not
-/// treat it as the table the request acts on. The authorization resource is
+/// operations embed table names in nested structures. They and the PartiQL
+/// operations take no top-level `TableName` and ignore a stray one (#1535,
+/// #1688), and this still returns it when it is a string. Callers must not
+/// treat it as the table the request acts on unless [`acts_on_table_name`]
+/// holds. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -69,6 +69,11 @@ pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
 /// metrics must not take one from the request either: a `BatchWriteItem` with
 /// an extra `TableName` would otherwise record its metrics under a table it
 /// never touched.
+///
+/// Through [`acts_on_table_name`] the list also decides the throttle: the
+/// table a request is checked against and charged to, and the table whose
+/// buckets `CreateTable`, `UpdateTable`, `DescribeTable` and `DeleteTable`
+/// register, update or remove. An edit made for the metrics changes those too.
 const TABLE_NAME_OPERATIONS: &[&str] = &[
     "CreateBackup",
     "CreateTable",

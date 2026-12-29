@@ -67,6 +67,11 @@ fn stray_requests() -> Vec<(&'static str, Value)> {
                 .collect::<Vec<_>>()}),
         ),
         (
+            "ExecuteStatement",
+            json!({"TableName": HOT,
+                "Statement": format!("UPDATE \"{COLD}\" SET w = 2 WHERE pk = 't0'")}),
+        ),
+        (
             "BatchExecuteStatement",
             json!({"TableName": HOT, "Statements": keys.iter()
                 .map(|k| json!({"Statement": format!("SELECT * FROM \"{COLD}\" WHERE pk = '{k}'")}))
@@ -100,11 +105,14 @@ async fn tables() -> (std::sync::Arc<crate::AppState>, String) {
 #[tokio::test]
 async fn a_stray_table_name_is_not_charged() {
     // Fresh tables per request: one PutItem a second is all `HOT` serves.
-    for (operation, body) in stray_requests() {
+    for (operation, mut body) in stray_requests() {
         let (state, _) = tables().await;
         seed(&state).await;
+        body["ReturnConsumedCapacity"] = json!("TOTAL");
         let (status, answer) = call(&state, operation, body).await;
         assert_eq!(status, 200, "{operation}: {answer}");
+        // The answer counts units on `COLD` only.
+        assert!(!answer.to_string().contains(HOT), "{operation}: {answer}");
         let (status, answer) = call(
             &state,
             "PutItem",
@@ -134,4 +142,25 @@ async fn a_stray_table_name_is_not_checked() {
         let (status, answer) = call(&state, operation, body).await;
         assert_eq!(status, 200, "{operation}: {answer}");
     }
+}
+
+/// A BatchWriteItem whose stray `TableName` names the table its own items act
+/// on gets the answer of the same request without the member. On the service,
+/// with that table drained by PutItems refused with
+/// ProvisionedThroughputExceededException, both answered 200 with 1.0 unit on
+/// that table (us-east-1, 2026-12-28, twice each).
+#[tokio::test]
+async fn a_stray_table_name_of_the_batch_table_changes_nothing() {
+    let mut answers = Vec::new();
+    for stray in [true, false] {
+        let (state, account_id) = tables().await;
+        state.throttle.consume(&account_id, HOT, 1.0e9, 1.0e9);
+        let mut body =
+            json!({"RequestItems": {HOT: [{"PutRequest": {"Item": {"pk": {"S": "s"}}}}]}});
+        if stray {
+            body["TableName"] = json!(HOT);
+        }
+        answers.push(call(&state, "BatchWriteItem", body).await);
+    }
+    assert_eq!(answers[0], answers[1]);
 }
