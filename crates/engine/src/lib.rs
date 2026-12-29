@@ -380,6 +380,24 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
     extenddb_core::types::read_request(|| serde_json::from_value(body))
 }
 
+/// Whether a `TransactGetItems` or `TransactWriteItems` body reads as its typed
+/// input, as the handler reads it. The service refuses a body that does not
+/// read with a `SerializationException` ahead of the member count and the
+/// `ClientRequestToken` length, so the server runs those two checks only when
+/// this is true. Any other operation gives false.
+#[must_use]
+pub fn transact_body_reads(operation: &str, body: &serde_json::Value) -> bool {
+    match operation {
+        "TransactGetItems" => {
+            read_body::<extenddb_core::types::TransactGetItemsInput>(body.clone()).is_ok()
+        }
+        "TransactWriteItems" => {
+            read_body::<extenddb_core::types::TransactWriteItemsInput>(body.clone()).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
 /// In a body that holds its `TableName` and its `Item` or `Key`, the service
 /// checks the number of `Expected` entries ahead of the value set of

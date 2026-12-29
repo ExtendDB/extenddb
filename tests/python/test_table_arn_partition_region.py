@@ -252,6 +252,13 @@ def test_the_member_count_and_token_come_before_member_faults(raw_client, table)
                 TransactItems=items, ClientRequestToken=token)) == want, token
 
 
+def test_a_body_that_does_not_read_is_a_serialization_error_before_count_and_token(raw_client, table):
+    for items in [[{"Put": {"TableName": 5, "Item": KEY}}], ["x"]]:
+        with pytest.raises(ClientError) as exc:
+            raw_client.transact_write_items(TransactItems=items, ClientRequestToken="a" * 37)
+        assert exc.value.response["Error"]["Code"] == "SerializationException", items
+
+
 def test_batch_keys_get_the_map_key_list(raw_client, table):
     for arn, _, _ in _cases(table):
         for call in [
