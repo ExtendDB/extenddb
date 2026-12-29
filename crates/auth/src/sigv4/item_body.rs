@@ -608,6 +608,69 @@ mod tests {
     }
 
     #[test]
+    fn each_operation_reads_its_typed_body_and_refuses_an_untyped_one() {
+        let x = r#"{"pk":{"S":"x"}}"#;
+        let e = r#"{"pk":{}}"#;
+        for (operation, typed, untyped) in [
+            (
+                "PutItem",
+                format!(r#"{{"TableName":"t","Item":{x}}}"#),
+                format!(r#"{{"TableName":"t","Item":{e}}}"#),
+            ),
+            ("GetItem", get(AV), get("{}")),
+            (
+                "DeleteItem",
+                format!(r#"{{"TableName":"t","Key":{x}}}"#),
+                format!(r#"{{"TableName":"t","Key":{e}}}"#),
+            ),
+            (
+                "UpdateItem",
+                format!(r#"{{"TableName":"t","Key":{x}}}"#),
+                format!(r#"{{"TableName":"t","Key":{e}}}"#),
+            ),
+            (
+                "Query",
+                r#"{"TableName":"t","Limit":1}"#.to_owned(),
+                r#"{"TableName":"t","Limit":1.5}"#.to_owned(),
+            ),
+            (
+                "Scan",
+                r#"{"TableName":"t"}"#.to_owned(),
+                r#"{"TableName":5}"#.to_owned(),
+            ),
+            (
+                "BatchGetItem",
+                format!(r#"{{"RequestItems":{{"t":{{"Keys":[{x}]}}}}}}"#),
+                format!(r#"{{"RequestItems":{{"t":{{"Keys":[{e}]}}}}}}"#),
+            ),
+            (
+                "BatchWriteItem",
+                format!(r#"{{"RequestItems":{{"t":[{{"PutRequest":{{"Item":{x}}}}}]}}}}"#),
+                format!(r#"{{"RequestItems":{{"t":[{{"PutRequest":{{"Item":{e}}}}}]}}}}"#),
+            ),
+            (
+                "TransactGetItems",
+                format!(r#"{{"TransactItems":[{{"Get":{{"TableName":"t","Key":{x}}}}}]}}"#),
+                format!(r#"{{"TransactItems":[{{"Get":{{"TableName":"t","Key":{e}}}}}]}}"#),
+            ),
+            (
+                "TransactWriteItems",
+                format!(r#"{{"TransactItems":[{{"Put":{{"TableName":"t","Item":{x}}}}}]}}"#),
+                format!(r#"{{"TransactItems":[{{"Put":{{"TableName":"t","Item":{e}}}}}]}}"#),
+            ),
+        ] {
+            assert!(
+                reads_as_input(operation, typed.as_bytes()),
+                "{operation} {typed}"
+            );
+            assert!(
+                !reads_as_input(operation, untyped.as_bytes()),
+                "{operation} {untyped}"
+            );
+        }
+    }
+
+    #[test]
     fn another_operation_does_not_read() {
         assert!(!reads_as_input("ListTables", b"{}"));
     }
