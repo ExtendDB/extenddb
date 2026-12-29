@@ -286,9 +286,11 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except four, which
+/// It applies the rules of [`validate_create_table`] except five, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
-/// restore: the one that refuses a key schema naming an attribute twice
+/// restore: the projection limit of a vector index (`CreateTable` and
+/// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
+/// it), the one that refuses a key schema naming an attribute twice
 /// (1.0.0's `CreateTable` accepted three such global secondary index rows
 /// and an `UpdateTable` index `Create` accepted them too; the table's own
 /// repeated-name rule is skipped as well), a name defined twice in
@@ -431,8 +433,9 @@ fn validate_create_table_definition_with(
     validate_index_projections(input)?;
     // The service answers the faults of the vector indexes, then the budget
     // of projected attributes, then an unused definition (measured
-    // 2026-12-17).
-    validate_vector_indexes(input)?;
+    // 2026-12-17). A recorded table (`validate_recorded_table`) skips the
+    // projection limit of a vector index.
+    validate_vector_indexes(input, !recorded)?;
     // A recorded table (`validate_recorded_table`) keeps its vector indexes
     // out of the budget, as 1.2.0 counted, so the backup of a table 1.2.0
     // created restores.
@@ -959,7 +962,7 @@ fn refuse_undeclared_search_schema(
 
 use vector_members::{
     validate_vector_attribute_named, validate_vector_index_dimensions_at_least_one,
-    validate_vector_index_projection_present,
+    validate_vector_index_members, validate_vector_index_projection_present,
 };
 
 /// `member_path` is the request-model path to the index element, without the
@@ -989,12 +992,42 @@ fn validate_one_vector_index(
     validate_vector_attribute_named(vi)
 }
 
+/// Most attributes one vector index may project.
+const MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES: usize = 20;
+
+/// Refuse a vector index that projects more than
+/// [`MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES`] attributes, as
+/// [`vector_index_projected_attributes`] counts them (measured in us-east-1 on
+/// 2026-12-15).
+fn validate_vector_index_projected_attributes(
+    vi: &crate::types::VectorIndexSpecification,
+) -> Result<(), DynamoDbError> {
+    let projected = vector_index_projected_attributes(
+        vi.projection.as_ref(),
+        &vi.vector_attribute.attribute_name,
+        vi.search_schema.as_deref(),
+    );
+    if projected > MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of {MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES}, number of \
+             projected attributes:{projected}"
+        )));
+    }
+    Ok(())
+}
+
 /// The vector index checks of `CreateTable` that the service makes before the
-/// budget of projected attributes: an empty list, then for each index its
-/// shape and its undefined `SearchSchema` attribute, then conflicting
-/// dimensions, then a vector attribute in `AttributeDefinitions` (measured in
-/// us-east-1 on 2026-12-17).
-fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+/// budget of projected attributes: an empty list, then the member constraints
+/// of every index, then for each index its shape, its undefined `SearchSchema`
+/// attribute and its projection limit, then conflicting dimensions, then a
+/// vector attribute in `AttributeDefinitions` (measured in us-east-1 on
+/// 2026-12-15 and 2026-12-17). `check_projected_attributes` is `false` for a
+/// recorded table, which [`validate_recorded_table`] restores.
+fn validate_vector_indexes(
+    input: &CreateTableInput,
+    check_projected_attributes: bool,
+) -> Result<(), DynamoDbError> {
     let Some(vis) = input.vector_indexes.as_ref() else {
         return Ok(());
     };
@@ -1004,9 +1037,13 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
             &["VectorIndexes"],
         )));
     }
+    vector_members::validate_vector_index_member_constraints(input)?;
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
         refuse_undeclared_search_schema(vi, &input.attribute_definitions)?;
+        if check_projected_attributes {
+            validate_vector_index_projected_attributes(vi)?;
+        }
     }
 
     // Several indexes may share one vector attribute, but they must agree on its
@@ -1076,6 +1113,33 @@ fn validate_vector_index_count(input: &CreateTableInput) -> Result<(), DynamoDbE
     Ok(())
 }
 
+/// The member constraints of each element of an `UpdateTable` request's
+/// `VectorIndexUpdates`, at `vectorIndexUpdates.<n>.member` from 1: those of a
+/// `Create`, and the index name of a `Delete`. The service checks every
+/// element's before its billing and index update rules, and before the rules of
+/// [`validate_vector_index_updates`] (measured 2026-12-15).
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed constraint.
+pub fn validate_vector_index_update_members(
+    updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+) -> Result<(), DynamoDbError> {
+    for (position, update) in updates.into_iter().flatten().enumerate() {
+        let member_path = format!("vectorIndexUpdates.{}.member", position + 1);
+        if let Some(create) = &update.create {
+            validate_vector_index_members(create, &format!("{member_path}.create"))?;
+        }
+        if let Some(delete) = &update.delete {
+            validate_index_name(
+                &delete.index_name,
+                &format!("{member_path}.delete.indexName"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate the vector index changes on an `UpdateTable` request.
 ///
 /// Deliberately limited to what core can decide from the request alone. It does
@@ -1087,15 +1151,28 @@ fn validate_vector_index_count(input: &CreateTableInput) -> Result<(), DynamoDbE
 /// it to the layer that knows. Those messages are recorded as
 /// [`VECTOR_INDEX_ALREADY_EXISTS`](crate::types::VECTOR_INDEX_ALREADY_EXISTS) and
 /// [`VECTOR_INDEX_CREATE_IN_USE_PREFIX`](crate::types::VECTOR_INDEX_CREATE_IN_USE_PREFIX)
-/// so both backends produce identical text. The rules that the service checks
-/// after the billing and index update rules are in
-/// [`validate_vector_index_actions`].
+/// so both backends produce identical text.
+///
+/// The caller checks [`validate_vector_index_update_members`] first. The
+/// service checks the rules here after its billing mode rules, its
+/// `GlobalSecondaryIndexUpdates` rules and its refusal of a switch to
+/// `PROVISIONED`, and before its stream rules: each element carries a
+/// `Create` or a `Delete`, and each `Create` has the shape `CreateTable`
+/// requires, its `SearchSchema` attributes defined, no vector attribute
+/// defined, a projection that passes the rule `CreateTable` applies, and at
+/// most 20 projected attributes. The service checks the elements in order and
+/// answers the first fault (measured 2026-12-17: `[{}, Create with an
+/// undefined SearchSchema attribute]` answers the element rule, and a
+/// `KEYS_ONLY` projection of an earlier element answers before an undefined
+/// attribute of a later one). The service checks [`online_index_limit`]
+/// later.
 ///
 /// # Errors
-/// Returns [`DynamoDbError::ValidationException`] if a create action carries a
-/// malformed index.
+/// Returns [`DynamoDbError::ValidationException`] for the first element with
+/// no action, or a create action that carries a malformed index.
 pub fn validate_vector_index_updates(
     updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+    attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
     let Some(updates) = updates else {
         return Ok(());
@@ -1112,48 +1189,6 @@ pub fn validate_vector_index_updates(
     // "N validation errors detected" message; single-fault reporting here is
     // the same deliberate divergence documented on validate_one_vector_index.)
     for (position, update) in updates.iter().enumerate() {
-        if let Some(create) = update.create.as_ref() {
-            validate_one_vector_index(
-                create,
-                &format!("vectorIndexUpdates.{}.member.create", position + 1),
-            )?;
-        }
-        if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(
-                &delete.index_name,
-                &format!(
-                    "vectorIndexUpdates.{}.member.delete.indexName",
-                    position + 1
-                ),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// The rules of an `UpdateTable` request's `VectorIndexUpdates` that the
-/// service checks after its billing mode rules, its
-/// `GlobalSecondaryIndexUpdates` rules and its refusal of a switch to
-/// `PROVISIONED`, and before its stream rules: each element carries a
-/// `Create` or a `Delete`, and each `Create` has its `SearchSchema` attributes
-/// defined, no vector attribute defined, and a projection that passes the
-/// rule `CreateTable` applies. The service checks the elements in order and
-/// answers the first fault (measured 2026-12-17: `[{}, Create with an
-/// undefined SearchSchema attribute]` answers the element rule, and a
-/// `KEYS_ONLY` projection of an earlier element answers before an undefined
-/// attribute of a later one). The service checks [`online_index_limit`]
-/// later.
-///
-/// # Errors
-///
-/// `ValidationException` for the first element with no action, an attribute
-/// definition fault or a projection fault.
-pub fn validate_vector_index_actions(
-    input: &crate::types::UpdateTableInput,
-) -> Result<(), DynamoDbError> {
-    let updates = input.vector_index_updates.as_deref().unwrap_or_default();
-    let attribute_definitions = input.attribute_definitions.as_deref().unwrap_or_default();
-    for update in updates {
         match (&update.create, &update.delete) {
             (None, None) => {
                 return Err(DynamoDbError::ValidationException(
@@ -1163,10 +1198,17 @@ pub fn validate_vector_index_actions(
                 ));
             }
             (Some(create), _) => {
+                validate_one_vector_index(
+                    create,
+                    &format!("vectorIndexUpdates.{}.member.create", position + 1),
+                )?;
                 validate_vector_index_attribute_definitions(create, attribute_definitions)?;
+                // The projection type, then the count, after the attribute
+                // definitions (measured 2026-12-15).
                 if let Some(projection) = &create.projection {
                     check_projection(projection)?;
                 }
+                validate_vector_index_projected_attributes(create)?;
             }
             (None, Some(_)) => {}
         }
@@ -2689,12 +2731,6 @@ pub fn validate_index_key_literal_operands_as(
     Ok(())
 }
 
-/// Readable flags for the `is_query` parameter of [`validate_select_projection`].
-/// Real DynamoDB prepends `1 validation error detected: ` to some rejections for
-/// Query but not for Scan, so callers pass one of these instead of a bare bool.
-pub const IS_QUERY: bool = true;
-pub const IS_SCAN: bool = false;
-
 /// Validate the `Select` value against `ProjectionExpression` / `AttributesToGet`
 /// presence and `IndexName`. Shared by Query and Scan so both reject the same
 /// invalid combinations with the same messages.
@@ -2714,7 +2750,6 @@ pub fn validate_select_projection(
     has_projection: bool,
     has_attributes_to_get: bool,
     has_index_name: bool,
-    is_query: bool,
 ) -> Result<(), DynamoDbError> {
     if has_projection {
         let incompatible = match select {
@@ -2724,33 +2759,20 @@ pub fn validate_select_projection(
             _ => None,
         };
         if let Some(what) = incompatible {
-            // Real DynamoDB prepends "1 validation error detected: " to this
-            // rejection for Query, but NOT for Scan.
-            let body =
-                format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            let msg = if is_query {
-                format!("1 validation error detected: {body}")
-            } else {
-                body
-            };
-            return Err(DynamoDbError::ValidationException(msg));
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get {what}"
+            )));
         }
     }
     if matches!(select, Some(Select::SpecificAttributes))
         && !has_projection
         && !has_attributes_to_get
     {
-        // Same envelope split as the incompatible-Select rejection above:
-        // Query carries the "1 validation error detected: " prefix, Scan does
-        // not (both measured, 2026-08-24 ground-truth runs).
-        let body = "Must specify the AttributesToGet or ProjectionExpression \
-                    when choosing to get SPECIFIC_ATTRIBUTES";
-        let msg = if is_query {
-            format!("1 validation error detected: {body}")
-        } else {
-            body.to_owned()
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(DynamoDbError::ValidationException(
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
+                .to_owned(),
+        ));
     }
     if matches!(select, Some(Select::AllProjectedAttributes)) && !has_index_name {
         return Err(DynamoDbError::ValidationException(
@@ -3065,14 +3087,6 @@ pub fn validate_transact_update_item_size(
     Ok(())
 }
 
-/// Validate all number values in an item are within `DynamoDB` limits.
-pub fn validate_item_numbers(item: &Item) -> Result<(), DynamoDbError> {
-    for value in item.values() {
-        validate_attribute_number(value)?;
-    }
-    Ok(())
-}
-
 fn validate_lsi_requires_range_key(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     let has_lsi = input
         .local_secondary_indexes
@@ -3253,15 +3267,15 @@ mod tests {
         };
 
         // None and empty are not changes, so an ordinary UpdateTable is unaffected.
-        assert!(validate_vector_index_updates(None).is_ok());
-        assert!(validate_vector_index_updates(Some(&Vec::new())).is_ok());
+        assert!(validate_vector_index_updates(None, &[]).is_ok());
+        assert!(validate_vector_index_updates(Some(&Vec::new()), &[]).is_ok());
 
         // Missing projection is caught here too, under this request's field name.
         let updates = vec![crate::types::VectorIndexUpdate {
             create: Some(spec(None)),
             delete: None,
         }];
-        let err = validate_vector_index_updates(Some(&updates))
+        let err = validate_vector_index_updates(Some(&updates), &[])
             .expect_err("a malformed create must be rejected on this path as well");
         match err {
             DynamoDbError::ValidationException(m) => assert!(
@@ -3279,7 +3293,7 @@ mod tests {
             }),
             delete: None,
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_err());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_err());
 
         // A well-formed single create passes, and a single delete passes; two
         // actions in one request are refused by the one-online-action rule
@@ -3289,14 +3303,14 @@ mod tests {
             create: Some(spec(all())),
             delete: None,
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_ok());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_ok());
         let updates = vec![VectorIndexUpdate {
             create: None,
             delete: Some(DeleteVectorIndexAction {
                 index_name: "other".to_owned(),
             }),
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_ok());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_ok());
         let updates = vec![
             VectorIndexUpdate {
                 create: Some(spec(all())),
@@ -3324,7 +3338,7 @@ mod tests {
         }
     }
 
-    /// The answers of `validate_vector_index_actions`, then `online_index_limit`,
+    /// The answers of `validate_vector_index_updates`, then `online_index_limit`,
     /// measured on the service on 2026-12-17 (the element with no action on 13
     /// to 20 Nov 2026). Global secondary index actions alone are not counted
     /// here (#1742). A GSI `Update` beside a vector `Create` and a table
@@ -3423,10 +3437,13 @@ mod tests {
                 .extend(members.as_object().unwrap().clone());
             let input: crate::types::UpdateTableInput =
                 serde_json::from_value(request.clone()).unwrap();
-            let answer = validate_vector_index_actions(&input)
-                .and_then(|()| online_index_limit(&input))
-                .err()
-                .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
+            let answer = validate_vector_index_updates(
+                input.vector_index_updates.as_ref(),
+                input.attribute_definitions.as_deref().unwrap_or_default(),
+            )
+            .and_then(|()| online_index_limit(&input))
+            .err()
+            .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
             let expected = expected.map(|(error, message)| (error.to_owned(), message));
             assert_eq!(answer, expected, "{request}");
         }
@@ -3481,7 +3498,10 @@ mod tests {
                 delete: None,
             }]);
             input.attribute_definitions = Some(definitions);
-            validate_vector_index_actions(&input)
+            validate_vector_index_updates(
+                input.vector_index_updates.as_ref(),
+                input.attribute_definitions.as_deref().unwrap_or_default(),
+            )
         };
         let create = || vi_spec_with_schema("vidx", "emb", &["tenant"]);
         let err = check(create(), vec![make_ad("pk", ScalarAttributeType::S)]).unwrap_err();
@@ -3533,7 +3553,7 @@ mod tests {
             vector_indexes: Some(vec![spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         assert!(
             format!("{err:?}").contains("vectorIndexes.1.member.projection"),
             "expected element 1 in the path: {err:?}"
@@ -3545,7 +3565,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         match err {
             DynamoDbError::ValidationException(m) => assert_eq!(
                 m,
@@ -3565,7 +3585,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(all())]),
             ..Default::default()
         };
-        assert!(validate_vector_indexes(&input).is_ok());
+        assert!(validate_vector_indexes(&input, true).is_ok());
     }
 
     use super::*;
@@ -3789,6 +3809,30 @@ mod tests {
                  per-table limit of {MAX_VECTOR_INDEXES_PER_TABLE}"
             )
         );
+    }
+
+    /// `CreateTable` refuses a vector index over the projection limit, and a
+    /// restore of a recorded table with such an index is not refused.
+    #[test]
+    fn a_restore_skips_the_vector_index_projection_limit() {
+        let mut input = base_input(
+            vec![make_ks("pk", KeyType::Hash)],
+            vec![make_ad("pk", ScalarAttributeType::S)],
+        );
+        let mut spec = vi_spec("vidx");
+        spec.projection = Some(Projection {
+            projection_type: ProjectionType::Include,
+            non_key_attributes: Some((0..20).map(|i| format!("a{i}")).collect()),
+        });
+        input.vector_indexes = Some(vec![spec]);
+        let limits = LimitsConfig::default();
+        let err = validate_create_table(&input, &limits).expect_err("21 projected attributes");
+        assert_eq!(
+            format!("{err}"),
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of 20, number of projected attributes:21"
+        );
+        validate_recorded_table(&input, &limits).expect("a recorded table restores");
     }
 
     #[test]
@@ -5261,80 +5305,51 @@ mod tests {
         for (select, what) in cases {
             let body =
                 format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            // Query prepends the "1 validation error detected: " prefix.
-            let q =
-                validate_select_projection(Some(select), true, false, true, IS_QUERY).unwrap_err();
+            let err = validate_select_projection(Some(select), true, false, true).unwrap_err();
             assert_eq!(
-                q.to_string(),
+                err.to_string(),
                 format!("1 validation error detected: {body}")
             );
-            // Scan does NOT prepend the prefix (matches real DynamoDB).
-            let s =
-                validate_select_projection(Some(select), true, false, true, IS_SCAN).unwrap_err();
-            assert_eq!(s.to_string(), body);
         }
     }
 
     #[test]
     fn select_specific_attributes_requires_projection() {
         // No projection and no AttributesToGet -> rejected.
-        assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_err()
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
         );
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, true)
+            .unwrap_err();
+        assert!(err.to_string().starts_with("1 validation error detected: "));
         // A projection satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                true,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), true, false, false)
+                .is_ok()
         );
         // Legacy AttributesToGet satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                true,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), false, true, false)
+                .is_ok()
         );
     }
 
     #[test]
     fn select_all_projected_requires_index() {
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            false,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, false)
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
         );
         assert!(
-            validate_select_projection(
-                Some(Select::AllProjectedAttributes),
-                false,
-                false,
-                true,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, true)
+                .is_ok()
         );
     }
 
@@ -5409,14 +5424,9 @@ mod tests {
     fn select_projection_rule_precedes_index_rule() {
         // ALL_PROJECTED_ATTRIBUTES + ProjectionExpression + no IndexName: the
         // ProjectionExpression rule is reported, not the IndexName one.
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            true,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), true, false, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("ALL_PROJECTED_ATTRIBUTES")
                 && err

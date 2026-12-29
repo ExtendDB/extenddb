@@ -57,7 +57,7 @@ impl Parser {
             None
         };
         let clauses = self.dml_clauses()?;
-        let returning = self.returning(false)?;
+        let returning = self.returning()?;
         Ok(UpdateStatement {
             table,
             sets: clauses.sets,
@@ -116,6 +116,7 @@ impl Parser {
             self.value_start = self.value_operators;
             let value = self.operand()?;
             self.note_set_number(&value);
+            self.note_set_value_call(&value);
             // An IS test as the value parses and is refused (measured
             // 2026-11-02 with `SET a = b IS NULL`).
             if self.eat_keyword("IS") {
@@ -311,7 +312,19 @@ impl Parser {
         let TokenKind::Ident(name) = self.bump().kind else {
             return None;
         };
-        if let Err(e) = self.call_args() {
+        // The service refuses the call before it meets a bag in its arguments
+        // (measured 2026-12-10: `'v': size(<<>>)`, and `size(<<>>, <<'a','a'>>)`
+        // and `size(<<>>, <<1,'a'>>)` in the #886 review). So when the arguments
+        // note a first value (an empty bag) and then fail with anything but a
+        // syntax error, the call is reported. Arguments without a bag keep their
+        // own error (`size(<<'a','a'>>)` is unmeasured: main's text stays).
+        let before = self.first_value_state();
+        let args = self.call_args();
+        let bag_in_args = self.first_value_state().0 != before.0;
+        self.restore_first_value(before);
+        if let Err(e) = args
+            && (e.is_syntax() || !bag_in_args)
+        {
             return Some(e);
         }
         Some(ParseError::new(format!(
