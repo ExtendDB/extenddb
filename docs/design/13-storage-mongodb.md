@@ -54,9 +54,10 @@ creation.
 ## 3. Catalog Database Collections
 
 Collections created by migration 1's catalog body,
-`crates/storage-mongodb/src/migrations/m0001_baseline.rs`. Two
-additional collections (`iam_group_members`, `backup_items`; the latter is
-no longer used) are auto-created on first insert and not in the migration list.
+`crates/storage-mongodb/src/migrations/m0001_baseline.rs`. Three
+additional collections (`iam_group_members`, `backup_items`, which is no
+longer used, and `index_update_claims`, section 3.19) are auto-created on first
+insert and not in the migration list.
 
 ### 3.1 `accounts`
 ```json
@@ -286,6 +287,36 @@ Earlier builds stored each table's point-in-time recovery flag here. The engine 
 ```json
 { "_id": "<filename>", "applied_at": ISODate }
 ```
+
+### 3.19 `index_update_claims`
+```json
+{ "_id": "<table_id>",
+  "holders": [{ "token": "<uuid>", "creates": ["<index>"], "deletes": [], "updates": [],
+                "expires_at": ISODate }],
+  "expires_at": ISODate }
+```
+The UpdateTables with `GlobalSecondaryIndexUpdates` running on a table
+(`crates/storage-mongodb/src/index_update_claim.rs`). A request joins `holders`
+with one `findOneAndUpdate` once its own checks have passed, just before its
+first write, re-reads the table and checks its indexes again under the claim (a
+table deleted and created again under the name since its check is answered
+`ResourceNotFoundException`); a request that its own checks refuse never joins.
+It joins unless a live holder conflicts: a Create or Delete beside another
+Create or Delete, or any action on an index that a holder creates, deletes or
+updates beside a Create or Delete of it. A conflicting request is refused at
+once, before any write, with `ResourceInUseException` (`Index is being
+created.`, `deleted.` or `updated.`, then `  Table: <t> Index: <n>`) for the
+same index, or `LimitExceededException` (`Only 1 online index can be created or
+deleted simultaneously per table`) for another. These answers cover requests
+that overlap a running one; a request sent after the other returned gets the
+index check's answer. An entry expires on the primary's clock 30 s after its
+last renewal and is renewed every 5 s while its request runs; the request
+removes it when it returns, or a task spawned when the request is dropped does.
+The document's `expires_at` is its latest holder's (now, once no holder is
+left), with a TTL index (`expires_at_1`, `expireAfterSeconds: 0`) created on
+first use, so documents whose holders all stopped go away. Keyed by `table_id`,
+so a table created again under the name does not see the old table's claims. The
+claim covers the request, not the backfill of a created index.
 
 ## 4. Data Database Collections
 

@@ -74,7 +74,7 @@ impl TableEngine for MongoEngine {
         input: UpdateTableInput,
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_string();
-        Box::pin(async move { self.update_table_impl(&account_id, input).await })
+        Box::pin(async move { self.update_table_claimed(&account_id, input).await })
     }
 
     fn table_key_info(
@@ -970,10 +970,11 @@ impl MongoEngine {
         }
     }
 
-    async fn update_table_impl(
+    pub(crate) async fn update_table_impl(
         &self,
         account_id: &str,
         input: UpdateTableInput,
+        claim: &mut Option<crate::index_update_claim::IndexUpdateClaim>,
     ) -> Result<TableDescription, StorageError> {
         Self::validate_account_id(account_id)?;
 
@@ -1092,31 +1093,11 @@ impl MongoEngine {
         // one, is refused before the first write, in the order of the index
         // loop below. This backend has no transaction around UpdateTable, so
         // a refusal in that loop leaves the table changes written before it
-        // in place. The loop still refuses an index that another request
-        // creates or deletes between this read and the loop's write, and the
-        // table changes of this request then stay (#2150).
-        if let Some(updates) = &input.global_secondary_index_updates {
-            let table_id = table_doc
-                .get_str("table_id")
-                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
-            for update in updates {
-                let (name, deletes) = match (&update.create, &update.delete) {
-                    (Some(create), _) => (&create.index_name, false),
-                    (None, Some(delete)) => (&delete.index_name, true),
-                    (None, None) => continue,
-                };
-                let exists = match self.index_info_by_table_id_impl(table_id, name).await {
-                    Ok(_) => true,
-                    Err(StorageError::IndexNotFound(_)) => false,
-                    Err(e) => return Err(e),
-                };
-                match (deletes, exists) {
-                    (true, false) => return Err(StorageError::IndexNotFound(name.clone())),
-                    (false, true) => return Err(StorageError::IndexAlreadyExists(name.clone())),
-                    _ => {}
-                }
-            }
-        }
+        // in place. A request with index actions takes the table's claim
+        // after its own checks and checks its indexes again under it
+        // (`hold_index_claim`), so no other UpdateTable changes them between
+        // that check and the loop's write.
+        self.check_index_updates(&table_doc, &input).await?;
 
         // Build update document
         let mut update_doc = Document::new();
@@ -1204,6 +1185,9 @@ impl MongoEngine {
                 );
             }
         }
+
+        // The first write follows; every refusal of the request's own is above.
+        self.hold_index_claim(&table_doc, &input, claim).await?;
 
         if let Some(at) = updating_until {
             update_doc.insert("status_transition_at", at);
