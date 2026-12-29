@@ -674,3 +674,44 @@ fn unicode_decimal_digits_pass_the_number_check() {
         );
     }
 }
+
+/// Measured 2026-12-29 (us-east-1, each request twice): an invalid `Select`
+/// waits for the checks of the expression members, so the request-time
+/// checks leave it to the handler.
+#[test]
+fn an_invalid_select_waits_for_the_expression_checks() {
+    for member in [
+        json!({"FilterExpression": "a = :undef"}),
+        json!({"ProjectionExpression": "a,,b"}),
+        json!({"ScanFilter": {}}),
+        json!({"ConditionalOperator": "AND"}),
+        json!({"ExpressionAttributeNames": {"#n": "x"}}),
+    ] {
+        let mut body = json!({"TableName": "t", "Select": "NOPE"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(member.as_object().unwrap().clone());
+        assert!(check(&body).is_none(), "{body}");
+        let mut split = body.clone();
+        let deferred = super::defer_select_to_expression_checks(&mut split);
+        assert!(split.get("Select").is_none(), "{body}");
+        assert_eq!(
+            message(super::validate_deferred_select(deferred.as_ref())).as_deref(),
+            Some(SELECT_ENUM)
+        );
+    }
+    // Nothing to wait for: the check stays at request time.
+    assert_eq!(
+        check(&json!({"TableName": "t", "Select": "NOPE"})).as_deref(),
+        Some(SELECT_ENUM)
+    );
+    assert_eq!(
+        check(&json!({"TableName": "t", "Select": "NOPE", "Segment": 5, "TotalSegments": 2}))
+            .as_deref(),
+        Some(SELECT_ENUM)
+    );
+    // A valid Select stays in the body for the deserializer.
+    let mut valid = json!({"TableName": "t", "Select": "COUNT", "FilterExpression": "a = :v"});
+    assert!(super::defer_select_to_expression_checks(&mut valid).is_none());
+    assert_eq!(valid["Select"], "COUNT");
+}

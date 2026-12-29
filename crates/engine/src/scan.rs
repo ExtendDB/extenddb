@@ -49,6 +49,7 @@ pub async fn handle_scan(
     // Request-time checks on the raw body, in the service's order; see `scan_request`.
     crate::scan_request::validate_scan_request_body(&body)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
+    let deferred_select = crate::scan_request::defer_select_to_expression_checks(&mut body);
     let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // The Filter and Projection expressions and the Segment pairing checks
@@ -238,6 +239,10 @@ pub async fn handle_scan(
             &std::collections::HashSet::new(),
         )?;
     }
+
+    // The `Select` enum comes after the expression checks above and ahead of
+    // the Segment pairing (measured 2026-12-29).
+    crate::scan_request::validate_deferred_select(deferred_select.as_ref())?;
 
     // Segment and TotalSegments go together, and Segment is below
     // TotalSegments. The service checks this after the expressions and the

@@ -38,13 +38,15 @@
 //! the values. Here the range checks above come first, then
 //! `unreadable_value_checks`.
 //!
-//! On the service the undefined placeholder, unused value and filter syntax
-//! checks also come ahead of the `Select` enum and the table lookup (measured
-//! 2026-11-19 and 2026-11-23: `{"Select": "bad", "FilterExpression": "a =
-//! :undef"}` answers the undefined placeholder text). Here those checks stay
-//! in the handler, after the `Select` enum, beside the `Segment` pairing,
-//! `IndexName`, `ConsistentRead`, `Select` with `ProjectionExpression` and
-//! `ExclusiveStartKey` checks.
+//! On the service the undefined placeholder, unused value, unused name,
+//! projection and filter syntax and `ScanFilter` operator checks also come
+//! ahead of the `Select` enum and the table lookup (measured 2026-11-19,
+//! 2026-11-23 and 2026-12-29: `{"Select": "bad", "FilterExpression": "a =
+//! :undef"}` answers the undefined placeholder text). The `Segment` pairing
+//! comes after the `Select` enum. A body that carries one of those members
+//! keeps its invalid `Select` for the handler, which checks it after those
+//! checks and ahead of the pairing, the `IndexName`, `ConsistentRead`,
+//! `Select` with `ProjectionExpression` and `ExclusiveStartKey` checks.
 //!
 //! A member of the wrong JSON type is reported ahead of all of these, as a
 //! `SerializationException`; see `shape_fault_first`.
@@ -118,9 +120,61 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
 
     // An empty FilterExpression is reported ahead of `Select`, after the
     // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
-    if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
+    if crate::expression_helpers::empty::select_waits_for_empty_filter(body)
+        || select_waits_for_expression_checks(body)
+    {
         return Ok(());
     }
+    validate_select(body)
+}
+
+/// The members whose checks the service makes ahead of the `Select` enum.
+const AHEAD_OF_SELECT: [&str; 6] = [
+    "FilterExpression",
+    "ProjectionExpression",
+    "ScanFilter",
+    "ConditionalOperator",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+];
+
+/// Whether `body` carries a member whose checks come ahead of the `Select`
+/// enum on the service (measured 2026-12-29: an invalid `Select` beside a
+/// `ProjectionExpression` syntax fault, an unused name, an undefined
+/// placeholder, a filter syntax fault, an operator count or a `ScanFilter`
+/// comparison operator fault answers that fault, and the `Segment` pairing
+/// comes after `Select`). Such a body keeps its `Select` for the handler; see
+/// [`defer_select_to_expression_checks`]. A body with a value the service
+/// cannot read as one type keeps the order of `unreadable_value_checks`.
+fn select_waits_for_expression_checks(body: &Value) -> bool {
+    body.get("Select").is_some_and(Value::is_string)
+        && AHEAD_OF_SELECT.iter().any(|name| present(body, name))
+        && !body
+            .get("ExpressionAttributeValues")
+            .and_then(Value::as_object)
+            .is_some_and(|values| values.values().any(unreadable))
+}
+
+/// Take an invalid `Select` out of `body` when
+/// [`select_waits_for_expression_checks`] holds, and return it for
+/// [`validate_deferred_select`]. A valid `Select` stays in the body.
+pub(crate) fn defer_select_to_expression_checks(body: &mut Value) -> Option<Value> {
+    if !select_waits_for_expression_checks(body) {
+        return None;
+    }
+    let select = serde_json::json!({ "Select": body.get("Select")?.clone() });
+    validate_select(&select).err()?;
+    body.as_object_mut()?.remove("Select");
+    Some(select)
+}
+
+/// The `Select` enum check of a body that [`defer_select_to_expression_checks`]
+/// took the `Select` out of.
+pub(crate) fn validate_deferred_select(select: Option<&Value>) -> Result<(), DynamoDbError> {
+    select.map_or(Ok(()), validate_select)
+}
+
+fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
