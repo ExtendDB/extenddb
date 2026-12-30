@@ -75,10 +75,27 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(values()))
         .flatten();
-    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
+    let answer = |fault| match &total {
+        Err(count) => {
+            request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread.clone())
+        }
         Ok(()) => fault,
-    })?;
+    };
+    // A value of the wrong JSON type is read ahead of every check of a value's
+    // content, as in PutItem (measured 2026-12-28; #1104). Over the total, a
+    // `B` text without its padding ahead of it still answers first.
+    extenddb_core::types::read_request(|| {
+        values()
+            .filter(|value| !value.is_null())
+            .try_for_each(|value| {
+                extenddb_core::serde_helpers::check_written_types(
+                    value,
+                    extenddb_core::types::decode_member,
+                )
+            })
+    })
+    .map_err(|text| answer(crate::serialization_exception(text)))?;
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(answer)?;
     bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
