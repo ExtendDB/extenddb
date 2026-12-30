@@ -2270,11 +2270,8 @@ impl MongoEngine {
             return Ok(());
         };
 
-        let event = match (old_item, new_item) {
-            (None, Some(_)) => StreamEventName::Insert,
-            (Some(_), Some(_)) => StreamEventName::Modify,
-            (Some(_), None) => StreamEventName::Remove,
-            (None, None) => return Ok(()),
+        let Some(event) = StreamEventName::of_write(old_item, new_item) else {
+            return Ok(());
         };
 
         let keys: std::collections::BTreeMap<String, AttributeValue> = key_info

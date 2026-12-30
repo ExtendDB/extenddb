@@ -58,6 +58,11 @@ impl MongoEngine {
     /// that as `StorageError::Transient` so that the caller's transaction
     /// retry loop re-runs the write with backoff. Any other driver error is
     /// `StorageError::Internal`.
+    ///
+    /// A write that leaves the item unchanged records nothing and never
+    /// reaches this function (`write_stream_inline_in_session`), so it is not
+    /// serialized here. Either order of such a write and a racing writer
+    /// leaves the item and the stream as they would be without it.
     pub(crate) async fn next_sequence_number_in_session(
         &self,
         shard_id: &str,
