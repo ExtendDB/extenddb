@@ -127,6 +127,16 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
                   "ExpressionAttributeValues": {":v": {"S": "x", "N": "1"}}}, id="unreadable-value"),
     pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}},
                  id="two-types-start-key"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": [1]}}},
+                 id="number-set-json-number-start-key"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"SS": [1]}}},
+                 id="string-set-json-number-start-key"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"S": "x", "N": "1"}]}}},
+                 id="nested-two-types-start-key"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": None}}},
+                 id="null-payload-start-key"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"Z": "x"}}},
+                 id="unknown-descriptor-start-key"),
 ])
 def test_select_enum_is_reported(dynamodb_client_no_validation, extra):
     assert _scan_error(

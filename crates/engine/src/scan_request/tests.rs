@@ -728,6 +728,13 @@ fn an_invalid_select_answers_after_the_expression_checks() {
         json!({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
         json!({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}, "ConditionalOperator": "XOR"}),
         json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": [1]}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"SS": [1]}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"NS": [1]}]}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"M": {"k": {"SS": [1]}}}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"S": "x", "N": "1"}]}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": null}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
     ] {
         let mut body = json!({"TableName": "t", "Select": "NOPE"});
         body.as_object_mut()

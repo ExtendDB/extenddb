@@ -152,7 +152,10 @@ fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError
     if members
         .get("ExclusiveStartKey")
         .and_then(Value::as_object)
-        .is_some_and(|key| !key.values().any(unreadable))
+        .is_some_and(|key| {
+            !key.values()
+                .any(|v| unreadable(v) || has_non_string_set_member(v))
+        })
     {
         members.remove("ExclusiveStartKey");
     }
@@ -161,6 +164,23 @@ fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError
     members.remove("AttributesToGet");
     let input: ScanInput = crate::read_body(rest).ok()?;
     crate::scan::check_expressions(&input, limits).err()
+}
+
+/// Whether `value`, or a value an `L` or `M` in it holds, has a set with a
+/// member that is not a JSON string. The service answers a
+/// `SerializationException` for it ahead of the expression checks (measured
+/// 2026-12-30, each request twice, `{"NS": [1]}` and `{"SS": [1]}`), which the
+/// copy cannot report, so the `Select` text stays.
+fn has_non_string_set_member(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    map.iter().any(|(key, inner)| match (key.as_str(), inner) {
+        ("NS" | "SS" | "BS", Value::Array(items)) => items.iter().any(|i| !i.is_string()),
+        ("L", Value::Array(items)) => items.iter().any(has_non_string_set_member),
+        ("M", Value::Object(members)) => members.values().any(has_non_string_set_member),
+        _ => false,
+    })
 }
 
 fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
