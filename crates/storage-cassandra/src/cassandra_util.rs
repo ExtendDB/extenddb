@@ -861,6 +861,26 @@ pub fn lwt_applied(
     })
 }
 
+/// The `prepared_txn_id` of the row an LWT that did not apply found, which
+/// Cassandra returns beside `[applied]` when the condition names it.
+///
+/// # Errors
+/// Returns an error only if the response body cannot be parsed.
+pub fn lwt_found_owner(
+    result: &cdrs_tokio::frame::Envelope,
+) -> Result<Option<uuid::Uuid>, extenddb_storage::error::StorageError> {
+    use cdrs_tokio::types::IntoRustByName as _;
+    let body = result.response_body().map_err(|e| {
+        extenddb_storage::error::StorageError::Internal(format!(
+            "lwt_found_owner response_body: {e}"
+        ))
+    })?;
+    Ok(body
+        .into_rows()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten()))
+}
+
 /// Execute a lightweight transaction (Paxos at `LOCAL_SERIAL`, commit at
 /// `LOCAL_QUORUM`) and return whether it applied.
 ///

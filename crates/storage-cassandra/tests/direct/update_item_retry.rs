@@ -285,7 +285,7 @@ pub(crate) fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {
 }
 
 /// The data table of `claim_table` and the key clause of its item `hot`.
-fn hot_row(account: &IsolatedAccount, sort_key: bool) -> (String, &'static str) {
+pub(crate) fn hot_row(account: &IsolatedAccount, sort_key: bool) -> (String, &'static str) {
     (
         format!(
             "{}.items_{}",

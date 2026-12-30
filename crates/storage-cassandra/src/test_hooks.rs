@@ -192,6 +192,7 @@ mod armed {
     pub(super) struct Hooks {
         pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
         pub(super) create_table_before_agreement: HashMap<String, Arc<Pause>>,
+        pub(super) before_put_write: HashMap<String, Arc<Pause>>,
         pub(super) failed_creating_row_writes: HashMap<String, usize>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
@@ -1648,6 +1649,29 @@ pub fn pause_after_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
 pub(crate) async fn after_ttl_claim(account_id: &str) {
     #[cfg(feature = "test-hooks")]
     if let Some(pause) = armed::with_hooks(|hooks| hooks.after_ttl_claim.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
+/// Pause the next `put_item_impl` write on tables of `account_id` that is
+/// not an armed loss, after its read and before its LWT, so a test can change
+/// the row in the gap. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_put_write(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_put_write
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed [`pause_before_put_write`] for `account_id`.
+pub(crate) async fn before_put_write(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_put_write.remove(account_id)) {
         pause.hold().await;
     }
     let _ = account_id;

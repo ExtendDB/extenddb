@@ -13,17 +13,26 @@ use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_colu
 
 use super::ddl::data_table_name;
 use super::rows::PLANTED_COLUMNS;
+use super::update_item::OccWrite;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
 /// The conflict an attempt answers when another writer changed the item
-/// between its read and its write. A put that loses every attempt this way
+/// between its read and its write. A put whose last attempt loses this way
 /// answers `Transient` (HTTP 503, which the SDKs retry), never
-/// `TransactionConflictException`: the service commits every unconditional
-/// put that races another on the same key (#802).
+/// `TransactionConflictException`, which the service gives a single write
+/// only while a transaction holds the item. The service commits every
+/// unconditional put that races another on the same key, so the 503 is still
+/// a divergence (#802).
 const LOST_RACE: &str = "put_item lost its version check";
+
+/// The conflict an attempt answers when an owner (a transaction, a TTL claim
+/// or a large delete's hold) took the row between its read and its write. It
+/// is retried like a lost race, and a put whose last attempt meets it answers
+/// `TransactionConflictException`, as it did before #802.
+const HELD: &str = "put_item met a hold on the item";
 
 /// What a conditional insert found: its answer, the old image being always
 /// absent, or a large delete's hold on the key, which the caller retries.
@@ -377,8 +386,9 @@ impl CassandraEngine {
             });
 
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
-                Ok(false)
+                Ok(OccWrite::LostRace)
             } else {
+                crate::test_hooks::before_put_write(&key_info.account_id).await;
                 self.occ_write(
                     &data_keyspace,
                     &ddb_table,
@@ -404,14 +414,18 @@ impl CassandraEngine {
             // Released once the batches answered, as in `update_item_impl`.
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)
                 .await;
-            let applied = write_result?;
-
-            if !applied {
+            match write_result? {
+                OccWrite::Applied => {}
                 // Lost OCC race — another writer changed the item between our read
                 // and write. This is NOT a condition failure: re-read and retry via
                 // the outer loop, which re-evaluates any condition against the new
                 // current item.
-                return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
+                OccWrite::LostRace => {
+                    return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
+                }
+                OccWrite::Held => {
+                    return Err(StorageError::TransactionConflict(HELD.to_owned()));
+                }
             }
 
             Ok(Ok(if return_old { old_item_opt } else { None }))
@@ -489,8 +503,9 @@ impl CassandraEngine {
             });
 
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
-                Ok(false)
+                Ok(OccWrite::LostRace)
             } else {
+                crate::test_hooks::before_put_write(&key_info.account_id).await;
                 self.occ_write(
                     &data_keyspace,
                     &ddb_table,
@@ -516,14 +531,18 @@ impl CassandraEngine {
             // Released once the batches answered, as in `update_item_impl`.
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)
                 .await;
-            let applied = write_result?;
-
-            if !applied {
+            match write_result? {
+                OccWrite::Applied => {}
                 // Lost OCC race — another writer changed the item between our read
                 // and write. This is NOT a condition failure: re-read and retry via
                 // the outer loop, which re-evaluates any condition against the new
                 // current item.
-                return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
+                OccWrite::LostRace => {
+                    return Err(StorageError::TransactionConflict(LOST_RACE.to_owned()));
+                }
+                OccWrite::Held => {
+                    return Err(StorageError::TransactionConflict(HELD.to_owned()));
+                }
             }
 
             Ok(Ok(if return_old { old_item_opt } else { None }))

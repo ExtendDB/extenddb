@@ -24,6 +24,17 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 40;
 
+/// What the LWT of [`CassandraEngine::occ_write`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OccWrite {
+    Applied,
+    /// Another writer changed the version between the read and the write.
+    LostRace,
+    /// An owner (a transaction, a TTL claim or a large delete's hold) took
+    /// the row between the read and the write.
+    Held,
+}
+
 /// Sleep before the retry after zero-based attempt `attempt`, and return the
 /// window in milliseconds that the sleep is below. All three retry sites of
 /// `update_item_impl` and the retry loops of PutItem and DeleteItem sleep
@@ -237,7 +248,7 @@ impl CassandraEngine {
 
             // --- WRITE (with OCC or TTL-claim guard) ---
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
-                Ok(false)
+                Ok(OccWrite::LostRace)
             } else {
                 self.occ_write(
                     &data_keyspace,
@@ -269,13 +280,11 @@ impl CassandraEngine {
             // before that batch would let the next writer start from the
             // image the batch replaces.
             self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
-            let applied = write_result?;
-
-            if applied {
+            if write_result? == OccWrite::Applied {
                 return Ok((old_item, new_item));
             }
 
-            // Lost the race — back off and retry.
+            // Lost the race or met a hold: back off and retry.
             if attempt < OCC_MAX_RETRIES {
                 occ_backoff(&key_info.account_id, attempt).await;
             }
@@ -347,7 +356,8 @@ impl CassandraEngine {
         Ok((item_data.map(json_to_item).transpose()?, version))
     }
 
-    /// Attempt the OCC write. Returns `true` if `[applied]`, `false` on lost race.
+    /// Attempt the OCC write. Returns what the LWT found: the write applied,
+    /// another writer changed the version, or an owner held the row.
     ///
     /// Uses `IF version = ? AND prepared_txn_id = null` for existing items, or
     /// `IF item_data = null AND prepared_txn_id = null` for logical creation.
@@ -372,7 +382,7 @@ impl CassandraEngine {
         ttl_generation: Option<uuid::Uuid>,
         ttl_claim: Option<uuid::Uuid>,
         mutation_timestamp: Option<i64>,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<OccWrite, StorageError> {
         let (stream_stmt, stream_unstored) = stream
             .and_then(|cap| {
                 stream_record_statement(
@@ -459,10 +469,16 @@ impl CassandraEngine {
                 .await
                 .map_err(|e| StorageError::Internal(format!("occ_write lwt: {e}")))?;
             if !crate::cassandra_util::lwt_applied(&result)? {
-                return Ok(false);
+                return Ok(
+                    if crate::cassandra_util::lwt_found_owner(&result)?.is_some() {
+                        OccWrite::Held
+                    } else {
+                        OccWrite::LostRace
+                    },
+                );
             }
             if indexes.is_empty() && stream_stmt.is_none() {
-                return Ok(true);
+                return Ok(OccWrite::Applied);
             }
         }
 
@@ -543,7 +559,7 @@ impl CassandraEngine {
             self.gsi_queue.notify_workers();
         }
 
-        Ok(true)
+        Ok(OccWrite::Applied)
     }
 }
 
