@@ -249,6 +249,22 @@ enum Part {
 /// number broke an item number rule, and the first refusal of the values.
 pub(super) type FirstValueState = (Option<String>, bool, Option<String>);
 
+/// Whether `refusal`, the refusal of the number literal `text`, is one the
+/// service does not give: it rounds a number of more than 38 digits written
+/// with a point or an exponent and stores it, and refuses an integer of more
+/// than 38 digits (measured 2026-12-29: before `<<'a','a'>>`,
+/// `1.2345678901234567890123456789012345678901` and
+/// `123456789012345678901234567890123456789e0` are the bag,
+/// `123456789012345678901234567890123456789` the digits). So it does not
+/// come ahead of a refusal written after it.
+///
+/// shortcut: the parse still refuses the rounded decimal when nothing else
+/// is refused; drop this once literals round (#1931).
+fn rounded_by_service(text: &str, refusal: &str) -> bool {
+    refusal.starts_with(crate::partiql::number::TOO_MANY_DIGITS_MESSAGE)
+        && text.contains(['.', 'e', 'E'])
+}
+
 fn keep_first(slot: &mut Option<String>, message: &str) {
     if slot.is_none() {
         *slot = Some(message.to_owned());
@@ -562,15 +578,9 @@ impl Parser {
                 }
                 Some(refusal) => keep_first(&mut self.found.values, &refusal),
                 None => {
-                    // The service takes a number of 39 to 41 digits and
-                    // rounds it (measured 2026-12-29), so it does not come
-                    // ahead of a refusal written after it.
                     self.found.value_rule_number =
                         crate::partiql::number::literal_number_refusal(&number.text, path)
-                            .is_some_and(|refusal| {
-                                !refusal
-                                    .starts_with(crate::partiql::number::TOO_MANY_DIGITS_MESSAGE)
-                            });
+                            .is_some_and(|refusal| !rounded_by_service(&number.text, &refusal));
                 }
             },
             _ => {}
@@ -605,6 +615,7 @@ impl Parser {
         if self.in_where
             && self.found.walk.is_none()
             && let Some(refusal) = crate::partiql::number::literal_number_refusal(text, path)
+            && !rounded_by_service(text, &refusal)
         {
             self.found.walk = Some(refusal);
         }
@@ -667,12 +678,12 @@ impl Parser {
             // form that no mark names, such as a CASE in a list, keeps its
             // syntax error. Neither is measured. Upgrade when the parser
             // reads every SET value the service reads (#887).
-            // A token the statement cannot end with after a RETURNING clause
+            // A RETURNING clause that goes on past what the parser reads
             // comes after the refusals of the values (measured 2026-12-29:
             // `SET a = <<1,1>> WHERE ... RETURNING ALL OLD a` is the bag).
             Err(e)
                 if e.is_syntax()
-                    && !(self.returning_read
+                    && !(self.returning_open
                         && e.message.ends_with("Unexpected token after expression")
                         && (found.values.is_some() || found.value_first.is_some())) =>
             {
@@ -686,7 +697,7 @@ impl Parser {
             Ok(Statement::Exists(_)) if self.refuse_exists => {
                 return Err(ParseError::new(EXISTS_OUTSIDE_TRANSACTION));
             }
-            Err(_) if self.returning_read => Part::AfterWhere,
+            Err(_) if self.returning_open => Part::AfterWhere,
             Err(_) => self.part(),
             Ok(_) => Part::AfterWhere,
         };

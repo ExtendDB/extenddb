@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use super::limits::{MAX_LITERAL_NESTING, Nest, literal_nesting_refusal};
 use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser};
 use crate::partiql::ast::Operand;
-use crate::partiql::lexer::{TokenKind, WordClass, word_class};
+use crate::partiql::lexer::{Token, TokenKind, WordClass, word_class};
 use crate::partiql::values::{EMPTY_BAG, decimal_text};
 use crate::types::AttributeValue;
 use crate::validation::number::validate_and_normalize_number;
@@ -204,10 +204,13 @@ impl Parser {
                     // at the sign, and the operand is read (measured
                     // 2026-12-29: `<<-b>>` is the bag text at the sign,
                     // `<<1, -b>>` is `Neg` at the sign, `<<-)>>` a syntax
-                    // error).
+                    // error). A bag of two types read before the sign is
+                    // refused first (measured 2026-12-29: `<<'a', 1, -b>>`).
                     let at = self.span();
                     let refusal = if members.is_empty() {
                         format!("{BAG_MEMBER_TYPES} at {at}")
+                    } else if saw_string && saw_number {
+                        BAG_MEMBER_TYPES.to_owned()
                     } else {
                         let name = if matches!(self.peek().kind, TokenKind::Plus) {
                             "Pos"
@@ -410,8 +413,14 @@ impl Parser {
             self.bump();
         }
         let operand_at = self.span();
-        if let TokenKind::Ion(text) = self.peek().kind.clone() {
-            self.bump();
+        // Only an Ion number is refused as the Ion literal; any other Ion
+        // literal keeps the sign's refusal (measured 2026-12-29: ``-`1` `` and
+        // ``-`nan` `` are the Ion text, ``-`'x'` `` and ``-`2020T` `` are `neg`).
+        let ion_number = |t: &Token| matches!(&t.kind, TokenKind::Ion(text) if ion_is_number(text));
+        if self.tokens.get(self.pos).is_some_and(ion_number) {
+            let TokenKind::Ion(text) = self.bump().kind else {
+                unreachable!("checked above")
+            };
             self.defer_value_refusal(&format!(
                 "Ion Literals are not supported: {} under key {path} at {operand_at}",
                 super::terms::ion_type_name(&text)
@@ -426,11 +435,7 @@ impl Parser {
             {
                 ahead += 1;
             }
-            if !self
-                .tokens
-                .get(ahead)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Ion(_)))
-            {
+            if !self.tokens.get(ahead).is_some_and(ion_number) {
                 self.defer_value_refusal(refusal);
             }
             self.sign_operand()?;
@@ -538,6 +543,19 @@ impl Parser {
             "Unsupported data type: Id under key {path} at {at}"
         ));
     }
+}
+
+/// Whether the text of an Ion literal is a number: an integer, a decimal or
+/// a float (`nan` and `inf` too), not a timestamp such as `2020T` or
+/// `2020-01-01`.
+fn ion_is_number(text: &str) -> bool {
+    let t = text.trim();
+    if matches!(t, "nan" | "+inf" | "-inf") {
+        return true;
+    }
+    let t = t.strip_prefix('-').unwrap_or(t);
+    let date = t.len() > 4 && t.as_bytes()[4] == b'-' && t[..4].bytes().all(|c| c.is_ascii_digit());
+    t.starts_with(|c: char| c.is_ascii_digit()) && !t.contains('T') && !date
 }
 
 /// The value of a bag the parser refused and read past: a set the engine
