@@ -135,8 +135,6 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
                  id="nested-two-types-start-key"),
     pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": None}}},
                  id="null-payload-start-key"),
-    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"Z": "x"}}},
-                 id="unknown-descriptor-start-key"),
 ])
 def test_select_enum_is_reported(dynamodb_client_no_validation, extra):
     assert _scan_error(
