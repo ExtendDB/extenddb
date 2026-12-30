@@ -10,8 +10,8 @@ use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
     UpdateAction, check_expression_size, check_expression_size_with,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
-    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
-    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
+    parse_condition_from, parse_key_condition_with_maps, parse_projection_from,
+    parse_translated_update, parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
     validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
     validate_update_semantics,
 };
@@ -172,7 +172,7 @@ pub fn parse_update_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&update_tokens)?;
         }
-        parse_update_from(&update_tokens, update_expr, limits.max_expression_depth)
+        parse_translated_update(&update_tokens, update_expr, limits.max_expression_depth)
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))
 }
@@ -182,6 +182,9 @@ pub fn parse_update_expr(
 /// error first, then the service's single ordered walk (function names,
 /// operand counts and types, undefined references, repeated sections), then
 /// overlapping paths. See `extenddb_core::expression::validate_update_semantics`.
+/// `translated` is set for an update translated from a `PartiQL` statement,
+/// whose function operands may be sums in parentheses (see
+/// `extenddb_core::expression::parse_translated_update`).
 ///
 /// # Errors
 ///
@@ -191,6 +194,7 @@ pub fn parse_update_expr_checked(
     update_expr: &str,
     maps: &ExpressionMaps,
     limits: &LimitsConfig,
+    translated: bool,
 ) -> Result<Vec<UpdateAction>, DynamoDbError> {
     check_expression_size(update_expr, ExpressionKind::Update, limits)?;
     let (parsed, list_index) = tokenize_for(
@@ -204,6 +208,7 @@ pub fn parse_update_expr_checked(
             update_expr,
             limits.max_expression_depth,
             limits.enforce_reserved_keywords,
+            translated,
         )?;
         Ok((
             parsed,
@@ -725,7 +730,7 @@ mod tests {
             syntax("ProjectionExpression")
         );
         assert_eq!(
-            message(parse_update_expr_checked(" ", &maps, &limits).unwrap_err()),
+            message(parse_update_expr_checked(" ", &maps, &limits, false).unwrap_err()),
             syntax("UpdateExpression")
         );
         assert_eq!(
