@@ -21,7 +21,7 @@ fn check_where<'a, 'b>(
     params: &[AttributeValue],
     value_of: &dyn Fn(&Operand) -> Option<AttributeValue>,
 ) -> Result<Checked<'a, 'b>, DynamoDbError> {
-    check_keys(Some(analysis), None, keys, key_info, true, params, value_of)?;
+    check_keys(Some(analysis), None, keys, key_info, params, value_of)?;
     check_reads(
         analysis,
         keys,

@@ -132,7 +132,7 @@ pub(super) fn check_request(
     let (filter, filter_maps) =
         if let Some(qf) = input.query_filter.as_ref().filter(|qf| !qf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(qf, cond_op)?;
+            let (expr, fmaps) = desugar_filter(qf, cond_op, "queryFilter")?;
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
