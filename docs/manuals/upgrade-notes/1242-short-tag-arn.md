@@ -1,0 +1,5 @@
+### TagResource, UntagResource and ListTagsOfResource refuse a short or empty-field ResourceArn with ValidationException
+
+**What changed** (#1242). A `ResourceArn` that starts with `arn:` and has fewer than five fields, or has an empty partition or service, now gets `ValidationException` with `One or more parameter values were invalid: <reason>: <arn>`, as Amazon DynamoDB does (measured 2026-12-24 and 2026-12-30). The reason is one of `Second colon partition not found`, `Partition must be non-empty`, `Third colon vendor not found`, `Vendor must be non-empty`, `Fourth colon (region/namespace delimiter) not found` or `Fifth colon (namespace/relative-id delimiter) not found`. The answer comes before the IAM decision, so a caller with no policy gets it too. A member with the wrong JSON type still gets `SerializationException` first. Before this change, ExtendDB answered `AccessDeniedException` "Access is denied" for these ARNs.
+
+**Who is affected.** Clients and tests that expect `AccessDeniedException` for such an ARN. No catalog migration or configuration change is required.

@@ -86,21 +86,20 @@ pub fn fields(arn: &str) -> Option<ArnFields<'_>> {
 }
 
 /// The `ValidationException` text the service gives an `arn:` string with
-/// fewer than five fields, read left to right: a missing colon, or an empty
-/// partition or service met before it (measured on the tag operations,
-/// 2026-12-24). `None` for five fields or no `arn:` prefix.
+/// fewer than five fields, or an empty partition or service, read left to right:
+/// a missing colon, or an empty field met before it (measured on the tag
+/// operations, 2026-12-24 and 2026-12-30). `None` for five non-empty-led
+/// fields or no `arn:` prefix.
 #[must_use]
 pub fn short_arn_fault(arn: &str) -> Option<String> {
     let parts: Vec<&str> = arn.strip_prefix("arn:")?.splitn(5, ':').collect();
-    if parts.len() == 5 {
-        return None;
-    }
     let reason = match parts.as_slice() {
         [_] => "Second colon partition not found",
         ["", ..] => "Partition must be non-empty",
         [_, _] => "Third colon vendor not found",
         [_, "", ..] => "Vendor must be non-empty",
         [_, _, _] => "Fourth colon (region/namespace delimiter) not found",
+        [_, _, _, _, _] => return None,
         _ => "Fifth colon (namespace/relative-id delimiter) not found",
     };
     Some(format!(
@@ -331,6 +330,8 @@ mod tests {
                 "arn:aws:dynamodb:us-east-1:",
                 "Fifth colon (namespace/relative-id delimiter) not found",
             ),
+            ("arn::::1:table/t", "Partition must be non-empty"),
+            ("arn:aws:::1:table/t", "Vendor must be non-empty"),
             (
                 "arn:aws:dynamodb:us-east-1:1",
                 "Fifth colon (namespace/relative-id delimiter) not found",
@@ -348,8 +349,8 @@ mod tests {
         for arn in [
             "banana",
             "arn:aws:dynamodb:us-east-1:1:",
-            "arn::::1:table/t",
             "arn:aws:dynamodb:r:1:table/t",
+            "arn:aws:dynamodb:r:1:table/t/stream/2026-10-20T16:17:40.188",
         ] {
             assert_eq!(short_arn_fault(arn), None, "{arn}");
         }

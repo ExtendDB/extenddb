@@ -253,6 +253,18 @@ pub(crate) async fn authorize_request(
     // 2026-10-28 and 2026-11-05).
     authz_resource::validate_stream_arn_kind(operation, input)?;
 
+    // A tag operation's ResourceArn with fewer than five fields, or with an
+    // empty partition or service, is refused with ValidationException before
+    // the account is looked at: the service reads those fields first (#1242).
+    if matches!(
+        operation,
+        "TagResource" | "UntagResource" | "ListTagsOfResource"
+    ) && let Some(arn) = input.get("ResourceArn").and_then(Value::as_str)
+        && let Some(refusal) = authz_resource::short_tag_arn::refusal(operation, input, arn)
+    {
+        return Err(refusal);
+    }
+
     // A request that names a resource in another account by ARN is refused
     // with the service's answer for the operation and for whether this
     // deployment knows the account, for an admin and a no-policy caller alike
@@ -272,9 +284,6 @@ pub(crate) async fn authorize_request(
     ) && let Some(arn) = input.get("ResourceArn").and_then(Value::as_str)
         && !arn.is_empty()
     {
-        if let Some(refusal) = authz_resource::short_tag_arn::refusal(operation, input, arn) {
-            return Err(refusal);
-        }
         authz_resource::validate_tag_resource_arn_shape(arn)?;
     }
 

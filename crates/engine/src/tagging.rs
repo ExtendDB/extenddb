@@ -474,7 +474,9 @@ mod tests {
 
     /// The first half refuses an ARN with fewer than five fields with the
     /// service's text, not an access denial. The server's gate answers it
-    /// before the engine runs, so no wire test reaches this check.
+    /// before the engine runs, except for a body with a member of the wrong
+    /// JSON type, which the engine reads first (`Tags:[["k","v"]]` reaches
+    /// this check).
     #[test]
     fn the_first_half_refuses_a_short_arn() {
         for (arn, reason) in [
