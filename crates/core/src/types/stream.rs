@@ -248,8 +248,10 @@ pub struct GetShardIteratorOutput {
 /// `GetRecords` request.
 #[derive(Debug, Deserialize)]
 pub struct GetRecordsInput {
+    /// `None` when the request leaves it out or sends null. No `default`, so
+    /// an array body still needs both elements.
     #[serde(rename = "ShardIterator")]
-    pub shard_iterator: String,
+    pub shard_iterator: Option<String>,
     #[serde(rename = "Limit", default)]
     pub limit: Option<i64>,
 }
