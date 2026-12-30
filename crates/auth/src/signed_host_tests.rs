@@ -444,3 +444,37 @@ async fn item_operations_sign_the_names_in_the_order_sent() {
         assert_eq!(got, want, "{operation} {hashed}");
     }
 }
+
+/// With a known key, a name that is `host` only once cut at A0 or 85 is
+/// refused before the signature is compared, since it signs an empty value
+/// rather than Host. Read by key, the parse has already cut it, so the zero
+/// signature mismatches.
+#[tokio::test]
+async fn a_known_key_needs_host_as_a_whole_name() {
+    let cred = "AKIAEXTENDDB00000000/{d}/us-east-1/dynamodb/aws4_request";
+    let alg = "AWS4-HMAC-SHA256";
+    let rows: [(&str, &[u8], Answer); 5] = [
+        (
+            "PutItem",
+            b"content-type;host\x85;x-amz-date;x-amz-target",
+            Answer::Host,
+        ),
+        (
+            "PutItem",
+            b"content-type;host\xa0;x-amz-date;x-amz-target",
+            Answer::Host,
+        ),
+        ("GetItem", b"\x85host;x-amz-date", Answer::Host),
+        (
+            "PutItem",
+            b"content-type;host;x-amz-date;x-amz-target",
+            Answer::Mismatch,
+        ),
+        ("DescribeTable", b"x-amz-date;host\x85", Answer::Mismatch),
+    ];
+    for (operation, signed, want) in rows {
+        let headers = request(operation, alg, cred, signed, false);
+        let got = answer(provider(false).authenticate(&headers, b"{}").await);
+        assert_eq!(got, want, "{operation} {signed:?}");
+    }
+}

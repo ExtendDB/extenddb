@@ -15,7 +15,15 @@ pub const HOST_NOT_SIGNED: &str =
 fn names_host(signed_headers: &str) -> bool {
     signed_headers
         .split([';', ' ', '\t', '\u{a0}', '\u{85}'])
-        .any(|name| name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case(":authority"))
+        .any(is_host)
+}
+
+fn is_host(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case(":authority")
+}
+
+fn host_not_signed() -> DynamoDbError {
+    DynamoDbError::InvalidSignatureException(HOST_NOT_SIGNED.to_owned())
 }
 
 /// Refuse a `SignedHeaders` that names neither `host` nor `:authority`.
@@ -46,9 +54,25 @@ pub fn check_signed_host(signed_headers: &str) -> Result<(), DynamoDbError> {
     if names_host(signed_headers) {
         Ok(())
     } else {
-        Err(DynamoDbError::InvalidSignatureException(
-            HOST_NOT_SIGNED.to_owned(),
-        ))
+        Err(host_not_signed())
+    }
+}
+
+/// Refuse a `SignedHeaders` where no `;` separated name is `host` or
+/// `:authority` in any ASCII letter case, the names the canonical headers
+/// sign with the Host value. A name such as `host` followed by A0 or 85 passes
+/// [`check_signed_host`] but signs an empty value, so the signature would not
+/// cover Host.
+///
+/// # Errors
+///
+/// Returns `InvalidSignatureException` with [`HOST_NOT_SIGNED`] when no name
+/// is `host` or `:authority`.
+pub fn check_host_is_signed(signed_headers: &str) -> Result<(), DynamoDbError> {
+    if signed_headers.split(';').any(is_host) {
+        Ok(())
+    } else {
+        Err(host_not_signed())
     }
 }
 
@@ -100,6 +124,26 @@ mod tests {
                 }
                 Err(other) => panic!("{signed:?}: {other:?}"),
             }
+        }
+    }
+
+    /// Only a `;` separated name of its own signs the Host value.
+    #[test]
+    fn host_is_signed_only_as_a_whole_name() {
+        let rows = [
+            ("host", true),
+            ("content-type;HOST;x-amz-date", true),
+            (":Authority;x-amz-date", true),
+            ("host;", true),
+            ("", false),
+            ("content-type;host\u{85};x-amz-date", false),
+            ("content-type;host\u{a0};x-amz-date", false),
+            ("\u{85}host;x-amz-date", false),
+            ("host x-amz-date", false),
+            ("hosts", false),
+        ];
+        for (signed, named) in rows {
+            assert_eq!(check_host_is_signed(signed).is_ok(), named, "{signed:?}");
         }
     }
 }

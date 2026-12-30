@@ -140,6 +140,35 @@ class TestSignedHeadersHost:
             # The class differs from the service's, which names the dates.
             assert payload["message"].startswith("Signature expired"), payload
 
+    @pytest.mark.parametrize("operation", ["PutItem", "GetItem"])
+    @pytest.mark.parametrize(
+        "signed",
+        [
+            pytest.param("content-type;host\x85;x-amz-date;x-amz-target", id="85-after"),
+            pytest.param("content-type;host\xa0;x-amz-date;x-amz-target", id="a0-after"),
+            pytest.param("\x85host;x-amz-date", id="85-before"),
+        ],
+    )
+    def test_a_known_key_needs_host_as_a_whole_name(self, operation, signed):
+        # Measured against the service on 2026-12-30, each request twice: a
+        # known key with host cut at A0 or 85 is refused before the signature
+        # is compared, so it never signs Host with an empty value.
+        access_key, _, token = _env_credentials()
+        today = time.strftime("%Y%m%d", time.gmtime())
+        header = (
+            f"{_ALG} Credential={access_key}/{today}/{self.region}/dynamodb/aws4_request, "
+            f"SignedHeaders={signed}, {_SIG}"
+        )
+        extra = (("X-Amz-Security-Token", token),) if token else ()
+        status, payload = self._describe(header, "X-Amz-Date", operation, extra=extra)
+        assert status == 400, (status, payload)
+        if self.endpoint_url:
+            # The service gives IncompleteSignatureException here, as it reads
+            # the parts by position; extenddb gives the answer main gave.
+            assert payload["message"] == _HOST_NOT_SIGNED, payload
+        else:
+            assert payload["__type"].endswith("#IncompleteSignatureException"), payload
+
     def _signed_with_authority(
         self, signed: str, authority: str, hashed: str | None = None, operation: str = "DescribeTable"
     ) -> tuple[int, dict]:
