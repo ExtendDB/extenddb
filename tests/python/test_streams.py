@@ -13,7 +13,6 @@ real DynamoDB uses a separate Streams endpoint.
 
 from __future__ import annotations
 
-import base64
 import os
 import time
 import uuid
@@ -27,6 +26,7 @@ from botocore.exceptions import ClientError
 from helpers import (
     STREAM_DOES_NOT_EXIST,
     describe_stream_not_found_message,
+    forge_shard_iterator,
     unique_name,
     wait_for_active,
     wait_for_deleted,
@@ -227,12 +227,6 @@ def _arn_with_another_label(stream_arn: str) -> str:
     return f"{head}/stream/{label[:-3]}{millis}"
 
 
-def _forged_iterator(shard_id: str, stream_arn: str) -> str:
-    """A GetRecords iterator token that names `shard_id` and `stream_arn`."""
-    raw = f"{shard_id}|AFTER_SEQUENCE_NUMBER||{int(time.time())}|{stream_arn}"
-    return base64.standard_b64encode(raw.encode()).decode()
-
-
 class TestStreamNotFoundSentences:
     """What each streams operation answers for a stream ARN that names no
     stream of an existing table (a label the table never had).
@@ -262,7 +256,7 @@ class TestStreamNotFoundSentences:
                     ShardIteratorType="TRIM_HORIZON",
                 ),
                 "GetRecords": lambda: streams_client.get_records(
-                    ShardIterator=_forged_iterator(shard_id, unknown)
+                    ShardIterator=forge_shard_iterator(shard_id, unknown)
                 ),
             }
 

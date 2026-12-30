@@ -2153,7 +2153,7 @@ async fn test_restore_heartbeat_runs_during_target_ddl() {
 
 /// A store identity no other test's rows carry, so a store-scoped listing
 /// in the shared catalog keyspace sees only this test's rows.
-fn unique_store() -> StoreIdentity {
+pub(crate) fn unique_store() -> StoreIdentity {
     StoreIdentity {
         store_kind: StoreKind::Filesystem,
         store_root: format!(
@@ -8382,7 +8382,7 @@ async fn test_the_registrations_sweep_removes_stale_entries_and_keeps_a_live_one
 
 /// An AVAILABLE catalog-index backup row (`store_kind` set) for `table`, the
 /// row a store-backed restore registers against.
-async fn available_index_backup(
+pub(crate) async fn available_index_backup(
     engine: &CassandraEngine,
     account_id: &str,
     table: &str,
@@ -8512,6 +8512,69 @@ async fn test_claim_restore_registers_a_manifest_target_with_its_record() {
         Heartbeat::Confirmed
     );
     assert_eq!(claim.read().await.expect("read").status, JobStatus::Running);
+}
+
+/// A `CREATING` restore target describes each GSI with the status of its
+/// catalog row, as it did before a table that `CreateTable` is creating began
+/// to describe its GSIs `CREATING` (#1687). The service's answer here is not
+/// measured (it needs a backup, #1813), so this keeps the earlier answer. An
+/// `UpdateTable` of the target keeps `TableNotActive` (#2157).
+#[tokio::test]
+async fn test_a_creating_restore_target_describes_its_gsi_rows() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    let account_id = account.account_id.clone();
+    let row =
+        available_index_backup(&engine, &account_id, "Music", "indexed", &unique_store()).await;
+    let mut input = manifest_target_input("RIndexed");
+    input
+        .attribute_definitions
+        .push(attr("gpk", ScalarAttributeType::S));
+    input.global_secondary_indexes = Some(vec![GsiInput {
+        index_name: "ByGroup".to_owned(),
+        key_schema: vec![ks("gpk", KeyType::Hash)],
+        projection: Projection {
+            projection_type: ProjectionType::KeysOnly,
+            non_key_attributes: None,
+        },
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }]);
+    engine
+        .claim_restore(&account_id, input, &manifest_registration(&row, None))
+        .await
+        .expect("the registration creates the target");
+
+    let desc = engine
+        .describe_table(
+            &account_id,
+            DescribeTableInput {
+                table_name: "RIndexed".to_owned(),
+            },
+        )
+        .await
+        .expect("the target is described");
+    let gsis = desc.global_secondary_indexes.iter().flatten();
+    let gsis: Vec<&str> = gsis.map(|g| g.index_status.as_str()).collect();
+    assert!(desc.restore_summary.is_some(), "{desc:?}");
+    assert_eq!(
+        (desc.table_status, gsis),
+        (TableStatus::Creating, vec!["ACTIVE"])
+    );
+
+    let update = serde_json::from_value(serde_json::json!({
+        "TableName": "RIndexed",
+        "DeletionProtectionEnabled": false,
+    }))
+    .expect("an UpdateTable request");
+    let refused = engine.update_table(&account_id, update).await;
+    assert!(
+        matches!(&refused, Err(StorageError::TableNotActive(name)) if name == "RIndexed"),
+        "{refused:?}"
+    );
 }
 
 /// The two orderings against `start_backup_delete` on the backup's

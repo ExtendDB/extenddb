@@ -102,6 +102,18 @@ Cassandra backend. Keyspaces are created with NetworkTopologyStrategy in the con
 | `datacenter` | `"datacenter1"` | Datacenter name used in NetworkTopologyStrategy. |
 | `max_connections` | `10` | Maximum connections per host. |
 
+## `[storage.cassandra.tls]`
+
+TLS between the server and the Cassandra nodes. Without this section the server connects in plaintext, and the role's password and item data cross the network in clear text. The section turns TLS on, so its header stays commented here. The node certificate is always checked, against `ca_path` or the platform's root certificates. The setup guide's [Connection encryption](./cassandra-setup.md#connection-encryption) section gives the node configuration. `extenddb init` and `extenddb destroy` read the section from the file only, and refuse to start while an `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable is set.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Connect over TLS. false keeps the section and connects in plaintext. |
+| `ca_path` | none | PEM bundle of the certificate authorities that signed the node certificates. Unset: the platform's root certificates. A relative path, here and in the two client keys below, is made absolute against the working directory when the file is read, after a leading `~` expands. Example: `ca_path = "/etc/extenddb/cassandra-ca.pem"` |
+| `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host name of a contact point given as one, for the nodes reached through it, and each other node's IP address, the address the server connects to it at. Example: `server_name = "cassandra.example.internal"` |
+| `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
+| `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
+
 ## `[auth]`
 
 Authentication is mandatory. Run `extenddb init` to create the encryption key and the admin user before the first start.
@@ -141,7 +153,7 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_partition_key_size_bytes` | `2048` | Maximum size of a partition key value in bytes. |
 | `max_sort_key_size_bytes` | `1024` | Maximum size of a sort key value in bytes. |
 | `max_tables_per_account` | `2500` | Shown on the console settings page. CreateTable and ImportTable refuse a new table with LimitExceededException when the account already holds this many tables. RestoreTableFromBackup does not check it. |
-| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. |
+| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. CreateTable and an UpdateTable GSI Create count the table's vector indexes in it too. A restore counts only the GSIs, and an UpdateTable vector index Create is not checked against it. |
 | `max_lsis_per_table` | `5` | Maximum number of local secondary indexes per table. |
 | `list_tables_max_per_page` | `100` | Largest Limit value ListTables accepts, and its page size when Limit is absent. |
 | `max_table_name_length` | `255` | Maximum length of a table name in characters. |

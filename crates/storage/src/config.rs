@@ -25,6 +25,33 @@ impl StartupWarning {
     }
 }
 
+/// Expand a leading `~` in a path to `$HOME`. Returns the input unchanged
+/// if `$HOME` is unset or the path does not start with `~`.
+#[must_use]
+pub fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}{rest}");
+    }
+    path.to_owned()
+}
+
+/// `path` with a leading `~` expanded ([`expand_tilde`]), then joined to
+/// `cwd` when it is still relative. The config loader applies it to the
+/// paths of the config file when it reads the file, so a later change of
+/// the working directory does not change the file a path names.
+#[must_use]
+pub fn absolute_path(path: &str, cwd: &std::path::Path) -> std::path::PathBuf {
+    let expanded = std::path::PathBuf::from(expand_tilde(path));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    }
+}
+
 /// Configuration interface for storage backends.
 ///
 /// Each backend implements this trait to expose connection parameters
@@ -83,6 +110,11 @@ pub trait StorageConfig: Send + Sync + std::fmt::Debug {
     fn database_location(&self) -> Result<Option<std::path::PathBuf>, String> {
         Ok(self.database_file())
     }
+
+    /// Make the file paths of the section absolute against `cwd` with
+    /// [`absolute_path`]; the config loader calls it at load, as it does for
+    /// the backup paths. The default has no path to change.
+    fn make_paths_absolute(&mut self, _cwd: &std::path::Path) {}
 
     /// Clone this config into a boxed trait object.
     fn clone_box(&self) -> Box<dyn StorageConfig>;
@@ -388,7 +420,9 @@ pub mod string_coerce {
 /// This helper names the key in front of the message on one line instead:
 /// `Failed to parse sqlite config: pool_size: invalid u32 value "-1": invalid
 /// digit found in string`. An unknown-field or missing-field message already
-/// names its key and is passed through.
+/// names its key and is passed through, after the table that holds the key
+/// when it is a sub-table: `Failed to parse cassandra config: tls: unknown
+/// field `verify`, ...`.
 ///
 /// # Errors
 ///
@@ -402,10 +436,17 @@ pub fn parse_table<T: serde::de::DeserializeOwned>(
         let path = e.path().to_string();
         let inner = e.into_inner();
         let message = inner.message();
-        if path == "." || message.starts_with("unknown field") {
-            format!("Failed to parse {backend} config: {message}")
-        } else {
-            format!("Failed to parse {backend} config: {path}: {message}")
+        // The path of an unknown field ends with the field, which the
+        // message names, so only the table that holds it is added.
+        let table = path.rsplit_once('.').map(|(table, _)| table);
+        match table {
+            Some(table) if message.starts_with("unknown field") => {
+                format!("Failed to parse {backend} config: {table}: {message}")
+            }
+            _ if path == "." || message.starts_with("unknown field") => {
+                format!("Failed to parse {backend} config: {message}")
+            }
+            _ => format!("Failed to parse {backend} config: {path}: {message}"),
         }
     })
 }

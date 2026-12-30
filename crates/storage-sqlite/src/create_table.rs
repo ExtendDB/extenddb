@@ -423,7 +423,16 @@ impl SqliteEngine {
             None => {}
         }
 
-        // GSI / LSI metadata.
+        // GSI / LSI metadata. A GSI that CreateTable creates has the table's
+        // status, and becomes ACTIVE with the table in
+        // `process_control_plane_transitions`: the service reports it CREATING
+        // until the table is ACTIVE. A restore target's GSIs are written
+        // ACTIVE; `activate_restore_target` activates any that is not.
+        let gsi_status = if defer_active {
+            "ACTIVE"
+        } else {
+            initial_status
+        };
         let mut gsi_ids: Vec<String> = Vec::new();
         let mut gsi_warm_records = Vec::new();
         if let Some(gsis) = &input.global_secondary_indexes {
@@ -458,13 +467,14 @@ impl SqliteEngine {
                     "INSERT INTO indexes \
                      (table_id, index_name, index_id, index_type, key_schema, projection, \
                       index_status, provisioned_throughput, warm_throughput) \
-                     VALUES (?, ?, ?, 'GSI', ?, ?, 'ACTIVE', ?, ?)",
+                     VALUES (?, ?, ?, 'GSI', ?, ?, ?, ?, ?)",
                 )
                 .bind(&table_id)
                 .bind(&gsi.index_name)
                 .bind(&index_id)
                 .bind(&ks)
                 .bind(&proj)
+                .bind(gsi_status)
                 .bind(&pt)
                 .bind(&gsi_warm_json)
                 .execute(&mut *tx)
@@ -685,7 +695,7 @@ impl SqliteEngine {
                     index_name: g.index_name.clone(),
                     key_schema: g.key_schema.clone(),
                     projection: g.projection.clone(),
-                    index_status: "ACTIVE".to_owned(),
+                    index_status: gsi_status.to_owned(),
                     provisioned_throughput: Some(ProvisionedThroughputDescription {
                         read_capacity_units: g
                             .provisioned_throughput

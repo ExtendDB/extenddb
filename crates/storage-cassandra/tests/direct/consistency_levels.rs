@@ -34,10 +34,10 @@
 //!   any level. These tests show only that the two kinds do not wait for
 //!   those replicas.
 //!
-//! The tests use their own session with `FallthroughRetryPolicy`. The
-//! driver's default policy sends a statement that gets an Unavailable error
-//! to the next node. When no node is left, the driver returns "No nodes
-//! available in query plan!", not the Unavailable error.
+//! The tests use their own session with `FallthroughRetryPolicy`, so a
+//! statement that gets an Unavailable error is not sent again. The
+//! driver's default policy sends it to the next node, and when no node is
+//! left, cdrs-tokio 9.1.0 returns the last node's error.
 
 #[cfg(test)]
 mod tests {
@@ -82,7 +82,7 @@ mod tests {
             .build()
             .await
             .expect("session");
-        Arc::new(session)
+        Arc::new(CassandraSession::Tcp(session))
     }
 
     /// A test keyspace with one table `t (pk text PRIMARY KEY, v int)`, and
@@ -618,7 +618,6 @@ mod tests {
         }
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// The input of a test table `name` with the hash key `id` (S), and the
@@ -852,7 +851,6 @@ mod tests {
         }
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// A request that has written keeps `Internal` when a read after its
@@ -969,7 +967,6 @@ mod tests {
         assert!(read("deleted").await.is_none(), "DeleteItem did not apply");
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// The TTL audit skips an item whose repair answers `Transient`, the error
@@ -1025,6 +1022,5 @@ mod tests {
         );
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 }

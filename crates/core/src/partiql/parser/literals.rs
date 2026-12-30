@@ -3,14 +3,15 @@
 
 //! Literal values: maps, lists and bags, and the item map of an INSERT.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::limits::{MAX_LITERAL_NESTING, Nest, literal_nesting_refusal};
 use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser};
 use crate::partiql::ast::Operand;
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
-use crate::partiql::values::decimal_text;
+use crate::partiql::values::{EMPTY_BAG, decimal_text};
 use crate::types::AttributeValue;
+use crate::validation::number::validate_and_normalize_number;
 
 impl Parser {
     /// A map literal at `path` inside the value being read (`root`, `root.a`,
@@ -59,6 +60,7 @@ impl Parser {
             }
         }
         if !self.eat(&TokenKind::RBrace) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected } to close map literal"));
         }
         Ok(map)
@@ -152,6 +154,7 @@ impl Parser {
             }
         }
         if !self.eat(&TokenKind::RBracket) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected ] to close list literal"));
         }
         Ok(items)
@@ -173,6 +176,7 @@ impl Parser {
         // Members in source order, for the service's duplicate message which
         // echoes the whole collection ("Input collection [a, a] ...").
         let mut members: Vec<String> = Vec::new();
+        let empty = matches!(self.peek().kind, TokenKind::RDoubleAngle);
         if !matches!(self.peek().kind, TokenKind::RDoubleAngle) {
             loop {
                 // A parameter as a member parses and is refused at its
@@ -205,9 +209,19 @@ impl Parser {
         // (measured 2026-11-02: `<<1.2.3>>`, a member followed by a second
         // number, in set_add and set_delete)
         if !self.eat(&TokenKind::RDoubleAngle) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed(
                 "Expected RIGHT_DOUBLE_ANGLE_BRACKET",
             ));
+        }
+        if empty {
+            // (measured 2026-11-06: reported ahead of the refusals of two
+            // faults in one statement, see `values`)
+            if self.in_where {
+                self.walk_empty_bag();
+            } else if self.in_values {
+                self.note_first_value(EMPTY_BAG.to_owned());
+            }
         }
         if saw_string && saw_number {
             return Err(ParseError::new(BAG_MEMBER_TYPES));
@@ -225,6 +239,15 @@ impl Parser {
             }));
         }
         if saw_number {
+            // A set with a member twice in value (`<<1.50, 1.5>>`) is refused
+            // after the parse; the service reports it where it is written,
+            // against an empty bag and the other refusals met in order.
+            let mut values = HashSet::with_capacity(members.len());
+            if members.iter().any(|text| {
+                !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()))
+            }) {
+                self.note_repeated_number_set(number_set_duplicates(&members, path));
+            }
             self.number_sets.push((self.in_where, members));
             Ok(AttributeValue::NS(numbers))
         } else {
@@ -278,7 +301,19 @@ impl Parser {
                     "true" => Ok(AttributeValue::Bool(true)),
                     "false" => Ok(AttributeValue::Bool(false)),
                     "null" => Ok(AttributeValue::Null),
-                    _ => Err(ParseError::well_formed("Expected a literal value")),
+                    _ => {
+                        // A call, a path or NOT, as in `[size(z)]`, `[a.b]`
+                        // and `[NOT y]`, which the service reads (#887).
+                        if l == "not"
+                            || matches!(
+                                self.peek().kind,
+                                TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket
+                            )
+                        {
+                            self.note_unread_value();
+                        }
+                        Err(ParseError::well_formed("Expected a literal value"))
+                    }
                 }
             }
             _ => Err(ParseError::well_formed("Expected a literal value")),
@@ -296,14 +331,15 @@ impl Parser {
         self.bump();
         let value = self.nested(Nest::Group, |p| p.literal_value(path))?;
         if !self.eat(&TokenKind::RParen) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
         }
         Ok(value)
     }
 
     /// Whether the current token, the word `word`, is a name standing alone
-    /// inside a literal. A name that starts a path or a call is not measured
-    /// there, and keeps the syntax error.
+    /// inside a literal. A name that starts a path or a call keeps the
+    /// syntax error (see [`Parser::literal_value`]).
     pub(super) fn at_name_in_literal(&self, word: &str) -> bool {
         word_class(word) == WordClass::Name
             && !matches!(

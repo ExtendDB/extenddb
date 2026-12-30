@@ -14,9 +14,10 @@ malformed keys in ExpressionAttributeValues and for two empty names, the
 service named either member from one send to the next, so no row pins them.
 Measured in us-east-1 on 2026-11-12 (Query, Scan, TransactWriteItems,
 ExecuteStatement), 2026-11-16 (GetItem, PutItem, UpdateItem), 2026-11-19
-(UpdateItem and ExecuteStatement) and 2026-12-13 (UpdateItem). Each row pins
-the service's status, error type and message for one body in one member
-order.
+(UpdateItem and ExecuteStatement), 2026-12-13 (UpdateItem), 2026-12-17
+(UpdateItem) and 2026-12-18 (UpdateItem, Query and ExecuteStatement). Each
+row pins the service's status, error type and message for one body in one
+member order.
 
 ExtendDB words a type fault with serde_json's text or with its own (#1012),
 so on ExtendDB a type-fault row checks that text instead. For two type faults
@@ -56,6 +57,7 @@ LIMIT_AFTER_VALUE = _differs("#778: the value fault written first is answered")
 SERDE = "Start of structure or map found where not expected: "
 
 P = {"S": "p0"}
+BOB = {"N": "bob"}
 KEY = {"pk": {"S": "k0"}}
 EAV_P = {"ExpressionAttributeValues": {":p": P}}
 EAV_EMPTY = {"ExpressionAttributeValues": {":p": P, ":a": {}}}
@@ -137,6 +139,32 @@ def _select(table: str, members: dict[str, Any]) -> dict[str, Any]:
         "Statement": f"SELECT * FROM \"{table}\" WHERE pk = 'p' AND x = ?",
         "Parameters": [{"M": members}],
     }
+
+
+# The members of the map with a tree bucket, in the order sent. The twelve
+# placeholders of three letters (TREE_EMPTY, in the order sent) are in bucket
+# 0 of 64.
+TREE_VALUES = (
+    ":bi,:acw,:bj,:azn,:anb,:bk,:axl,:bl,:aey,:apd,:bm,:aau,:avj,:bn,:arf,:bo,:ath,:bp,:bat,:bq,:bcv,:br,:bs,:bt,:bu,"
+    ":bv,:bw,:bx,:by,:bz"
+).split(",")
+TREE_EMPTY = [k for k in TREE_VALUES if len(k) == 4]
+# Twenty values, the twelve of DOUBLED_EMPTY in bucket 61 of 64.
+DOUBLED_VALUES = (
+    ":nvc,:elg,:ctq,:gzs,:blk,:vaf,:wko,:avu,:anm,:xgl,:xil,:cro,:ilc,:krg,:khe,:kyu,:wiv,:qzp,:ooj,:ppp"
+).split(",")
+DOUBLED_EMPTY = ":nvc,:elg,:ctq,:gzs,:vaf,:wko,:avu,:anm,:xil,:cro,:ilc,:krg".split(",")
+# The 25 keys of #2447, nine of them in bucket 0 of 64.
+ISSUE_KEYS = (
+    "yll,yzb,eqm,jhx,yfn,aqx,ooa,cec,vzc,eim,wsm,mym,fxe,yya,qip,twe,ora,xku,rsb,mef,lsi,fid,aoo,hrk,xgi"
+).split(",")
+
+
+def _update_all(table: str, keys: list[str], empty: list[str]) -> dict[str, Any]:
+    """An UpdateItem that sets one attribute from each of ``keys``, the
+    values of ``empty`` empty."""
+    expression = "SET " + ", ".join(f"a{i} = {k}" for i, k in enumerate(keys))
+    return _update(table, expression, {k: {} if k in empty else P for k in keys})
 
 
 def _one_map(name, operation, build, first, second, answers, extenddb_texts=None):
@@ -419,6 +447,54 @@ ROWS = [
         [("bad", {"N": "abc"})],
         [("a", deep(40)), ("x", {"S": "1"}), ("y", {"S": "1"})],
         NESTING,
+    ),
+    # Nine faulty members in bucket 0 of the 64 buckets of a map of 25 to 48
+    # make that bucket a tree, whose root is visited first (2026-12-17). The
+    # ninth empty value of bucket 0 makes the tree, with :anb at its root, and
+    # the next one, :ath, moves :arf to the root.
+    pytest.param(
+        "UpdateItem",
+        lambda t: _update_all(t, TREE_VALUES, TREE_EMPTY),
+        _empty(":arf"),
+        None,
+        id="update_twelve_empty_in_a_tree",
+    ),
+    # A map of 20 starts at 32 buckets. The ninth empty value of bucket 61
+    # doubles the table to 64, and the tenth makes that bucket a tree, with
+    # :elg at its root (2026-12-18).
+    pytest.param(
+        "UpdateItem",
+        lambda t: _update_all(t, DOUBLED_VALUES, DOUBLED_EMPTY),
+        _empty(":elg"),
+        None,
+        id="update_twelve_empty_in_a_tree_after_a_doubling",
+    ),
+    # Beside a null name, Query visits the values it can read in the same
+    # order. The twelve numbers of bucket 0 that do not parse make a tree,
+    # with :arf at its root (2026-12-18).
+    pytest.param(
+        "Query",
+        lambda t: _query(
+            t,
+            {"ExpressionAttributeNames": {"#a": None}},
+            {"ExpressionAttributeValues": {":p": P, **{k: BOB if k in TREE_EMPTY else P for k in TREE_VALUES}}},
+        ),
+        (
+            400,
+            "ValidationException",
+            f"ExpressionAttributeValues contains invalid value: {UNCONVERTIBLE}: bob for key :arf",
+        ),
+        None,
+        id="query_twelve_bad_numbers_in_a_tree_beside_a_null_name",
+    ),
+    # The 25 keys of #2447 as an all-null map parameter: nine of them make
+    # bucket 0 a tree, whose root, ooa, is named (2026-12-18).
+    pytest.param(
+        "ExecuteStatement",
+        lambda t: _select(t, dict.fromkeys(ISSUE_KEYS)),
+        (400, "ValidationException", "The supplied Item contains a null AttributeValue: ooa is null"),
+        None,
+        id="select_25_null_in_a_tree",
     ),
 ]
 

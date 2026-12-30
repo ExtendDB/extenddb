@@ -408,10 +408,10 @@ impl SqliteEngine {
         // CreateTable writes the column as RFC 3339 with up to nanosecond
         // digits (the schema default, milliseconds, only fills a row written
         // without one). The transaction handlers order tables by this value as
-        // epoch seconds in an f64, which resolves about 0.24 microseconds.
-        let creation_date_time = crate::sqlite_util::parse_timestamp(&created_str)
-            .map(|dt| dt.unix_timestamp_nanos() as f64 / 1e9)
-            .unwrap_or(0.0);
+        // epoch seconds in an f64, which resolves about 0.24 microseconds. A
+        // replay compares it with the token's time, which is read with the
+        // same function, so one instant gives one value.
+        let creation_date_time = crate::sqlite_util::timestamp_epoch_seconds(&created_str);
 
         let key_info = TableKeyInfo {
             table_name: table_name.to_owned(),

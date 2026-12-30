@@ -1979,34 +1979,7 @@ mod write_lock_tests {
             .mode(0o700)
             .create(&root)
             .expect("root");
-        let engine = SqliteEngine::new(
-            db_path.to_str().expect("UTF-8 path"),
-            4,
-            "us-east-1",
-            409_600,
-        )
-        .await
-        .expect("file engine");
-        crate::migrations::apply_for_tests(&engine.pool).await;
-        for (key, value) in [
-            ("control_plane_delay_seconds", "0"),
-            ("index_propagation_delay_ms", "0"),
-        ] {
-            sqlx::query(
-                "INSERT INTO settings (key, value) VALUES (?, ?) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(key)
-            .bind(value)
-            .execute(&engine.pool)
-            .await
-            .expect("setting");
-        }
-        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
-            .bind(ACCOUNT)
-            .execute(&engine.pool)
-            .await
-            .expect("account");
+        let engine = crate::test_engine::file_engine(&db_path, 4, 0, ACCOUNT).await;
         let storage: Arc<dyn extenddb_storage::StorageEngine> = Arc::new(engine.clone());
 
         let store: Arc<dyn BackupStore> = Arc::new(

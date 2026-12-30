@@ -1,0 +1,9 @@
+### a batch outside its counts with a `B` text that DynamoDB does not decode gets `SerializationException`
+
+**What changed** (#2928, fixes #1549). The 1.3.0 entry for #1285 describes the `SerializationException` that refuses a `BatchWriteItem` or a `BatchGetItem` outside its table, key or request counts when the batch holds a value of another JSON type. ExtendDB now gives that answer also when the batch holds a `B` text or a `BS` member that Amazon DynamoDB does not decode. The value can be in any table, in an item, a key, an `M` or an `L`. The message is Amazon DynamoDB's text, such as `Buffer is too short for base64 encoding` for `!`, `Invalid last non-pad Base64 character dectected` for `YR==`, or no message for `==`. Before this change, ExtendDB answered such a batch with the `ValidationException` of its counts.
+
+Amazon DynamoDB reads a text without its padding, such as `YQ`, so a batch whose only such value is `YQ` keeps the `ValidationException` of its counts. When a later text is refused, the answer is the length text of the first text without its padding, such as `Base64 encoded length is expected a multiple of 4 bytes but found: 2`. After a write request written as `[]` or as one or two nulls, a refused text gets no message, unless a text without its padding came ahead of that request. The values are read in the order the body holds them, so a value of another JSON type ahead of the text answers first. Amazon DynamoDB gave these answers on 2026-12-25, each request twice.
+
+A server in developer mode and the WebAssembly build give the same answer.
+
+**Who is affected.** A client or a test that sends such a batch outside its counts and matches the `ValidationException` of the counts. A batch within its counts gets the same answer as before. No catalog migration or configuration change is required. After a rollback, the server answers such a request as before.

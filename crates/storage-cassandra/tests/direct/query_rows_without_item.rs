@@ -40,19 +40,25 @@ async fn claim(engine: &CassandraEngine, table: &TestTable, sk: &str) {
 }
 
 /// Writes a row without an item at each of `claims`, then an item at each
-/// of `items`, in partition `p`.
+/// of `items`, in partition `p`, one write at a time.
+///
+/// Each write is a lightweight transaction, and Cassandra keeps one Paxos
+/// ballot per partition. Writes to one partition sent together make each
+/// other lose rounds, and a write that is still losing after
+/// `cas_contention_timeout` (1 s) fails with a write timeout. 32 at once
+/// failed this way on loaded CI nodes (#2085).
 async fn fill(
     engine: &CassandraEngine,
     table: &TestTable,
     claims: &[impl AsRef<str>],
     items: &[impl AsRef<str>],
 ) {
-    futures::stream::iter(claims)
-        .for_each_concurrent(32, |sk| claim(engine, table, sk.as_ref()))
-        .await;
-    futures::stream::iter(items)
-        .for_each_concurrent(32, |sk| put(engine, table, at(sk.as_ref())))
-        .await;
+    for sk in claims {
+        claim(engine, table, sk.as_ref()).await;
+    }
+    for sk in items {
+        put(engine, table, at(sk.as_ref())).await;
+    }
 }
 
 async fn query(
@@ -75,6 +81,28 @@ async fn query_where(
     limit: Option<i64>,
     start: Option<&Item>,
 ) -> (Vec<String>, Option<Item>) {
+    let (items, last_key) = query_answer(engine, table, sk, forward, limit, start)
+        .await
+        .expect("query");
+    let sort_keys = items
+        .iter()
+        .map(|item| match item.get("sort") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            other => panic!("sort key {other:?}"),
+        })
+        .collect();
+    (sort_keys, last_key)
+}
+
+/// The answer to the Query of [`query_where`].
+async fn query_answer(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    sk: Option<(CompareOp, &str)>,
+    forward: bool,
+    limit: Option<i64>,
+    start: Option<&Item>,
+) -> extenddb_storage::QueryResult {
     let condition = KeyCondition {
         pk_path: vec![PathElement::Attribute("id".to_string())],
         pk_value: Expr::Placeholder(":p".to_string()),
@@ -93,7 +121,7 @@ async fn query_where(
         maps.values
             .insert(":s".to_string(), AttributeValue::S(value.to_string()));
     }
-    let (items, last_key) = engine
+    engine
         .query(
             &table.key_info,
             &condition,
@@ -105,15 +133,6 @@ async fn query_where(
             ReadOptions::default(),
         )
         .await
-        .expect("query");
-    let sort_keys = items
-        .iter()
-        .map(|item| match item.get("sort") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            other => panic!("sort key {other:?}"),
-        })
-        .collect();
-    (sort_keys, last_key)
 }
 
 /// Pages through the partition with `limit` and returns every sort key read.
@@ -457,6 +476,61 @@ async fn test_query_reads_again_with_half_the_rows_when_cassandra_refuses_a_read
     );
 }
 
+/// A read that times out answers `StorageError::Transient`, which the engine
+/// answers with 503, at each caller of a read: a GetItem, the first read of
+/// a Query, a Query's read on past rows without an item, and a Scan (#1624).
+/// A test hook times the reads out. For the read on, it lets the first read
+/// answer, with two rows without an item.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_a_read_that_times_out_answers_transient() {
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage_cassandra::test_hooks::time_out_reads;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let table = TestTable::new(&engine, "QueryReadTimedOut", true).await;
+    fill(&engine, &table, &["a0", "a1"], &["b0"]).await;
+    let data_table = crate::helpers::data_table(&engine, &table);
+    // (caller, reads of the data table that answer before the timeouts)
+    for (caller, after) in [
+        ("GetItem", 0),
+        ("Query", 0),
+        ("Query read on", 1),
+        ("Scan", 0),
+    ] {
+        time_out_reads(&data_table, after, 64);
+        let answer = match caller {
+            "GetItem" => engine
+                .get_item(&table.key_info, &at("b0"), ReadOptions::default())
+                .await
+                .map(drop),
+            "Scan" => engine
+                .scan(
+                    &table.key_info,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    None,
+                    ReadOptions::default(),
+                )
+                .await
+                .map(drop),
+            _ => query_answer(&engine, &table, None, true, Some(1), None)
+                .await
+                .map(drop),
+        };
+        assert!(
+            matches!(answer, Err(StorageError::Transient(_))),
+            "{caller}: {answer:?}"
+        );
+    }
+    time_out_reads(&data_table, 0, 0);
+}
+
 /// 3,000 rows without an item inside the key condition, then two items
 /// outside it. The read on keeps the condition's bound on its far side, so
 /// Limit 1 answers no item and no key, forward with `sort < b` and backward
@@ -514,16 +588,14 @@ async fn test_a_gsi_backfill_reads_the_rest_of_a_partition() {
         item.insert("status".to_string(), AttributeValue::S("x".to_string()));
         item
     };
-    let big: Vec<String> = (0..600).map(|i| format!("s{i:03}")).collect();
-    futures::stream::iter(&big)
-        .for_each_concurrent(32, |sk| put(&engine, &table, indexed("big", sk.clone())))
-        .await;
-    let claims: Vec<String> = (0..1000).map(|i| format!("a{i:04}")).collect();
-    futures::stream::iter(&claims)
-        .for_each_concurrent(32, |sk| {
-            claim_row(&engine, &table, "claimed", Some(Value::from(sk.as_str())))
-        })
-        .await;
+    // One write at a time in each partition, as in `fill`.
+    for i in 0..600 {
+        put(&engine, &table, indexed("big", format!("s{i:03}"))).await;
+    }
+    for i in 0..1000 {
+        let sk = format!("a{i:04}");
+        claim_row(&engine, &table, "claimed", Some(Value::from(sk.as_str()))).await;
+    }
     for sk in ["z1", "z2"] {
         put(&engine, &table, indexed("claimed", sk.to_string())).await;
     }

@@ -4,8 +4,8 @@
 //! The `TableStatus` an `UpdateTable` answers, what the table serves while
 //! that status lasts, and the `LastIncreaseDateTime` a raise stamps, against
 //! the SQLite backend in process. The expected answers are Amazon DynamoDB's,
-//! measured in us-east-1 on 2026-11-13, 2026-11-14, 2026-11-16, 2026-11-17
-//! and 2026-11-19 on tables keyed on one S attribute.
+//! measured in us-east-1 on 2026-11-13, 2026-11-14, 2026-11-16, 2026-11-17,
+//! 2026-11-19 and 2026-12-18 on tables keyed on one S attribute.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -310,30 +310,39 @@ async fn a_zero_delay_answers_active_at_once() {
     assert_eq!(describe_status(&ctx, "tbl").await, "ACTIVE");
 }
 
-/// An UpdateTable's members, and whether the service sent the member while
-/// the table was UPDATING and once it was ACTIVE again.
-type Change = (Value, [bool; 2]);
+/// What the service sent as the member: none, an instant from the request
+/// on, or the instant the table reported before the request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    No,
+    New,
+    Kept,
+}
+
+/// The members of an `UpdateTable`, and what the service sent as the member
+/// while the table was UPDATING and once it was ACTIVE again.
+type Change = (Value, [Sent; 2]);
 
 /// `ProvisionedThroughput.LastIncreaseDateTime` around capacity changes: the
 /// table before, then each change in order. While UPDATING covers the
-/// UpdateTable response and a DescribeTable right after. Measured in
-/// us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19. The service sent none
-/// after CreateTable, and none in the DeleteTable response. The last row, a
-/// raise and then a lowering, is not measured: ExtendDB sends no member after
-/// the lowering.
+/// `UpdateTable` response and a `DescribeTable` right after. Measured in
+/// us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19, and the last row, a
+/// raise and then a lowering, on 2026-12-18. The service sent none after
+/// `CreateTable`, and none in the `DeleteTable` response.
 fn last_increase_rows() -> [(Value, Vec<Change>); 6] {
+    use Sent::{Kept, New, No};
     [
         (
             provisioned(5, 7),
-            vec![(units(9, 11), [true, true]), (units(12, 13), [true, true])],
+            vec![(units(9, 11), [New, New]), (units(12, 13), [New, New])],
         ),
-        (provisioned(5, 7), vec![(units(9, 7), [true, true])]),
-        (provisioned(5, 7), vec![(units(9, 6), [true, true])]),
-        (provisioned(5, 7), vec![(units(4, 6), [false, false])]),
-        (on_demand(), vec![(provisioned(5, 7), [true, false])]),
+        (provisioned(5, 7), vec![(units(9, 7), [New, New])]),
+        (provisioned(5, 7), vec![(units(9, 6), [New, New])]),
+        (provisioned(5, 7), vec![(units(4, 6), [No, No])]),
+        (on_demand(), vec![(provisioned(5, 7), [New, No])]),
         (
             provisioned(5, 7),
-            vec![(units(9, 11), [true, true]), (units(4, 6), [false, false])],
+            vec![(units(9, 11), [New, New]), (units(4, 6), [Kept, Kept])],
         ),
     ]
 }
@@ -358,6 +367,19 @@ fn last_increase(desc: &Value, sent: f64) -> Option<f64> {
     Some(at)
 }
 
+/// The member of `desc`, held to `expected` for a request sent at `sent` to
+/// a table that reported `reported` before it.
+fn sent_member(desc: &Value, expected: Sent, sent: f64, reported: Option<f64>) -> Option<f64> {
+    let at = last_increase(desc, if expected == Sent::Kept { 0.0 } else { sent });
+    let held = match expected {
+        Sent::No => at.is_none(),
+        Sent::New => at.is_some(),
+        Sent::Kept => at.is_some() && at == reported,
+    };
+    assert!(held, "{expected:?}, reported before {reported:?}: {desc}");
+    at
+}
+
 #[tokio::test]
 async fn a_raise_stamps_last_increase_date_time_as_measured() {
     let (ctx, settings) = context().await;
@@ -367,7 +389,8 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
         let created = epoch_seconds_now();
         create(&ctx, &table, &before).await;
         let after_create = describe(&ctx, &table).await;
-        assert_eq!(last_increase(&after_create, created), None, "row {i}");
+        let mut reported = last_increase(&after_create, created);
+        assert_eq!(reported, None, "row {i}");
         set_delay(&settings, "1").await;
         for (members, [updating, active]) in changes {
             let sent = epoch_seconds_now();
@@ -377,20 +400,12 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
             let right_after = describe(&ctx, &table).await;
             for desc in [&response["TableDescription"], &right_after] {
                 assert_eq!(desc["TableStatus"], "UPDATING", "row {i} {members}");
-                assert_eq!(
-                    last_increase(desc, sent).is_some(),
-                    updating,
-                    "row {i} {members}: {desc}"
-                );
+                sent_member(desc, updating, sent, reported);
             }
             tokio::time::sleep(Duration::from_millis(1100)).await;
             let settled = describe(&ctx, &table).await;
             assert_eq!(settled["TableStatus"], "ACTIVE", "row {i} {members}");
-            assert_eq!(
-                last_increase(&settled, sent).is_some(),
-                active,
-                "row {i} {members}: once ACTIVE"
-            );
+            reported = sent_member(&settled, active, sent, reported);
         }
         let deleted = call(&ctx, "DeleteTable", json!({"TableName": table}))
             .await

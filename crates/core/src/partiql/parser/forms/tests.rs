@@ -18,6 +18,12 @@ fn update(sql: &str) -> crate::partiql::ast::UpdateStatement {
     }
 }
 
+/// The refusal of a SET call's first argument, which the parse keeps for the
+/// engine's checks (see the parser's `walk`).
+fn set_call_refusal(sql: &str) -> String {
+    update(sql).set_call_refusal.unwrap()
+}
+
 // `UPDATE "t" SET ` is 15 characters, so a value expression starts at 16.
 const SET_AT: &str = "UPDATE \"t\" SET ";
 
@@ -89,7 +95,7 @@ fn a_remove_takes_one_path_and_a_set_a_list() {
 fn set_add_assigned_to_another_attribute_names_the_function() {
     let sql = format!("{SET_AT}t = set_add(ss, <<'x'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_ADD must equal the assignment value at 1:20:7"
     );
 }
@@ -98,7 +104,7 @@ fn set_add_assigned_to_another_attribute_names_the_function() {
 fn set_add_whose_first_argument_is_not_a_path_names_the_function() {
     let sql = format!("{SET_AT}ss = set_add(<<'a'>>, <<'b'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_ADD must equal the assignment value at 1:21:7"
     );
 }
@@ -133,10 +139,162 @@ fn set_add_needs_exactly_two_arguments() {
 }
 
 #[test]
+fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
+    for later in [
+        "w = set_add(v, <<'b'>>)",
+        "w = set_add(w, 1)",
+        "w = set_delete(w, 'b')",
+        "w = set_add(w, <<>>)",
+        "w = set_add(w)",
+        "y = y IS NULL",
+        "y = y IS NOT MISSING",
+        "y = [a]",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
+        assert_eq!(
+            set_call_refusal(&sql),
+            "The first argument to SET_ADD must equal the assignment value at 1:20:7",
+            "{later}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
+    const SET_ADD: &str = "The first argument to SET_ADD must equal the assignment value at 1:20:7";
+    const RIGHT_PAREN: &str = "Expected RIGHT_PAREN";
+    const SIMPLE_PATH: &str = "Expected identifier for simple path";
+    const LEFT_OVER: &str = "Unexpected token after expression";
+    for later in [
+        "y = <<1, 1>>",
+        "y = <<1, 'a'>>",
+        "y = {1: 2}",
+        "y = a.*",
+        "w = set_add(w, <<1, 'a'>>)",
+        "y = count(*)",
+        "y = y + 1 + 1",
+        "y = [y + 1 + 1]",
+        "y = [y + 1]",
+        "y = [1 + 1]",
+        "y = [1, y + 1 + 1]",
+        "y = [(y + 1 + 1)]",
+        "y = [y - 1 - 1]",
+        "y = [[y + 1 + 1]]",
+        "y = [size(z)]",
+        "y = [count(*)]",
+        "y = [count(*), 1]",
+        "y = {'k': y + 1}",
+        "y = {'k': y + 1 + 1}",
+        "y = {'k': count(*)}",
+        "y = <<1 + 1 + 1>>",
+        "y = NOT y",
+        "y = y || 'a'",
+        "y = y * 2",
+        "y = y / 2",
+        "y = y % 2",
+        "y = y = 1",
+        "y = y[0 + 1]",
+        "y = y - 1 - 1",
+        "y = y < 1",
+        "y = y <= 1",
+        "y = y > 1",
+        "y = y >= 1",
+        "y = y <> 1",
+        "y = y != 1",
+        "y = y AND z",
+        "y = y OR z",
+        "y = y IN [1]",
+        "y = y BETWEEN 1 AND 2",
+        "y = y LIKE 'a'",
+        "y = CASE WHEN y = 1 THEN 1 ELSE 2 END",
+        "y = [y < 1]",
+        "y = [y AND z]",
+        "y = [NOT y]",
+        "y = {'k': y < 1}",
+        "y = [a.b]",
+        "y = [a[0]]",
+        "y = y NOT IN [1]",
+        "y = y NOT LIKE 'a'",
+        "y = y NOT BETWEEN 1 AND 2",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
+        assert_eq!(err(&sql), SET_ADD, "{later}");
+    }
+    // Any other syntax error comes first, and so does a refusal written
+    // before the call.
+    for (call, rest, syntax) in [
+        ("set_add", ", y = (1 WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_add", ", y = WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_add", ", y = 1 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_delete", ", y = (1 WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_delete", ", y = WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_delete", ", y = 1 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", " y = 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", ", WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", " FOO WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", " REMOVE WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", " REMOVE 1 WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", ", 1 = 2 WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", ", y = (1 1) WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_add", ", y = y + WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_add", ", y = NOT WHERE pk = 'p'", "Unexpected keyword"),
+        (
+            "set_add",
+            ", y = <<1 1>> WHERE pk = 'p'",
+            "Expected RIGHT_DOUBLE_ANGLE_BRACKET",
+        ),
+        (
+            "set_add",
+            " WHERE pk = 'p' AND",
+            "Missing right-hand side expression of infix operator",
+        ),
+        // Only a SET value is marked: the parse stops at a second `+` in the
+        // condition too (#887).
+        ("set_add", " WHERE pk = 'p' AND a = 1 + 1 + 1", LEFT_OVER),
+    ] {
+        let sql = format!("{SET_AT}x = {call}(z, <<'a'>>){rest}");
+        assert_eq!(
+            err(&sql),
+            format!("Statement wasn't well formed, can't be processed: {syntax}"),
+            "{call}{rest}"
+        );
+    }
+    // The service gives a syntax error of its own for these: no mark comes
+    // before it (its texts differ from the parser's, #887).
+    for rest in [
+        ", y = CASE y",
+        ", y = PIVOT y",
+        ", y = NOT CASE y",
+        ", y = CASE NOT y",
+        ", y = [1 1]",
+        ", y = {'k': 1 1}",
+        ", y = y *",
+        ", y = y <",
+        ", y = y AND",
+        ", y = [y +]",
+        ", y = {'k': y <}",
+        ", y = y IN",
+        ", y = y LIKE",
+        ", y = y BETWEEN 1",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>){rest} WHERE pk = 'p'");
+        assert!(
+            err(&sql).starts_with("Statement wasn't well formed"),
+            "{rest}"
+        );
+    }
+    let sql = format!("{SET_AT}y = -0.0, x = set_add(z, <<'a'>>) WHERE pk = 'p'");
+    assert_eq!(
+        err(&sql),
+        "Negative zero decimal is not supported under key root at 1:21:3"
+    );
+}
+
+#[test]
 fn set_delete_assigned_to_another_attribute_names_the_function() {
     let sql = format!("{SET_AT}t = set_delete(ss, <<'a'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_DELETE must equal the assignment value at 1:20:10"
     );
 }

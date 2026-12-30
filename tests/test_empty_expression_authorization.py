@@ -11,8 +11,12 @@ allowed caller), and this file pins that the answer stays a
 `ValidationException` ahead of the IAM decision for a caller the policy
 denies. When the request-time checks pass (a valid `Select`, or none), the
 empty filter is answered after the IAM decision, and the denied caller gets
-`AccessDeniedException`, as before this change. Scan runs its checks after the
-IAM decision too. The service's answer to a denied caller was not measured.
+`AccessDeniedException`, as before this change. ExtendDB answers a Scan's
+request-time checks ahead of the IAM decision too. They leave out `Select`
+when the FilterExpression is empty. The handler then refuses the empty filter
+after the IAM decision, so the denied caller gets `AccessDeniedException`,
+with or without an invalid `Select`. The service's answer to a denied caller
+was not measured.
 
 ExtendDB only: the denied caller is a user created through the management API.
 """

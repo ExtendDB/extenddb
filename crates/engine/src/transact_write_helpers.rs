@@ -33,6 +33,8 @@ use sha2::Sha256;
 use crate::capacity_helpers;
 use crate::request_limits::{MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
+mod canonical;
+
 /// Pre-processed write operation with parsed expressions and resolved table info.
 pub(crate) enum PreparedOp {
     Put {
@@ -382,12 +384,13 @@ impl PreparedOp {
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
+    strict_vector_bound: bool,
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
         let bad_index_key = check_paths && op.supplies_bad_index_key();
-        let bad_vector =
-            check_paths && crate::transact_write_items::vector_write_check(op).is_err();
+        let bad_vector = check_paths
+            && crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
         let path_reason = || {
             let own_fault_first =
                 (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
@@ -532,6 +535,20 @@ pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token
 /// `ExecuteTransaction` write calls `handle_transact_write_items` with its
 /// `ReturnConsumedCapacity`, so this fingerprint decides its replays too.
 ///
+/// The hashed array holds each member in the form of its meaning (see
+/// `canonical::canonical_member`), since the service replays a retry that
+/// writes the same members in another form, and an `ExecuteTransaction`
+/// statement sent again as the member it runs as (measured 2026-12-17). The
+/// expressions are parsed with `limits`, as validation parsed them. A member
+/// hashes as in the versions that hashed each member as written when it has
+/// none of these: a `ConditionExpression` or an `UpdateExpression`, an
+/// `ExpressionAttributeNames` or `ExpressionAttributeValues` map, a number
+/// spelt other than as stored, a `B` or `BS` value without its `=` padding,
+/// a set out of order and `ReturnValuesOnConditionCheckFailure` `NONE`. Any
+/// other member does not: a token that such a version stored for it answers
+/// `IdempotentParameterMismatchException` to an identical retry on this
+/// version, and the other way round.
+///
 /// Versions before this change hashed the items alone. A retry replays only
 /// when its fingerprint equals the stored one. A token stored before an
 /// upgrade or a downgrade therefore answers as follows while the backend
@@ -559,6 +576,7 @@ pub(crate) fn compute_fingerprint(
     token: &str,
     return_consumed_capacity: ReturnConsumedCapacity,
     return_item_collection_metrics: ReturnItemCollectionMetrics,
+    limits: &LimitsConfig,
 ) -> String {
     let items = body.get("TransactItems").unwrap_or(&Value::Null);
     // The service replays a retry that writes the members of an object in
@@ -571,6 +589,14 @@ pub(crate) fn compute_fingerprint(
     // client's order: its token for a request whose members were not in name
     // order no longer matches.
     let mut sorted = items.clone();
+    if let Value::Array(actions) = &mut sorted {
+        for action in actions.iter_mut().filter_map(Value::as_object_mut) {
+            action
+                .values_mut()
+                .filter_map(Value::as_object_mut)
+                .for_each(|member| canonical::canonical_member(member, limits));
+        }
+    }
     sorted.sort_all_objects();
     // serde_json::to_string on a Value is infallible — all Value variants
     // are representable as JSON. Using unwrap_or_default as a defensive fallback.
@@ -632,6 +658,16 @@ pub(crate) fn validate_no_key_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fingerprint at the default limits.
+    fn compute_fingerprint(
+        body: &Value,
+        token: &str,
+        rcc: ReturnConsumedCapacity,
+        ricm: ReturnItemCollectionMetrics,
+    ) -> String {
+        super::compute_fingerprint(body, token, rcc, ricm, &LimitsConfig::default())
+    }
 
     /// Each row's fingerprint under token "tok-1" is the one a build without
     /// serde_json's `preserve_order` feature stored before every build kept
@@ -711,10 +747,10 @@ mod tests {
         }
     }
 
-    const NO_RCC: ReturnConsumedCapacity = ReturnConsumedCapacity::None;
-    const NO_RICM: ReturnItemCollectionMetrics = ReturnItemCollectionMetrics::None;
+    pub(super) const NO_RCC: ReturnConsumedCapacity = ReturnConsumedCapacity::None;
+    pub(super) const NO_RICM: ReturnItemCollectionMetrics = ReturnItemCollectionMetrics::None;
 
-    fn fp(body: &Value, token: &str) -> String {
+    pub(super) fn fp(body: &Value, token: &str) -> String {
         compute_fingerprint(body, token, NO_RCC, NO_RICM)
     }
 

@@ -3059,7 +3059,7 @@ mod tests {
         assert_stopped(&beats).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_heartbeat_stops_when_the_future_owning_it_is_dropped() {
         let beats = Arc::new(AtomicUsize::new(0));
         let owner = {
