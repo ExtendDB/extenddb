@@ -16,8 +16,8 @@ mod warm_throughput;
 pub(crate) use attribute_value::from_descriptor;
 pub use attribute_value::{
     AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, check_binaries,
-    decode_base64, decode_padded_base64, in_answer_order, is_base64_refusal, order_answer,
-    read_request,
+    decode_base64, decode_member, decode_padded_base64, in_answer_order, is_base64_refusal,
+    order_answer, read_request,
 };
 pub use backup::{
     BackupDescription, BackupDetails, BackupSummary, ContinuousBackupsDescription,
@@ -56,6 +56,7 @@ pub use stream::{
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
     SequenceNumberRange, Shard, ShardIteratorType, StreamDescription, StreamEventName,
     StreamRecord, StreamRecordData, StreamStatus, StreamSummary, UserIdentity,
+    stream_record_size_bytes,
 };
 pub use table::{
     BillingMode, BillingModeSummary, CreateGsiAction, CreateTableInput, CreateTableOutput,
