@@ -5,9 +5,12 @@
 another change: the service answers the sentence for the pair ahead of the
 missing table, except for a billing mode change without ProvisionedThroughput.
 
-Measured in us-east-1 on 2026-12-24 for a table name no table carries: each
-request twice, the same answer both times. Requests are raw JSON, because a
-client library may not model vector indexes.
+Measured in us-east-1 on 2026-12-24 (the index sentence rows beside a
+billing mode and the protection rows beside an index WarmThroughput on
+2026-12-30) for a table name no table carries: each request twice, the same
+answer both times. Requests are raw JSON, because a client library may not
+model vector indexes. A backend without vector indexes refuses the vector rows
+first, so they skip there.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import pytest
 
 import raw_signed_request
+from search_vectors_wire import INDEX_NOT_SUPPORTED, expect_vectors
 
 INVALID = "One or more parameter values were invalid: "
 STREAM = {"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"}
@@ -39,6 +43,9 @@ IOPS = INVALID + "You cannot modify stream status while updating table IOPS"
 INDEX = INVALID + "You cannot create or delete index while changing stream status"
 PROTECTION = INVALID + "DeletionProtection modification must be the only operation in the request"
 WARM_ONLY = INVALID + "WarmThroughput must be the only operation in the request"
+WARM_ONLY_IDX1 = WARM_ONLY + " for index: idx1"
+UNSPECIFIED = INVALID + "ProvisionedThroughput is not specified for index: "
+WARM_UPDATE = {"Update": {"IndexName": "idx1", "WarmThroughput": WARM}}
 NOT_FOUND = "ResourceNotFoundException"
 
 ROWS = {
@@ -100,6 +107,58 @@ ROWS = {
         {"ProvisionedThroughput": UNITS, "VectorIndexUpdates": [{"Create": VECTOR_INDEX}]},
         IOPS,
     ),
+    "index-update-warm-throughput-and-protection": (
+        {"DeletionProtectionEnabled": True, "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        PROTECTION,
+    ),
+    "on-demand-and-index-update-warm-throughput": (
+        {"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        WARM_ONLY_IDX1,
+    ),
+    "on-demand-protection-and-index-update-warm-throughput": (
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "DeletionProtectionEnabled": True,
+            "GlobalSecondaryIndexUpdates": [WARM_UPDATE],
+        },
+        WARM_ONLY_IDX1,
+    ),
+    "on-demand-index-create-and-index-update-warm-throughput": (
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": DEFINITIONS,
+            "GlobalSecondaryIndexUpdates": [WARM_UPDATE, {"Create": {**INDEX_KEYS, "IndexName": "idx2"}}],
+        },
+        WARM_ONLY_IDX1,
+    ),
+    "provisioned-and-index-update-warm-throughput": (
+        {"BillingMode": "PROVISIONED", "ProvisionedThroughput": UNITS, "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        UNSPECIFIED + "idx1",
+    ),
+    "provisioned-and-index-create": (
+        {
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": UNITS,
+            "AttributeDefinitions": DEFINITIONS,
+            "GlobalSecondaryIndexUpdates": [{"Create": {**INDEX_KEYS, "IndexName": "idx2"}}],
+        },
+        UNSPECIFIED + "idx2",
+    ),
+    "provisioned-index-throughput-and-index-update-warm-throughput": (
+        {
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": UNITS,
+            "GlobalSecondaryIndexUpdates": [
+                {"Update": {"IndexName": "idx1", "ProvisionedThroughput": UNITS}},
+                {"Update": {"IndexName": "idx2", "WarmThroughput": WARM}},
+            ],
+        },
+        UNSPECIFIED + "idx2",
+    ),
+    "throughput-and-index-update-warm-throughput": (
+        {"ProvisionedThroughput": UNITS, "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        IOPS,
+    ),
 }
 # The same pairs with a stream disable in place of the enable.
 DISABLE_ROWS = {
@@ -111,6 +170,18 @@ DISABLE_ROWS = {
     ),
     "disable-vector-index-create": ({"VectorIndexUpdates": [{"Create": VECTOR_INDEX}]}, INDEX),
     "disable-on-demand": ({"BillingMode": "PAY_PER_REQUEST"}, NOT_FOUND),
+    "disable-index-update-warm-throughput-and-protection": (
+        {"DeletionProtectionEnabled": True, "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        PROTECTION,
+    ),
+    "disable-on-demand-and-index-update-warm-throughput": (
+        {"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        WARM_ONLY_IDX1,
+    ),
+    "disable-provisioned-and-index-update-warm-throughput": (
+        {"BillingMode": "PROVISIONED", "ProvisionedThroughput": UNITS, "GlobalSecondaryIndexUpdates": [WARM_UPDATE]},
+        UNSPECIFIED + "idx1",
+    ),
 }
 
 
@@ -120,6 +191,8 @@ def _send(client, table: str, stream: dict, extra: dict, expected: str) -> None:
     )
     code = answer.get("__type", "").rsplit("#", 1)[-1]
     message = answer.get("message", answer.get("Message"))
+    if "VectorIndexUpdates" in extra and message == INDEX_NOT_SUPPORTED and expect_vectors() is not True:
+        pytest.skip("the target backend does not support vector indexes")
     assert status == 400, answer
     if expected == NOT_FOUND:
         assert code == NOT_FOUND, answer

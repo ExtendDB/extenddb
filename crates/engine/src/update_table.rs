@@ -224,7 +224,10 @@ pub async fn handle_update_table(
     // which stays accepted here although the service refuses it (#2719).
     // For a table that does not exist the same sentences answer ahead of the
     // missing table, except that a BillingMode without ProvisionedThroughput
-    // is no companion (measured 2026-12-24).
+    // is no companion (measured 2026-12-24). There DeletionProtection answers
+    // ahead of an index WarmThroughput, and beside a BillingMode an index
+    // sentence can answer first (`missing_table_index_sentence`, measured
+    // 2026-12-30).
     if input.stream_specification.is_some() && input.table_class.is_some() {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
@@ -308,9 +311,10 @@ pub async fn handle_update_table(
                 // 2026-12-24, twice per row), except for a billing mode
                 // change without ProvisionedThroughput.
                 if matches!(e, extenddb_storage::error::StorageError::TableNotFound(_))
-                    && let Some(companion) = stream_change_companion(&input, false)
+                    && let Some(sentence) = missing_table_index_sentence(&input)
+                        .or_else(|| stream_change_companion(&input, false).map(str::to_owned))
                 {
-                    return DynamoDbError::ValidationException(companion.to_owned());
+                    return DynamoDbError::ValidationException(sentence);
                 }
                 update_table_err_to_dynamo(e, &input.table_name)
             })?;
@@ -543,8 +547,10 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 ///
 /// With `table_exists` false, a `BillingMode` without `ProvisionedThroughput`
 /// is not a companion: the service answers `ResourceNotFoundException` for it
-/// (measured 2026-12-24). On an existing table any `BillingMode` counts,
-/// which differs from the service for a mode the table already has (#2722).
+/// (measured 2026-12-24). And `DeletionProtectionEnabled` answers ahead of an
+/// index `WarmThroughput` (measured 2026-12-30). On an existing table any
+/// `BillingMode` counts, which differs from the service for a mode the table
+/// already has and for a real mode switch (#2722).
 fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
@@ -572,13 +578,46 @@ fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Opti
     // An index Update's, since a Create answered above; a table-level
     // WarmThroughput beside a stream change is refused earlier, by
     // `validate_warm_throughput_is_only_operation`.
+    let protection = input.deletion_protection_enabled.is_some();
+    if !table_exists && protection {
+        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    }
     if crate::warm_throughput::touches_warm_throughput(input) {
         return Some(WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION);
     }
-    if input.deletion_protection_enabled.is_some() {
-        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    protection.then_some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION)
+}
+
+/// For a table that does not exist, the index sentences the service answers
+/// ahead of `stream_change_companion` when a stream change comes with a
+/// `BillingMode` (measured 2026-12-30, twice per row). Under PAY_PER_REQUEST
+/// the first index `Update` that carries `WarmThroughput` gets its
+/// only-operation sentence. Under PROVISIONED with `ProvisionedThroughput`
+/// the first index `Create` or `Update` without `ProvisionedThroughput` gets
+/// the not-specified sentence. The service answers the same without a stream
+/// change and on a table that exists, where ExtendDB does not (#2720, #3052).
+fn missing_table_index_sentence(input: &UpdateTableInput) -> Option<String> {
+    input.stream_specification.as_ref()?;
+    let mut actions = input.global_secondary_index_updates.iter().flatten();
+    match input.billing_mode {
+        Some(BillingMode::PayPerRequest) => actions
+            .filter_map(|u| u.update.as_ref())
+            .find(|a| a.warm_throughput.is_some())
+            .map(|a| crate::gsi_updates::index_warm_throughput_only_operation(&a.index_name)),
+        Some(BillingMode::Provisioned) if input.provisioned_throughput.is_some() => actions
+            .find_map(|u| match (&u.create, &u.update) {
+                (Some(c), _) if c.provisioned_throughput.is_none() => Some(&c.index_name),
+                (_, Some(a)) if a.provisioned_throughput.is_none() => Some(&a.index_name),
+                _ => None,
+            })
+            .map(|name| {
+                format!(
+                    "One or more parameter values were invalid: ProvisionedThroughput is not \
+                     specified for index: {name}"
+                )
+            }),
+        _ => None,
     }
-    None
 }
 
 /// The refusals that the service answers ahead of the provisioned-capacity
