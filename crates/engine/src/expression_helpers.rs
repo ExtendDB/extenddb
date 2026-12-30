@@ -432,7 +432,7 @@ pub fn parse_key_condition_expr(
         // `#x`; 2026-12-15: `pk IN` with 101 operands answers the count;
         // 2026-12-24: `pk = :nope AND name = :s` answers `:nope`, `pk = :p OR
         // #u = :s` the undefined `#u`, `size(:n) = :b AND name = :c` with an
-        // N `:n` the operand type of `size`, `pk = :a AND sk[2147483648] =
+        // N `:n` the operand type of `size`, `pk = :p AND sk[2147483648] =
         // :nope` the list index, and `name = :p =` the syntax error). When
         // the condition checks find no fault, DynamoDB reads the key
         // condition from its outermost operator inward, left operand first.
