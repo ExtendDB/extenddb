@@ -150,24 +150,7 @@ impl Parser {
                 "Missing left parenthesis after {w}"
             ))),
             w if PAREN_UNNAMED.contains(&w) => Err(ParseError::well_formed("Expected LEFT_PAREN")),
-            "date" => match next {
-                Some(TokenKind::String(_)) => Err(fallback),
-                _ => Err(ParseError::well_formed(
-                    "Expected date string followed by the keyword DATE, found SYMBOL",
-                )),
-            },
-            // A keyword after TIME must be WITH (`TIME WITH TIME ZONE '...'`);
-            // anything else must be the time string.
-            "time" => match next {
-                Some(TokenKind::String(_)) => Err(fallback),
-                Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("with") => Err(fallback),
-                Some(TokenKind::Ident(w)) if word_class(&w) == WordClass::Keyword => {
-                    Err(ParseError::well_formed("Expected WITH keyword"))
-                }
-                _ => Err(ParseError::well_formed(
-                    "Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL",
-                )),
-            },
+            "date" | "time" => Err(self.date_time_refusal().unwrap_or(fallback)),
             "create" | "drop" => match next {
                 Some(TokenKind::Ident(w))
                     if w.eq_ignore_ascii_case("table") || w.eq_ignore_ascii_case("index") =>
@@ -187,6 +170,85 @@ impl Parser {
                 Err(ParseError::well_formed(SIMPLE_PATH))
             }
             _ => Err(fallback),
+        }
+    }
+
+    /// The syntax error of `DATE` or `TIME` at the current token when the
+    /// form does not reach its string, or `None` when it does. `TIME` may
+    /// take a precision `(0)` to `(9)` and then `WITH TIME ZONE`; another
+    /// keyword after it must be WITH. The error names the type of the token
+    /// found where the string goes: `INT` for a whole number and for `?`,
+    /// `DECIMAL` for a number with a point or an exponent, `BOOL`, `NULL`
+    /// for NULL and MISSING, the Ion type of a backtick literal, else
+    /// `SYMBOL` (measured 2026-12-29 in INSERT values, SET values and WHERE
+    /// literals).
+    fn date_time_refusal(&self) -> Option<ParseError> {
+        let TokenKind::Ident(word) = &self.peek().kind else {
+            return None;
+        };
+        let time = word.eq_ignore_ascii_case("time");
+        let mut n = 1;
+        if time && self.nth_kind(1) == Some(&TokenKind::LParen) {
+            let precision = match self.nth_kind(2) {
+                Some(TokenKind::Number(d)) if d.chars().all(|c| c.is_ascii_digit()) => {
+                    d.parse::<u8>().ok().filter(|p| *p <= 9)
+                }
+                _ => None,
+            };
+            if precision.is_none() {
+                return Some(ParseError::well_formed(
+                    "Expected integer value between 0 and 9 for precision",
+                ));
+            }
+            if self.nth_kind(3) != Some(&TokenKind::RParen) {
+                return Some(ParseError::well_formed("Expected RIGHT_PAREN"));
+            }
+            n = 4;
+        }
+        let word_at = |n: usize, w: &str| matches!(self.nth_kind(n), Some(TokenKind::Ident(x)) if x.eq_ignore_ascii_case(w));
+        if time && word_at(n, "with") {
+            if !word_at(n + 1, "time") {
+                return Some(ParseError::well_formed("Expected TIME keyword"));
+            }
+            if !word_at(n + 2, "zone") {
+                return Some(ParseError::well_formed("Expected ZONE keyword"));
+            }
+            n += 3;
+        } else if time
+            && matches!(self.nth_kind(n), Some(TokenKind::Ident(w)) if word_class(w) == WordClass::Keyword)
+        {
+            return Some(ParseError::well_formed("Expected WITH keyword"));
+        }
+        let found = match self.nth_kind(n) {
+            Some(TokenKind::String(_)) => return None,
+            Some(TokenKind::Param) => "INT",
+            Some(TokenKind::Number(d)) if d.contains(['.', 'e', 'E']) => "DECIMAL",
+            Some(TokenKind::Number(_)) => "INT",
+            Some(TokenKind::Ident(w)) if word_class(w) == WordClass::Literal => {
+                if matches!(w.to_ascii_lowercase().as_str(), "true" | "false") {
+                    "BOOL"
+                } else {
+                    "NULL"
+                }
+            }
+            Some(TokenKind::Ion(text)) => ion_type_name(text),
+            _ => "SYMBOL",
+        };
+        Some(ParseError::well_formed(&if time {
+            format!(
+                "Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found {found}"
+            )
+        } else {
+            format!("Expected date string followed by the keyword DATE, found {found}")
+        }))
+    }
+
+    /// The answer for a keyword form [`is_keyword_form`] found at the current
+    /// token inside a literal: what it gets where a term starts.
+    pub(super) fn keyword_form_error(&mut self) -> ParseError {
+        match self.reserved_word_term() {
+            Err(e) => e,
+            Ok(_) => self.term_error(),
         }
     }
 
@@ -420,45 +482,25 @@ fn token_text(kind: &TokenKind) -> String {
     }
 }
 
+/// Whether the word `word`, followed by `next`, starts a form that a literal
+/// answers as a term start does: DATE or TIME, or STRUCT, TUPLE or TIMESTAMP
+/// before a parenthesis, which cannot be called (measured 2026-12-29: as an
+/// INSERT value `struct(1)`, `tuple()` and `timestamp(?)` are "Unexpected
+/// keyword" as in a SET value). Other keywords before a parenthesis keep
+/// the call refusal.
+// shortcut: only the words measured as calls are listed; measure others before adding them.
+pub(super) fn is_keyword_form(word: &str, next: Option<&TokenKind>) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(lower.as_str(), "date" | "time")
+        || (matches!(lower.as_str(), "struct" | "tuple" | "timestamp")
+            && next == Some(&TokenKind::LParen))
+}
+
 /// The Ion type name of a backtick literal's text, as the service names it
-/// when it refuses the literal (measured 2026-11-02 for an integer, INT).
+/// when it refuses the literal (see [`crate::partiql::lexer::ion_type`]). The
+/// lexer refuses a literal that does not read, so every token has a type.
 pub(super) fn ion_type_name(text: &str) -> &'static str {
-    let t = text.trim();
-    let numeric = |s: &str| {
-        let s = s.strip_prefix('-').unwrap_or(s);
-        !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '_')
-    };
-    if numeric(t) {
-        "INT"
-    } else if t.starts_with("{{") {
-        "BLOB"
-    } else if t.starts_with('{') {
-        "STRUCT"
-    } else if t.starts_with('[') {
-        "LIST"
-    } else if t.starts_with('(') {
-        "SEXP"
-    } else if t.starts_with('"') {
-        "STRING"
-    } else if t == "true" || t == "false" {
-        "BOOL"
-    } else if t.starts_with("null") {
-        "NULL"
-    } else if t.contains(['e', 'E'])
-        && t.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit() || c == '-')
-    {
-        "FLOAT"
-    } else if t
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '-')
-    {
-        "DECIMAL"
-    } else {
-        "SYMBOL"
-    }
+    crate::partiql::lexer::ion_type(text).unwrap_or("SYMBOL")
 }
 
 #[cfg(test)]

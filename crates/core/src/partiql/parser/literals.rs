@@ -45,14 +45,16 @@ impl Parser {
                         )));
                     }
                 };
-                if map.contains_key(&key) {
-                    self.refuse_duplicate_key(&key, path, &open);
-                }
                 self.bump();
                 if !self.eat(&TokenKind::Colon) {
                     return Err(ParseError::well_formed("Expected : in map literal"));
                 }
                 let val = self.literal_value(&format!("{path}.{key}"))?;
+                // The repeat is refused after its own value is read (measured
+                // 2026-12-29: `{'a': 1, 'a': `1`}` is refused for the Ion literal).
+                if map.contains_key(&key) {
+                    self.refuse_duplicate_key(&key, path, &open);
+                }
                 map.insert(key, val);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -89,10 +91,10 @@ impl Parser {
                         )));
                     }
                 };
-                if pairs.iter().any(|(name, _)| *name == key) {
-                    let second = self.span();
-                    self.refuse_duplicate_key(&key, LITERAL_ROOT, &second);
-                }
+                let repeat = pairs
+                    .iter()
+                    .any(|(name, _)| *name == key)
+                    .then(|| self.span());
                 self.bump();
                 if !self.eat(&TokenKind::Colon) {
                     return Err(ParseError::well_formed("Expected : in item value"));
@@ -119,6 +121,13 @@ impl Parser {
                 } else {
                     Operand::Literal(self.literal_value(LITERAL_ROOT)?)
                 };
+                // The repeat is refused after its own value is read, ahead of
+                // the later attributes (measured 2026-12-29: `'n': 2, 'n': [?]`
+                // is refused for the parameter, `'n': 2, 'n': 3, 'm': `1`` for
+                // the repeat).
+                if let Some(second) = repeat {
+                    self.refuse_duplicate_key(&key, LITERAL_ROOT, &second);
+                }
                 pairs.push((key, val));
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -178,10 +187,38 @@ impl Parser {
         let mut members: Vec<String> = Vec::new();
         let empty = matches!(self.peek().kind, TokenKind::RDoubleAngle);
         if !matches!(self.peek().kind, TokenKind::RDoubleAngle) {
+            let mut first = true;
             loop {
-                // A parameter as a member parses and is refused at its
-                // position (measured 2026-11-02 with `<<?>>`).
-                if matches!(self.peek().kind, TokenKind::Param) {
+                // A first member in backticks that is not a number or a
+                // string is refused for its type at its position, and a later
+                // one as an Ion literal (measured 2026-12-30: `<<`[1]`, 1>>`
+                // and `<<-`"a"`>>` get the bag text, `<<1, `[1]`>>` and
+                // `<<`1e0`>>` the Ion refusal).
+                let refused_member = first
+                    && match self.signed_ion() {
+                        Some((0, _)) => {
+                            let TokenKind::Ion(text) = &self.peek().kind else {
+                                unreachable!("signed_ion names a literal");
+                            };
+                            !matches!(
+                                super::terms::ion_type_name(text),
+                                "INT" | "DECIMAL" | "FLOAT" | "STRING"
+                            )
+                        }
+                        Some((_, number)) => !number,
+                        None => false,
+                    };
+                first = false;
+                if refused_member {
+                    let at = self.span();
+                    while !matches!(self.peek().kind, TokenKind::Ion(_)) {
+                        self.bump();
+                    }
+                    self.bump();
+                    self.defer_after_parameters(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                } else if matches!(self.peek().kind, TokenKind::Param) {
+                    // A parameter as a member parses and is refused at its
+                    // position (measured 2026-11-02 with `<<?>>`).
                     let at = self.span();
                     self.bump();
                     self.take_param_index();
@@ -267,6 +304,15 @@ impl Parser {
             self.note_number(&number, path);
             return Ok(AttributeValue::N(number.text));
         }
+        // Signs before a number in backticks are read, and the literal is
+        // refused (measured 2026-12-30: `-`1``, `+`1`` and `- -`1`` are "Ion
+        // Literals are not supported: INT" at the literal, in an INSERT value
+        // and in a SET list).
+        if let Some((signs, true)) = self.signed_ion() {
+            for _ in 0..signs {
+                self.bump();
+            }
+        }
         match self.peek().kind.clone() {
             TokenKind::LParen => self.literal_in_parentheses(path),
             // A parameter inside a literal parses and is refused at its
@@ -286,6 +332,25 @@ impl Parser {
             TokenKind::String(s) => {
                 self.bump();
                 Ok(AttributeValue::S(s))
+            }
+            // A backtick literal parses and is refused at its position, by its
+            // Ion type and its path in the value (measured 2026-12-29 in INSERT
+            // values: `{'m': {'a': `1`}}` is "INT under key root.a", `[1, `1`]`
+            // root[1], and a number or string bag member is root).
+            TokenKind::Ion(text) => {
+                let at = self.span();
+                self.bump();
+                self.defer_after_parameters(&format!(
+                    "Ion Literals are not supported: {} under key {path} at {at}",
+                    super::terms::ion_type_name(&text)
+                ));
+                Ok(AttributeValue::Null)
+            }
+            // DATE, TIME and the keywords that cannot be called give the
+            // answers they give where a term starts (measured 2026-12-29:
+            // `'v': date ?` and `[time(1)]` as in a SET value).
+            TokenKind::Ident(name) if super::terms::is_keyword_form(&name, self.nth_kind(1)) => {
+                Err(self.keyword_form_error())
             }
             TokenKind::LBrace => Ok(AttributeValue::M(self.map_literal(path)?)),
             TokenKind::LBracket => Ok(AttributeValue::L(self.list_literal(path)?)),
@@ -365,6 +430,39 @@ impl Parser {
     /// of a literal, it is reported once the statement parses, in its place
     /// among them; of two maps that each repeat a name, the one whose second
     /// name comes first is reported (not measured).
+    /// The signs before a backtick literal here, and whether the literal is a
+    /// number (`INT`, `DECIMAL` or `FLOAT`). `None` when no literal follows
+    /// the signs.
+    fn signed_ion(&self) -> Option<(usize, bool)> {
+        let mut signs = 0;
+        while matches!(
+            self.nth_kind(signs),
+            Some(TokenKind::Plus | TokenKind::Minus)
+        ) {
+            signs += 1;
+        }
+        let Some(TokenKind::Ion(text)) = self.nth_kind(signs) else {
+            return None;
+        };
+        let number = matches!(
+            super::terms::ion_type_name(text),
+            "INT" | "DECIMAL" | "FLOAT"
+        );
+        Some((signs, number))
+    }
+
+    /// Defer a refusal of an INSERT value, which the service reports after an
+    /// unmatched `?` written before it (measured 2026-12-30 with no
+    /// parameters: `{'pk': ?, 'a': `1`}` and `{'pk': ?, 'a': <<`[1]`>>}` are
+    /// refused for the count, `{'a': `1`, 'pk': ?}` for the literal).
+    fn defer_after_parameters(&mut self, refusal: &str) {
+        if self.in_item && self.parameters.is_some_and(|given| self.next_param > given) {
+            self.defer(super::PARAMETER_COUNT_MISMATCH);
+        } else {
+            self.defer(refusal);
+        }
+    }
+
     fn refuse_duplicate_key(&mut self, key: &str, path: &str, at: &str) {
         self.defer(&format!(
             "Duplicate keys in tuple. Key: {key} under {path} at {at}"
