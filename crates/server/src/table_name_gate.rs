@@ -593,9 +593,10 @@ fn check_transact_items(
 /// alone, or else one message with every Get's faults in request order: for
 /// a bare name the pattern clause and then its length clause, for an ARN its
 /// fault. Any other request passes on, so names of a bad length alone get the
-/// deployment's bounds in the engine. A Get with no string `TableName` is
-/// left to the engine, and so is a request of more than 100 Gets, which the
-/// service refuses for its count first (measured 2026-12-24).
+/// deployment's bounds before authorization (`check_request_item_counts`).
+/// A Get with no string `TableName` is left to the engine, and so are a body
+/// that holds a value of another JSON type and a request of more than 100
+/// Gets, which the service refuses for its count first (measured 2026-12-24).
 fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
     let items = input.get("TransactItems").and_then(Value::as_array);
     if items.is_some_and(|items| items.len() > extenddb_engine::MAX_TRANSACT_ITEMS) {
@@ -627,7 +628,10 @@ fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
             faults.push((name, location, clause));
         }
     }
-    if !refused {
+    // A value of another JSON type anywhere in the body answers
+    // `SerializationException` ahead of every name fault (measured
+    // 2026-12-30), which the engine gives when it reads the body.
+    if !refused || extenddb_engine::is_serialization_fault("TransactGetItems", input) {
         return Ok(());
     }
     // shortcut: the gate has no deployment limits, so a deployment maximum over

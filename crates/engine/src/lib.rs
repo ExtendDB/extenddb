@@ -44,6 +44,8 @@ pub use backup_requests::{
 };
 mod batch_get_item;
 mod batch_write_item;
+mod serialization_fault;
+pub use serialization_fault::is_serialization_fault;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
@@ -124,6 +126,8 @@ mod tagging;
 #[cfg(test)]
 mod test_tracing;
 mod transact_get_items;
+#[cfg(test)]
+mod transact_get_names_tests;
 mod transact_write_helpers;
 mod transact_write_items;
 mod ttl;

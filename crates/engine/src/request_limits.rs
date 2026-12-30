@@ -49,9 +49,10 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
-    decode_padded_base64, is_base64_refusal, read_request,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, TransactGetItemsInput,
+    decode_member, decode_padded_base64, is_base64_refusal, read_request,
 };
+use extenddb_core::validation;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::de::IgnoredAny;
@@ -353,7 +354,11 @@ pub(crate) fn check_batch_total(
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A batch outside the counts of
+/// handlers run on the parsed request. A `TransactGetItems` body that reads
+/// then gets the handler's table name length check, which the service
+/// answers ahead of the single-account rule and the IAM decision (measured
+/// 2026-12-30); a body that does not read is left to the handler. A batch
+/// outside the counts of
 /// [`check_batch_counts`] that holds a value of another JSON type or a `B`
 /// text the service does not decode gets a `SerializationException` instead,
 /// as `type_fault` says. A batch within
@@ -381,6 +386,16 @@ pub fn check_request_item_counts(
             };
             if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
                 check_transact_count(items.len(), member)?;
+            }
+            if operation == "TransactGetItems"
+                && let Ok(input) = read::<TransactGetItemsInput>(Cow::Borrowed(body))
+            {
+                let names: Vec<&str> = input
+                    .transact_items
+                    .iter()
+                    .map(|tgi| tgi.get.table_name.as_str())
+                    .collect();
+                validation::table_name_length::validate_transact_get_names(&names, limits)?;
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
@@ -756,7 +771,7 @@ mod tests {
 
     fn transact(op: &str, n: usize) -> Value {
         let entry = if op == "TransactGetItems" {
-            json!({"Get": {"TableName": "t", "Key": {"pk": {"S": "a"}}}})
+            json!({"Get": {"TableName": "tgi", "Key": {"pk": {"S": "a"}}}})
         } else {
             json!({"ConditionCheck": {"TableName": "t", "Key": {"pk": {"S": "a"}},
                    "ConditionExpression": "attribute_exists(pk)"}})

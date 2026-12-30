@@ -11,7 +11,9 @@ of a bare name, and the fault of an ARN. Names of a bad length alone are
 listed the same way. An empty name and a name over 1024 characters are listed
 alone, ahead of every other fault, in the older form with the index counted
 from 0, and only the first 10 of them. The name faults come ahead of the
-projection and key checks, and the count of Gets comes ahead of them all.
+projection and key checks and the single-account rule, and the count of
+Gets comes ahead of them all. A value of another JSON type answers
+SerializationException ahead of every name fault (measured 30 December 2026).
 """
 
 import os
@@ -141,3 +143,36 @@ def test_the_count_of_gets_comes_first(raw_client):
     message = exc.value.response["Error"]["Message"]
     assert message.startswith("1 validation error detected: "), message
     assert message.endswith("failed to satisfy constraint: Member must have length less than or equal to 100"), message
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [get(""), get("bad name"), get(5)],
+        [get("a" * 1025), get("bad name"), get(5)],
+        [get("bad name"), get(5)],
+        [get("ab"), get(5)],
+        [get("ab", ProjectionExpression=5)],
+    ],
+    ids=["empty", "over_1024", "pattern", "short", "projection"],
+)
+def test_a_value_of_another_json_type_comes_first(raw_client, items):
+    # Measured 2026-12-30.
+    exc = refused(raw_client, items)
+    assert exc.value.response["Error"]["Code"] == "SerializationException"
+
+
+@pytest.mark.parametrize(
+    "names, parts",
+    [
+        (["ab", OTHER + "abc"], [at("ab", 1, SHORT)]),
+        ([OTHER + "abc", "ab"], [at("ab", 2, SHORT)]),
+        (["", OTHER + "abc"], [member(0, EMPTY)]),
+        (["a" * 1025, OTHER + "abc"], [member(0, OVER)]),
+    ],
+    ids=["short", "short_after", "empty", "over_1024"],
+)
+def test_a_name_of_a_bad_length_comes_ahead_of_the_single_account_rule(raw_client, names, parts):
+    # Measured 2026-12-30.
+    exc = refused(raw_client, [get(n) for n in names])
+    assert_validation(exc.value, detected(*parts))

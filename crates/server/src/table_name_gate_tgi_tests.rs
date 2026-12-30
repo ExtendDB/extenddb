@@ -169,3 +169,22 @@ fn more_than_100_gets_go_on_to_the_count_check() {
     let names = vec!["bad name"; 100];
     assert!(message(&names).is_some_and(|m| m.starts_with("100 validation errors detected: ")));
 }
+
+#[test]
+fn a_value_of_another_json_type_leaves_the_names_to_the_engine() {
+    // Measured on 2026-12-30: each answers `SerializationException`.
+    let get = |t: Value| json!({ "Get": { "TableName": t, "Key": {} } });
+    let long = "a".repeat(1025);
+    let bodies = [
+        json!({ "TransactItems": [get(json!("")), get(json!("bad name")), get(json!(5))] }),
+        json!({ "TransactItems": [get(json!(long)), get(json!("bad name")), get(json!(5))] }),
+        json!({ "TransactItems": [get(json!("bad name")), get(json!(5))] }),
+        json!({ "TransactItems": [
+            { "Get": { "TableName": "bad name", "Key": {}, "ProjectionExpression": 5 } },
+        ] }),
+    ];
+    for input in bodies {
+        let m = check_table_name_chars("TransactGetItems", &input, "123456789012", "us-east-1");
+        assert!(m.is_ok(), "{input} {m:?}");
+    }
+}

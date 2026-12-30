@@ -16,7 +16,8 @@
 //! bounds.
 //!
 //! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! leave to the code after them, except in `GetItem`, `PutItem` and
+//! `TransactGetItems`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -26,7 +27,8 @@
 //! `BatchWriteItem` gives the map-key sentence with the member's list. The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
 //! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
-//! checks give it to a name that does not start with `arn:`. A deployment
+//! checks give it to a name that does not start with `arn:`, and in
+//! `TransactGetItems` to a table ARN as well (measured 2026-12-24). A deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
 //!
@@ -39,7 +41,9 @@
 //! `Limit` of 0, which the service answers first (measured in the review of
 //! 2026-12-14). The server's table name gate gives them before authorization
 //! in the other operations, and for an ARN of another account or a table name
-//! outside the pattern.
+//! outside the pattern. In `TransactGetItems` the gate gives them for every
+//! ARN, and the bare names of a bad length come ahead of the single-account
+//! rule (measured 2026-12-30).
 
 use crate::error::{
     DynamoDbError, validation_error, validation_errors, validation_errors_detected,
