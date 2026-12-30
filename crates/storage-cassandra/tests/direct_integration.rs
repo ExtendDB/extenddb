@@ -133,6 +133,8 @@ mod stream_ownership;
 #[path = "direct/stream_split_record_batch.rs"]
 #[cfg(feature = "test-hooks")]
 mod stream_split_record_batch;
+#[path = "direct/stream_stale_capture.rs"]
+mod stream_stale_capture;
 #[path = "direct/stream_unstored_number.rs"]
 #[cfg(feature = "test-hooks")]
 mod stream_unstored_number;
