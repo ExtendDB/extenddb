@@ -381,8 +381,16 @@ def test_malformed_number_in_a_local_index_key(dynamodb_client, table):
 
 
 def test_a_number_fault_comes_ahead_of_other_faults_in_the_start_key(dynamodb_client, table):
+    # With the faults in two members, DynamoDB answers either one; the order
+    # varies between sends.
+    key = {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"N": "bob"}, "y": {"NULL": False}}
+    status, body = start_key(dynamodb_client, table, key)
+    assert status == 400, body
+    assert body["message"] in (
+        NOT_A_NUMBER + "bob",
+        "One or more parameter values were invalid: Null attribute value types must have the value of true",
+    ), body
     for key in (
-        {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"N": "bob"}, "y": {"NULL": False}},
         {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"N": "bob", "S": "a"}},
         {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"M": {"n": {"N": "bob"}}}},
         {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"L": [{"N": "bob"}]}},
