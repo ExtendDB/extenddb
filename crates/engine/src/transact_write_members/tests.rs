@@ -157,16 +157,269 @@ fn what_this_check_leaves_to_later_checks() {
         assert!(check(&body).is_ok(), "{body}");
     }
     // A member of the wrong JSON type answers its shape fault first.
-    for body in [
-        json!({"TransactItems": 5, "ClientRequestToken": t37}),
-        json!({"TransactItems": [], "ClientRequestToken": 5}),
-        json!({"TransactItems": [], "ReturnConsumedCapacity": 5}),
+    for (body, text) in [
+        (
+            json!({"TransactItems": 5, "ClientRequestToken": t37}),
+            "Unexpected field type",
+        ),
+        (
+            json!({"TransactItems": [], "ClientRequestToken": 5}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            json!({"TransactItems": [], "ReturnConsumedCapacity": 5}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
     ] {
-        assert!(
-            matches!(check(&body), Err(DynamoDbError::SerializationException(_))),
-            "{body}"
-        );
+        assert_eq!(shape_text(&body), text, "{body}");
     }
+}
+
+fn shape_text(body: &Value) -> String {
+    match check(body) {
+        Err(DynamoDbError::SerializationException(m)) => m,
+        other => panic!("{body}: expected SerializationException, got {other:?}"),
+    }
+}
+
+/// 100 valid Puts and `odd`, first and last: the count fault, unless `odd`
+/// holds a known member of another JSON type.
+fn beside_the_count(odd: &Value) -> [Value; 2] {
+    let mut last: Vec<Value> = (0..100).map(|_| put("t")).collect();
+    let mut first = last.clone();
+    last.push(odd.clone());
+    first.insert(0, odd.clone());
+    [
+        json!({"TransactItems": last}),
+        json!({"TransactItems": first}),
+    ]
+}
+
+/// Measured on DynamoDB on 2026-12-30, each body twice (see `shape`).
+#[test]
+fn only_a_known_member_of_another_json_type_answers_serialization() {
+    let with = |v: Value| json!({"Put": {"TableName": "t", "Item": {"pk": v}}});
+    let put_with = |name: &str, v: Value| {
+        let mut p = json!({"TableName": "t", "Item": {"pk": {"S": "a"}}});
+        p[name] = v;
+        json!({"Put": p})
+    };
+    for odd in [
+        json!({"Put": {"TableName": "t"}}),
+        put_with("Bogus", json!(1)),
+        json!({"Put": {}}),
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"Put": null}),
+        json!({"Bogus": {"TableName": "t"}}),
+        put_with("Item", json!(null)),
+        put_with("Item", json!({})),
+        with(json!({"Q": "a"})),
+        with(json!(null)),
+        with(json!({})),
+        with(json!({"BOOL": "true"})),
+        with(json!({"BOOL": "false"})),
+        with(json!({"BOOL": true})),
+        with(json!({"NULL": false})),
+        with(json!({"NULL": "true"})),
+        with(json!({"SS": []})),
+        with(json!({"SS": [null]})),
+        with(json!({"L": []})),
+        with(json!({"L": [null]})),
+        with(json!({"L": [{}]})),
+        with(json!({"M": {}})),
+        with(json!({"M": {"a": null}})),
+        put_with("ExpressionAttributeNames", json!({"#a": null})),
+    ] {
+        for body in beside_the_count(&odd) {
+            assert!(message(&body).contains(ITEMS_OVER), "{odd}");
+        }
+    }
+    assert_eq!(
+        message(&json!({"TransactItems": [], "ClientRequestToken": null})),
+        format!("1 validation error detected: {ITEMS_EMPTY}")
+    );
+    let start = "Start of structure or map found where not expected";
+    for (odd, text) in [
+        (json!("x"), "Unexpected value type in payload"),
+        (json!(5), "Unexpected value type in payload"),
+        (json!(true), "Unexpected value type in payload"),
+        (json!(["x"]), ""),
+        (json!({"Put": "x"}), "Unexpected field type"),
+        (json!({"Put": 5.5}), "Unexpected field type"),
+        (json!({"Put": []}), ""),
+        (
+            put_with("TableName", json!(5)),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("TableName", json!(5.5)),
+            "DECIMAL_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("TableName", json!(true)),
+            "TRUE_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("TableName", json!(false)),
+            "FALSE_VALUE cannot be converted to String",
+        ),
+        (put_with("TableName", json!({})), start),
+        (put_with("TableName", json!([])), ""),
+        (put_with("Item", json!("x")), "Unexpected field type"),
+        (put_with("Item", json!([])), ""),
+        (
+            put_with("ConditionExpression", json!(5)),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("ReturnValuesOnConditionCheckFailure", json!(5)),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("ExpressionAttributeNames", json!("x")),
+            "Unexpected field type",
+        ),
+        (
+            put_with("ExpressionAttributeNames", json!({"#a": 5})),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            put_with("ExpressionAttributeValues", json!({":v": "x"})),
+            "Unexpected value type in payload",
+        ),
+        (with(json!("x")), "Unexpected value type in payload"),
+        (with(json!(5)), "Unexpected value type in payload"),
+        (with(json!([])), ""),
+        (
+            with(json!({"S": 5})),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            with(json!({"N": 5})),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (with(json!({"S": {}})), start),
+        (with(json!({"S": []})), ""),
+        (
+            with(json!({"S": "a", "N": 5})),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (with(json!({"SS": "x"})), "Unexpected field type"),
+        (with(json!({"SS": {}})), start),
+        (
+            with(json!({"SS": [5]})),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (with(json!({"SS": [{}]})), start),
+        (with(json!({"L": "x"})), "Unexpected field type"),
+        (with(json!({"L": {}})), start),
+        (
+            with(json!({"L": ["x"]})),
+            "Unexpected value type in payload",
+        ),
+        (with(json!({"L": [[]]})), ""),
+        (with(json!({"M": 5})), "Unexpected field type"),
+        (with(json!({"M": []})), ""),
+        (
+            with(json!({"M": {"a": 5}})),
+            "Unexpected value type in payload",
+        ),
+        (
+            with(json!({"BOOL": 5})),
+            "NUMBER_VALUE cannot be converted to Boolean",
+        ),
+        (
+            with(json!({"NULL": 5.5})),
+            "DECIMAL_VALUE cannot be converted to Boolean",
+        ),
+        (
+            with(json!({"BOOL": "x"})),
+            "Unexpected token received from parser",
+        ),
+        (with(json!({"NULL": {}})), start),
+        (with(json!({"BOOL": []})), ""),
+        (
+            with(json!({"B": 5})),
+            "only base-64-encoded strings are convertible to bytes",
+        ),
+        (
+            with(json!({"B": true})),
+            "only base-64-encoded strings are convertible to bytes",
+        ),
+        (with(json!({"B": {}})), start),
+        (
+            with(json!({"B": "!!!"})),
+            "Base64 encoded length is expected a multiple of 4 bytes but found: 3",
+        ),
+        (
+            json!({"Update": {"TableName": "t", "Key": {"pk": {"S": "a"}}, "UpdateExpression": 5}}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            json!({"Delete": {"TableName": "t", "Key": "x"}}),
+            "Unexpected field type",
+        ),
+        (
+            json!({"ConditionCheck": {"TableName": "t", "Key": {"pk": {"S": "a"}}, "ConditionExpression": 5}}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+    ] {
+        for body in beside_the_count(&odd) {
+            assert_eq!(shape_text(&body), text, "{odd}");
+        }
+        // Beside a token or an empty name too.
+        let token = json!({"TransactItems": [odd.clone()], "ClientRequestToken": "a".repeat(37)});
+        assert_eq!(shape_text(&token), text, "{odd}");
+        let empty = json!({"TransactItems": [put(""), odd.clone()]});
+        assert_eq!(shape_text(&empty), text, "{odd}");
+    }
+    for (body, text) in [
+        (
+            json!({"TransactItems": {}, "ClientRequestToken": "a".repeat(37)}),
+            start,
+        ),
+        (
+            json!({"TransactItems": true, "ClientRequestToken": "a".repeat(37)}),
+            "Unexpected field type",
+        ),
+        (
+            json!({"TransactItems": vec![put("t"); 101], "ClientRequestToken": []}),
+            "",
+        ),
+        (
+            json!({"TransactItems": [], "ReturnItemCollectionMetrics": {}}),
+            start,
+        ),
+    ] {
+        assert_eq!(shape_text(&body), text, "{body}");
+    }
+    // The first member of another type in body order answers.
+    let body = json!({"TransactItems": [with(json!({"S": 5})), with(json!({"B": 5}))], "ClientRequestToken": ""});
+    assert_eq!(
+        shape_text(&body),
+        "NUMBER_VALUE cannot be converted to String"
+    );
+}
+
+#[test]
+fn the_walk_does_not_recurse() {
+    // Built by hand: `json!` would serialize `deep` again, recursively.
+    let mut deep = json!({"S": 5});
+    for _ in 0..20_000 {
+        let mut level = serde_json::Map::new();
+        level.insert("L".to_owned(), Value::Array(vec![deep]));
+        deep = Value::Object(level);
+    }
+    let mut body = json!({"TransactItems": [{"Put": {"TableName": "", "Item": {}}}]});
+    body["TransactItems"][0]["Put"]["Item"]["pk"] = deep;
+    assert_eq!(
+        shape_text(&body),
+        "NUMBER_VALUE cannot be converted to String"
+    );
+    // Dropping the tree recurses, so the test leaks it.
+    std::mem::forget(body);
 }
 
 #[test]

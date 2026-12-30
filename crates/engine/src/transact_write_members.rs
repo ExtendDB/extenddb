@@ -18,17 +18,23 @@
 //! ten clauses are listed. These come ahead of an invalid
 //! `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics`, an action with
 //! two operations and a name outside the pattern. A name of 1 to 2
-//! characters is not listed here. A member of the wrong JSON type answers
-//! `SerializationException` ahead of these.
+//! characters is not listed here.
+//!
+//! A member the service knows that holds another JSON type answers
+//! `SerializationException` ahead of these, as the service does: see
+//! [`shape`]. A missing member, a null action and an unknown member or type
+//! descriptor do not. The walk and the clause list read the body by
+//! reference, and the list stops at ten clauses, so a refused body costs no
+//! more memory than main's count refusal.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::TransactWriteItemsInput;
 use extenddb_core::validation::table_name_length::{MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT};
 use serde_json::Value;
 
 use crate::request_limits::{
-    MAX_CLIENT_REQUEST_TOKEN, length_constraint, transact_count_constraint, validation_refusal,
+    MAX_CLIENT_REQUEST_TOKEN, MAX_PARTS, length_constraint, transact_count_constraint,
+    validation_refusal,
 };
 
 /// The action members, in the order the service lists their names.
@@ -39,7 +45,7 @@ const MEMBERS: [&str; 4] = ["ConditionCheck", "Delete", "Put", "Update"];
 /// # Errors
 ///
 /// `ValidationException` listing each fault, or the `SerializationException`
-/// of a member of the wrong JSON type when there is a fault.
+/// of [`shape::shape_fault`] when there is a fault.
 pub fn check_transact_write_members(
     body: &Value,
     limits: &LimitsConfig,
@@ -57,8 +63,11 @@ pub fn check_transact_write_members(
     if let Some(constraint) = items.and_then(|items| transact_count_constraint(items.len())) {
         parts.push(clause("TransactItems", constraint));
     }
-    for (i, item) in items.into_iter().flatten().enumerate() {
+    'actions: for (i, item) in items.into_iter().flatten().enumerate() {
         for member in MEMBERS {
+            if parts.len() == MAX_PARTS {
+                break 'actions;
+            }
             let Some(name) = item
                 .get(member)
                 .and_then(|op| op.get("TableName"))
@@ -82,13 +91,13 @@ pub fn check_transact_write_members(
     if parts.is_empty() {
         return Ok(());
     }
-    match crate::read_body::<TransactWriteItemsInput>(body.clone())
-        .map_err(crate::deserialize_error)
-    {
-        Err(shape @ DynamoDbError::SerializationException(_)) => Err(shape),
-        _ => Err(validation_refusal(parts)),
-    }
+    Err(shape::shape_fault(body).map_or_else(
+        || validation_refusal(parts),
+        DynamoDbError::SerializationException,
+    ))
 }
+
+mod shape;
 
 #[cfg(test)]
 #[path = "transact_write_members/tests.rs"]

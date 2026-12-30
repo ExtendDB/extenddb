@@ -12,6 +12,7 @@ operations and a name outside the pattern. Both transaction operations write
 the count at `TransactItems` with no value.
 """
 
+import json
 import os
 
 import pytest
@@ -165,3 +166,87 @@ def refused_get(raw_client, **request):
     with pytest.raises(ClientError) as exc:
         raw_client.transact_get_items(**request)
     return exc.value
+
+
+def refused_raw(raw_client, request_):
+    """TransactWriteItems with `request_` sent as written. botocore cannot
+    serialize a member of another JSON type, so the request's JSON is put in
+    place before the request is signed."""
+    payload = json.dumps(request_).encode()
+
+    def swap(params, **_kwargs):
+        params["body"] = payload
+
+    event = "before-call.dynamodb.TransactWriteItems"
+    raw_client.meta.events.register(event, swap, unique_id="transact-raw-body")
+    try:
+        return refused(raw_client, TransactItems=[])
+    finally:
+        raw_client.meta.events.unregister(event, unique_id="transact-raw-body")
+
+
+# Measured on 30 December 2026, each body twice: beside a count fault, a
+# member the service knows that holds another JSON type answers
+# SerializationException, and a missing member, a null action and an unknown
+# member or type descriptor do not.
+def with_value(value):
+    return {"Put": {"TableName": MISSING, "Item": {"pk": value}}}
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"Put": {"TableName": MISSING}},
+        {"Put": {"TableName": MISSING, "Item": KEY, "Bogus": 1}},
+        None,
+        {"Bogus": {"TableName": MISSING}},
+        with_value({"Q": "a"}),
+        with_value({"BOOL": "true"}),
+    ],
+)
+def test_a_count_fault_beside_no_shape_fault(raw_client, odd):
+    for items in ([put()] * 100 + [odd], [odd] + [put()] * 100):
+        exc = refused_raw(raw_client, {"TransactItems": items})
+        assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
+        # Beside some of these the service writes the count in its older
+        # form, which this build does not give (#2815).
+        assert "Member must have length less than or equal to 100" in exc.response["Error"]["Message"]
+
+
+@pytest.mark.parametrize(
+    "odd, text",
+    [
+        ("x", "Unexpected value type in payload"),
+        ({"Put": "x"}, "Unexpected field type"),
+        ({"Put": {"TableName": 5, "Item": KEY}}, "NUMBER_VALUE cannot be converted to String"),
+        ({"Put": {"TableName": MISSING, "Item": []}}, ""),
+        (with_value("x"), "Unexpected value type in payload"),
+        (with_value({"S": {}}), "Start of structure or map found where not expected"),
+        (with_value({"BOOL": 5}), "NUMBER_VALUE cannot be converted to Boolean"),
+        (with_value({"NULL": "x"}), "Unexpected token received from parser"),
+        (with_value({"B": 5}), "only base-64-encoded strings are convertible to bytes"),
+    ],
+)
+def test_a_count_fault_beside_a_shape_fault(raw_client, odd, text):
+    for request_ in (
+        {"TransactItems": [put()] * 100 + [odd]},
+        {"TransactItems": [odd] + [put()] * 100},
+        {"TransactItems": [odd], "ClientRequestToken": T37},
+    ):
+        exc = refused_raw(raw_client, request_)
+        assert exc.response["Error"]["Code"] == "SerializationException", exc.response["Error"]
+        assert exc.response["Error"].get("Message", "") == text
+
+
+def test_a_token_of_another_json_type_beside_the_count(raw_client):
+    exc = refused_raw(raw_client, {"TransactItems": [], "ClientRequestToken": 5})
+    assert exc.response["Error"]["Code"] == "SerializationException", exc.response["Error"]
+
+
+@pytest.mark.parametrize("count, passes", [(36, True), (37, False)])
+def test_the_token_bound_in_astral_characters(raw_client, count, passes):
+    exc = refused(raw_client, TransactItems=[put()], ClientRequestToken="\U0001F600" * count)
+    if passes:
+        assert exc.response["Error"]["Code"] == "ResourceNotFoundException", exc.response["Error"]
+    else:
+        assert_validation(exc, detected(TOKEN_LONG))
