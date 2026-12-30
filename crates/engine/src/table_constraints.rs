@@ -10,10 +10,16 @@
 //! capacity figure that is missing or below 1, and on `UpdateTable` a
 //! `MultiRegionConsistency` outside its set and a missing `RegionName`.
 //!
-//! The service lists every such fault of the body in one
+//! The service lists these faults of the body in one
 //! `N validation errors detected` message, after the wrong JSON types, the
-//! table name, the tags and the `TableClass`, and ahead of every other check
-//! (measured in us-east-1 on 2026-11-17, 2026-12-15 and 2026-12-24, #1109).
+//! table name, the tags and the `TableClass` (measured in us-east-1 on
+//! 2026-11-17, 2026-12-15 and 2026-12-24, #1109). A `ReplicaUpdates` or
+//! `GlobalTableWitnessUpdates` `Create` without a `RegionName` answers
+//! `One or more parameter values were invalid` on the service, ahead of
+//! this group and of the `TableClass`, where ExtendDB answers this group
+//! (#2862). The service also lists `ReplicaUpdates: []` and a replica
+//! `ProvisionedThroughputOverride` below 1, which ExtendDB leaves out
+//! (#2863).
 //! A missing `KeySchema` or `AttributeDefinitions` of the table itself is
 //! not among them: the service names it only when no fault of this group is
 //! left. [`member_order`] gives the order of the faults.
@@ -53,20 +59,22 @@ const MAX_NON_KEY_ATTRIBUTES: usize = 20;
 /// the member names: a table of 32 buckets for the request, whose model has
 /// more than 12 members, and of 16 buckets for each structure inside it.
 /// The elements of a list come in their order. This fits every order
-/// measured (2026-11-17, 2026-12-15 and 2026-12-24).
+/// measured (2026-11-17, 2026-12-15, 2026-12-24 and 2026-12-30).
 ///
-/// shortcut: two names of one bucket keep the order they are recorded in,
-/// which is not measured; revisit when a request faults on both.
-pub(crate) fn member_order(path: &str) -> Vec<usize> {
+/// shortcut: two names of one bucket sort by name, which fits the one such
+/// pair measured (`create` ahead of `update` in a
+/// `GlobalSecondaryIndexUpdates` element); revisit when another pair faults.
+pub(crate) fn member_order(path: &str) -> Vec<(usize, &str)> {
     let mut buckets = 32;
     path.split('.')
         .filter(|segment| *segment != "member")
-        .map(|segment| {
-            segment.parse::<usize>().unwrap_or_else(|_| {
+        .map(|segment| match segment.parse::<usize>() {
+            Ok(position) => (position, ""),
+            Err(_) => {
                 let at = bucket(segment, buckets);
                 buckets = 16;
-                at
-            })
+                (at, segment)
+            }
         })
         .collect()
 }
@@ -140,8 +148,8 @@ impl EnumFaults {
             }
         }
         // The service requires a RegionName in these actions (measured
-        // 2026-12-24). A replica Create without one gets another sentence,
-        // after this group.
+        // 2026-12-24). A ReplicaUpdates or witness Create without one gets
+        // another sentence on the service, ahead of this group (#2862).
         for (member, path, actions) in [
             ("ReplicaUpdates", "replicaUpdates", ["Update", "Delete"]),
             (
@@ -305,10 +313,9 @@ impl EnumFaults {
     }
 
     /// The capacity figures of a `ProvisionedThroughput` member of `parent`
-    /// at `at`: each is required and at least 1. The service reads a figure
-    /// as a whole number with its fraction dropped and names that number,
-    /// and leaves a figure past the 64-bit range to a later check (measured
-    /// 2026-12-24: 0.5, 0.9 and -0.5 are written as 0).
+    /// at `at`: each is required and at least 1. The service names a figure
+    /// as [`whole_units`] reads it (measured 2026-12-24: 0.5, 0.9 and -0.5
+    /// are written as 0).
     fn throughput(&mut self, parent: &Value, at: &str) {
         let Some(throughput) = parent
             .get("ProvisionedThroughput")
@@ -324,13 +331,7 @@ impl EnumFaults {
             match throughput.get(member) {
                 None | Some(Value::Null) => self.missing(&path),
                 Some(Value::Number(units)) => {
-                    let whole = units.as_i64().or_else(|| {
-                        units
-                            .as_f64()
-                            .filter(|f| f.abs() < i64::MAX as f64)
-                            .map(|f| f.trunc() as i64)
-                    });
-                    if let Some(whole) = whole.filter(|w| *w < 1) {
+                    if let Some(whole) = whole_units(units).filter(|w| *w < 1) {
                         let constraint = "Member must have value greater than or equal to 1";
                         self.0
                             .push((Some(whole.to_string()), path, constraint.into()));
@@ -366,8 +367,35 @@ impl EnumFaults {
     }
 }
 
-// The row test takes its context from `partiql::test_context`, so it runs
-// only with the `partiql` feature, which is on by default.
-#[cfg(all(test, feature = "partiql"))]
+/// A capacity figure as the service reads it, with its fraction dropped. A
+/// whole number past the 64-bit range is held at the nearest end. A figure
+/// with a fraction or an exponent keeps the low 64 bits of its whole part
+/// when that part has at most 19 digits, so `-9.3e18` reads as
+/// 9146744073709551616 and `9.3e18` as -9146744073709551616, and is held at
+/// the nearest end when it has more (measured 2026-12-30, each figure twice).
+///
+/// shortcut: the body holds a figure as an `f64`, so a 19 digit whole number
+/// below the range (such as `-9300000000000000000`, which the service holds
+/// at the end) reads like the same figure written with a fraction, and a
+/// figure that rounds to 1e19 is held at the end; revisit if the body keeps
+/// the figure's text.
+fn whole_units(units: &serde_json::Number) -> Option<i64> {
+    if let Some(whole) = units.as_i64() {
+        return Some(whole);
+    }
+    if units.is_u64() {
+        return Some(i64::MAX);
+    }
+    let whole = units.as_f64()?.trunc();
+    if whole.abs() < 1e19 {
+        // An i128 holds the whole part exactly, and `as i64` keeps its low
+        // 64 bits.
+        Some(whole as i128 as i64)
+    } else {
+        Some(whole as i64)
+    }
+}
+
+#[cfg(test)]
 #[path = "table_constraints_tests.rs"]
 mod tests;

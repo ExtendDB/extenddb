@@ -12,11 +12,16 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 
 use super::member_order;
+#[cfg(feature = "partiql")]
 use crate::dispatch;
+// The context comes from `partiql::test_context`, so the tests that dispatch
+// run only with the `partiql` feature, which is on by default.
+#[cfg(feature = "partiql")]
 use crate::partiql::test_context::context;
 
 /// Every row is refused before the engine reads or writes a table, so the
 /// context's empty catalog is not read.
+#[cfg(feature = "partiql")]
 #[tokio::test]
 async fn member_constraint_faults_answer_as_dynamodb_does() {
     let rows: Vec<Value> =
@@ -139,6 +144,88 @@ fn member_order_follows_the_java_hash_map_of_each_structure() {
             "streamSpecification.streamEnabled",
             "attributeDefinitions.1.member.attributeType",
             "localSecondaryIndexes.1.member.projection.projectionType",
+        ]
+    );
+}
+
+/// The name checks skip a table ARN, so a fault beside one is listed, as
+/// the service answers (measured in us-east-1 on 2026-12-30, each request
+/// twice).
+#[cfg(feature = "partiql")]
+#[tokio::test]
+async fn an_update_table_by_arn_skips_the_name_checks() {
+    let ctx = context(None).await;
+    let body = serde_json::json!({
+        "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/none",
+        "BillingMode": "BOGUS",
+    });
+    let message = match dispatch("UpdateTable", body, &ctx, "").await {
+        Err(DynamoDbError::ValidationException(message)) => message,
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("accepted"),
+    };
+    assert_eq!(
+        message,
+        "1 validation error detected: Value 'BOGUS' at 'billingMode' failed to satisfy \
+         constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]"
+    );
+}
+
+/// An empty index name gets the length clause and the pattern clause. The
+/// service lists the two in either order (measured in us-east-1 on
+/// 2026-12-30, two of three answers with the length clause first), so the
+/// rows do not hold this request.
+#[test]
+fn an_empty_index_name_gets_the_pattern_clause() {
+    let mut body = serde_json::json!({
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+        }],
+    });
+    let mut faults = crate::nested_enums::EnumFaults::default();
+    faults.create_table_members(&mut body);
+    let path = "globalSecondaryIndexes.1.member.indexName";
+    let mut got: Vec<_> = faults
+        .0
+        .iter()
+        .map(|(_, p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            (path, "Member must have length greater than or equal to 3"),
+            (
+                path,
+                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+            ),
+        ]
+    );
+}
+
+/// `create` and `update` share a bucket of a `GlobalSecondaryIndexUpdates`
+/// element, and every fault of the `Create` comes first (measured in
+/// us-east-1 on 2026-12-30, each request twice).
+#[test]
+fn a_create_sorts_ahead_of_an_update_of_one_element() {
+    let mut paths = [
+        "globalSecondaryIndexUpdates.1.member.delete.indexName",
+        "globalSecondaryIndexUpdates.1.member.update.indexName",
+        "globalSecondaryIndexUpdates.1.member.update.provisionedThroughput.readCapacityUnits",
+        "globalSecondaryIndexUpdates.1.member.create.projection",
+        "globalSecondaryIndexUpdates.1.member.create.keySchema",
+    ];
+    paths.sort_by_key(|p| member_order(p));
+    assert_eq!(
+        paths,
+        [
+            "globalSecondaryIndexUpdates.1.member.create.keySchema",
+            "globalSecondaryIndexUpdates.1.member.create.projection",
+            "globalSecondaryIndexUpdates.1.member.update.indexName",
+            "globalSecondaryIndexUpdates.1.member.update.provisionedThroughput.readCapacityUnits",
+            "globalSecondaryIndexUpdates.1.member.delete.indexName",
         ]
     );
 }

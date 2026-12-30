@@ -69,10 +69,9 @@ pub async fn handle_create_table(
     // outside its set, PROVISIONED without throughput, a missing KeySchema) is
     // refused for the tag (measured 2026-11-20). So the body is deserialized
     // here and a type fault returned at once, while every other failure waits
-    // behind the checks below, where the deserialization ran before.
-    // CreateTable stores its Tags through the same rows TagResource
-    // writes, so the same grammar applies. Restore and import build their own
-    // CreateTableInput further in and do not pass through this handler.
+    // behind the checks below, where the deserialization ran before. Tags go
+    // through the same rows TagResource writes, so the same grammar applies.
+    // Restore and import build their own CreateTableInput further in.
     let parsed = match CreateTableInput::deserialize(&body).map_err(input_error) {
         Err(DynamoDbError::SerializationException(msg)) if is_type_fault(&msg) => {
             return Err(DynamoDbError::SerializationException(msg));

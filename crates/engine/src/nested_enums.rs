@@ -269,18 +269,18 @@ impl EnumFaults {
         faults.member_types(body, UPDATE_TABLE)
     }
 
-    /// The record, or, when it replaced a value or the body holds a
-    /// [`table_class_fault`], the `SerializationException` of a member of the
-    /// wrong JSON type (see [`wrong_type`]), which the service answers first
-    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
-    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
-    /// not hold.
     /// The `SerializationException` of an `UpdateTable` member of the wrong
     /// JSON type, whatever else the body holds.
     pub(crate) fn update_table_type_fault(body: &Value) -> Option<DynamoDbError> {
         wrong_type(body, &[TABLE, UPDATE_TABLE])
     }
 
+    /// The record, or, when it replaced a value or the body holds a
+    /// [`table_class_fault`], the `SerializationException` of a member of the
+    /// wrong JSON type (see [`wrong_type`]), which the service answers first
+    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
+    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
+    /// not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
         if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
@@ -296,7 +296,7 @@ impl EnumFaults {
         // too (measured 2026-12-02 with twelve enum faults and 2026-12-24
         // with eleven faults of five members).
         let mut faults: Vec<_> = self.0.iter().collect();
-        faults.sort_by_cached_key(|(_, path, _)| crate::table_constraints::member_order(path));
+        faults.sort_by_cached_key(|fault| crate::table_constraints::member_order(&fault.1));
         let clauses: Vec<String> = faults
             .into_iter()
             .take(crate::request_limits::MAX_PARTS)
