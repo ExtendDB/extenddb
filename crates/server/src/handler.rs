@@ -16,7 +16,7 @@ use serde_json::Value;
 use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
 use crate::AppState;
 use crate::request_helpers::{
-    authorize_request, extract_operation, extract_table_name, metric_table_name,
+    acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
 use crate::response::{
     error_response, record_error_metrics, record_refused_request, success_response,
@@ -518,9 +518,7 @@ async fn serve_request(
                 });
             }
         };
-    if operation == "ExecuteStatement" {
-        crate::request_parse::mark_integer_members(body, &mut input);
-    }
+    crate::request_parse::mark_integer_members(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
@@ -701,7 +699,10 @@ async fn serve_request(
         item_authorizer: Some(item_authorizer),
     };
 
-    let table_name = extract_table_name(&input);
+    // The table the throttle checks and charges: the request's `TableName`
+    // only when the operation acts on the table it names. A stray member in a
+    // batch, transaction or PartiQL request names no table (#1536, #1688).
+    let table_name = extract_table_name(&input).filter(|_| acts_on_table_name(operation));
     // The table the metrics are recorded under: the request's `TableName` only
     // when the operation acts on the table it names and the name passes the
     // table name rules, with a table ARN reduced to its name. See
@@ -988,6 +989,8 @@ mod observer_tests;
 mod request_scope_tests;
 #[cfg(test)]
 mod start_server_tests;
+#[cfg(test)]
+mod stray_table_name_tests;
 #[cfg(test)]
 mod throttle_wire_tests;
 
