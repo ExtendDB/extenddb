@@ -561,13 +561,14 @@ class TestRequestChecks:
         operation: str = "DescribeTable",
         when: time.struct_time | None = None,
         extra: tuple[tuple[str, str], ...] = (),
+        empty_body: bool = False,
     ) -> tuple[int, dict]:
         """Send a DescribeTable, PutItem, GetItem or BatchWriteItem of a table that does not exist, or a ListTables.
 
         ``authorization`` goes out one byte per character, and None sends no
         Authorization header. ``date`` names a date header to send with the
         time ``when``, the current time by default: "X-Amz-Date", "Date" or None.
-        ``extra`` holds more headers to send.
+        ``extra`` holds more headers to send. ``empty_body`` sends ``{}``.
         """
         when = when or time.gmtime()
         u = urlparse(self.url)
@@ -592,6 +593,8 @@ class TestRequestChecks:
             body = {}
         elif operation == "BatchWriteItem":
             body = {"RequestItems": {"no-such-table": [{"PutRequest": {"Item": {"pk": {"S": "x"}}}}]}}
+        if empty_body:
+            body = {}
         status, text, _ = self._raw_request("POST", "/", headers, body=json.dumps(body).encode())
         return status, json.loads(text)
 

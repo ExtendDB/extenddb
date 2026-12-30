@@ -195,8 +195,15 @@ impl AuthProvider for BuiltinAuthProvider {
         // that read the parts by key), the Credential form, the credential
         // scope and the key lookup (measured 2026-12-25 for an unknown key
         // and for a known one).
-        sigv4::signed_host::check_signed_host(&parts.signed_headers, by_position || batch_write)?;
-        let parsed = parts.finish()?;
+        sigv4::signed_host::check_signed_host(&parts.signed_headers)?;
+        let mut parsed = parts.finish()?;
+        // Where the parts are read by key, the service signs the names sorted
+        // and once each. On the operations that read them by position for a
+        // valid body it signs them in the order sent (measured 2026-12-29 and
+        // 2026-12-30 on DescribeTable, GetItem and BatchWriteItem).
+        if !(by_position || batch_write) {
+            parsed.signed_headers = sigv4::canonical::sorted_names(&parsed.signed_headers);
+        }
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every

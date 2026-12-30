@@ -100,16 +100,17 @@ type Row = (
     Answer,
 );
 
-/// Each row was measured on the service on 2026-12-25 or 2026-12-29, twice,
-/// with an unknown key. The body is valid for the operation, except on the
-/// `HOST` rows of PutItem and BatchWriteItem, which give the answer to `{}`:
-/// with a valid body the service refuses `HOST` there.
+/// Each row was measured on the service on 2026-12-25, 2026-12-29 or
+/// 2026-12-30, twice, with an unknown key. The body is valid for the
+/// operation, except on the PutItem and BatchWriteItem rows of a name in
+/// upper case or followed by A0 or 85, which give the answer to `{}`: with a
+/// valid body the service refuses them there.
 #[tokio::test]
 async fn the_host_check_sits_between_the_date_and_the_other_checks() {
     let alg = "AWS4-HMAC-SHA256";
     let cred = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb/aws4_request";
     let four = "AKIAIOSFODNN7EXAMPLE/{d}/us-east-1/dynamodb";
-    let rows: [Row; 21] = [
+    let rows: [Row; 26] = [
         (
             "DescribeTable",
             alg,
@@ -169,7 +170,40 @@ async fn the_host_check_sits_between_the_date_and_the_other_checks() {
         ),
         ("PutItem", alg, four, b"", false, Answer::Host),
         ("PutItem", alg, cred, b"HOST", false, Answer::Unrecognized),
-        ("PutItem", alg, cred, b":AUTHORITY", false, Answer::Host),
+        (
+            "PutItem",
+            alg,
+            cred,
+            b":AUTHORITY",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "PutItem",
+            alg,
+            cred,
+            b":Authority",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "PutItem",
+            alg,
+            cred,
+            b"host\xa0",
+            false,
+            Answer::Unrecognized,
+        ),
+        (
+            "PutItem",
+            alg,
+            cred,
+            b"HOST\x85",
+            false,
+            Answer::Unrecognized,
+        ),
+        ("PutItem", alg, cred, b"\xa0", false, Answer::Host),
+        ("PutItem", alg, cred, b"x-amz-date", false, Answer::Host),
         ("PutItem", alg, cred, b"host", false, Answer::Unrecognized),
         (
             "BatchWriteItem",
@@ -185,7 +219,7 @@ async fn the_host_check_sits_between_the_date_and_the_other_checks() {
             cred,
             b":AUTHORITY",
             false,
-            Answer::Host,
+            Answer::Unrecognized,
         ),
         (
             "BatchWriteItem",
@@ -381,5 +415,32 @@ async fn a_signed_authority_carries_the_host_value() {
         sign_with_authority(&mut headers, signed, hashed, value);
         let got = answer(provider(false).authenticate(&headers, b"{}").await);
         assert_eq!(got, want, "{signed} {hashed} {value:?}");
+    }
+}
+
+/// Measured on the service on 2026-12-30, twice, with a valid body: GetItem
+/// and BatchWriteItem sign the names in the order sent, and DescribeTable
+/// signs them sorted.
+#[tokio::test]
+async fn item_operations_sign_the_names_in_the_order_sent() {
+    let sent = "x-amz-date;host;x-amz-target";
+    let sorted = "host;x-amz-date;x-amz-target";
+    let rows = [
+        ("GetItem", sent, Answer::Served),
+        ("GetItem", sorted, Answer::Mismatch),
+        ("BatchWriteItem", sent, Answer::Served),
+        ("BatchWriteItem", sorted, Answer::Mismatch),
+        ("DescribeTable", sent, Answer::Mismatch),
+        ("DescribeTable", sorted, Answer::Served),
+    ];
+    for (operation, hashed, want) in rows {
+        let mut headers = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+        headers.insert(
+            "x-amz-target",
+            HeaderValue::from_str(&format!("DynamoDB_20120810.{operation}")).unwrap(),
+        );
+        sign_with_authority(&mut headers, sent, hashed, "");
+        let got = answer(provider(false).authenticate(&headers, b"{}").await);
+        assert_eq!(got, want, "{operation} {hashed}");
     }
 }

@@ -119,7 +119,7 @@ pub fn verify_signature(
     // CB-6: Require "host" in SignedHeaders. The pre-lookup check in
     // `authenticate` runs it too; this keeps the refusal for a caller that
     // verifies a signature on its own.
-    super::signed_host::check_signed_host(&parsed.signed_headers, false)?;
+    super::signed_host::check_signed_host(&parsed.signed_headers)?;
 
     // Build canonical request
     let creq = canonical::canonical_request(
