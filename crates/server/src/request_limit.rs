@@ -37,8 +37,9 @@ pub(crate) fn truncate_limit(body: &[u8], value: &mut Value) {
 
 /// The text of the number that the last top-level member `name` of the JSON
 /// object `body` holds, or `None` when that member holds no number. The scan
-/// never recurses. shortcut: a member name written with escapes is not
-/// matched; revisit if a client is seen to send one.
+/// never recurses. A name written with escapes is matched by what it spells
+/// (measured 2026-12-30: `"Li\u006dit": 1.99999999999999999999` returns 1
+/// item).
 fn top_level_number<'a>(body: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let skip_space = |mut at: usize| {
         while body.get(at).is_some_and(u8::is_ascii_whitespace) {
@@ -61,7 +62,7 @@ fn top_level_number<'a>(body: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
                 if depth == 1 && expect_name {
                     expect_name = false;
                     let colon = skip_space(i + 1);
-                    if body.get(start..i) == Some(name) && body.get(colon) == Some(&b':') {
+                    if body.get(colon) == Some(&b':') && spells(body.get(start - 1..=i), name) {
                         let value = skip_space(colon + 1);
                         let len = body[value..]
                             .iter()
@@ -82,6 +83,16 @@ fn top_level_number<'a>(body: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         i += 1;
     }
     found
+}
+
+/// Whether the JSON string `quoted`, quotes included, spells `name`.
+fn spells(quoted: Option<&[u8]>, name: &[u8]) -> bool {
+    let Some(quoted) = quoted else { return false };
+    let raw = &quoted[1..quoted.len() - 1];
+    if !raw.contains(&b'\\') {
+        return raw == name;
+    }
+    serde_json::from_slice::<String>(quoted).is_ok_and(|text| text.as_bytes() == name)
 }
 
 /// The number the JSON number `text` spells, truncated toward zero, as a
@@ -161,6 +172,12 @@ mod tests {
         assert_eq!(read(body), Some(1.0));
         let body = r#"{"s":"\"Limit\":9.5,","Limit":2.5}"#;
         assert_eq!(read(body), Some(2.0));
+        // A name written with escapes is read by what it spells.
+        assert_eq!(
+            read(r#"{"Li\u006dit":1.99999999999999999999E0}"#),
+            Some(1.0)
+        );
+        assert_eq!(read(r#"{"Limit":1.5,"\u004cimit":0.5}"#), Some(0.0));
         let int: Value = serde_json::from_str(r#"{"Limit":7}"#).unwrap();
         let mut kept = int.clone();
         truncate_limit(br#"{"Limit":7}"#, &mut kept);

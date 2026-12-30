@@ -45,6 +45,7 @@ pub(super) fn check_request(
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
     crate::query_key_values::validate_query_request_body(&body)?;
+    let validator_limit = crate::query_key_values::input_faults::validator_form(&body);
     crate::query_key_values::input_faults::read_limit_as_int32(&mut body);
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
@@ -269,11 +270,15 @@ pub(super) fn check_request(
     select_check?;
     // A missing key condition and the Select checks `handle_query` makes after
     // the table is read come ahead of a bad start key number (measured
-    // 2026-12-24).
+    // 2026-12-24), unless the request validator reads the `Limit`: then the
+    // number comes first (measured 2026-12-30 with `1.5`,
+    // `1.99999999999999999999E0` and `3000000000`).
     if let Err(fault) = crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())
     {
-        super::refuse_absent_key_condition(&input, input.key_condition_expression.is_some())?;
-        super::validate_select(&input)?;
+        if !validator_limit {
+            super::refuse_absent_key_condition(&input, input.key_condition_expression.is_some())?;
+            super::validate_select(&input)?;
+        }
         return Err(fault);
     }
     let projection_roots = match projection {
@@ -514,6 +519,37 @@ mod wiring_tests {
             let mut extra = extra;
             extra["ExclusiveStartKey"] = key.clone();
             assert!(text(fault(body(extra))).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_start_key_number_comes_first_beside_a_limit_the_validator_reads() {
+        let key = json!({"x": {"N": "bob"}});
+        let bob = "The parameter cannot be converted to a numeric value: bob";
+        // `1.0` is how the handler passes `1.99999999999999999999E0`.
+        for limit in [json!(1.5), json!(1.0), json!(3_000_000_000_u64)] {
+            let mut no_condition = json!({"TableName": "t", "ExclusiveStartKey": key});
+            no_condition["Limit"] = limit.clone();
+            let mut bodies = vec![no_condition];
+            for extra in [
+                json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+                json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
+                json!({"Select": "COUNT", "ProjectionExpression": "a"}),
+            ] {
+                let mut extra = extra;
+                extra["ExclusiveStartKey"] = key.clone();
+                extra["Limit"] = limit.clone();
+                bodies.push(body(extra));
+            }
+            for request in bodies {
+                assert!(
+                    matches!(
+                        fault(request.clone()),
+                        extenddb_core::error::DynamoDbError::ValidationException(text) if text == bob
+                    ),
+                    "{request}"
+                );
+            }
         }
     }
 

@@ -46,7 +46,7 @@ fn atg_empty(body: &Value) -> bool {
 
 /// Whether `Limit` is a number the request validator reads (see the module
 /// comment): a float, an exponent, or an integer outside int32.
-pub(super) fn validator_form(body: &Value) -> bool {
+pub(crate) fn validator_form(body: &Value) -> bool {
     body.get("Limit")
         .and_then(Value::as_number)
         .is_some_and(|n| n.as_i64().is_none_or(|i| i32::try_from(i).is_err()))
@@ -169,7 +169,8 @@ pub(crate) fn read_limit_as_int32(body: &mut Value) {
 /// wraps with the key (measured 2026-12-24: `{"L": [<33 levels>, {"N":
 /// "bob"}]}` answers the nesting text and `{"L": [{"N": "bob"}, <33
 /// levels>]}` the number text; a duplicate `NS` or `SS` member, an empty `SS`
-/// or `BS`, a `NULL` of false and an empty `N` text are wrapped too).
+/// or `BS`, a `NULL` of false and an empty `N` text are wrapped too). `M`
+/// members are visited in [`hash_map_order`].
 /// `depth` counts the `L` and `M` wrappers around `value` below the outermost
 /// one.
 pub(super) fn value_fault(value: &Value, depth: usize) -> Option<String> {
@@ -182,7 +183,7 @@ pub(super) fn value_fault(value: &Value, depth: usize) -> Option<String> {
     });
     let children: Vec<&Value> = match only {
         Some(("L", Value::Array(items))) => items.iter().collect(),
-        Some(("M", Value::Object(members))) => members.values().collect(),
+        Some(("M", Value::Object(members))) => hash_map_order(members),
         Some(("NULL", Value::Bool(false))) => return Some(NULL_FALSE.to_owned()),
         _ => {
             return first_fault(value, None, true).map(|fault| match fault {
@@ -197,6 +198,35 @@ pub(super) fn value_fault(value: &Value, depth: usize) -> Option<String> {
     children
         .into_iter()
         .find_map(|child| value_fault(child, depth + 1))
+}
+
+/// The values of `members` in the order a `java.util.HashMap` of default
+/// capacity, filled in written order, iterates them: by bucket, then in
+/// written order within a bucket. The service visits `M` members this way
+/// (measured 2026-12-30, us-east-1, twice each: `{"a": <bad number>, "p":
+/// <NULL false>}` answers the `NULL` text, `{"a": .., "q": ..}` the first
+/// written, and with 11 more members the table doubles and `a` comes first).
+/// shortcut: a bucket the map turns into a tree (8 names in one bucket of a
+/// table of 64 or more) keeps written order; revisit if one is measured.
+fn hash_map_order(members: &serde_json::Map<String, Value>) -> Vec<&Value> {
+    let mut capacity = 16usize;
+    while members.len() > capacity / 4 * 3 {
+        capacity *= 2;
+    }
+    let bucket = |name: &str| {
+        let hash = name.encode_utf16().fold(0i32, |h, unit| {
+            h.wrapping_mul(31).wrapping_add(i32::from(unit))
+        });
+        #[allow(clippy::cast_sign_loss)]
+        let hash = hash as u32;
+        (hash ^ (hash >> 16)) as usize & (capacity - 1)
+    };
+    let mut entries: Vec<(usize, &Value)> = members
+        .iter()
+        .map(|(name, value)| (bucket(name), value))
+        .collect();
+    entries.sort_by_key(|(bucket, _)| *bucket);
+    entries.into_iter().map(|(_, value)| value).collect()
 }
 
 const NULL_FALSE: &str = "One or more parameter values were invalid: Null attribute value types must have the value of true";

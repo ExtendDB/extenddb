@@ -284,6 +284,34 @@ fn every_value_fault_beside_a_non_int32_limit_names_its_key_in_document_order() 
             json!({"L": [{"N": "bob"}, nested(33)]}),
             "The parameter cannot be converted to a numeric value: bob".to_owned(),
         ),
+        // `M` members in hash map order: `p` before `a`, `a` and `q` (one
+        // bucket) as written, and `a` first once 13 members double the table.
+        (
+            json!({"M": {"b": nested(33), "a": {"N": "bob"}}}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
+        (
+            json!({"M": {"a": {"N": "bob"}, "p": {"NULL": false}}}),
+            format!("{invalid}Null attribute value types must have the value of true"),
+        ),
+        (
+            json!({"M": {"q": {"NULL": false}, "a": {"N": "bob"}}}),
+            format!("{invalid}Null attribute value types must have the value of true"),
+        ),
+        (
+            json!({"M": {"a": {"N": "bob"}, "q": {"NULL": false}}}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
+        (
+            json!({"M": (0..11)
+                .map(|i| (format!("f{i}"), json!({"N": "1"})))
+                .chain([
+                    ("a".to_owned(), json!({"N": "bob"})),
+                    ("p".to_owned(), json!({"NULL": false})),
+                ])
+                .collect::<serde_json::Map<_, _>>()}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
     ] {
         let values = json!({":p": {"S": "x"}, ":x": value});
         assert_eq!(
