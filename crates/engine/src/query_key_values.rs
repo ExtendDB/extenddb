@@ -356,7 +356,13 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     validate_names(body)?;
 
     if let Some(values) = values {
-        validate_expression_attribute_value_numbers(values, input_faults::validator_form(body))?;
+        let per_key = input_faults::validator_form(body);
+        // Beside such a `Limit`, a bad start key number comes ahead of a value
+        // fault (measured 2026-12-30 with `NULL: false` and an empty `SS`).
+        if per_key {
+            input_faults::start_key_numbers(body.get("ExclusiveStartKey"))?;
+        }
+        validate_expression_attribute_value_numbers(values, per_key)?;
     }
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }

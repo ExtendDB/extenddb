@@ -61,15 +61,28 @@ pub(super) fn check_request(
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
     let start_key = body.get("ExclusiveStartKey").cloned();
+    // The body without its start key, kept only when a start key number is
+    // bad, to tell whether a read fault lies outside the start key.
+    let rest = crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())
+        .is_err()
+        .then(|| {
+            let mut rest = body.clone();
+            rest.as_object_mut()
+                .map(|fields| fields.remove("ExclusiveStartKey"));
+            rest
+        });
     let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;
             // A bad number in the start key is reported ahead of its other
             // value faults, but after a member of the wrong JSON type
-            // (measured 2026-12-24).
+            // (measured 2026-12-24) and after a fault outside the start key,
+            // such as a `NULL` of false in a value (measured 2026-12-30).
             let fault = crate::deserialize_error(err);
-            if !matches!(fault, DynamoDbError::SerializationException(_)) {
+            if !matches!(fault, DynamoDbError::SerializationException(_))
+                && rest.is_some_and(|rest| crate::read_body::<QueryInput>(rest).is_ok())
+            {
                 crate::query_key_values::input_faults::start_key_numbers(start_key.as_ref())?;
             }
             return Err(fault);
@@ -569,6 +582,26 @@ mod wiring_tests {
                 ),
                 "{extra}"
             );
+        }
+    }
+
+    #[test]
+    fn a_value_fault_comes_ahead_of_a_start_key_number_unless_the_validator_reads_the_limit() {
+        let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+        let bob = "The parameter cannot be converted to a numeric value: bob";
+        for (value, text) in [
+            (json!({"NULL": false}), "Null attribute value types"),
+            (json!({"SS": []}), "An string set  may not be empty"),
+        ] {
+            let extra = json!({
+                "FilterExpression": "a = :x",
+                "ExpressionAttributeValues": {":p": {"S": "x"}, ":x": value},
+                "ExclusiveStartKey": key,
+            });
+            assert!(answer(extra.clone()).contains(text), "{extra}");
+            let mut limited = extra;
+            limited["Limit"] = json!(1.5);
+            assert_eq!(answer(limited), bob);
         }
     }
 

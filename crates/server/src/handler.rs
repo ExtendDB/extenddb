@@ -518,8 +518,14 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
-    if matches!(operation, "Query" | "ExecuteStatement") {
-        crate::request_limit::truncate_limit(body, &mut input);
+    if matches!(operation, "Query" | "ExecuteStatement")
+        && let Err(error) = crate::request_limit::truncate_limit(body, &mut input)
+    {
+        return Err(Refused {
+            error,
+            account_id: Some(account_id.to_string()),
+            table_name: None,
+        });
     }
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore

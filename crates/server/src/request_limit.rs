@@ -17,22 +17,56 @@
 
 use serde_json::Value;
 
+use extenddb_core::error::DynamoDbError;
+
 use crate::request_syntax::number_byte;
 
 /// Replace the `Limit` of `value`, the parse of `body`, with the whole number
 /// its text in `body` spells, still as a float, when `value` holds it as a
 /// float. The text is read from `body` with a byte scan, so a body that only
 /// parses with its numbers rewritten is read the same way.
-pub(crate) fn truncate_limit(body: &[u8], value: &mut Value) {
+///
+/// # Errors
+///
+/// `SerializationException` `Bad number format` for a text whose exponent or
+/// scale does not fit an int32, as the service answers (measured 2026-12-30:
+/// `1e-2147483647` is read, `1e-2147483648`, `0.5e-2147483649` and
+/// `0e99999999999999999999` are refused).
+pub(crate) fn truncate_limit(body: &[u8], value: &mut Value) -> Result<(), DynamoDbError> {
     if !matches!(value.get("Limit"), Some(Value::Number(n)) if n.is_f64()) {
-        return;
+        return Ok(());
     }
-    if let Some(number) = top_level_number(body, b"Limit")
-        .and_then(whole_part)
-        .and_then(serde_json::Number::from_f64)
-    {
+    let Some(text) = top_level_number(body, b"Limit") else {
+        return Ok(());
+    };
+    if !scale_fits(text) {
+        return Err(DynamoDbError::SerializationException(
+            "Bad number format".to_owned(),
+        ));
+    }
+    if let Some(number) = whole_part(text).and_then(serde_json::Number::from_f64) {
         value["Limit"] = Value::Number(number);
     }
+    Ok(())
+}
+
+/// Whether the exponent of the JSON number `text`, and its digits after the
+/// point less that exponent, each fit an int32.
+fn scale_fits(text: &[u8]) -> bool {
+    let Some(at) = text.iter().position(|b| matches!(b, b'e' | b'E')) else {
+        return true;
+    };
+    let fraction = text[..at]
+        .iter()
+        .position(|b| *b == b'.')
+        .map_or(0, |point| at - point - 1);
+    std::str::from_utf8(&text[at + 1..])
+        .ok()
+        .and_then(|exponent| exponent.parse::<i32>().ok())
+        .is_some_and(|exponent| {
+            i64::try_from(fraction)
+                .is_ok_and(|fraction| i32::try_from(fraction - i64::from(exponent)).is_ok())
+        })
 }
 
 /// The text of the number that the last top-level member `name` of the JSON
@@ -132,8 +166,24 @@ mod tests {
 
     fn read(body: &str) -> Option<f64> {
         let mut value: Value = serde_json::from_str(body).unwrap();
-        truncate_limit(body.as_bytes(), &mut value);
+        truncate_limit(body.as_bytes(), &mut value).unwrap();
         value["Limit"].as_f64()
+    }
+
+    #[test]
+    fn an_exponent_or_scale_past_int32_is_a_bad_number() {
+        for (text, fits) in [
+            ("1e-2147483647", true),
+            ("1.5e+5", true),
+            ("1e-2147483648", false),
+            ("0.5e-2147483649", false),
+            ("0e99999999999999999999", false),
+        ] {
+            let body = format!(r#"{{"Limit":{text}}}"#);
+            let mut value: Value = serde_json::from_str(&body).unwrap();
+            let read = truncate_limit(body.as_bytes(), &mut value);
+            assert_eq!(read.is_ok(), fits, "{text}");
+        }
     }
 
     #[test]
@@ -165,7 +215,8 @@ mod tests {
         truncate_limit(
             br#"{"Zzz": 01, "Limit" : 00.99999999999999999999}"#,
             &mut value,
-        );
+        )
+        .unwrap();
         assert_eq!(value["Limit"].as_f64(), Some(0.0));
         // The last member of that name, and never one in a nested object.
         let body = r#"{"Limit":5.5,"x":{"Limit":7.5},"Limit":1.99999999999999999999}"#;
@@ -180,7 +231,7 @@ mod tests {
         assert_eq!(read(r#"{"Limit":1.5,"\u004cimit":0.5}"#), Some(0.0));
         let int: Value = serde_json::from_str(r#"{"Limit":7}"#).unwrap();
         let mut kept = int.clone();
-        truncate_limit(br#"{"Limit":7}"#, &mut kept);
+        truncate_limit(br#"{"Limit":7}"#, &mut kept).unwrap();
         assert_eq!(kept, int);
     }
 }
