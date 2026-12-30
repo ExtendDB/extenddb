@@ -67,10 +67,11 @@
 //!   storage, which binds only the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
-//!   map inside `Value '...'`; the first offending key the parsed map yields
-//!   is rendered alone here, which is the first in request order: this crate
-//!   turns on `serde_json`'s `preserve_order` feature. A key that is an ARN
-//!   takes the ARN constraint list (`arn_gate::MAP_KEYS_ARN`).
+//!   map inside `Value '...'`, as compact JSON (`request_items_quote`). The
+//!   first offending key the parsed map yields decides the sentence, which is
+//!   the first in request order: this crate turns on `serde_json`'s
+//!   `preserve_order` feature. A key that is an ARN takes the ARN constraint
+//!   list (`arn_gate::MAP_KEYS_ARN`).
 //! - ARN-shaped values: see `arn_gate`.
 //! - A RestoreTableFromBackup `TargetTableName` outside the pattern gets the
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
@@ -130,6 +131,7 @@ use serde_json::Value;
 use crate::arn_gate::{self, PATTERN, in_pattern};
 use crate::authz_resource::cross_account;
 use crate::authz_resource::sub_resource_name::is_denied_name;
+use crate::request_items_quote;
 
 const LIST_STREAMS_NAME: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
@@ -141,11 +143,24 @@ const NAME_BOUNDS: (usize, usize) = (3, 255);
 
 /// The operations that count a table name in UTF-16 code units when they
 /// choose its length clause, so a character above U+FFFF counts twice
-/// (measured 2026-11-14 and 2026-11-18). The gate counts characters for every
-/// other operation. The service counts characters on GetItem and PutItem with
+/// (measured 2026-11-14 and 2026-11-18, and on 2026-12-24 for the time to
+/// live and backup operations). The gate counts characters for every other
+/// operation. The service counts characters on GetItem and PutItem with
 /// their `Key` or `Item`, Query, Scan and TransactWriteItems (measured
-/// 2026-11-18), and on ListTables (measured 2026-11-25).
-const UTF16_LENGTH: [&str; 4] = ["CreateTable", "DeleteTable", "DescribeTable", "UpdateTable"];
+/// 2026-11-18), on ListTables (measured 2026-11-25), and on DeleteItem and
+/// UpdateItem with their `Key` (measured 2026-12-24).
+const UTF16_LENGTH: [&str; 10] = [
+    "CreateTable",
+    "DeleteTable",
+    "DescribeTable",
+    "UpdateTable",
+    "DescribeTimeToLive",
+    "UpdateTimeToLive",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "CreateBackup",
+    "ListBackups",
+];
 
 /// Refuse a table name outside the service's character pattern, in any field
 /// the operation carries one, before the name is used in any lookup. A
@@ -182,6 +197,16 @@ pub(crate) fn check_table_name_chars(
         "DescribeBackup" | "DeleteBackup" => {
             string_member(input, "BackupArn")?;
             with_str(input, "BackupArn", arn_gate::check_backup_arn)
+        }
+        "CreateBackup" => {
+            extenddb_engine::check_create_backup_member_types(input)?;
+            check_name(
+                input.get("TableName"),
+                "tableName",
+                operation,
+                account_id,
+                region,
+            )
         }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
@@ -432,9 +457,9 @@ fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
 
 /// A `RequestItems` key outside the pattern, or an ARN key that the ARN rules
 /// refuse. The sentence from `at 'requestItems'` onward is the service's; the
-/// offending key alone is rendered where the service renders the whole map.
-/// The engine handlers give a key of a bad length the same sentence, after
-/// the request is read.
+/// whole map is quoted as the service quotes it. The engine handlers give a
+/// key of a bad length the same sentence, after the request is read, and
+/// quote the key alone (#1056).
 ///
 /// `BatchWriteItem` refuses a `table/` ARN key for its account segment only
 /// when the segment carries U+0000; any other bad account segment is passed on to the
@@ -482,10 +507,20 @@ fn check_request_items_keys(
                 Some(_) => true,
             };
             if refused {
-                return Err(one_error(key, "requestItems", arn_gate::MAP_KEYS_ARN));
+                return Err(request_items_quote::refusal(
+                    operation,
+                    input,
+                    map,
+                    arn_gate::MAP_KEYS_ARN,
+                ));
             }
         } else if !in_pattern(key) {
-            return Err(one_error(key, "requestItems", MAP_KEYS_NAME));
+            return Err(request_items_quote::refusal(
+                operation,
+                input,
+                map,
+                MAP_KEYS_NAME,
+            ));
         }
     }
     Ok(())
@@ -1066,6 +1101,35 @@ mod tests {
         }
     }
 
+    /// Measured on DynamoDB on 25 Dec 2026: a `CreateBackup` `TableName` or
+    /// `BackupName` of another JSON type is answered ahead of a name outside
+    /// the pattern and of a table ARN of another account or region.
+    #[test]
+    fn a_create_backup_member_of_another_json_type_is_answered_first() {
+        let number = "NUMBER_VALUE cannot be converted to String";
+        for input in [
+            json!({ "TableName": "a!", "BackupName": 5 }),
+            json!({ "TableName": "", "BackupName": 5 }),
+            json!({ "TableName": format!("{ARN}x"), "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/abc", "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-west-9:123456789012:table/abc", "BackupName": 5 }),
+            json!({ "TableName": 5, "BackupName": "a!" }),
+        ] {
+            match chars("CreateBackup", &input) {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, number, "{input}"),
+                other => panic!("{input}: unexpected answer {other:?}"),
+            }
+        }
+        // A string pair is left to the name checks.
+        assert!(matches!(
+            chars(
+                "CreateBackup",
+                &json!({ "TableName": "a!", "BackupName": "bk" })
+            ),
+            Err(DynamoDbError::ValidationException(_))
+        ));
+    }
+
     /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
     /// `VectorIndexOverride` and the entries of the index lists:
     /// with a target name the gate refuses, an override member of another JSON
@@ -1379,14 +1443,22 @@ mod tests {
                     json!({ "RequestItems": { k.as_str(): {} } })
                 )
                 .unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN)
+                one(
+                    &json!({ k.as_str(): {} }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                )
             );
         }
         let k = key("1234\u{0}");
         for op in ["BatchWriteItem", "BatchGetItem"] {
             assert_eq!(
                 message(op, json!({ "RequestItems": { k.as_str(): [] } })).unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN),
+                one(
+                    &json!({ k.as_str(): [] }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                ),
                 "{op}"
             );
         }
@@ -1409,7 +1481,11 @@ mod tests {
             for op in ["BatchGetItem", "BatchWriteItem"] {
                 assert_eq!(
                     message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
-                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    one(
+                        &json!({ key: {} }).to_string(),
+                        "requestItems",
+                        arn_gate::MAP_KEYS_ARN
+                    ),
                     "{op} {key}"
                 );
             }
@@ -1419,10 +1495,14 @@ mod tests {
     #[test]
     fn batch_request_items_keys_are_refused_at_request_items() {
         for op in ["BatchWriteItem", "BatchGetItem"] {
+            // The service quoted the two keys in either order (measured 2026-12-24);
+            // the request's order is ExtendDB's choice.
             let m = message(op, json!({ "RequestItems": { "ok": {}, NUL: {} } })).expect("refused");
-            assert_eq!(m, one(NUL, "requestItems", MAP_KEYS_NAME));
+            let whole = json!({ "ok": {}, NUL: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", MAP_KEYS_NAME));
             let m = message(op, json!({ "RequestItems": { ARN: {} } })).expect("refused");
-            assert_eq!(m, one(ARN, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ ARN: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             assert!(message(op, json!({ "RequestItems": { "ok": {} } })).is_none());
             assert!(message(op, json!({ "RequestItems": [] })).is_none());
         }
@@ -1461,7 +1541,8 @@ mod tests {
         ];
         for (row, (account, segment, get_refused, write_refused)) in rows.into_iter().enumerate() {
             let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
-            let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ key.as_str(): {} }).to_string();
+            let refused = Some(one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             let input = json!({ "RequestItems": { key.as_str(): {} } });
             assert_eq!(
                 message("BatchGetItem", input.clone()),
@@ -1674,21 +1755,38 @@ mod tests {
         }
     }
 
-    /// Issue #1019 (measured 2026-11-14 and 2026-11-18), with Query and Scan as
-    /// operations that keep the character count. U+1F600 followed by `a` (3
-    /// code units) and 127 U+1F600 followed by `a` (255 code units) sit on the
-    /// two bounds.
+    /// Issues #1019 (measured 2026-11-14 and 2026-11-18) and #1128 (measured
+    /// 2026-12-24), with Query and Scan as operations that keep the character
+    /// count. U+1F600 followed by `a` (3 code units) and 127 U+1F600 followed
+    /// by `a` (255 code units) sit on the two bounds, and 254 `a` followed by
+    /// U+1F600 (255 characters) is one code unit over.
     #[test]
-    fn four_operations_count_a_name_in_utf16_code_units() {
+    fn utf16_operations_count_a_name_in_code_units() {
         let long = Some("Member must have length less than or equal to 255");
-        let utf16 = ["CreateTable", "DescribeTable", "DeleteTable", "UpdateTable"];
+        // Written out rather than read from `UTF16_LENGTH`, so an operation
+        // dropped from the list fails here.
+        let utf16 = [
+            "CreateTable",
+            "DescribeTable",
+            "DeleteTable",
+            "UpdateTable",
+            "DescribeTimeToLive",
+            "UpdateTimeToLive",
+            "DescribeContinuousBackups",
+            "UpdateContinuousBackups",
+            "CreateBackup",
+            "ListBackups",
+        ];
         let (emoji, e_acute) = ("\u{1F600}", "\u{e9}");
         // (operations, name, the clause listed before the pattern clause)
         let rows = [
             (&utf16[..], emoji.repeat(2), None),
             (&utf16[..], format!("{emoji}a"), None),
+            (&utf16[..], format!("a{emoji}"), None),
+            (&utf16[..], format!("{emoji}\u{0}"), None),
             (&utf16[..], format!("{}a", emoji.repeat(127)), None),
             (&utf16[..], emoji.repeat(128), long),
+            (&utf16[..], format!("{}{emoji}", "a".repeat(254)), long),
             (&utf16[..], e_acute.repeat(200), None),
             (&["Query", "Scan"][..], emoji.repeat(128), None),
         ];
