@@ -209,8 +209,7 @@ async fn check_role_authorization(
         wrap_created_at(cache.fetch_role_created_at(account_id, role_name)),
     )?;
 
-    // The service names a role session by its STS ARN, in condition keys and
-    // in a denial alike.
+    // The service names a refused role session by its STS ARN in the denial.
     let principal = format!("arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}");
     let mut params = params;
     params.principal_arn = Some(principal.clone());
