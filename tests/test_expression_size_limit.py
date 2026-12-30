@@ -350,7 +350,6 @@ class TestExpressionSizeLimit:
             )
         err = exc_info.value.response["Error"]
         assert err["Code"] == "ValidationException"
-        # Projection has no "expression size: N" suffix.
         assert err["Message"] == f"Invalid ProjectionExpression: {PREFIX}"
 
     def test_projection_at_limit_ok(self, dynamodb_client, hash_table):
