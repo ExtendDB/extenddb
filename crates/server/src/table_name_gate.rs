@@ -26,8 +26,10 @@
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
 //!   TransactWriteItems lists the pattern clause first for each member, and
-//!   the faults of all members in request order (measured 2026-11-18 and
-//!   2026-12-28).
+//!   the faults of each member in request order, up to the first refused
+//!   table ARN (#1487). It skips an own-account ARN whose table segment has a
+//!   bad length, which the service lists as a third fault (measured
+//!   2026-11-18, 2026-12-28 and 2026-12-30).
 //!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
