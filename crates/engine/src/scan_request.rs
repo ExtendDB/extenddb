@@ -139,10 +139,23 @@ fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), Dynamo
 /// which the service reports ahead of the `Select` enum (measured
 /// 2026-12-29). A body that does not deserialize without its `Select` keeps
 /// the `Select` answer, as the service gives it ahead of those faults.
+///
+/// The expression checks do not read `ExclusiveStartKey`, so it is left out
+/// when the service can read each of its values as one type. Beside an empty
+/// set, a repeated set member or a NULL of false there, the service answers
+/// the expression fault, and beside a value with two type descriptors, the
+/// `Select` text (measured 2026-12-30, each request twice).
 fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
     let mut rest = body.clone();
     let members = rest.as_object_mut()?;
     members.remove("Select");
+    if members
+        .get("ExclusiveStartKey")
+        .and_then(Value::as_object)
+        .is_some_and(|key| !key.values().any(unreadable))
+    {
+        members.remove("ExclusiveStartKey");
+    }
     // shortcut: the `AttributesToGet` checks the service makes ahead of
     // `Select` are not made here (#3046), so it keeps the `Select` answer.
     members.remove("AttributesToGet");

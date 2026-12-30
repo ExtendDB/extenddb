@@ -7,10 +7,12 @@ The undefined placeholder, unused name and value, projection and filter
 syntax and ``ScanFilter`` comparison operator checks come ahead of the
 ``Select`` enum, and the ``Select`` enum comes ahead of the Segment pairing
 and the table lookup. A body that does not deserialize without its
-``Select`` answers the ``Select`` enum. The ``Select`` combination checks come
+``Select`` answers the ``Select`` enum, except that an empty set, a repeated
+set member or a NULL of false in ``ExclusiveStartKey`` leaves the expression
+fault first. The ``Select`` combination checks come
 after the unused name and value checks. Every expected text was measured on
-Amazon DynamoDB on 2026-12-29 (us-east-1, a table that does not exist, each
-request sent twice with the same answer both times).
+Amazon DynamoDB on 2026-12-29 and 2026-12-30 (us-east-1, a table that does
+not exist, each request sent twice with the same answer both times).
 
 The service answers these faults ahead of the IAM decision: a table ARN in
 another account gets the same answers. The denied caller of the last test is
@@ -70,6 +72,15 @@ ROWS = [
      {"FilterExpression": " AND ".join(["a = :v"] * 301), "ExpressionAttributeValues": V,
       "Segment": 5, "TotalSegments": 2},
      "Invalid FilterExpression: The expression contains too many operators; operator count: 601"),
+    ("undefined-value-and-empty-set-start-key",
+     {"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": []}}}, UNDEF),
+    ("projection-syntax-and-null-false-start-key",
+     {"ProjectionExpression": "a,,b", "ExclusiveStartKey": {"pk": {"NULL": False}}},
+     'Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b"'),
+    ("unused-name-and-repeated-member-start-key",
+     {"FilterExpression": "a = :v", "ExpressionAttributeValues": V,
+      "ExpressionAttributeNames": {"#u": "x"}, "ExclusiveStartKey": {"pk": {"SS": ["a", "a"]}}},
+     "Value provided in ExpressionAttributeNames unused in expressions: keys: {#u}"),
 ]
 
 
@@ -114,6 +125,8 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
                   "ExpressionAttributeNames": {"#n": None}}, id="null-name"),
     pytest.param({"FilterExpression": "a = :v",
                   "ExpressionAttributeValues": {":v": {"S": "x", "N": "1"}}}, id="unreadable-value"),
+    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}},
+                 id="two-types-start-key"),
 ])
 def test_select_enum_is_reported(dynamodb_client_no_validation, extra):
     assert _scan_error(

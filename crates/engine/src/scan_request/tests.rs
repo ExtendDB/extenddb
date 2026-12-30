@@ -676,7 +676,8 @@ fn unicode_decimal_digits_pass_the_number_check() {
     }
 }
 
-/// Measured 2026-12-29 (us-east-1, each request twice): beside an invalid
+/// Measured 2026-12-29 and 2026-12-30 (us-east-1, each request twice), except
+/// the last row: beside an invalid
 /// `Select`, a fault of the expression members answers first, and a body
 /// whose expression members pass, or that does not deserialize without its
 /// `Select`, answers the `Select` enum.
@@ -703,6 +704,14 @@ fn an_invalid_select_answers_after_the_expression_checks() {
             json!({"ExpressionAttributeValues": {":v": {"S": "x"}}}),
             "ExpressionAttributeValues can only be specified when using expressions",
         ),
+        (
+            json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": []}}}),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :undef",
+        ),
+        (
+            json!({"ProjectionExpression": "a,,b", "ExclusiveStartKey": {"pk": {"NULL": false}}}),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\"",
+        ),
     ] {
         let mut body = json!({"TableName": "t", "Select": "NOPE"});
         body.as_object_mut()
@@ -718,7 +727,7 @@ fn an_invalid_select_answers_after_the_expression_checks() {
         json!({"ProjectionExpression": "a", "ConsistentRead": "yes"}),
         json!({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
         json!({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}, "ConditionalOperator": "XOR"}),
-        json!({"FilterExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}, "AttributesToGet": []}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}}),
     ] {
         let mut body = json!({"TableName": "t", "Select": "NOPE"});
         body.as_object_mut()
@@ -726,4 +735,9 @@ fn an_invalid_select_answers_after_the_expression_checks() {
             .extend(member.as_object().unwrap().clone());
         assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
     }
+    // Not a measured answer: the service answers the `AttributesToGet` length
+    // text here (#3046). This row pins the current answer.
+    let body = json!({"TableName": "t", "Select": "NOPE", "FilterExpression": "a = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}, "AttributesToGet": []});
+    assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
 }
