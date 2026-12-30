@@ -7,7 +7,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
+    stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -34,9 +35,16 @@ const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
 /// Returns HTTP 500 for a `ShardFilter` without `Type` or `ShardId`, as the
 /// service does (`streams/describe_filter.rs`).
 pub async fn handle_describe_stream(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // An absent or null StreamArn is answered as an empty one, after any
+    // member of the wrong type (measured 2026-12-18).
+    if let Some(members) = body.as_object_mut()
+        && members.get("StreamArn").is_none_or(Value::is_null)
+    {
+        members.insert("StreamArn".to_owned(), Value::String(String::new()));
+    }
     let filter = describe_filter::read(&body);
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
@@ -667,10 +675,23 @@ pub async fn handle_get_records(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // Before the typed parse and the Limit checks, so a Limit of any JSON
+    // number gets the iterator's answer (measured 2026-12-18 and 2026-12-23).
+    if body
+        .as_object()
+        .is_some_and(|members| members.get("ShardIterator").is_none_or(Value::is_null))
+    {
+        return Err(get_records_iterator_fault(&body));
+    }
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    let Some(shard_iterator) = input.shard_iterator.as_deref() else {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::MISSING_SHARD_ITERATOR.to_owned(),
+        ));
+    };
 
-    let it = decode_shard_iterator(&input.shard_iterator)
+    let it = decode_shard_iterator(shard_iterator)
         .ok_or_else(|| DynamoDbError::ValidationException("Invalid ShardIterator".to_owned()))?;
 
     // Check iterator expiration (15 minutes).
@@ -705,7 +726,7 @@ pub async fn handle_get_records(
         return Err(no_stream_arn_error(&it));
     };
 
-    let limit = get_records_limit(input.limit, &input.shard_iterator)?;
+    let limit = get_records_limit(input.limit, shard_iterator)?;
 
     // All iterator types are resolved to AFTER_SEQUENCE_NUMBER at
     // GetShardIterator time. Empty seq means "read from beginning".
@@ -778,6 +799,7 @@ pub async fn handle_get_records(
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {
         r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
+        report_size_bytes(&mut r.dynamodb);
     }
 
     let output = GetRecordsOutput {
@@ -785,6 +807,14 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
+}
+
+/// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
+/// record carries. The stored value is the item size, which only the page
+/// total reads (`records_in_page`).
+fn report_size_bytes(data: &mut StreamRecordData) {
+    data.size_bytes =
+        stream_record_size_bytes(&data.keys, data.new_image.as_ref(), data.old_image.as_ref());
 }
 
 /// The answer for a token that carries no stream ARN, the same one
@@ -910,6 +940,8 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 }
 
 mod describe_filter;
+mod get_records_iterator;
+pub use get_records_iterator::get_records_iterator_fault;
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]
@@ -917,3 +949,6 @@ mod tests;
 
 #[cfg(all(test, feature = "partiql"))]
 mod describe_limit_tests;
+
+#[cfg(all(test, feature = "partiql"))]
+mod missing_member_tests;
