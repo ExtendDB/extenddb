@@ -376,8 +376,14 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
     "ReturnValuesOnConditionCheckFailure",
 ];
 
+/// The members of a `CreateBackup` whose JSON type the engine checks
+/// (`extenddb_engine::check_create_backup_member_types`).
+const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupName"];
+
 /// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
-/// parsed `ExecuteStatement` `value` that `serde_json` reads as an `f64` but
+/// parsed `ExecuteStatement` `value` (of
+/// `CREATE_BACKUP_NUMBER_CHECKED_MEMBERS` for a `CreateBackup`, and of no
+/// member for another `operation`) that `serde_json` reads as an `f64` but
 /// the service reads as an integer: `-0` and an integer past `u64` or below
 /// `i64`. The service names the token's kind in its refusal (`NUMBER_VALUE` or
 /// `DECIMAL_VALUE`, see `extenddb_core::serde_helpers::is_decimal_token`), and
@@ -391,12 +397,17 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 /// ending in a `.` (`1.`) are a decimal, as the service reads their token
 /// (measured 2026-12-17 for `NextToken` and `ConsistentRead`); such a member is
 /// written as an `f64`. Its value is never used.
-pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
+pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Value) {
+    let checked: &[&str] = match operation {
+        "ExecuteStatement" => &NUMBER_CHECKED_MEMBERS,
+        "CreateBackup" => &CREATE_BACKUP_NUMBER_CHECKED_MEMBERS,
+        _ => return,
+    };
     let Some(members) = value.as_object_mut() else {
         return;
     };
     let is_number = Value::is_number;
-    if !NUMBER_CHECKED_MEMBERS
+    if !checked
         .iter()
         .any(|name| members.get(*name).is_some_and(is_number))
     {
@@ -406,7 +417,7 @@ pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
     // and each dropped `.` kept as `.0`, so the text still names a decimal.
     let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?));
     let Some(texts) = texts else { return };
-    for name in NUMBER_CHECKED_MEMBERS {
+    for &name in checked {
         if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
             && let Value::Number(n) = member
         {
@@ -796,7 +807,7 @@ mod tests {
     /// `true` for a decimal (an `f64`).
     fn marked_kinds(body: &str) -> Vec<(String, bool)> {
         let mut value: Value = serde_json::from_str(body).unwrap();
-        mark_integer_members(body.as_bytes(), &mut value);
+        mark_integer_members("ExecuteStatement", body.as_bytes(), &mut value);
         value
             .as_object()
             .unwrap()
@@ -867,12 +878,49 @@ mod tests {
         );
         // A number the body rewrites is read as rewritten: `-` is the integer 0.
         let mut value = serde_json::json!({"NextToken": 0.5});
-        mark_integer_members(br#"{"NextToken": -}"#, &mut value);
+        mark_integer_members("ExecuteStatement", br#"{"NextToken": -}"#, &mut value);
         assert!(value["NextToken"].is_u64());
         // A duplicate member is read as `Value` reads it, the last text.
         assert_eq!(
             marked_kinds(r#"{"NextToken": 1e20, "NextToken": 100000000000000000000}"#),
             [("NextToken".to_owned(), false)]
+        );
+    }
+
+    /// A `CreateBackup` marks its `TableName` and `BackupName`, which the
+    /// service answers `NUMBER_VALUE` for `-0` (measured on 25 Dec 2026), and
+    /// no `ExecuteStatement` member; another operation marks nothing.
+    #[test]
+    fn a_create_backup_marks_its_name_members() {
+        let kinds = |operation: &str, body: &str| {
+            let mut value: Value = serde_json::from_str(body).unwrap();
+            mark_integer_members(operation, body.as_bytes(), &mut value);
+            value
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
+                .collect::<Vec<_>>()
+        };
+        let body = r#"{"TableName": -0, "BackupName": 100000000000000000000, "NextToken": -0}"#;
+        assert_eq!(
+            kinds("CreateBackup", body),
+            [
+                ("TableName".to_owned(), false),
+                ("BackupName".to_owned(), false),
+                ("NextToken".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            kinds("CreateBackup", r#"{"TableName": 1e2, "BackupName": 5.0}"#),
+            [
+                ("TableName".to_owned(), true),
+                ("BackupName".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            kinds("ListBackups", r#"{"TableName": -0}"#),
+            [("TableName".to_owned(), true)]
         );
     }
 
@@ -885,7 +933,7 @@ mod tests {
         let kinds = |body: &str| {
             let depth = nesting_depth(body.as_bytes());
             let mut value = parse_request_value(body.as_bytes(), depth).unwrap();
-            mark_integer_members(body.as_bytes(), &mut value);
+            mark_integer_members("ExecuteStatement", body.as_bytes(), &mut value);
             value
                 .as_object()
                 .unwrap()
