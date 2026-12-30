@@ -124,8 +124,10 @@ pub(crate) async fn handle_compared_transact_write_items(
     //      Delete, only with a ConditionExpression) and of its key or item, a
     //      Put's item nesting, the nesting of the item's
     //      ExpressionAttributeValues (with the same exception), expression
-    //      grammar, the semantic walk, unused names and values, then for a
-    //      Put the item size (top-level ValidationException),
+    //      grammar, the semantic walk, the operator count of each condition,
+    //      the UpdateExpression, unused names and values, the size of the
+    //      condition with its names and values, then for a Put the item size
+    //      (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the

@@ -136,6 +136,11 @@ class TestTransactWriteOperatorCount:
         }
         assert _validation(_transact(dynamodb_client, member)) == f"{TOO_MANY}301"
 
+    def test_the_count_beats_the_put_item_size(self, dynamodb_client, table):
+        member = _member("Put", table, chain("#v = :v", 151))
+        member["Put"]["Item"] = {**ABSENT, "big": {"S": "x" * 410000}}
+        assert _validation(_transact(dynamodb_client, member)) == f"{TOO_MANY}301"
+
     def test_the_count_beats_a_missing_table_and_later_members(
         self, dynamodb_client, table, unique_table_name
     ):
