@@ -25,6 +25,8 @@ from raw_signed_request import client_post, signed_post
 from test_tag_request_conditions import _user_with_key
 
 OBJECT = "Start of structure or map found where not expected"
+NUMBER = "NUMBER_VALUE cannot be converted to String"
+STREAM = [True, "NEW_IMAGE"]
 BACKUP_ARN = "arn:aws:dynamodb:us-east-1:123456789012:table/t/backup/01766000000000-abcdefab"
 
 
@@ -79,6 +81,27 @@ CREATE = [
     pytest.param({"Tags": [[]]}, None, id="empty-tag-array"),
     pytest.param({"SSESpecification": {"Enabled": {"x": None}}}, OBJECT, id="sse-enabled-object"),
     pytest.param({"StreamSpecification": {"StreamEnabled": {"x": None}}}, OBJECT, id="stream-enabled-object"),
+    pytest.param({"VectorIndexes": [["v"]]}, None, id="vector-entry-array"),
+    # A member of the wrong JSON type ahead of the form answers first, also
+    # one that ExtendDB does not otherwise read (measured 2026-12-30).
+    pytest.param({"GlobalTableSettingsReplicationMode": 5, "Tags": [["k", "v"]]}, NUMBER,
+                 id="replication-mode-number-then-tags-array"),
+    pytest.param({"GlobalTableSettingsReplicationMode": [1], "StreamSpecification": STREAM}, None,
+                 id="replication-mode-array-then-stream-array"),
+    pytest.param({"GlobalTableSettingsReplicationMode": True, "Tags": [["k", "v"]]},
+                 "TRUE_VALUE cannot be converted to String", id="replication-mode-true-then-tags-array"),
+    pytest.param({"GlobalTableSourceArn": 5, "Tags": [["k", "v"]]}, NUMBER, id="source-arn-number-then-tags-array"),
+    pytest.param({"ResourcePolicy": 5, "Tags": [["k", "v"]]}, NUMBER, id="policy-number-then-tags-array"),
+    pytest.param({"SSESpecification": "x", "Tags": [["k", "v"]]}, "Unexpected field type",
+                 id="sse-string-then-tags-array"),
+    pytest.param({"ProvisionedThroughput": {"ReadCapacityUnits": "x", "WriteCapacityUnits": 1},
+                  "StreamSpecification": STREAM}, "STRING_VALUE cannot be converted to Long",
+                 id="capacity-string-then-stream-array"),
+    pytest.param({"DeletionProtectionEnabled": 5, "StreamSpecification": STREAM},
+                 "NUMBER_VALUE cannot be converted to Boolean", id="flag-number-then-stream-array"),
+    pytest.param({"Tags": ["x"], "StreamSpecification": STREAM}, "Unexpected value type in payload",
+                 id="tag-string-then-stream-array"),
+    pytest.param({"Tags": {}, "StreamSpecification": STREAM}, OBJECT, id="tags-object-then-stream-array"),
 ]
 
 
@@ -110,6 +133,19 @@ UPDATE = [
     pytest.param({"GlobalSecondaryIndexUpdates": [
         None, {"Update": {"IndexName": "gsi", "ProvisionedThroughput": [1, 1]}}]}, None,
         id="null-then-index-update-throughput-array"),
+    pytest.param({"MultiRegionConsistency": 5, "StreamSpecification": STREAM}, NUMBER,
+                 id="consistency-number-then-stream-array"),
+    pytest.param({"GlobalTableWitnessUpdates": "x", "StreamSpecification": STREAM}, "Unexpected field type",
+                 id="witness-string-then-stream-array"),
+    pytest.param({"DisassociationProtectionEnabled": "nope", "StreamSpecification": STREAM},
+                 "Unexpected token received from parser", id="disassociation-string-then-stream-array"),
+    pytest.param({"ReplicaUpdates": [5], "StreamSpecification": STREAM}, "Unexpected value type in payload",
+                 id="replica-number-then-stream-array"),
+    pytest.param({"StreamSpecification": {"StreamEnabled": True, "StreamViewType": {"NEW_IMAGE": None}}},
+                 OBJECT, id="stream-view-type-object"),
+    pytest.param({"BillingMode": {"PROVISIONED": None},
+                  "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}},
+                 OBJECT, id="billing-mode-object-with-throughput"),
 ]
 
 
@@ -124,6 +160,54 @@ def table(dynamodb_client):
 def test_update_table_refuses_ahead_of_the_table(dynamodb_client, table, exists, members, message):
     name = table if exists else f"extenddb-test-{uuid.uuid4().hex[:12]}"
     _refused(client_post(dynamodb_client, "UpdateTable", {"TableName": name, **members}), message)
+    if exists:
+        described = dynamodb_client.describe_table(TableName=table)["Table"]
+        assert described.get("BillingModeSummary", {}).get("BillingMode") == "PAY_PER_REQUEST", described
+        assert "StreamSpecification" not in described, described
+
+
+def test_another_accounts_arn_gets_the_read_refusal(dynamodb_client):
+    arn = "arn:aws:dynamodb:us-east-1:111122223333:table/extenddb-test-foreign"
+    _refused(client_post(dynamodb_client, "UpdateTable", {"TableName": arn, "StreamSpecification": STREAM}), None)
+    _refused(client_post(dynamodb_client, "TagResource", {"ResourceArn": arn, "Tags": [["k", "v"]]}), None)
+
+
+NULL_TAG = [
+    pytest.param([None], "Tag cannot be null", id="null"),
+    pytest.param([None, {"Key": "k!", "Value": "v"}], "Tag cannot be null", id="null-then-bad-key"),
+    pytest.param([{"Key": "k!", "Value": "v"}, None], "The Tag Key provided is invalid, Key: k!",
+                 id="bad-key-then-null"),
+    pytest.param([{"Key": "k", "Value": "v"}, {"Key": "k", "Value": "v"}, None],
+                 "Duplicate Tag Keys provided as input: Duplicate Tag Key found k", id="repeated-key-then-null"),
+]
+
+
+def _invalid(answer: tuple[int, dict], message: str) -> None:
+    status, body = answer
+    assert status == 400, body
+    assert body.get("__type", "").endswith("#ValidationException"), body
+    assert body.get("message", body.get("Message")) == message, body
+
+
+@pytest.mark.parametrize("tags,message", NULL_TAG)
+def test_a_null_tag_is_refused_among_the_tag_checks(dynamodb_client, table, tags, message):
+    # Ahead of a TableClass outside its set, in either order (measured 2026-12-30).
+    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    for members in ({"Tags": tags, "TableClass": "BAD"}, {"TableClass": "BAD", "Tags": tags}):
+        _invalid(client_post(dynamodb_client, "CreateTable", _create(name, **members)), message)
+    assert name not in dynamodb_client.list_tables()["TableNames"]
+    arn = dynamodb_client.describe_table(TableName=table)["Table"]["TableArn"]
+    missing = arn.rsplit("/", 1)[0] + f"/extenddb-test-{uuid.uuid4().hex[:12]}"
+    for resource in (arn, missing):
+        _invalid(client_post(dynamodb_client, "TagResource", {"ResourceArn": resource, "Tags": tags}), message)
+    assert dynamodb_client.list_tags_of_resource(ResourceArn=arn).get("Tags", []) == []
+
+
+def test_a_null_index_entry_leaves_the_table_class_answer(dynamodb_client):
+    body = _create(f"extenddb-test-{uuid.uuid4().hex[:12]}", TableClass="BAD", GlobalSecondaryIndexes=[None])
+    _invalid(client_post(dynamodb_client, "CreateTable", body),
+             "Invalid table-class parameter provided. Please try again with a valid table-class value: "
+             "[STANDARD, STANDARD_INFREQUENT_ACCESS].")
 
 
 @pytest.mark.parametrize("tags", [

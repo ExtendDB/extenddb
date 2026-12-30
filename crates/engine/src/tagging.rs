@@ -8,7 +8,9 @@ use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
     UntagResourceInput,
 };
-use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_core::validation::{
+    validate_folded_tag_prefix, validate_tag_keys, validate_tags_member,
+};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -306,10 +308,19 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 /// value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     crate::check_read_through_members("TagResource", &body)?;
+    // The tags in request order, a null entry included, which the typed read
+    // would refuse. The service answers them after the ARN shape and account
+    // and ahead of the table lookup (measured 2026-12-30).
+    let tags_checked = validate_tags_member(&body);
+    if tags_checked.is_err()
+        && let Some(Value::Array(tags)) = body.get_mut("Tags")
+    {
+        tags.retain(|tag| !tag.is_null());
+    }
     let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     if input.resource_arn.is_empty() {
@@ -319,7 +330,7 @@ pub async fn handle_tag_resource(
     }
 
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
-    validate_tags(&input.tags)?;
+    tags_checked?;
     // The service refuses a key that folds to `aws:` ahead of a DELETING
     // table's ResourceInUseException (measured 2026-12-08, three runs), and an
     // absent table ahead of the key. The refusal of a DELETING table is the

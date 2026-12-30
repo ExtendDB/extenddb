@@ -60,6 +60,15 @@ pub async fn handle_create_table(
     // (#1109). CreateTable stores its Tags through the same rows TagResource
     // writes, so the same grammar applies. Restore and import build their own
     // CreateTableInput further in and do not pass through this handler.
+    // A null tag fails the typed read, where the service reads on: it answers
+    // the null among the tag checks below, after a later member of the wrong
+    // JSON type and a missing TableName (measured 2026-12-30).
+    let tags_checked = validate_tags_member(&body);
+    if tags_checked.is_err()
+        && let Some(Value::Array(tags)) = body.get_mut("Tags")
+    {
+        tags.retain(|tag| !tag.is_null());
+    }
     let parsed = match CreateTableInput::deserialize(&body).map_err(input_error) {
         Err(DynamoDbError::SerializationException(msg)) if is_type_fault(&msg) => {
             return Err(DynamoDbError::SerializationException(msg));
@@ -69,7 +78,7 @@ pub async fn handle_create_table(
 
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
-        validate_tags_member(&body)?;
+        tags_checked?;
         // The service answers a TableClass outside its set after the table
         // name and the tags, and ahead of the rest of the request: the
         // BillingMode fault, a missing StreamEnabled or KeySchema, and a

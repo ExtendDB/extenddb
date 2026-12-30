@@ -18,6 +18,8 @@ use crate::partiql::test_context::context;
 
 const OBJECT: &str = "Start of structure or map found where not expected";
 
+const NUMBER: &str = "NUMBER_VALUE cannot be converted to String";
+
 /// The `TableName` of the issue's on-demand table keyed on `pk`, with
 /// `members` set on top.
 fn create(members: Value) -> (&'static str, Value) {
@@ -444,7 +446,8 @@ async fn restore_overrides_read_through() {
     });
     assert!(crate::check_read_through_members("RestoreTableFromBackup", &plain).is_ok());
     // A TargetTableName of the wrong JSON type ahead of an object override
-    // answers first; the override first answers for the object.
+    // answers first; the override first answers for the object (measured
+    // 2026-12-30).
     let mut first = serde_json::Map::new();
     first.insert("TargetTableName".to_owned(), json!(5));
     first.insert("BackupArn".to_owned(), json!(arn));
@@ -452,9 +455,10 @@ async fn restore_overrides_read_through() {
         "BillingModeOverride".to_owned(),
         json!({"PROVISIONED": null}),
     );
-    assert!(
-        crate::check_read_through_members("RestoreTableFromBackup", &Value::Object(first)).is_ok()
-    );
+    match crate::check_read_through_members("RestoreTableFromBackup", &Value::Object(first)) {
+        Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, NUMBER),
+        other => panic!("answered {other:?}"),
+    }
     let mut second = serde_json::Map::new();
     second.insert(
         "BillingModeOverride".to_owned(),
@@ -464,5 +468,206 @@ async fn restore_overrides_read_through() {
     match crate::check_read_through_members("RestoreTableFromBackup", &Value::Object(second)) {
         Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, OBJECT),
         other => panic!("answered {other:?}"),
+    }
+}
+
+/// A member of the wrong JSON type that the typed read does not check, ahead
+/// of a member it reads through, answers first and nothing is written
+/// (measured 2026-12-30, each request twice, on a table that exists and on
+/// one that does not).
+#[tokio::test]
+async fn a_fault_the_typed_read_skips_still_refuses_the_request() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    let (operation, body) = create(json!({"TableName": "plain"}));
+    let _created = dispatch(operation, body, &ctx, "")
+        .await
+        .expect("CreateTable");
+    let stream = || json!([true, "NEW_IMAGE"]);
+    let tags = || json!([["k", "v"]]);
+    let mut rows = vec![
+        (
+            create(json!({"GlobalTableSettingsReplicationMode": 5, "Tags": tags()})),
+            NUMBER,
+        ),
+        (
+            create(
+                json!({"GlobalTableSettingsReplicationMode": [1], "StreamSpecification": stream()}),
+            ),
+            "",
+        ),
+        (
+            create(json!({"GlobalTableSettingsReplicationMode": true, "Tags": tags()})),
+            "TRUE_VALUE cannot be converted to String",
+        ),
+        (
+            create(json!({"GlobalTableSourceArn": 5, "Tags": tags()})),
+            NUMBER,
+        ),
+        (create(json!({"ResourcePolicy": 5, "Tags": tags()})), NUMBER),
+        (
+            create(json!({"SSESpecification": "x", "Tags": tags()})),
+            "Unexpected field type",
+        ),
+        (
+            create(json!({
+                "ProvisionedThroughput": {"ReadCapacityUnits": "x", "WriteCapacityUnits": 1},
+                "StreamSpecification": stream(),
+            })),
+            "STRING_VALUE cannot be converted to Long",
+        ),
+        (
+            create(json!({"DeletionProtectionEnabled": 5.5, "StreamSpecification": stream()})),
+            "DECIMAL_VALUE cannot be converted to Boolean",
+        ),
+        (
+            create(json!({"Tags": ["x"], "StreamSpecification": stream()})),
+            "Unexpected value type in payload",
+        ),
+        (
+            create(json!({"Tags": {}, "StreamSpecification": stream()})),
+            OBJECT,
+        ),
+        (create(json!({"VectorIndexes": [["v"]]})), ""),
+    ];
+    for table in ["plain", "missing"] {
+        let update = |members: Value| {
+            let mut body = json!({"TableName": table});
+            for (member, value) in members.as_object().expect("members are an object") {
+                body[member] = value.clone();
+            }
+            ("UpdateTable", body)
+        };
+        rows.extend([
+            (
+                update(json!({"MultiRegionConsistency": 5, "StreamSpecification": stream()})),
+                NUMBER,
+            ),
+            (
+                update(json!({"GlobalTableWitnessUpdates": "x", "StreamSpecification": stream()})),
+                "Unexpected field type",
+            ),
+            (
+                update(json!({"DisassociationProtectionEnabled": "nope", "StreamSpecification": stream()})),
+                "Unexpected token received from parser",
+            ),
+            (
+                update(json!({"ReplicaUpdates": [5], "StreamSpecification": stream()})),
+                "Unexpected value type in payload",
+            ),
+            (
+                update(json!({
+                    "BillingMode": {"PROVISIONED": null},
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+                })),
+                OBJECT,
+            ),
+            (
+                update(json!({"StreamSpecification": {
+                    "StreamEnabled": true,
+                    "StreamViewType": {"NEW_IMAGE": null},
+                }})),
+                OBJECT,
+            ),
+        ]);
+    }
+    for ((operation, body), expected) in rows {
+        let shown = body.to_string();
+        match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, expected, "{shown}"),
+            other => panic!("{operation} answered {other:?} to {shown}"),
+        }
+    }
+    let listed = dispatch("ListTables", json!({}), &ctx, "")
+        .await
+        .expect("ListTables");
+    assert_eq!(listed.body["TableNames"], json!(["plain"]));
+    let described = dispatch("DescribeTable", json!({"TableName": "plain"}), &ctx, "")
+        .await
+        .expect("DescribeTable");
+    let table = &described.body["Table"];
+    assert_eq!(
+        table["BillingModeSummary"]["BillingMode"], "PAY_PER_REQUEST",
+        "{table}"
+    );
+    assert!(table.get("StreamSpecification").is_none(), "{table}");
+}
+
+/// A null `Tags` entry gets the service's tag refusal in its place among the
+/// tag checks, ahead of a `TableClass` outside its set, while a null index
+/// entry leaves the `TableClass` answer (measured 2026-12-30, each twice).
+#[tokio::test]
+async fn a_null_tag_is_refused_among_the_tag_checks() {
+    let ctx = context(None).await;
+    let null = "Tag cannot be null";
+    let class = "Invalid table-class parameter provided. Please try again with a valid \
+                 table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].";
+    for (body, expected) in [
+        (create(json!({"Tags": [null], "TableClass": "BAD"})), null),
+        (create(json!({"TableClass": "BAD", "Tags": [null]})), null),
+        (create(json!({"Tags": [null]})), null),
+        (
+            create(json!({"Tags": [null, {"Key": "k!", "Value": "v"}]})),
+            null,
+        ),
+        (
+            create(json!({"Tags": [{"Key": "k!", "Value": "v"}, null]})),
+            "The Tag Key provided is invalid, Key: k!",
+        ),
+        (
+            create(json!({"Tags": [{"Key": "k", "Value": "v"}, {"Key": "k", "Value": "v"}, null]})),
+            "Duplicate Tag Keys provided as input: Duplicate Tag Key found k",
+        ),
+        (
+            create(json!({"TableClass": "BAD", "GlobalSecondaryIndexes": [null]})),
+            class,
+        ),
+    ] {
+        let (operation, body) = body;
+        let shown = body.to_string();
+        match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected, "{shown}"),
+            other => panic!("CreateTable answered {other:?} to {shown}"),
+        }
+    }
+    // A missing TableName and a later member of the wrong JSON type answer
+    // ahead of the null.
+    let mut nameless = create(json!({"Tags": [null]})).1;
+    nameless.as_object_mut().unwrap().remove("TableName");
+    match dispatch("CreateTable", nameless, &ctx, "")
+        .await
+        .map(|r| r.body)
+    {
+        Err(DynamoDbError::ValidationException(m)) => assert_eq!(
+            m,
+            "The parameter 'TableName' is required but was not present in the request"
+        ),
+        other => panic!("CreateTable answered {other:?}"),
+    }
+    let (_, later) = create(json!({"Tags": [null], "LocalSecondaryIndexes": "x"}));
+    let answer = dispatch("CreateTable", later, &ctx, "")
+        .await
+        .map(|r| r.body);
+    assert!(
+        matches!(answer, Err(DynamoDbError::SerializationException(_))),
+        "{answer:?}"
+    );
+    // TagResource answers it ahead of the table lookup.
+    let missing = "arn:aws:dynamodb:us-east-1:000000000000:table/missing";
+    for (tags, expected) in [
+        (json!([null]), null),
+        (
+            json!([{"Key": "k!", "Value": "v"}, null]),
+            "The Tag Key provided is invalid, Key: k!",
+        ),
+    ] {
+        let body = json!({"ResourceArn": missing, "Tags": tags});
+        match dispatch("TagResource", body, &ctx, "")
+            .await
+            .map(|r| r.body)
+        {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected),
+            other => panic!("TagResource answered {other:?}"),
+        }
     }
 }

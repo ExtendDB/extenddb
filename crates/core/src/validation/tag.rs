@@ -160,18 +160,34 @@ pub fn validate_folded_tag_prefix(tags: &[Tag]) -> Result<(), DynamoDbError> {
 }
 
 /// Validate the `Tags` member of a raw `TagResource` or `CreateTable` request
-/// body. A member that does not parse as a tag list is left to the request's
-/// deserialization, which reports it.
+/// body. A null entry is refused in its place among the tag checks, ahead of
+/// a `TableClass` outside its set and the enum checks (measured 2026-12-30).
+/// From the first entry that does not parse as a tag on, the member is left
+/// to the request's deserialization, which reports it.
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first key or value that is invalid.
+/// Returns `ValidationException` for the first key or value that is invalid,
+/// the first key that repeats, or the first null entry.
 pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
     use serde::Deserialize;
-    match input.get("Tags").map(Vec::<Tag>::deserialize) {
-        Some(Ok(tags)) => validate_tags(&tags),
-        _ => Ok(()),
+    let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.is_null() {
+            validate_tags(&tags)?;
+            return Err(DynamoDbError::ValidationException(
+                "Tag cannot be null".to_owned(),
+            ));
+        }
+        match Tag::deserialize(entry) {
+            Ok(tag) => tags.push(tag),
+            Err(_) => return Ok(()),
+        }
     }
+    validate_tags(&tags)
 }
 
 /// Validate the tag keys of an `UntagResource` request. The service applies the
@@ -496,6 +512,15 @@ mod tests {
         );
         let good = serde_json::json!({"Tags": [{"Key": "k", "Value": "v"}]});
         assert!(validate_tags_member(&good).is_ok());
+        let null =
+            |tags| message(validate_tags_member(&serde_json::json!({"Tags": tags})).unwrap_err());
+        assert_eq!(null(serde_json::json!([null])), "Tag cannot be null");
+        assert_eq!(
+            null(serde_json::json!([{"Key": "k!", "Value": "v"}, null])),
+            "The Tag Key provided is invalid, Key: k!"
+        );
+        // From an entry that does not parse on, the request's read answers.
+        assert!(validate_tags_member(&serde_json::json!({"Tags": [{"Key": "k"}, null]})).is_ok());
         // A member that is not a tag list is left to the request's deserialization.
         assert!(validate_tags_member(&serde_json::json!({"Tags": "x"})).is_ok());
         assert!(validate_tags_member(&serde_json::json!({})).is_ok());
