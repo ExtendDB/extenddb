@@ -475,12 +475,17 @@ impl DataEngine for CassandraEngine {
                     &committed,
                 )
                 .await;
-            // Once a member is stored the answer must not claim that nothing
-            // was written, so the error stands.
-            if committed.load(std::sync::atomic::Ordering::Relaxed) {
-                return result;
-            }
             let infos: Vec<_> = owned_ops.iter().map(|op| &op.1).collect();
+            // Past the commit point a member can be stored, and a not-found
+            // answer claims that nothing was written. The error stands unless
+            // every member that writes is on a dropped table.
+            if committed.load(std::sync::atomic::Ordering::Relaxed) {
+                for (_, key_info, ..) in owned_ops.iter().filter(|op| op.0 != 3) {
+                    if self.data_table_exists(key_info).await {
+                        return result;
+                    }
+                }
+            }
             self.table_gone(&infos, result).await
         })
     }

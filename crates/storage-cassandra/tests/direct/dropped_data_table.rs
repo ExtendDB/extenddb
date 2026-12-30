@@ -383,3 +383,63 @@ async fn a_transaction_that_committed_a_member_does_not_answer_not_found() {
         "answered not found with a member stored: {result:?}"
     );
 }
+
+/// [Put dropped `a`, Put kept `a`] with the first table deleted after PREPARE,
+/// while the ledger row is COMMITTING. The kept table ends up holding the
+/// item, so the answer must not be `TableNotFound`, which tells the client
+/// nothing was written.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_transaction_past_its_commit_point_does_not_answer_not_found() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = Arc::new(setup_engine().await);
+    let gone = TestTable::new(&engine, TABLE, false).await;
+    let kept = TestTable::with_account_and_schema(
+        &engine,
+        &gone.key_info.account_id,
+        "KeptTable",
+        None,
+        false,
+    )
+    .await;
+    let item: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("a".to_owned()))].into();
+    let maps = ExpressionMaps::default();
+    let put = |key_info| TransactWriteOp::Put {
+        key_info,
+        item: &item,
+        condition: None,
+        maps: &maps,
+        return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+        stream: None,
+    };
+    let ops = [put(&gone.key_info), put(&kept.key_info)];
+    let pause = extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare(
+        &gone.key_info.account_id,
+    );
+    let transaction = engine.transact_write_items(&ops, None);
+    let drop = async {
+        pause.reached().await;
+        engine
+            .delete_table(
+                &gone.key_info.account_id,
+                DeleteTableInput {
+                    table_name: TABLE.to_owned(),
+                },
+            )
+            .await
+            .expect("delete_table");
+        pause.release();
+    };
+    let (result, ()) = tokio::join!(transaction, drop);
+    let stored = engine
+        .get_item(&kept.key_info, &item, ReadOptions::new(true))
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(item.clone()), "the kept member is stored");
+    assert!(
+        !matches!(result, Err(StorageError::TableNotFound(_))),
+        "answered not found with a member stored: {result:?}"
+    );
+}
