@@ -45,7 +45,8 @@ pub use key_condition::{
 };
 pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
-    refuse_read_path_into_key, refuse_write_path_into_key, update_operand_paths, update_paths,
+    refuse_read_path_into_key, refuse_statement_path_into_key, refuse_write_path_into_key,
+    update_operand_paths, update_paths,
 };
 pub use kind::{
     ExpressionKind, check_expression_size, check_expression_values_size,
@@ -80,8 +81,8 @@ pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
-    ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
-    parse_update_sections_reserved,
+    ParsedUpdate, UpdateSection, parse_translated_update, parse_update, parse_update_from,
+    parse_update_sections, parse_update_sections_reserved,
 };
 
 /// The refusal of a first operand that is repeated among the other operands

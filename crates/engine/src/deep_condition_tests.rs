@@ -237,7 +237,8 @@ fn filter_map_of_200000_entries_keeps_the_stack_shallow() {
             (ConditionalOperator::Or, true),
             (ConditionalOperator::And, false),
         ] {
-            let (condition, maps) = desugar_filter(&filter, op).expect("the filter desugars");
+            let (condition, maps) =
+                desugar_filter(&filter, op, "scanFilter").expect("the filter desugars");
             assert_eq!(
                 evaluate_condition(&condition, &item(), &maps).unwrap(),
                 holds

@@ -44,8 +44,8 @@ pub(super) use delete::{DeleteParts, build_delete_parts};
 pub(super) use exists::build_exists_parts;
 pub(super) use insert::{PutParts, build_insert_parts, insert_refusal};
 pub(super) use update::{
-    UpdateParts, build_update_parts, check_overlapping_paths, first_overlap,
-    update_index_key_refusal, update_refusal,
+    UpdateParts, build_update_parts, check_overlapping_paths, first_overlap, target_key_refusal,
+    update_index_key_refusal, update_refusal, value_key_refusal,
 };
 
 mod delete;
@@ -125,7 +125,7 @@ pub(super) fn check_expressions(
         parse_condition_checked(condition, &maps, limits, ExpressionKind::Condition)?;
     }
     if let Some(update) = update {
-        parse_update_expr_checked(update, &maps, limits)?;
+        parse_update_expr_checked(update, &maps, limits, true)?;
     }
     Ok(())
 }
