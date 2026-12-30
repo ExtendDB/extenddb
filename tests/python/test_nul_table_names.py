@@ -168,13 +168,14 @@ class TestNulInNames:
 class TestNulInNestedTableNames:
     """Table names carried inside RequestItems or TransactItems.
 
-    Measured 2026-10-24. For the batch operations the service renders its own
-    dump of the whole RequestItems map inside ``Value '...'`` (a Java-style
-    object dump for BatchWriteItem, the JSON of the map for BatchGetItem), so
-    the value is not compared byte for byte: the sentence from
-    ``at 'requestItems'`` onward is, and the offending key must appear in the
-    value (with the U+0000 normalised, since the BatchGetItem dump carries it as
-    the six characters ``\\u0000``). ExtendDB renders the offending key alone.
+    Measured 2026-10-24 and 2026-12-24. For the batch operations the service
+    quotes the whole RequestItems map inside ``Value '...'`` as compact JSON,
+    which ExtendDB does too for a key outside the pattern (see
+    ``test_batch_map_key_quote.py``). These tests compare the sentence from
+    ``at 'requestItems'`` onward, and the offending key must appear in the
+    value (with the U+0000 normalised, since the value carries it as the six
+    characters ``\\u0000``). A key of a bad length inside the pattern is
+    still quoted alone by the engine (#1056).
     """
 
     @staticmethod

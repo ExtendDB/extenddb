@@ -220,8 +220,14 @@ pub(crate) async fn handle_update_item_with(
     // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
-        crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
-            .map_err(single_item_write_prefix)?
+        // `finished_item_sizing` is set for a PartiQL `UPDATE` alone.
+        crate::expression_helpers::parse_update_expr_checked(
+            update_expr,
+            &maps,
+            &ctx.limits,
+            finished_item_sizing,
+        )
+        .map_err(single_item_write_prefix)?
     } else {
         Vec::new()
     };
