@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A capacity figure past the range of a 64-bit float in a request body,
 //! driven through `handle_request`: each row is the whole body Amazon DynamoDB
-//! answered in us-east-1 on 2026-12-25, 2026-12-28 or 2026-12-29 (each
+//! answered in us-east-1 on 2026-12-25, 2026-12-28, 2026-12-29 or 2026-12-30 (each
 //! request sent twice, the same answer both times).
 
 use serde_json::{Value, json};
@@ -67,6 +67,13 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
     let (long_zero, long_max) = (long("", 23, 101), long("", 23, 100));
     let (long_22, long_neg) = (long("", 22, 101), long("-", 23, 101));
     let long_neg_min = long("-", 23, 100);
+    let (long_lead_zero, long_lead_max) = (long("0", 23, 101), long("0", 23, 100));
+    // A token over 100 characters with a nonzero integer part reads 0 one
+    // exponent later than a shorter one; leading zeros count.
+    let pad =
+        |head: &str, len: usize| format!("{head}{}e2147483647", "0".repeat(len - head.len() - 11));
+    let (long_int_max, long_int_zero) = (pad("1.", 101), pad("1.", 100));
+    let (long_int_min, long_lead_int) = (pad("-1.", 101), pad("01.", 101));
     let pt = r#""ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5}"#;
     let repeats = [
         update_member("1e400", "ReadCapacityUnits", "5"),
@@ -104,6 +111,12 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
         ("UpdateTable", update("5", &long_max), &wcu),
         ("UpdateTable", update("5", &long_22), &wcu),
         ("UpdateTable", update("5", &long_neg_min), &min),
+        ("UpdateTable", update("5", &long_lead_zero), &zero),
+        ("UpdateTable", update("5", &long_lead_max), &wcu),
+        ("UpdateTable", update("5", &long_int_max), &wcu),
+        ("UpdateTable", update("5", &long_int_zero), &zero),
+        ("UpdateTable", update("5", &long_int_min), &min),
+        ("UpdateTable", update("5", &long_lead_int), &wcu),
         ("UpdateTable", update("5", "1e2147483648"), &refused),
         // The retry reads this body, which a debug build once panicked on.
         (

@@ -14,34 +14,41 @@ use crate::request_syntax::number_byte;
 /// saturates a float at the 64-bit bounds.
 const CAPACITY_MEMBERS: [&str; 2] = ["ReadCapacityUnits", "WriteCapacityUnits"];
 
-/// The largest written exponent the service reads. A larger one, either
-/// sign, is `Bad number format` (measured 2026-12-25 and 2026-12-28,
-/// us-east-1: `1e2147483648`, `1e0002147483648`, `0.01e2147483648` and
-/// `1e-2147483648`).
+/// The largest written exponent the service reads in a token of 100
+/// characters or fewer. A larger one, either sign, is `Bad number format`
+/// (measured 2026-12-25 and 2026-12-28, us-east-1: `1e2147483648`,
+/// `1e0002147483648`, `0.01e2147483648` and `1e-2147483648`).
 const MAX_EXPONENT: i64 = 2_147_483_647;
+
+/// The length past which the service reads a token by another rule.
+const LONG_TOKEN: usize = 100;
 
 /// The text the service reads a `ReadCapacityUnits` or `WriteCapacityUnits`
 /// token as, for a token `serde_json` refuses as out of range, or `None` to
-/// leave the token as sent. Measured 2026-12-25 and 2026-12-28, us-east-1,
+/// leave the token as sent. Measured 2026-12-25 to 2026-12-30, us-east-1,
 /// each request twice: the service keys on the exponent of the value's first
 /// significant digit. Below [`MAX_EXPONENT`] it reads the largest figure of
 /// the token's sign (`1e400`, `1e2147483646`, `0.1e2147483647`,
 /// `1.7976931348623158e308`, a 1 followed by 400 zeros), and from it on it
 /// reads 0 (`1e2147483647`, `10e2147483646`, `-1.5e2147483647`). A token
-/// whose integer part is 0 never reaches that exponent, but it reads as 0 when
-/// it is longer than 100 characters and its fraction starts with 23 or more
-/// zeros (measured 2026-12-29, both bounds, with exponents 400 and
-/// 2147483647). The largest float stands for the largest figure, since the
-/// capacity reader saturates it. A token past [`MAX_EXPONENT`] as written is left for the parse to
-/// refuse, as the service refuses it.
+/// longer than [`LONG_TOKEN`] characters as sent, sign and leading zeros
+/// included, reads 0 one exponent later, from 2147483648 on (`1.`, 88 zeros
+/// and `e2147483647` reads the largest figure). Such a token whose integer part
+/// is 0 reads as 0 when its fraction starts with 23 or more zeros, and as the
+/// largest figure of its sign otherwise. The largest float stands for the
+/// largest figure, since the capacity reader saturates it. A token past
+/// [`MAX_EXPONENT`] as written is left for the parse to refuse, as the service
+/// refuses it at 100 characters or fewer; a longer one it reads (#2927).
 fn capacity_text(token: &[u8]) -> Option<&'static str> {
     let negative = token.first() == Some(&b'-');
     let t = token.strip_prefix(b"-").unwrap_or(token);
-    let int_len = t.iter().take_while(|b| b.is_ascii_digit()).count();
-    if int_len == 0 || (int_len > 1 && t[0] == b'0') {
+    let digits = t.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
         return None;
     }
-    let (int, mut rest) = t.split_at(int_len);
+    // The service reads leading zeros as the digits they lead.
+    let lead = t[..digits - 1].iter().take_while(|&&b| b == b'0').count();
+    let (int, mut rest) = t[lead..].split_at(digits - lead);
     let mut frac: &[u8] = &[];
     if let Some(r) = rest.strip_prefix(b".") {
         let n = r.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -55,18 +62,20 @@ fn capacity_text(token: &[u8]) -> Option<&'static str> {
         [b'e' | b'E', digits @ ..] => std::str::from_utf8(digits).ok()?.parse::<i64>().ok()?,
         _ => return None,
     };
+    let unpadded = [&token[..usize::from(negative)], &t[lead..]].concat();
     if exponent.unsigned_abs() > MAX_EXPONENT.unsigned_abs()
-        || serde_json::from_slice::<serde_json::Number>(token).is_ok()
+        || serde_json::from_slice::<serde_json::Number>(&unpadded).is_ok()
     {
         return None;
     }
+    let long = token.len() > LONG_TOKEN;
     let zero = if int == b"0" {
         // serde_json refuses no zero, so a digit past the zeros is there.
         let zeros = frac.iter().position(|&b| b != b'0')?;
-        token.len() > 100 && zeros >= 23
+        long && zeros >= 23
     } else {
         // The exponent of the first significant digit.
-        exponent + i64::try_from(int_len - 1).ok()? >= MAX_EXPONENT
+        exponent + i64::try_from(int.len() - 1).ok()? >= MAX_EXPONENT + i64::from(long)
     };
     Some(match (zero, negative) {
         (true, _) => "0",
@@ -111,10 +120,13 @@ fn string_end(body: &[u8], start: usize) -> Option<usize> {
 /// 1.8 times the body: the shortest token rewritten, `1e309` after a 20 byte
 /// key, grows by 17 bytes.
 ///
-/// A body that repeats a member name in one object is `None` too: the service
-/// refuses it with `Duplicate key found in payload` (measured 2026-12-29,
-/// us-east-1, a repeated name beside `1e400` in the same object, in another
-/// object and at the top level), and the parse would read the last value. The
+/// A body that repeats a member name in one object is `None` too, so the
+/// parse refuses it as main does. The service refuses a repeated modeled
+/// member name with `Duplicate key found in payload` (measured 2026-12-29,
+/// us-east-1, beside `1e400` in the same object, in another object and at
+/// the top level), where the parse would read the last value. It reads a
+/// repeated name it does not model, which this pass cannot tell apart
+/// (#1844). The
 /// pass keeps a 64-bit hash of each name of each open object. With one
 /// object of the shortest distinct names, the whole check peaked at 3.7 times
 /// the body (`request_parse_memory_tests`).
@@ -236,9 +248,11 @@ mod tests {
             ("100e2147483645", "0"),
             ("12345e2147483643", "0"),
         ];
-        let long = |sign: &str, zeros: usize, len: usize, exp: &str| {
-            let head = format!("{sign}0.{}1", "0".repeat(zeros));
+        let pad = |head: &str, len: usize, exp: &str| {
             format!("{head}{}{exp}", "0".repeat(len - head.len() - exp.len()))
+        };
+        let long = |sign: &str, zeros: usize, len: usize, exp: &str| {
+            pad(&format!("{sign}0.{}1", "0".repeat(zeros)), len, exp)
         };
         let long_cases = [
             (long("", 86, 100, "e2147483647"), MAX),
@@ -251,6 +265,25 @@ mod tests {
             (long("", 23, 111, "e+400"), "0"),
             (long("-", 23, 100, "e400"), MIN),
             (long("-", 23, 101, "e400"), "0"),
+            (pad("1.", 101, "e2147483647"), MAX),
+            (pad("1.", 100, "e2147483647"), "0"),
+            (pad("-1.", 101, "e2147483647"), MIN),
+            (pad("-1.", 100, "e2147483647"), "0"),
+            (pad("10.", 101, "e2147483646"), MAX),
+            (pad("10.", 100, "e2147483646"), "0"),
+            (format!("1{}e2147483537", "0".repeat(110)), MAX),
+            (format!("1{}e2147483538", "0".repeat(110)), "0"),
+            // Leading zeros count toward the length.
+            (long("0", 23, 101, "e400"), "0"),
+            (long("0", 23, 100, "e400"), MAX),
+            (long("-0", 23, 101, "e400"), "0"),
+            (long("-0", 23, 100, "e400"), MIN),
+            (pad("01.", 101, "e2147483647"), MAX),
+            (pad("01.", 100, "e2147483647"), "0"),
+            (pad("001.", 101, "e2147483647"), MAX),
+            ("01e400".to_owned(), MAX),
+            ("-01e400".to_owned(), MIN),
+            ("00.5e400".to_owned(), MAX),
         ];
         let cases = cases
             .iter()
@@ -277,8 +310,8 @@ mod tests {
             "+1e400",
             "1e400.",
             "1e400e1",
-            "01e400",
             "-",
+            // The service reads it as the largest figure (#1343).
             "1.e400",
             ".5e400",
             "1e",
@@ -289,6 +322,7 @@ mod tests {
             "0.1e2147483648",
             "1e0002147483648",
             "1e99999999999999999999",
+            // `abs()` panics on these in a debug build; a release build wraps.
             "1e-9223372036854775808",
             "-1e-9223372036854775808",
             "1e9223372036854775807",
@@ -296,6 +330,12 @@ mod tests {
             let body = format!(r#"{{"WriteCapacityUnits":{number}}}"#);
             assert_eq!(saturated(&body), None, "{number}");
         }
+        // The service reads a longer token past the exponent bound (#2927).
+        let long = format!("1.{}e2147483648", "0".repeat(88));
+        assert_eq!(
+            saturated(&format!(r#"{{"WriteCapacityUnits":{long}}}"#)),
+            None
+        );
     }
 
     #[test]
@@ -331,24 +371,35 @@ mod tests {
     #[test]
     fn a_body_that_repeats_a_member_name_in_one_object_is_left_alone() {
         let pt = r#""ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5}"#;
+        let p = r#""ProvisionedThroughput":{"ReadCapacityUnits""#;
         for body in [
-            r#"{"P":{"ReadCapacityUnits":1e400,"ReadCapacityUnits":5}}"#.to_owned(),
-            r#"{"P":{"ReadCapacityUnits":5,"ReadCapacityUnits":1e400}}"#.to_owned(),
-            r#"{"P":{"ReadCapacityUnits":1e400,"Read\u0043apacityUnits":5}}"#.to_owned(),
-            r#"{"P":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":5,"WriteCapacityUnits":6}}"#
-                .to_owned(),
+            format!(r#"{{{p}:1e400,"ReadCapacityUnits":5}}}}"#),
+            format!(r#"{{{p}:5,"ReadCapacityUnits":1e400}}}}"#),
+            format!(r#"{{{p}:1e400,"Read\u0043apacityUnits":5}}}}"#),
+            format!(r#"{{{p}:1e400,"WriteCapacityUnits":5,"WriteCapacityUnits":6}}}}"#),
             format!("{{{pt},{pt}}}"),
             format!(r#"{{"TableName":"t","TableName":"t",{pt}}}"#),
-            format!(r#"{{{pt},"S":{{"StreamEnabled":true,"StreamEnabled":true}}}}"#),
-            format!(r#"{{{pt},"G":[{{"Update":{{"IndexName":"g","IndexName":"g"}}}}]}}"#),
-            format!(r#"{{{pt},"S":{{"E":true}},"B":"P","B":"P"}}"#),
+            format!(
+                r#"{{{pt},"StreamSpecification":{{"StreamEnabled":true,"StreamEnabled":true}}}}"#
+            ),
+            format!(
+                r#"{{{pt},"GlobalSecondaryIndexUpdates":[{{"Update":{{"IndexName":"g","IndexName":"g"}}}}]}}"#
+            ),
+            format!(
+                r#"{{{pt},"StreamSpecification":{{"StreamEnabled":true}},"BillingMode":"PROVISIONED","BillingMode":"PROVISIONED"}}"#
+            ),
         ] {
             assert_eq!(saturated(&body), None, "{body}");
         }
         // The same name in sibling or nested objects is no repeat.
         for body in [
             format!(r#"{{{pt},"G":[{{"Update":{{"IndexName":"g",{pt}}}}}]}}"#),
-            format!(r#"{{"A":[{{"N":"pk"}},{{"N":"sk"}}],{pt}}}"#),
+            format!(
+                r#"{{"AttributeDefinitions":[{{"AttributeName":"pk"}},{{"AttributeName":"sk"}}],{pt}}}"#
+            ),
+            format!(
+                r#"{{"AttributeDefinitions":[{{"AttributeName":"pk","AttributeType":"S"}}],{pt}}}"#
+            ),
             format!(r#"{{"S":{{"S":{{"S":1}}}},{pt}}}"#),
         ] {
             let want = body.replace("1e400", MAX);

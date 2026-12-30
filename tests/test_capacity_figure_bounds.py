@@ -255,6 +255,12 @@ def long_token(sign: str, zeros: int, length: int) -> str:
     return head + "0" * (length - len(head) - 4) + "e400"
 
 
+def long_int(head: str, length: int) -> str:
+    """A token of `length` characters, `head` padded with zeros, with the
+    exponent 2147483647."""
+    return head + "0" * (length - len(head) - 11) + "e2147483647"
+
+
 # (read token, write token, error, text pattern) for UpdateTable on a table
 # that does not exist, written as raw JSON because json.dumps cannot write a
 # number past the float range. Measured in us-east-1 on 2026-12-25 and
@@ -262,7 +268,8 @@ def long_token(sign: str, zeros: int, length: int) -> str:
 # largest figure of the token's sign, or 0 once the value's exponent reaches
 # 2147483647, and refuses a written exponent past 2147483647. Measured on
 # 2026-12-29: a token over 100 characters with integer part 0 and 23 zeros or
-# more at the start of its fraction reads as 0.
+# more at the start of its fraction reads as 0. Measured on 2026-12-30: such a
+# token, counted as sent, with a nonzero integer part reads 0 from 2147483648.
 RAW_ROWS = [
     ("5", "1e400", INVALID, bounds(MAX)),
     ("5", "1E400", INVALID, bounds(MAX)),
@@ -281,6 +288,13 @@ RAW_ROWS = [
     ("5", long_token("", 23, 100), INVALID, bounds(MAX)),
     ("5", long_token("", 22, 101), INVALID, bounds(MAX)),
     ("5", long_token("-", 23, 100), INVALID, minimum(-MAX - 1)),
+    # Leading zeros count toward the length.
+    ("5", long_token("-0", 23, 101), INVALID, zero()),
+    ("5", long_token("0", 23, 100), INVALID, bounds(MAX)),
+    # Over 100 characters a nonzero integer part reads 0 one exponent later.
+    ("5", long_int("1.", 101), INVALID, bounds(MAX)),
+    ("5", long_int("1.", 100), INVALID, zero()),
+    ("5", long_int("01.", 101), INVALID, bounds(MAX)),
     # The service adds the message "Bad number format" (#2927).
     ("5", "1e2147483648", "SerializationException", r"(Bad number format)?"),
     ("5", "+1e400", "SerializationException", ""),

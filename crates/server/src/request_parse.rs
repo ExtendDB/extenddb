@@ -689,9 +689,11 @@ fn read_json<T>(
     } else {
         None
     };
-    let rewritten = rewrite_numbers(body, false);
-    let saturated = number_range::saturate_capacity_figures(rewritten.as_deref().unwrap_or(body));
-    if let Some(retry) = saturated.or(rewritten)
+    // The capacity pass reads the tokens as sent: the service counts their
+    // leading zeros toward its length rule.
+    let saturated = number_range::saturate_capacity_figures(body);
+    let rewritten = rewrite_numbers(saturated.as_deref().unwrap_or(body), false);
+    if let Some(retry) = rewritten.or(saturated)
         && let Ok(value) = read(&retry)
     {
         return Ok(value);
