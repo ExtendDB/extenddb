@@ -265,6 +265,19 @@ source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
 """
 
 
+# A style attribute or a style element in a rendered fragment. The console
+# sends its pages with `style-src 'self'`, so the browser drops both. The
+# `tables` extension writes `style="text-align: ..."` on the cells of a
+# column that the Markdown aligns with a colon in the separator row.
+INLINE_STYLE = re.compile(r"<style[\s>/]|<[A-Za-z][^<>]*[\s\"'/]style\s*=", re.IGNORECASE)
+
+
+def find_inline_style(html: str) -> str | None:
+    """Return the first style attribute or style element in `html`, if any."""
+    found = INLINE_STYLE.search(html)
+    return html[found.start() : found.start() + 60] if found else None
+
+
 def build_html_fragment(md_path: Path, html_path: Path, variables: dict[str, str]) -> bool:
     """Convert a Markdown file to an HTML fragment (no <html>/<body> wrapper).
 
@@ -283,6 +296,17 @@ def build_html_fragment(md_path: Path, html_path: Path, variables: dict[str, str
         raw,
         extensions=["tables", "fenced_code", "toc"],
     )
+
+    inline = find_inline_style(body_html)
+    if inline is not None:
+        print(
+            f"ERROR: {md_path} renders an inline style ({inline!r}), which the "
+            "console's Content-Security-Policy drops. Do not align table columns "
+            "with a colon in the separator row, and do not write a style "
+            "attribute or element in the Markdown.",
+            file=sys.stderr,
+        )
+        return False
 
     html_path.parent.mkdir(parents=True, exist_ok=True)
     html_path.write_text(body_html)

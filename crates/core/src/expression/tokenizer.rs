@@ -58,7 +58,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, DynamoDbError> {
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the token count exceeds `max_tokens`.
+/// Returns `ValidationException` if the token count exceeds `max_tokens`, or
+/// for input that is not empty and holds only spaces, tabs, line feeds or
+/// carriage returns (the syntax error with the whole input in `near`).
 pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>, DynamoDbError> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
@@ -193,13 +195,26 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
         }
     }
 
+    // The empty string passes as an empty list: a caller gives it its own
+    // message first (`parse_condition_checked`), or passes an absent
+    // expression as `""` (`check_unused_names` for a SearchVectors request
+    // with names and no expression). Only whitespace is refused here.
+    if tokens.is_empty() && !input.is_empty() {
+        return Err(validation_err(&end_of_expression_error(input)));
+    }
     Ok(tokens)
+}
+
+pub(super) fn syntax_error(token: &str, near: &str) -> String {
+    format!("Syntax error; token: \"{token}\", near: \"{near}\"")
 }
 
 /// Tokenize with an expression type prefix for DynamoDB-compatible error messages.
 ///
 /// On invalid characters, produces: `"Invalid {expr_type}: Syntax error; token: "{tok}", near: "{near}"`
 /// On empty input, produces: `"Invalid {expr_type}: The expression can not be empty;"`
+/// On input of spaces, tabs, line feeds and carriage returns only, produces
+/// `"Invalid {expr_type}: "` and the syntax error with the whole input in `near`.
 pub fn tokenize_for(
     input: &str,
     max_tokens: usize,
@@ -341,7 +356,31 @@ pub fn tokenize_for(
             prev_start = Some(tok_start);
         }
     }
+    if tokens.is_empty() {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Invalid {kind}: {}",
+            end_of_expression_error(input)
+        )));
+    }
     Ok(tokens)
+}
+
+/// The syntax error for an expression of spaces, tabs, line feeds and
+/// carriage returns only, the characters the tokenizers skip. Amazon
+/// `DynamoDB` reads the end of the expression where it expects the first
+/// token, and reports the whole input as the `near` window. Recorded in
+/// #1817 for `" "` on five members: `FilterExpression` (Query, Scan),
+/// `KeyConditionExpression` (Query), `ConditionExpression` (`PutItem`,
+/// `UpdateItem`, `DeleteItem`, `TransactWriteItems`), `UpdateExpression`
+/// (`UpdateItem`, `TransactWriteItems`) and `ProjectionExpression` (Query,
+/// Scan, `GetItem`, `BatchGetItem`, `TransactGetItems`). The comment of
+/// 2026-12-10 on #839 and a comparison with us-east-1 on 2026-12-12, each
+/// request twice, give the same text with the whole input in `near` for two
+/// spaces, a tab, a line feed, a carriage return, a mix of the four and runs
+/// of spaces up to 4096. The same comparison covers `SearchVectors`. Each
+/// caller gives an empty expression its own message first.
+fn end_of_expression_error(input: &str) -> String {
+    syntax_error("<EOF>", input)
 }
 
 fn push_token(

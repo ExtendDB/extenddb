@@ -44,6 +44,7 @@ UNDERFLOW = (
     "range under "
 )
 PLUS = "Unsupported operator in Condition Expression. Operator: +"
+SIZE_N = "Incorrect operand type for operator or function; operator or function: size, operand type: N"
 LIKE = "Unsupported operator in Condition Expression. Operator: like"
 MISSING = "MISSING must be compared using IS operator"
 IS_LEFT_SIDE = "The left hand side argument to IS must be a Variable Reference, Literal, or Path"
@@ -85,6 +86,8 @@ def _message(client, statement: str, **kwargs) -> str:
         ("c = 1e126 AND d = 123456789012345678901234567890123456789", OVERFLOW + "root"),
         ("b = [1e126]", OVERFLOW + "root[0]"),
         ("b = {'k': 1e-131}", UNDERFLOW + "root.k"),
+        # Measured 2026-12-18 (#1209).
+        ("size(1) = 1", SIZE_N),
     ],
 )
 def test_the_first_problem_in_the_condition_comes_before_the_operator_count(
@@ -328,18 +331,24 @@ def test_a_select_beside_an_exists_in_a_batch_runs(dynamodb_client, table):
     ]
 
 
-def test_a_select_list_call_comes_before_an_in_with_no_list(dynamodb_client, table):
-    statement = f'SELECT COUNT(*) FROM "{table}" WHERE a IN 1'
-    assert _message(dynamodb_client, statement) == PROJECTED_CALL
+# A quoted name counts its quotes (measured 2026-12-13, twice in each operation).
+@pytest.mark.parametrize(
+    "select_list,message",
+    [("COUNT(*)", PROJECTED_CALL), ('"size"(a)', "Unexpected path component at 1:8:6")],
+    ids=["count", "quoted-name"],
+)
+def test_a_select_list_call_comes_before_an_in_with_no_list(
+    dynamodb_client, table, select_list, message
+):
+    statement = f'SELECT {select_list} FROM "{table}" WHERE a IN 1'
+    assert _message(dynamodb_client, statement) == message
     response = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
-    assert response["Responses"] == [
-        {"Error": {"Code": "ValidationError", "Message": PROJECTED_CALL}}
-    ]
+    assert response["Responses"] == [{"Error": {"Code": "ValidationError", "Message": message}}]
     with pytest.raises(ClientError) as e:
         dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
     err = e.value.response["Error"]
     assert err["Code"] == "ValidationException", err
-    assert err["Message"] == f"Validation failed in TransactStatements[0]: {PROJECTED_CALL}"
+    assert err["Message"] == f"Validation failed in TransactStatements[0]: {message}"
 
 
 @pytest.mark.parametrize("sets", ["q = 1e126, r = +b", "r = +b, q = 1e126"])

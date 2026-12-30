@@ -69,7 +69,7 @@ Content-Length: <n>
 - REQ-WIRE-004: Parse `Authorization` header for SigV4 authentication
 - REQ-WIRE-005: Parse `X-Amz-Date` header for request timestamp validation
 - REQ-WIRE-006: Support `Accept-Encoding: gzip` and return compressed responses
-- REQ-WIRE-007: Return `UnknownOperationException` (HTTP 404) for unrecognized operations
+- REQ-WIRE-007: Return `UnknownOperationException` (HTTP 400) for unrecognized operations
 
 ### 2.2 HTTP Response Format
 
@@ -104,7 +104,7 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 
 **Requirements:**
 - REQ-ERR-001: Error JSON must contain `__type` field with `com.amazonaws.dynamodb.v20120810#` prefix
-- REQ-ERR-002: Error JSON must contain a message field with descriptive text, under the key DynamoDB uses for that error. Raw bodies measured in us-east-1 between 2026-10-29 and 2026-11-19 carry `Message` on `TransactionCanceledException`, `IdempotentParameterMismatchException`, `TransactionInProgressException`, `AccessDeniedException` and `SerializationException`. They carry `message` on `ValidationException`, `ConditionalCheckFailedException`, `ResourceNotFoundException`, `ResourceInUseException`, `TableNotFoundException`, `BackupNotFoundException`, `PointInTimeRecoveryUnavailableException`, `TransactionConflictException`, `LimitExceededException`, `ProvisionedThroughputExceededException`, `InternalServerError`, `UnrecognizedClientException`, `InvalidSignatureException`, `MissingAuthenticationTokenException` and `IncompleteSignatureException`. A `SerializationException` for a body that does not parse as JSON, or that nests past the parser's ceiling, has no message field, as on the service
+- REQ-ERR-002: Error JSON must contain a message field with descriptive text, under the key DynamoDB uses for that error. Raw bodies measured in us-east-1 between 2026-10-29 and 2026-11-19 carry `Message` on `TransactionCanceledException`, `IdempotentParameterMismatchException`, `TransactionInProgressException`, `AccessDeniedException` and `SerializationException`, and one measured there on 2026-12-12 carries `Message` on the `UnknownOperationException` for `SearchVectors`, an operation that endpoint does not serve. They carry `message` on `ValidationException`, `ConditionalCheckFailedException`, `ResourceNotFoundException`, `ResourceInUseException`, `TableNotFoundException`, `BackupNotFoundException`, `PointInTimeRecoveryUnavailableException`, `TransactionConflictException`, `LimitExceededException`, `ProvisionedThroughputExceededException`, `InternalServerError`, `UnrecognizedClientException`, `InvalidSignatureException`, `MissingAuthenticationTokenException` and `IncompleteSignatureException`. A `SerializationException` for a body that does not parse as JSON, or that nests past the parser's ceiling, has no message field, as on the service
 - REQ-ERR-003: HTTP status codes must match DynamoDB exactly (see error catalog below)
 - REQ-ERR-004: SDK retry behavior must work identically (throttling errors return 400, not 429)
 
@@ -115,7 +115,7 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 | `AccessDeniedException` | 400 | IAM policy denies the action |
 | `ConditionalCheckFailedException` | 400 | Condition expression evaluates to false |
 | `IdempotentParameterMismatchException` | 400 | TransactWriteItems with same client token but different params |
-| `IncompleteSignature` | 403 | SigV4 Authorization header is malformed |
+| `IncompleteSignature` | 400 | SigV4 Authorization header is malformed |
 | `InternalServerError` | 500 | Unhandled server error |
 | `ItemCollectionSizeLimitExceededException` | 400 | Item collection exceeds 10 GB (tables with LSIs) |
 | `MalformedHttpRequestException` | 400 | Request body cannot be decompressed or parsed |
@@ -132,8 +132,8 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 | `TransactionCanceledException` | 400 | Transaction cancelled due to condition failure or conflict |
 | `TransactionConflictException` | 400 | Concurrent transaction conflict on same item |
 | `TransactionInProgressException` | 400 | Transaction with same client token already in progress |
-| `UnknownOperationException` | 404 | Unrecognized operation in X-Amz-Target |
-| `UnrecognizedClientException` | 403 | Invalid access key or signature mismatch |
+| `UnknownOperationException` | 400 | Unrecognized operation in X-Amz-Target |
+| `UnrecognizedClientException` | 400 | Invalid access key or signature mismatch |
 | `ValidationException` | 400 | Input validation failure (bad table name, missing required field, etc.) |
 
 ## 3. Functional Requirements: Operations

@@ -112,6 +112,22 @@ the current `EXTENDDB_DEV_*` pair, recreate the volume.
 This narrows who can sign requests; it does not add TLS or permissions. Keep
 the loopback publish.
 
+### Test suites that freeze time
+
+SigV4 rejects a request whose `X-Amz-Date` is more than 15 minutes from the
+server's clock, so tests that freeze or travel time (`freezegun`,
+`time_machine`) fail with a signature error. Pass
+`-e EXTENDDB_DEV_IGNORE_CLOCK_SKEW=1` to skip that check. The signature is
+still verified and `X-Amz-Date` must still be in a form the server reads.
+Any value other than `1`, `true`, `0` or `false`, including an empty one,
+stops the server from starting. The startup banner says when the check is
+off. The switch is read by images released after 1.1.0; releases through
+1.1.0 ignore it and keep the check on.
+
+With the check off, anyone who captures a signed request can replay it at any
+later time, not only within 15 minutes. Use it only on a server published on
+loopback, as above.
+
 ## Browser requests
 
 The server treats a request as coming from a browser when it carries an
@@ -257,6 +273,16 @@ container restarts and upgrades:
 docker run -d --name extenddb -p 127.0.0.1:18080:18080 -v extenddb:/var/lib/extenddb \
   extenddb/extenddb-dev
 ```
+
+The first start on an empty volume writes the admin that
+`EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD` name, or `admin` with a
+generated password that the log shows once. A later start on the same volume
+writes no other admin and refuses neither variable, whatever they hold. It
+logs a warning when `EXTENDDB_ADMIN_USER` names an admin the database does not
+hold (naming the admins it holds), when `EXTENDDB_ADMIN_PASSWORD` is set and not empty, and
+when a value fails the checks a first start applies. Changing either variable
+does not rename an admin or change a password: use `extenddb manage`
+(`create-admin`, `change-admin-password`, `delete-admin`) for that.
 
 **In-memory.** Everything lives in process memory and vanishes when the
 container stops, useful for test suites that want a pristine database per run:

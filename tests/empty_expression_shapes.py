@@ -1,0 +1,547 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""The request shapes measured on Amazon DynamoDB for the empty FilterExpression
+and ConditionExpression refusals, by group. Each builder takes the name of a
+table that exists and of one that does not, and returns (name, operation,
+body) rows; a name starting `x-` targets the first table, `m-` the second.
+`tests/test_empty_expression_shapes.py` sends them and compares the answers.
+"""
+
+E = ""
+W = " "
+BIG = "x" * 410000
+
+
+def _base(t, m):
+    """Yield (name, operation, body). t: existing table, m: missing table."""
+    v = {":v": {"S": "a"}}
+    key = {"pk": {"S": "a"}, "sk": {"S": "b"}}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        for en, ev in (("E", E), ("W", W)):
+            q = {"TableName": tab, "KeyConditionExpression": "pk = :v",
+                 "ExpressionAttributeValues": v}
+            out += [
+                (f"{tag}-query-fe-{en}", "Query", {**q, "FilterExpression": ev}),
+                (f"{tag}-query-kce-{en}", "Query",
+                 {"TableName": tab, "KeyConditionExpression": ev}),
+                (f"{tag}-query-pe-{en}", "Query", {**q, "ProjectionExpression": ev}),
+                (f"{tag}-scan-fe-{en}", "Scan", {"TableName": tab, "FilterExpression": ev}),
+                (f"{tag}-scan-pe-{en}", "Scan", {"TableName": tab, "ProjectionExpression": ev}),
+                (f"{tag}-get-pe-{en}", "GetItem",
+                 {"TableName": tab, "Key": key, "ProjectionExpression": ev}),
+                (f"{tag}-put-ce-{en}", "PutItem",
+                 {"TableName": tab, "Item": key, "ConditionExpression": ev}),
+                (f"{tag}-update-ue-{en}", "UpdateItem",
+                 {"TableName": tab, "Key": key, "UpdateExpression": ev}),
+                (f"{tag}-update-ce-{en}", "UpdateItem",
+                 {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+                  "ExpressionAttributeValues": v, "ConditionExpression": ev}),
+                (f"{tag}-delete-ce-{en}", "DeleteItem",
+                 {"TableName": tab, "Key": key, "ConditionExpression": ev}),
+                (f"{tag}-batchget-pe-{en}", "BatchGetItem",
+                 {"RequestItems": {tab: {"Keys": [key], "ProjectionExpression": ev}}}),
+                (f"{tag}-transactget-pe-{en}", "TransactGetItems",
+                 {"TransactItems": [{"Get": {"TableName": tab, "Key": key,
+                                             "ProjectionExpression": ev}}]}),
+                (f"{tag}-transactwrite-cc-ce-{en}", "TransactWriteItems",
+                 {"TransactItems": [{"ConditionCheck": {"TableName": tab, "Key": key,
+                                                        "ConditionExpression": ev}}]}),
+                (f"{tag}-transactwrite-put-ce-{en}", "TransactWriteItems",
+                 {"TransactItems": [{"Put": {"TableName": tab, "Item": key,
+                                             "ConditionExpression": ev}}]}),
+                (f"{tag}-transactwrite-update-ue-{en}", "TransactWriteItems",
+                 {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                                "UpdateExpression": ev}}]}),
+                (f"{tag}-transactwrite-update-ce-{en}", "TransactWriteItems",
+                 {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                                "UpdateExpression": "SET a = :v",
+                                                "ExpressionAttributeValues": v,
+                                                "ConditionExpression": ev}}]}),
+                (f"{tag}-transactwrite-delete-ce-{en}", "TransactWriteItems",
+                 {"TransactItems": [{"Delete": {"TableName": tab, "Key": key,
+                                                "ConditionExpression": ev}}]}),
+                (f"{tag}-partiql-stmt-{en}", "ExecuteStatement", {"Statement": ev}),
+            ]
+        # Check order, empty FilterExpression against other validation.
+        u = {":v": {"S": "a"}, ":u": {"S": "u"}}
+        out += [
+            (f"{tag}-oq-fe-nokey", "Query", {"TableName": tab, "FilterExpression": E}),
+            (f"{tag}-oq-fe-nokey-eav", "Query",
+             {"TableName": tab, "FilterExpression": E, "ExpressionAttributeValues": v}),
+            (f"{tag}-oq-fe-limit0", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E, "Limit": 0}),
+            (f"{tag}-oq-fe-unused-eav", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": u, "FilterExpression": E}),
+            (f"{tag}-oq-fe-unused-ean", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "ExpressionAttributeNames": {"#n": "a"},
+              "FilterExpression": E}),
+            (f"{tag}-oq-fe-undef-v", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v", "FilterExpression": E}),
+            (f"{tag}-oq-fe-kce-empty", "Query",
+             {"TableName": tab, "KeyConditionExpression": E, "FilterExpression": E}),
+            (f"{tag}-oq-fe-kce-syntax", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E}),
+            (f"{tag}-oq-fe-pe-syntax", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E,
+              "ProjectionExpression": "_x"}),
+            (f"{tag}-oq-fe-pe-empty", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E,
+              "ProjectionExpression": E}),
+            (f"{tag}-oq-fe-queryfilter", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E,
+              "QueryFilter": {"a": {"ComparisonOperator": "NOT_NULL"}}}),
+            (f"{tag}-oq-fe-keyconditions", "Query",
+             {"TableName": tab, "FilterExpression": E,
+              "KeyConditions": {"pk": {"ComparisonOperator": "EQ",
+                                       "AttributeValueList": [{"S": "a"}]}}}),
+            (f"{tag}-oq-fe-select", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E, "Select": "BOGUS"}),
+            (f"{tag}-oq-fe-select-attrs", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E,
+              "Select": "SPECIFIC_ATTRIBUTES"}),
+            (f"{tag}-oq-fe-index", "Query",
+             {"TableName": tab, "IndexName": "nope", "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E}),
+            (f"{tag}-oq-fe-nonkey", "Query",
+             {"TableName": tab, "KeyConditionExpression": "zz = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E}),
+            (f"{tag}-oq-fe-condop", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": E,
+              "ConditionalOperator": "AND"}),
+            (f"{tag}-oq-fe-W-unused-eav", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": u, "FilterExpression": W}),
+            (f"{tag}-oq-fe-W-limit0", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": W, "Limit": 0}),
+            (f"{tag}-oq-fe-W-nokey", "Query", {"TableName": tab, "FilterExpression": W}),
+            (f"{tag}-oq-fe-W-kce-empty", "Query",
+             {"TableName": tab, "KeyConditionExpression": E, "FilterExpression": W}),
+            (f"{tag}-oq-fe-W-pe-syntax", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": W,
+              "ProjectionExpression": "_x"}),
+            (f"{tag}-oq-fe-W-kce-syntax", "Query",
+             {"TableName": tab, "KeyConditionExpression": "pk = = :v",
+              "ExpressionAttributeValues": v, "FilterExpression": W}),
+            (f"{tag}-os-fe-limit0", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Limit": 0}),
+            (f"{tag}-os-fe-unused-eav", "Scan",
+             {"TableName": tab, "FilterExpression": E, "ExpressionAttributeValues": v}),
+            (f"{tag}-os-fe-segment", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Segment": 1}),
+            (f"{tag}-os-fe-scanfilter", "Scan",
+             {"TableName": tab, "FilterExpression": E,
+              "ScanFilter": {"a": {"ComparisonOperator": "NOT_NULL"}}}),
+            (f"{tag}-os-fe-pe-syntax", "Scan",
+             {"TableName": tab, "FilterExpression": E, "ProjectionExpression": "_x"}),
+            (f"{tag}-os-fe-pe-empty", "Scan",
+             {"TableName": tab, "FilterExpression": E, "ProjectionExpression": E}),
+            (f"{tag}-os-fe-select", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Select": "BOGUS"}),
+            (f"{tag}-os-fe-index", "Scan",
+             {"TableName": tab, "FilterExpression": E, "IndexName": "nope"}),
+            (f"{tag}-os-fe-W-unused-eav", "Scan",
+             {"TableName": tab, "FilterExpression": W, "ExpressionAttributeValues": v}),
+            (f"{tag}-os-fe-W-limit0", "Scan",
+             {"TableName": tab, "FilterExpression": W, "Limit": 0}),
+            (f"{tag}-op-ce-unused-eav", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": v}),
+            (f"{tag}-op-ce-nokey", "PutItem",
+             {"TableName": tab, "Item": {"zz": {"S": "a"}}, "ConditionExpression": E}),
+            (f"{tag}-op-ce-expected", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-ou-ue-unused-eav", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": E,
+              "ExpressionAttributeValues": v}),
+            (f"{tag}-ou-ue-attrupdates", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": E,
+              "AttributeUpdates": {"a": {"Action": "DELETE"}}}),
+            (f"{tag}-ou-ue-ce-empty", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": E, "ConditionExpression": E}),
+            (f"{tag}-ou-ce-unused-eav", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": u, "ConditionExpression": E}),
+            (f"{tag}-og-pe-unused-ean", "GetItem",
+             {"TableName": tab, "Key": key, "ProjectionExpression": E,
+              "ExpressionAttributeNames": {"#n": "a"}}),
+            (f"{tag}-og-pe-attrstoget", "GetItem",
+             {"TableName": tab, "Key": key, "ProjectionExpression": E,
+              "AttributesToGet": ["a"]}),
+            (f"{tag}-od-ce-unused-eav", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": v}),
+        ]
+    return out
+
+
+def _order2(t, m):
+    v = {":v": {"S": "a"}}
+    key = {"pk": {"S": "a"}, "sk": {"S": "b"}}
+    bad_num = {":v": {"N": "abc"}}
+    bad_name = {"#a": ""}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        q = {"TableName": tab, "KeyConditionExpression": "pk = :v",
+             "ExpressionAttributeValues": v, "FilterExpression": E}
+        s = {"TableName": tab, "FilterExpression": E}
+        out += [
+            # Query
+            (f"{tag}-q-fe-rcc", "Query", {**q, "ReturnConsumedCapacity": "BOGUS"}),
+            (f"{tag}-q-fe-badname", "Query", {**q, "ExpressionAttributeNames": bad_name}),
+            (f"{tag}-q-fe-badnum", "Query", {**q, "ExpressionAttributeValues": bad_num}),
+            (f"{tag}-q-fe-emptyeav", "Query", {**q, "ExpressionAttributeValues": {}}),
+            (f"{tag}-q-fe-attrstoget", "Query", {**q, "AttributesToGet": ["a"]}),
+            (f"{tag}-q-fe-kc-and-kce", "Query",
+             {**q, "KeyConditions": {"pk": {"ComparisonOperator": "EQ",
+                                            "AttributeValueList": [{"S": "a"}]}}}),
+            (f"{tag}-q-fe-esk", "Query", {**q, "ExclusiveStartKey": {"zz": {"S": "a"}}}),
+            (f"{tag}-q-fe-consistent-gsi", "Query",
+             {**q, "IndexName": "nope", "ConsistentRead": True}),
+            (f"{tag}-q-fe-pe-and-select-count", "Query",
+             {**q, "ProjectionExpression": "a", "Select": "COUNT"}),
+            (f"{tag}-q-fe-tablename-bad", "Query", {**q, "TableName": "a"}),
+            (f"{tag}-q-fe-kce-underscore", "Query",
+             {**q, "KeyConditionExpression": "_g = :v"}),
+            (f"{tag}-q-fe-null", "Query", {**q, "FilterExpression": None}),
+            # Scan
+            (f"{tag}-s-fe-rcc", "Scan", {**s, "ReturnConsumedCapacity": "BOGUS"}),
+            (f"{tag}-s-fe-badname", "Scan", {**s, "ExpressionAttributeNames": bad_name}),
+            (f"{tag}-s-fe-badnum", "Scan", {**s, "ExpressionAttributeValues": bad_num}),
+            (f"{tag}-s-fe-attrstoget", "Scan", {**s, "AttributesToGet": ["a"]}),
+            (f"{tag}-s-fe-condop", "Scan", {**s, "ConditionalOperator": "AND"}),
+            (f"{tag}-s-fe-totalseg0", "Scan", {**s, "Segment": 0, "TotalSegments": 0}),
+            (f"{tag}-s-fe-seg-ge-total", "Scan", {**s, "Segment": 2, "TotalSegments": 2}),
+            (f"{tag}-s-fe-esk", "Scan", {**s, "ExclusiveStartKey": {"zz": {"S": "a"}}}),
+            (f"{tag}-s-fe-tablename-bad", "Scan", {**s, "TableName": "a"}),
+            (f"{tag}-s-fe-null", "Scan", {**s, "FilterExpression": None}),
+            # PutItem
+            (f"{tag}-p-ce-rv", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E, "ReturnValues": "BOGUS"}),
+            (f"{tag}-p-ce-badname", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ExpressionAttributeNames": bad_name}),
+            (f"{tag}-p-ce-badnum", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": bad_num}),
+            (f"{tag}-p-ce-baditem", "PutItem",
+             {"TableName": tab, "Item": {**key, "n": {"N": "abc"}}, "ConditionExpression": E}),
+            (f"{tag}-p-ce-condop", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ConditionalOperator": "AND"}),
+            (f"{tag}-p-ce-tablename-bad", "PutItem",
+             {"TableName": "a", "Item": key, "ConditionExpression": E}),
+            (f"{tag}-p-ce-rvocf", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ReturnValuesOnConditionCheckFailure": "BOGUS"}),
+            (f"{tag}-p-ce-null", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": None}),
+            # UpdateItem
+            (f"{tag}-u-ce-badname", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": E,
+              "ExpressionAttributeNames": bad_name}),
+            (f"{tag}-u-ce-badnum", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": bad_num, "ConditionExpression": E}),
+            (f"{tag}-u-ce-ue-syntax", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET",
+              "ConditionExpression": E}),
+            (f"{tag}-u-ce-ue-undef", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ConditionExpression": E}),
+            (f"{tag}-u-ce-noue", "UpdateItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E}),
+            (f"{tag}-u-ce-noue-eav", "UpdateItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": v}),
+            (f"{tag}-u-ce-expected", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": E,
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-u-ce-attrupdates", "UpdateItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "AttributeUpdates": {"a": {"Action": "DELETE"}}}),
+            (f"{tag}-u-ce-rv", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": E,
+              "ReturnValues": "BOGUS"}),
+            (f"{tag}-u-ce-key-update", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET pk = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": E}),
+            (f"{tag}-u-ce-badkey", "UpdateItem",
+             {"TableName": tab, "Key": {"pk": {"S": "a"}}, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": E}),
+            # DeleteItem
+            (f"{tag}-d-ce-badname", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "ExpressionAttributeNames": bad_name}),
+            (f"{tag}-d-ce-expected", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-d-ce-rv", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E, "ReturnValues": "BOGUS"}),
+            (f"{tag}-d-ce-badkey", "DeleteItem",
+             {"TableName": tab, "Key": {"pk": {"S": "a"}}, "ConditionExpression": E}),
+            # TransactWriteItems
+            (f"{tag}-tw-put-ce-unused-eav", "TransactWriteItems",
+             {"TransactItems": [{"Put": {"TableName": tab, "Item": key,
+                                         "ConditionExpression": E,
+                                         "ExpressionAttributeValues": v}}]}),
+            (f"{tag}-tw-upd-ce-unused-eav", "TransactWriteItems",
+             {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                            "UpdateExpression": "SET a = :v",
+                                            "ExpressionAttributeValues": {**v, ":u": {"S": "u"}},
+                                            "ConditionExpression": E}}]}),
+            (f"{tag}-tw-upd-ce-ue-syntax", "TransactWriteItems",
+             {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                            "UpdateExpression": "SET",
+                                            "ConditionExpression": E}}]}),
+            (f"{tag}-tw-upd-ce-ue-empty", "TransactWriteItems",
+             {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                            "UpdateExpression": E,
+                                            "ConditionExpression": E}}]}),
+            (f"{tag}-tw-del-ce-badnum", "TransactWriteItems",
+             {"TransactItems": [{"Delete": {"TableName": tab, "Key": key,
+                                            "ConditionExpression": E,
+                                            "ExpressionAttributeValues": bad_num}}]}),
+            (f"{tag}-tw-del-ce-then-put-syntax", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}},
+                 {"Put": {"TableName": tab, "Item": {"pk": {"S": "z"}, "sk": {"S": "z"}},
+                          "ConditionExpression": "a = = :v",
+                          "ExpressionAttributeValues": v}}]}),
+            (f"{tag}-tw-put-syntax-then-del-ce", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Put": {"TableName": tab, "Item": {"pk": {"S": "z"}, "sk": {"S": "z"}},
+                          "ConditionExpression": "a = = :v",
+                          "ExpressionAttributeValues": v}},
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}}]}),
+            (f"{tag}-tw-del-ce-dup", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}},
+                 {"Delete": {"TableName": tab, "Key": key}}]}),
+            (f"{tag}-tw-del-ce-token", "TransactWriteItems",
+             {"ClientRequestToken": "", "TransactItems": [
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}}]}),
+            (f"{tag}-tw-del-ce-rvocf", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E,
+                             "ReturnValuesOnConditionCheckFailure": "BOGUS"}}]}),
+            (f"{tag}-tw-put-ce-oversize", "TransactWriteItems",
+             {"TransactItems": [{"Put": {"TableName": tab,
+                                         "Item": {**key, "big": {"S": "x" * 410000}},
+                                         "ConditionExpression": E}}]}),
+            (f"{tag}-tw-put-ce-null", "TransactWriteItems",
+             {"TransactItems": [{"Put": {"TableName": tab, "Item": key,
+                                         "ConditionExpression": None}}]}),
+        ]
+    return out
+
+
+def _order3(t, m):
+    v = {":v": {"S": "a"}}
+    key = {"pk": {"S": "a"}, "sk": {"S": "b"}}
+    bad_num = {":v": {"N": "abc"}}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        q = {"TableName": tab, "KeyConditionExpression": "pk = :v",
+             "ExpressionAttributeValues": v, "FilterExpression": E}
+        s = {"TableName": tab, "FilterExpression": E}
+        out += [
+            (f"{tag}-q-fe-select-rcc", "Query",
+             {**q, "Select": "BOGUS", "ReturnConsumedCapacity": "BOGUS"}),
+            (f"{tag}-q-fe-select-limit0", "Query", {**q, "Select": "BOGUS", "Limit": 0}),
+            (f"{tag}-q-fe-eav-empty-nokce", "Query",
+             {"TableName": tab, "FilterExpression": E, "ExpressionAttributeValues": {}}),
+            (f"{tag}-q-fe-ean-empty", "Query", {**q, "ExpressionAttributeNames": {}}),
+            (f"{tag}-q-fe-eav-emptyss", "Query",
+             {**q, "ExpressionAttributeValues": {":v": {"S": "a"}, ":s": {"SS": []}}}),
+            (f"{tag}-q-fe-eav-unreadable", "Query",
+             {**q, "ExpressionAttributeValues": {":v": {"S": "a"}, ":x": {"X": "1"}}}),
+            (f"{tag}-s-fe-select-rcc", "Scan",
+             {**s, "Select": "BOGUS", "ReturnConsumedCapacity": "BOGUS"}),
+            (f"{tag}-s-fe-select-limit0", "Scan", {**s, "Select": "BOGUS", "Limit": 0}),
+            (f"{tag}-s-fe-select-totalseg0", "Scan",
+             {**s, "Select": "BOGUS", "Segment": 0, "TotalSegments": 0}),
+            (f"{tag}-s-fe-eav-empty", "Scan", {**s, "ExpressionAttributeValues": {}}),
+            (f"{tag}-s-fe-ean-empty", "Scan", {**s, "ExpressionAttributeNames": {}}),
+            (f"{tag}-s-fe-eav-emptyss", "Scan",
+             {**s, "ExpressionAttributeValues": {":s": {"SS": []}}}),
+            (f"{tag}-s-fe-eav-unreadable", "Scan",
+             {**s, "ExpressionAttributeValues": {":x": {"X": "1"}}}),
+            (f"{tag}-p-ce-eav-empty", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": {}}),
+            (f"{tag}-u-ce-eav-empty", "UpdateItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": {}}),
+            (f"{tag}-d-ce-eav-empty", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": E,
+              "ExpressionAttributeValues": {}}),
+            (f"{tag}-tw-put-ce-eav-empty", "TransactWriteItems",
+             {"TransactItems": [{"Put": {"TableName": tab, "Item": key,
+                                         "ConditionExpression": E,
+                                         "ExpressionAttributeValues": {}}}]}),
+            # Non-empty analogs.
+            (f"{tag}-n-q-tablename-bad", "Query",
+             {**q, "TableName": "a", "FilterExpression": "a = :v"}),
+            (f"{tag}-n-s-tablename-bad", "Scan", {"TableName": "a"}),
+            (f"{tag}-n-s-fe-badnum", "Scan",
+             {"TableName": tab, "FilterExpression": "a = :v",
+              "ExpressionAttributeValues": bad_num}),
+            (f"{tag}-n-s-totalseg0", "Scan",
+             {"TableName": tab, "Segment": 0, "TotalSegments": 0}),
+            (f"{tag}-n-p-ce-expected", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": "attribute_exists(a)",
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-n-p-ce-condop", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": "attribute_exists(a)",
+              "ConditionalOperator": "AND"}),
+            (f"{tag}-n-p-rv", "PutItem",
+             {"TableName": tab, "Item": key, "ReturnValues": "BOGUS"}),
+            (f"{tag}-n-p-badname", "PutItem",
+             {"TableName": tab, "Item": key, "ConditionExpression": "attribute_exists(#a)",
+              "ExpressionAttributeNames": {"#a": ""}}),
+            (f"{tag}-n-p-baditem", "PutItem",
+             {"TableName": tab, "Item": {**key, "n": {"N": "abc"}}}),
+            (f"{tag}-n-u-ce-expected", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "SET a = :v",
+              "ExpressionAttributeValues": v, "ConditionExpression": "attribute_exists(a)",
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-n-u-ce-attrupdates", "UpdateItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": "attribute_exists(a)",
+              "AttributeUpdates": {"a": {"Action": "DELETE"}}}),
+            (f"{tag}-n-u-ue-attrupdates", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "REMOVE b",
+              "AttributeUpdates": {"a": {"Action": "DELETE"}}}),
+            (f"{tag}-n-u-rv", "UpdateItem",
+             {"TableName": tab, "Key": key, "ReturnValues": "BOGUS"}),
+            (f"{tag}-n-u-badname", "UpdateItem",
+             {"TableName": tab, "Key": key, "UpdateExpression": "REMOVE #a",
+              "ExpressionAttributeNames": {"#a": ""}}),
+            (f"{tag}-n-d-ce-expected", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": "attribute_exists(a)",
+              "Expected": {"a": {"Exists": False}}}),
+            (f"{tag}-n-d-rv", "DeleteItem",
+             {"TableName": tab, "Key": key, "ReturnValues": "BOGUS"}),
+            (f"{tag}-n-d-badname", "DeleteItem",
+             {"TableName": tab, "Key": key, "ConditionExpression": "attribute_exists(#a)",
+              "ExpressionAttributeNames": {"#a": ""}}),
+            (f"{tag}-n-tw-rvocf", "TransactWriteItems",
+             {"TransactItems": [{"Delete": {"TableName": tab, "Key": key,
+                                            "ReturnValuesOnConditionCheckFailure": "BOGUS"}}]}),
+            (f"{tag}-n-tw-put-syntax-then-del-syntax", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Put": {"TableName": tab, "Item": {"pk": {"S": "z"}, "sk": {"S": "z"}},
+                          "ConditionExpression": "a = = :v",
+                          "ExpressionAttributeValues": v}},
+                 {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": "b = = :v",
+                             "ExpressionAttributeValues": v}}]}),
+            (f"{tag}-n-tw-del-dup", "TransactWriteItems",
+             {"TransactItems": [
+                 {"Delete": {"TableName": tab, "Key": key,
+                             "ConditionExpression": "attribute_exists(a)"}},
+                 {"Delete": {"TableName": tab, "Key": key}}]}),
+            (f"{tag}-n-tw-put-oversize", "TransactWriteItems",
+             {"TransactItems": [{"Put": {"TableName": tab,
+                                         "Item": {**key, "big": {"S": "x" * 410000}},
+                                         "ConditionExpression": "attribute_exists(a)"}}]}),
+            (f"{tag}-n-tw-upd-ue-syntax-ce-syntax", "TransactWriteItems",
+             {"TransactItems": [{"Update": {"TableName": tab, "Key": key,
+                                            "UpdateExpression": "SET",
+                                            "ConditionExpression": "a = = :v",
+                                            "ExpressionAttributeValues": v}}]}),
+        ]
+    return out
+
+
+def _order4(t, m):
+    v = {":v": {"S": "a"}, ":x": {"X": "1"}}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        q = {"TableName": tab, "KeyConditionExpression": "pk = :v",
+             "ExpressionAttributeValues": v, "FilterExpression": E}
+        out += [
+            (f"{tag}-q-fe-unreadable-select", "Query", {**q, "Select": "BOGUS"}),
+            (f"{tag}-q-fe-unreadable-select-rcc", "Query",
+             {**q, "Select": "BOGUS", "ReturnConsumedCapacity": "BOGUS"}),
+            (f"{tag}-q-fe-unreadable-limit0", "Query", {**q, "Limit": 0}),
+            (f"{tag}-q-nfe-unreadable-select", "Query",
+             {**q, "FilterExpression": "a = :v", "Select": "BOGUS"}),
+            (f"{tag}-s-fe-unreadable-select", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Select": "BOGUS",
+              "ExpressionAttributeValues": {":x": {"X": "1"}}}),
+        ]
+    return out
+
+
+def _order5(t, m):
+    v = {":v": {"S": "a"}}
+    key = {"pk": {"S": "a"}, "sk": {"S": "b"}}
+    other = {"pk": {"S": "z"}, "sk": {"S": "z"}}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        q = {"TableName": tab, "KeyConditionExpression": "pk = :v",
+             "ExpressionAttributeValues": v, "FilterExpression": E}
+        out += [
+            (f"{tag}-tw-underscore-then-empty", "TransactWriteItems", {"TransactItems": [
+                {"Put": {"TableName": tab, "Item": other, "ConditionExpression": "attribute_exists(_x)"}},
+                {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}}]}),
+            (f"{tag}-tw-empty-then-underscore", "TransactWriteItems", {"TransactItems": [
+                {"Delete": {"TableName": tab, "Key": key, "ConditionExpression": E}},
+                {"Put": {"TableName": tab, "Item": other, "ConditionExpression": "attribute_exists(_x)"}}]}),
+            (f"{tag}-q-fe-select-number", "Query", {**q, "Select": 5}),
+            (f"{tag}-s-fe-select-number", "Scan", {"TableName": tab, "FilterExpression": E, "Select": 5}),
+            (f"{tag}-q-fe-select-unreadable", "Query",
+             {**q, "Select": "BOGUS", "ExpressionAttributeValues": {":v": {"S": "a"}, ":x": {"X": "1"}}}),
+            (f"{tag}-s-fe-select-unreadable", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Select": "BOGUS",
+              "ExpressionAttributeValues": {":x": {"X": "1"}}}),
+            (f"{tag}-s-fe-totalseg0", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Segment": 0, "TotalSegments": 0}),
+            (f"{tag}-s-fe-totalseg-big", "Scan",
+             {"TableName": tab, "FilterExpression": E, "Segment": 0, "TotalSegments": 1000001}),
+            (f"{tag}-q-select-only", "Query", {**q, "FilterExpression": "a = :v", "Select": "BOGUS"}),
+        ]
+    return out
+
+
+def _order6(t, m):
+    v = {":v": {"S": "a"}}
+    key = {"pk": {"S": "a"}, "sk": {"S": "b"}}
+    big_item = {**key, "big": {"S": BIG}}
+    out = []
+    for tag, tab in (("x", t), ("m", m)):
+        out += [
+            (f"{tag}-p-ce-oversize", "PutItem", {"TableName": tab, "Item": big_item, "ConditionExpression": E}),
+            (f"{tag}-n-p-oversize", "PutItem", {"TableName": tab, "Item": big_item, "ConditionExpression": "attribute_exists(a)"}),
+            (f"{tag}-u-ce-oversize", "UpdateItem", {"TableName": tab, "Key": key, "UpdateExpression": "SET big = :b",
+             "ExpressionAttributeValues": {":b": {"S": BIG}}, "ConditionExpression": E}),
+            (f"{tag}-n-u-oversize", "UpdateItem", {"TableName": tab, "Key": key, "UpdateExpression": "SET big = :b",
+             "ExpressionAttributeValues": {":b": {"S": BIG}}, "ConditionExpression": "attribute_exists(a)"}),
+            (f"{tag}-tw-put-ce-oversize", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": tab, "Item": big_item, "ConditionExpression": E}}]}),
+            (f"{tag}-s-fe-seg5", "Scan", {"TableName": tab, "FilterExpression": E, "Segment": 5, "TotalSegments": 2}),
+            (f"{tag}-s-fe-seg2", "Scan", {"TableName": tab, "FilterExpression": E, "Segment": 2, "TotalSegments": 2}),
+            (f"{tag}-n-s-seg5", "Scan", {"TableName": tab, "FilterExpression": "a = :v", "ExpressionAttributeValues": v, "Segment": 5, "TotalSegments": 2}),
+            (f"{tag}-n-s-seg2", "Scan", {"TableName": tab, "Segment": 2, "TotalSegments": 2}),
+        ]
+    return out
+
+
+GROUPS = {"base": _base, "order2": _order2, "order3": _order3, "order4": _order4,
+          "order5": _order5, "order6": _order6}

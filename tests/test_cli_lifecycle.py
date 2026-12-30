@@ -477,6 +477,138 @@ class TestCliLifecycle:
         # (exact behavior depends on implementation)
         assert result.returncode != 0 or "not running" in result.stdout.lower()
 
+    def _init_from_connection_string(self, cli_env, userinfo, query):
+        """Run `init` with a config file whose connection string holds `userinfo`
+        and `query`, and the host and port as flags. Returns the result, the
+        role name, and the database names `init` left that hold a `?`."""
+        import psycopg2
+
+        role = f"fx2066_{uuid.uuid4().hex[:8]}"
+        cli_env.setdefault("roles", []).append(role)
+        conn_string = (
+            f"postgresql://{userinfo.format(role=role)}"
+            f"@{cli_env['pg_host']}:{cli_env['pg_port']}/{cli_env['db_name']}{query}"
+        )
+        with open(cli_env["config_path"], "w") as f:
+            f.write(f'[storage.postgres]\nconnection_string = "{conn_string}"\n')
+        result = _run_extenddb(
+            "init", "--overwrite", *_pg_args(),
+            "--pg-host", cli_env["pg_host"], "--pg-port", cli_env["pg_port"],
+            config=cli_env["config_path"],
+            check=False,
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        try:
+            admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+            admin.autocommit = True
+            with admin.cursor() as cur:
+                cur.execute("SELECT datname FROM pg_database WHERE datname LIKE %s", ("%?%",))
+                odd = [row[0] for row in cur.fetchall() if cli_env["db_name"][:-8] in row[0]]
+            admin.close()
+        finally:
+            if result.returncode == 0:
+                _run_extenddb(
+                    "destroy", "--yes", *_pg_args(),
+                    config=cli_env["config_path"], check=False, timeout=60,
+                )
+        return result, role, odd
+
+    def test_init_reads_a_query_password_like_sqlx(self, cli_env):
+        """Issue #1786: a `password` query parameter is not part of the catalog
+        database name that `init` creates, and no output holds the password."""
+        result, role, odd = self._init_from_connection_string(
+            cli_env, "{role}", "?password=Zq7Qpw1"
+        )
+        assert odd == [], f"init created a database named after the query: {odd}"
+        assert result.returncode == 0, result.stderr.replace("Zq7Qpw1", "<pw>")
+        assert "Zq7Qpw1" not in result.stdout + result.stderr
+
+    def test_init_reads_a_raw_at_sign_in_the_password_like_sqlx(self, cli_env):
+        """Issues #1620 and #1786: an `@` in the password, not percent-encoded,
+        `init` reads the host after the last `@`, so `--pg-host` does not
+        conflict, and no output holds any of the password."""
+        result, role, odd = self._init_from_connection_string(
+            cli_env, "{role}:Zq7@Xq", ""
+        )
+        out = result.stdout + result.stderr
+        assert "Zq7" not in out and "@Xq" not in out
+        assert result.returncode == 0, out
+
+    def _pg_has(self, sql, arg):
+        import psycopg2
+
+        admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+        try:
+            with admin.cursor() as cur:
+                cur.execute(sql, (arg,))
+                return cur.fetchone() is not None
+        finally:
+            admin.close()
+
+    def test_init_refuses_a_query_option_it_cannot_carry(self, cli_env):
+        """`init` opens its connections from the parts of the string and writes
+        the string back, so `sslmode` would be dropped unseen. It refuses the
+        string before it connects, creates a database, or rewrites the config."""
+        role = f"fx2066_{uuid.uuid4().hex[:8]}"
+        cli_env.setdefault("roles", []).append(role)
+        conn_string = (
+            f"postgresql://{role}:Zq7Opw1@{cli_env['pg_host']}:{cli_env['pg_port']}"
+            f"/{cli_env['db_name']}?sslmode=require&application_name=ZqApp"
+        )
+        text = f'[storage.postgres]\nconnection_string = "{conn_string}"\n'
+        with open(cli_env["config_path"], "w") as f:
+            f.write(text)
+        result = _run_extenddb(
+            "init", "--overwrite", *_pg_args(),
+            "--pg-host", cli_env["pg_host"], "--pg-port", cli_env["pg_port"],
+            config=cli_env["config_path"], check=False,
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        out = result.stdout + result.stderr
+        assert result.returncode != 0, out
+        assert "sslmode" in out and "application_name" in out, out
+        assert "Zq7Opw1" not in out and "ZqApp" not in out, out
+        with open(cli_env["config_path"]) as f:
+            assert f.read() == text, "init rewrote the config"
+        assert not self._pg_has(
+            "SELECT 1 FROM pg_database WHERE datname LIKE %s", cli_env["db_name"][:-8] + "%"
+        ), "init created a database"
+        assert not self._pg_has("SELECT 1 FROM pg_roles WHERE rolname = %s", role)
+
+    def test_destroy_refuses_a_query_option_it_cannot_carry(self, cli_env):
+        """`destroy` opens its admin connection from the parts of the string, so
+        it refuses a string with `sslmode` and drops nothing."""
+        result = _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        assert result.returncode == 0, result.stderr
+        with open(cli_env["config_path"]) as f:
+            original = f.read()
+        with_option = original.replace(
+            f"/{cli_env['db_name']}\"", f"/{cli_env['db_name']}?sslmode=require\"", 1
+        )
+        assert with_option != original, "the config holds no connection string to change"
+        with open(cli_env["config_path"], "w") as f:
+            f.write(with_option)
+        try:
+            result = _run_extenddb(
+                "destroy", "--yes", *_pg_args(),
+                config=cli_env["config_path"], check=False, timeout=60,
+            )
+            out = result.stdout + result.stderr
+            assert result.returncode != 0, out
+            assert "sslmode" in out, out
+            # Nothing connected, so the refusal is not a connection failure.
+            assert "Cannot connect as admin" not in out, out
+            assert self._pg_has(
+                "SELECT 1 FROM pg_database WHERE datname = %s", cli_env["db_name"]
+            ), "destroy dropped the catalog database"
+        finally:
+            with open(cli_env["config_path"], "w") as f:
+                f.write(original)
+
     def test_init_with_unix_socket(self, cli_env):
         """extenddb init with Unix socket path generates valid connection string and daemon starts."""
         import platform

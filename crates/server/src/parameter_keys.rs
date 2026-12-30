@@ -8,7 +8,7 @@
 //! request that takes the parameter leaves it out, the service evaluates the
 //! value the operation then uses, so the key is present whether or not the
 //! caller spells that value out. The list after the bullets says which values
-//! were measured on 2026-11-01 and which follow them:
+//! were measured, and when, and which follow them:
 //!
 //! - `dynamodb:Select` on `GetItem`, `Query`, `Scan`, each table of a
 //!   `BatchGetItem` and each `Get` of a `TransactGetItems`:
@@ -26,9 +26,10 @@
 //!   item when its condition fails, and also holds `ALL_OLD`: in place of
 //!   `NONE` on a single-item write, and in a second authorization otherwise
 //!   (see [`condition_failure`]).
-//! - `dynamodb:ReturnConsumedCapacity` on the item operations: the request's
-//!   `ReturnConsumedCapacity`, or `NONE`. A batch or transaction request carries
-//!   one value, and each of its tables or items is evaluated with it.
+//! - `dynamodb:ReturnConsumedCapacity` on the item operations and
+//!   `SearchVectors`: the request's `ReturnConsumedCapacity`, or `NONE`. A batch
+//!   or transaction request carries one value, and each of its tables or items
+//!   is evaluated with it.
 //!
 //! Measured on 2026-11-01: `dynamodb:Select` on `GetItem` and `Query` with and
 //! without a projection, on `Scan` without one and with `Select` `COUNT`, on
@@ -39,9 +40,11 @@
 //! `TransactWriteItems`; `dynamodb:ReturnConsumedCapacity` on `GetItem` with and
 //! without the parameter, on a `BatchWriteItem` and on a `TransactGetItems`
 //! `Get`. `dynamodb:ReturnConsumedCapacity` on the other item operations follows
-//! those and was not measured. A read that projects with `AttributesToGet` is
-//! treated as one with a `ProjectionExpression`, which the engine reads it as;
-//! that was not measured. `SPECIFIC_ATTRIBUTES` on a `Scan` with a projection
+//! those and was not measured. Measured on 2026-12-04, 2026-12-08 and
+//! 2026-12-09: the three keys on `SearchVectors` with and without each
+//! parameter. A read that projects with `AttributesToGet` is treated as one
+//! with a `ProjectionExpression`, which the engine reads it as; that was not
+//! measured. `SPECIFIC_ATTRIBUTES` on a `Scan` with a projection
 //! follows the `Query` and `GetItem` rows and was not measured, and a
 //! `TransactGetItems` `Get` with a projection was measured only against a `Deny`
 //! on `ALL_ATTRIBUTES`, which it passed, so its `SPECIFIC_ATTRIBUTES` value
@@ -107,12 +110,11 @@ pub(crate) fn single_table(operation: &str, input: &Value) -> ParameterKeys {
             return_consumed_capacity: Some(consumed_capacity(input)),
         },
         // SearchVectors takes ReturnConsumedCapacity but no Select or
-        // ReturnValues. Its value is not measured, so it is read as given and
-        // left absent when the request omits it, as before.
+        // ReturnValues.
         "SearchVectors" => ParameterKeys {
             select: None,
             return_values: None,
-            return_consumed_capacity: given(input, "ReturnConsumedCapacity"),
+            return_consumed_capacity: Some(consumed_capacity(input)),
         },
         // Control-plane and every other single-resource operation take none of
         // the three.

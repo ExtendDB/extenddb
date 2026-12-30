@@ -1,17 +1,31 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The member constraints of one vector index: checks `validate_one_vector_index`
-//! makes, and that a provisioned `CreateTable` makes before its GSI throughput
-//! check.
+//! The member constraints of a vector index: checks `validate_one_vector_index`
+//! makes, that `CreateTable` makes before its GSI throughput check, before an
+//! empty index list and before the projection count, and that `UpdateTable`
+//! makes before its billing and index update rules.
 
 use crate::error::DynamoDbError;
 
-/// The member constraints of one vector index, which the service reports
-/// before the throughput check of a provisioned table's GSI (measured
-/// 2026-12-09 beside a GSI without throughput): a missing `Projection`, the
-/// index name, `Dimensions` below 1 and an empty vector attribute name.
+/// The member constraints of each vector index of a `CreateTable` request,
+/// at `vectorIndexes.<n>.member` from 1. The service reports them before the
+/// throughput check of a provisioned table's GSI (measured 2026-12-09 beside a
+/// GSI without throughput), and those of a later index before the projection
+/// count of an earlier one (measured 2026-12-15).
 pub(super) fn validate_vector_index_member_constraints(
+    input: &crate::types::CreateTableInput,
+) -> Result<(), DynamoDbError> {
+    for (position, vi) in input.vector_indexes.iter().flatten().enumerate() {
+        validate_vector_index_members(vi, &format!("vectorIndexes.{}.member", position + 1))?;
+    }
+    Ok(())
+}
+
+/// The member constraints of one vector index at `member_path`: a missing
+/// `Projection`, the index name, `Dimensions` below 1 and an empty vector
+/// attribute name.
+pub(super) fn validate_vector_index_members(
     vi: &crate::types::VectorIndexSpecification,
     member_path: &str,
 ) -> Result<(), DynamoDbError> {

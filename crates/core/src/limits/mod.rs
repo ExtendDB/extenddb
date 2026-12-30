@@ -53,11 +53,26 @@ pub struct LimitsConfig {
     /// raw text before `#name` / `:value` substitution (DynamoDB: 4096).
     #[serde(default = "default_max_expression_length_bytes")]
     pub max_expression_length_bytes: usize,
+    /// Maximum size in bytes of a request's `ExpressionAttributeValues`, each
+    /// placeholder counted with its value as an item counts an attribute
+    /// (`DynamoDB`: 2 MiB).
+    #[serde(default = "default_max_expression_values_bytes")]
+    pub max_expression_values_bytes: usize,
+    /// Maximum size in bytes of a condition or filter: its text plus, for each
+    /// `#name` and `:value` it holds, the name or the value it stands for
+    /// (`DynamoDB`: 1 MiB).
+    #[serde(default = "default_max_resolved_expression_bytes")]
+    pub max_resolved_expression_bytes: usize,
     /// Maximum nesting depth in condition and update expressions: parentheses,
     /// NOT and a function call read as an operand in a condition, parentheses
     /// and function calls in an update.
     #[serde(default = "default_max_expression_depth")]
     pub max_expression_depth: usize,
+    /// Maximum operators in a condition, filter or key condition expression
+    /// (DynamoDB: 300). Each comparison, `AND`, `OR`, `NOT`, `BETWEEN`, `IN`
+    /// and function call counts one.
+    #[serde(default = "default_max_expression_operators")]
+    pub max_expression_operators: usize,
     /// Maximum policy document size in bytes (before JSON parsing).
     #[serde(default = "default_max_policy_document_bytes")]
     pub max_policy_document_bytes: usize,
@@ -73,6 +88,12 @@ pub struct LimitsConfig {
     /// Reject bare reserved keywords in expressions (DynamoDB-compatible default: true).
     #[serde(default = "default_enforce_reserved_keywords")]
     pub enforce_reserved_keywords: bool,
+    /// Whether a condition takes a condition function other than `size` as
+    /// an operand of a comparison, BETWEEN or IN, as the BOOL its condition
+    /// gives. Set only for the requests a `PartiQL` statement is translated
+    /// into. It is not read from the configuration.
+    #[serde(skip)]
+    pub condition_function_operands: bool,
 }
 
 impl Default for LimitsConfig {
@@ -95,12 +116,16 @@ impl Default for LimitsConfig {
             max_attribute_name_bytes: default_max_attribute_name_bytes(),
             max_expression_tokens: default_max_expression_tokens(),
             max_expression_length_bytes: default_max_expression_length_bytes(),
+            max_expression_values_bytes: default_max_expression_values_bytes(),
+            max_resolved_expression_bytes: default_max_resolved_expression_bytes(),
             max_expression_depth: default_max_expression_depth(),
+            max_expression_operators: default_max_expression_operators(),
             max_policy_document_bytes: default_max_policy_document_bytes(),
             max_import_file_bytes: default_max_import_file_bytes(),
             max_import_item_count: default_max_import_item_count(),
             max_export_item_count: default_max_export_item_count(),
             enforce_reserved_keywords: default_enforce_reserved_keywords(),
+            condition_function_operands: false,
         }
     }
 }
@@ -153,12 +178,25 @@ fn default_max_expression_tokens() -> usize {
 fn default_max_expression_length_bytes() -> usize {
     4096
 }
+fn default_max_expression_values_bytes() -> usize {
+    2 * 1024 * 1024
+}
+fn default_max_resolved_expression_bytes() -> usize {
+    1024 * 1024
+}
 fn default_max_expression_depth() -> usize {
     150
 }
+fn default_max_expression_operators() -> usize {
+    crate::expression::MAX_EXPRESSION_OPERATORS
+}
+
+/// The default `max_policy_document_bytes`: the AWS IAM limit of 6,144 bytes
+/// for an inline policy.
+pub const DEFAULT_MAX_POLICY_DOCUMENT_BYTES: usize = 6_144;
+
 fn default_max_policy_document_bytes() -> usize {
-    // AWS IAM limit: 6,144 bytes for inline policies.
-    6_144
+    DEFAULT_MAX_POLICY_DOCUMENT_BYTES
 }
 fn default_max_import_file_bytes() -> u64 {
     // 10 GB default.

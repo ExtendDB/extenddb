@@ -112,6 +112,13 @@ pub struct ServeParams {
     /// Only a `dev-mode` build of the app crate ever sets this, and it enforces
     /// the loopback-only bind before handing over the listener.
     pub dev_mode: bool,
+    /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
+    /// Ignored unless `dev_mode` is also set.
+    pub ignore_clock_skew: bool,
+    /// A thin binary's extension points: HTTP routers to mount and an optional
+    /// per-request observer. The empty default leaves the server as it is
+    /// without them.
+    pub extensions: crate::Extensions,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
     pub config_path: Option<String>,
@@ -133,8 +140,18 @@ impl ServeParams {
             log_target: LogTarget::Syslog,
             build,
             dev_mode: false,
+            ignore_clock_skew: false,
+            extensions: crate::Extensions::default(),
             config_path: None,
         }
+    }
+
+    /// Install a thin binary's [`Extensions`](crate::Extensions): HTTP routers
+    /// to mount and an optional per-request observer.
+    #[must_use]
+    pub fn with_extensions(mut self, extensions: crate::Extensions) -> Self {
+        self.extensions = extensions;
+        self
     }
 
     /// Send log output to `target` instead of the syslog default.
@@ -149,6 +166,13 @@ impl ServeParams {
     #[must_use]
     pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
         self.dev_mode = dev_mode;
+        self
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check. Ignored unless dev mode is on.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
         self
     }
 
@@ -381,6 +405,12 @@ fn take_pid_file(pid_file: Option<PathBuf>) -> anyhow::Result<PidFileGuard> {
     })
 }
 
+/// Whether to skip the clock skew check: only in dev mode, which prints the
+/// banner and warning that say it is off.
+fn skips_clock_skew_check(ignore_clock_skew: bool, dev_mode: bool) -> bool {
+    ignore_clock_skew && dev_mode
+}
+
 /// Inner serve function — separated so [`serve`] can clean up the PID file on
 /// any error path.
 async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
@@ -391,8 +421,17 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         log_target,
         build,
         dev_mode,
+        ignore_clock_skew,
+        extensions,
         config_path,
     } = params;
+    // The observer goes into AppState for the handler; the routers go to
+    // start_server, which mounts them.
+    let crate::Extensions {
+        http: extension_http,
+        request_observer,
+        console_tabs,
+    } = extensions;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
 
     // Write the PID file, when the caller asked for one, so `extenddb status`,
@@ -470,6 +509,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(filter_layer)
+        .with(crate::log_filter::driver_parameter_filter())
         .with(fmt_layer)
         .try_init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize tracing: {e}"))?;
@@ -587,6 +627,13 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             config::redact_password(app_config.storage.connection_config()),
             crate::dev_credentials::describe(&dev_creds),
         );
+        if ignore_clock_skew {
+            tracing::warn!(
+                "{} is set: the 15-minute X-Amz-Date window is off, so a captured \
+                 signed request can be replayed at any time.",
+                crate::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+            );
+        }
         if let Some(ignored) = crate::dev_credentials::ignored_aws_env_key(&dev_creds) {
             let alternative = if crate::dev_credentials::example_pair_active(&dev_creds) {
                 "or sign with the built-in example pair"
@@ -659,7 +706,8 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         )
     });
     let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
-        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone()),
+        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
+            .with_ignore_clock_skew(skips_clock_skew_check(ignore_clock_skew, dev_mode)),
     );
 
     // Phase 3: Build the authorization cache.
@@ -673,6 +721,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             principal_tags: make_cache_cfg("principal_tags"),
             resource_tags: make_cache_cfg("resource_tags"),
             session_data: make_cache_cfg("session_data"),
+            max_policy_document_bytes: app_config.limits.max_policy_document_bytes,
         };
         Arc::new(if cache_enabled {
             crate::CachedAuthzStore::new(store, cfg)
@@ -899,6 +948,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         table_key_info_cache,
         config_entries,
         docs_store,
+        request_observer,
         admission: admission.clone(),
     };
 
@@ -1027,7 +1077,15 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         None
     };
 
-    let server_result = crate::start_server(listener, state, pid_file, tls_config).await;
+    let server_result = crate::start_server(
+        listener,
+        state,
+        pid_file,
+        tls_config,
+        extension_http,
+        console_tabs,
+    )
+    .await;
 
     // The HTTP server has stopped accepting.
     drain_then_release(
@@ -1363,7 +1421,9 @@ mod tests {
     use extenddb_storage::CancellationToken;
     use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
-    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file};
+    use super::{
+        BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file, skips_clock_skew_check,
+    };
 
     type Events = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1667,5 +1727,11 @@ mod tests {
         std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
         remove_own_pid_file(&path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ignore_clock_skew_needs_dev_mode() {
+        assert!(!skips_clock_skew_check(true, false));
+        assert!(skips_clock_skew_check(true, true));
     }
 }

@@ -114,6 +114,12 @@ pub struct ServerConfig {
     /// not use the value, but an array or a table still stops it at startup.
     #[serde(default)]
     pub dev_allowed_hosts: Option<String>,
+    /// Run `serve` in the foreground, as `serve --foreground` does: no
+    /// daemon, logs to stderr, and a PID file only with `--write-pid-file`.
+    /// The flag turns foreground mode on whatever this says; the flag's
+    /// absence leaves the choice to this key. Default `false`.
+    #[serde(default)]
+    pub foreground: bool,
 }
 
 fn default_request_timeout_secs() -> u64 {
@@ -133,6 +139,7 @@ impl Default for ServerConfig {
             catalog_upgrade: catalog_upgrade::default_catalog_upgrade(),
             catalog_upgrade_lock_timeout: catalog_upgrade::default_catalog_upgrade_lock_timeout(),
             dev_allowed_hosts: None,
+            foreground: false,
         }
     }
 }
@@ -243,6 +250,12 @@ impl StorageConfig {
     /// Get a reference to the underlying trait object for factory calls.
     pub fn as_trait(&self) -> &(dyn extenddb_storage::config::StorageConfig + 'static) {
         &*self.config
+    }
+
+    /// Make the file paths of the backend's section absolute against `cwd`
+    /// ([`extenddb_storage::config::StorageConfig::make_paths_absolute`]).
+    pub fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        self.config.make_paths_absolute(cwd);
     }
 
     /// Set the node's instance identifier on the underlying config.
@@ -426,18 +439,7 @@ fn default_run_dir() -> String {
     )
 }
 
-/// Expand a leading `~` in a path to `$HOME`. Returns the input unchanged
-/// if `$HOME` is unset or the path does not start with `~`.
-#[must_use]
-pub fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix('~')
-        && (rest.is_empty() || rest.starts_with('/'))
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return format!("{home}{rest}");
-    }
-    path.to_owned()
-}
+pub use extenddb_storage::config::{absolute_path, expand_tilde};
 
 fn default_tls_enabled() -> bool {
     true
@@ -685,6 +687,7 @@ fn validated(mut config: AppConfig) -> anyhow::Result<AppConfig> {
     config.backup.validate().map_err(|e| anyhow::anyhow!(e))?;
     if let Ok(cwd) = std::env::current_dir() {
         config.backup.make_paths_absolute(&cwd);
+        config.storage.make_paths_absolute(&cwd);
     }
     Ok(config)
 }

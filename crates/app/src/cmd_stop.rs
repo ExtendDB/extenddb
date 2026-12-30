@@ -85,14 +85,15 @@ pub fn run(args: &StopArgs) {
     let contents = match extenddb_server::pid_file::read(&pid_file) {
         Ok(contents) => contents,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // `serve --foreground` writes no PID file, so a missing file does
+            // A foreground server writes no PID file, so a missing file does
             // not mean nothing is running. Probe the port before saying so.
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 eprintln!(
                     "A server is listening on port {port} but wrote no PID file ({}).\n\
-                     It was most likely started with `extenddb serve --foreground`, which \
-                     leaves process supervision to the container runtime, systemd, or your \
-                     shell. Stop it there (or send it SIGTERM directly).",
+                     It was most likely started in foreground mode (`extenddb serve \
+                     --foreground`, or `[server] foreground = true`), which leaves process \
+                     supervision to the container runtime, systemd, or your shell. Stop it there \
+                     (or send it SIGTERM directly).",
                     pid_file.display(),
                 );
             } else {

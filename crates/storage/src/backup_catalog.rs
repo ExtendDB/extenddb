@@ -446,6 +446,8 @@ impl BackupRow {
     /// always set, `{}` for a source that recorded no index, stream, TTL or
     /// SSE (as the service reports it, measured on DynamoDB); the inner
     /// members the source recorded nothing for are omitted.
+    /// `SourceTableDetails.TableCreationDateTime` is the recorded time cut to
+    /// the millisecond.
     ///
     /// # Errors
     ///
@@ -507,7 +509,7 @@ impl BackupRow {
                 item_count: source.item_count,
                 table_size_bytes: source.table_size_bytes,
                 billing_mode: Some(billing_mode_name(source.billing_mode).to_owned()),
-                table_creation_date_time: source.table_creation_date_time,
+                table_creation_date_time: to_millisecond(source.table_creation_date_time),
                 provisioned_throughput,
                 on_demand_throughput: source.on_demand_throughput.clone(),
             },
@@ -550,6 +552,14 @@ impl BackupRow {
             backup_creation_date_time: self.created_at,
         })
     }
+}
+
+/// Epoch seconds cut to the millisecond, as DynamoDB sends
+/// `TableCreationDateTime`. The value is rounded to the microsecond first,
+/// so whole seconds and milliseconds come back as they were:
+/// `2149547636.831 * 1000` is `2149547636830.9998` in `f64`.
+fn to_millisecond(secs: f64) -> f64 {
+    ((secs * 1e6).round() / 1000.0).floor() / 1000.0
 }
 
 /// The wire name of a billing mode.
@@ -2160,6 +2170,30 @@ mod tests {
         let sse = f.sse_description.unwrap();
         assert_eq!(sse.status, "ENABLED");
         assert_eq!(sse.sse_type, Some(extenddb_core::types::SseType::KMS));
+    }
+
+    /// A recorded time with microseconds (a PostgreSQL backup taken before
+    /// the fix of #1036) is sent cut to the millisecond. Whole seconds
+    /// (SQLite) and milliseconds (MongoDB, Cassandra, PostgreSQL after the
+    /// fix) are sent as recorded, bit for bit.
+    #[test]
+    fn the_source_table_time_is_sent_to_the_millisecond() {
+        for (recorded, sent) in [
+            (1_797_225_560.123_456_f64, 1_797_225_560.123_f64),
+            (1_797_225_560.123, 1_797_225_560.123),
+            (2_149_547_636.831, 2_149_547_636.831),
+            (1_757_400_000.0, 1_757_400_000.0),
+        ] {
+            let mut row = row(BackupStatus::Available);
+            row.source_table_details_json["table_creation_date_time"] = recorded.into();
+            let desc = row.description().unwrap();
+            let time = desc.source_table_details.table_creation_date_time;
+            assert_eq!(
+                time.to_bits(),
+                sent.to_bits(),
+                "{recorded} is sent as {time}"
+            );
+        }
     }
 
     #[test]

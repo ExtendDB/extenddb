@@ -3,6 +3,8 @@
 
 //! Shared utility functions for the extenddb binary crate.
 
+use extenddb_server::key_file::{COMMAND_SLOTS, init_key_store};
+
 /// Check whether a process is alive using `kill(pid, 0)` (POSIX signal 0).
 /// Works on both Linux and macOS (no `/proc` dependency).
 #[cfg(unix)]
@@ -79,14 +81,30 @@ pub(crate) fn status_key_source(
 pub(crate) fn command_key_source(
     config: &extenddb_config::AppConfig,
 ) -> anyhow::Result<extenddb_storage::server_components::KeySource> {
-    use extenddb_server::key_file::{COMMAND_SLOTS, init_key_store, key_source};
     let encryption = &config.auth.encryption;
     if encryption.key_file.is_some() {
-        let protection = init_key_store(true, encryption.require_locked_memory, COMMAND_SLOTS)
+        init_command_key_store(true, encryption.require_locked_memory)
             .map_err(anyhow::Error::msg)?;
-        tracing::info!("Locked key store: {protection}");
     }
-    key_source(encryption).map_err(anyhow::Error::msg)
+    extenddb_server::key_file::key_source(encryption).map_err(anyhow::Error::msg)
+}
+
+/// Set the locked key store up for a command, with the slots of
+/// [`COMMAND_SLOTS`], and log the protection in force. `kek_in_use` is true
+/// when the command reads a KEK file (RFC-0000 section 7, the last rows).
+/// The `encryption-key` commands and [`command_key_source`] both set the
+/// store up through this function.
+///
+/// # Errors
+///
+/// The refusal of [`init_key_store`], with the memory the store needs.
+pub(crate) fn init_command_key_store(
+    kek_in_use: bool,
+    require_locked_memory: bool,
+) -> Result<(), String> {
+    let protection = init_key_store(kek_in_use, require_locked_memory, COMMAND_SLOTS)?;
+    tracing::info!("Locked key store: {protection}");
+    Ok(())
 }
 
 /// Print each step a run applied, as `<indent><verb> <noun> <id> <name>`

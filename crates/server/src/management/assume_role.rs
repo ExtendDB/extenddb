@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::authenticate_admin_verified;
 use super::crypto::{generate_secret_key, generate_session_key_id, generate_session_token};
 use extenddb_auth::policy::arn_value::{
     fail_closed_trust_arn_value, invalid_trust_arn_value, trust_arn_value_message,
@@ -73,14 +73,24 @@ pub async fn assume_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     // Authenticate via Basic auth — admin only.
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body = match super::body::bytes(&*state.catalog_store, &verified, request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     // Parse request body.
     let request: AssumeRoleRequest = match serde_json::from_slice(&body) {
@@ -130,7 +140,7 @@ pub async fn assume_role(
             .into_response();
     }
     if let Some(ref sp) = request.session_policy
-        && let Err(msg) = check_session_policy(sp)
+        && let Err(msg) = check_session_policy(sp, state.max_policy_document_bytes)
     {
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
@@ -219,22 +229,24 @@ pub async fn assume_role(
     .await
 }
 
-/// Refuse a session policy that does not load, or that holds an Arn condition
+/// Refuse a session policy that does not load with the configured
+/// `max_policy_document_bytes`, `max_bytes`, or that holds an Arn condition
 /// value the identity write check refuses
 /// (`PolicyDocument::from_json_for_session_policy`), answering
 /// `MalformedPolicyDocument`, the error the STS API reference lists for a
 /// malformed policy document.
 ///
 /// Before this check AssumeRole issued credentials for both. A session policy
-/// that does not load, such as one with a malformed CIDR, made every request
-/// with those credentials fail. A session policy with such an Arn value
-/// worked, and AssumeRole now refuses it for parity with the identity write
-/// check. The `Version` and `Sid` checks of a policy write do not apply, so a
-/// session policy that AssumeRole accepted for those keeps getting
-/// credentials. What STS answers for these session policies was not measured;
-/// the text after the code is ExtendDB's own.
-fn check_session_policy(session_policy: &Value) -> Result<(), String> {
-    PolicyDocument::from_json_for_session_policy(&session_policy.to_string())
+/// that does not load, such as one with a malformed CIDR or one over the size
+/// limit the request path parses it with, made every request with those
+/// credentials fail. A session policy with such an Arn value worked, and
+/// `AssumeRole` now refuses it for parity with the identity write check. The
+/// `Version` and `Sid` checks of a policy write do not apply, so a session
+/// policy that `AssumeRole` accepted for those keeps getting credentials. What
+/// STS answers for these session policies was not measured; the text after
+/// the code is `ExtendDB`'s own.
+fn check_session_policy(session_policy: &Value, max_bytes: usize) -> Result<(), String> {
+    PolicyDocument::from_json_for_session_policy(&session_policy.to_string(), max_bytes)
         .map(|_| ())
         .map_err(|e| format!("MalformedPolicyDocument: {}", e.0))
 }

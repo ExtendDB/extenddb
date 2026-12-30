@@ -171,6 +171,19 @@ A backend moves up one tier in a minor release. Before that release, the maintai
 
 On every backend, run one ExtendDB server for each catalog. Only SQLite enforces this. [Differences from DynamoDB](docs/differences-from-dynamodb.md) lists the differences of each backend from the service. The [versioning policy](docs/versioning.md) says what a release can change.
 
+## GitHub Actions
+
+This repository is also a GitHub Action. Release tags up to v1.1.0 have no `action.yml`. Until a release carries it, use the commit SHA of a main commit that has `action.yml`. The action starts the dev server of its own release on 127.0.0.1, with memory storage, on Linux and macOS runners (x64 and arm64) and on x64 Windows runners. The server runs until the job ends:
+
+```yaml
+steps:
+  - uses: actions/checkout@<commit SHA>
+  - uses: ExtendDB/extenddb@<release tag or commit SHA that has action.yml>
+  - run: pytest
+```
+
+The later steps get `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, the example key and the region, so an AWS SDK or the AWS CLI that reads `AWS_ENDPOINT_URL_DYNAMODB` sends its DynamoDB requests to the server. A session token that an earlier step set in `AWS_SESSION_TOKEN` or `AWS_SECURITY_TOKEN` becomes an empty value. The server refuses a request with an empty `X-Amz-Security-Token` header (400 `UnrecognizedClientException`), so an SDK that sends the empty value as that header needs the action's outputs as its credentials. In a job whose later steps also call AWS, set `export-env: false` and give the action's outputs to the steps that need them. [`action.yml`](action.yml) lists the inputs and the outputs.
+
 ## Supported operations
 
 - **Tables:** CreateTable, DeleteTable, DescribeTable, ListTables, UpdateTable, DescribeEndpoints, DescribeLimits
@@ -213,6 +226,8 @@ To add a name to the generated certificate, such as a service DNS name, pass `--
 ```sh
 ./target/release/extenddb serve --foreground
 ```
+
+When the supervisor fixes the command line, set `foreground = true` under `[server]` in `extenddb.toml`, or `EXTENDDB__SERVER__FOREGROUND=1` in the environment, instead of the flag. The flag turns foreground mode on whatever the file and the environment say; without the flag, the environment wins over the file. The flag has no negative form, so `EXTENDDB__SERVER__FOREGROUND=0` is the only way to turn off a `foreground = true` from the file. A `systemd` unit with `Type=forking` needs the key unset, or `EXTENDDB__SERVER__FOREGROUND=0` in its environment.
 
 For a container `HEALTHCHECK`, `extenddb healthcheck` probes `/health` and exits 0 when `/health` answers 2xx (also when it reports `degraded`) and 1 when not. It needs no shell or `curl`, and it accepts the self-signed certificate. `/health` is a liveness check: it does not query the storage backend after startup. When the backend is unreachable at startup, the server stops. `serve --foreground` exits 1 with the error. A background `serve` reports the failure only when it comes within about 3 seconds of the start; after that it has already printed that it started, and the error goes to syslog.
 

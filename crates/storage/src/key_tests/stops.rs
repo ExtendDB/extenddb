@@ -269,6 +269,259 @@ async fn a_delete_that_does_not_land_stops_the_run() {
     }
 }
 
+/// A `reset` that stops at a read-back after its deletes names the access
+/// key and session IDs whose delete returned, because the re-run lists only
+/// the rows it finds and the manual's steps for a lost KEK use that list.
+#[tokio::test]
+async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (CATALOG_KEY_SETTING, CATALOG_KEY_B64),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let rows = [
+        ("AKIAKEY000000000001", Under::Dek(1)),
+        ("AKIAKEY000000000002", Under::Dek(1)),
+        ("ASIASESSION00000001", Under::Dek(1)),
+    ];
+    let sent = "The run sent the delete of these access keys and sessions before it stopped, and \
+                some of them may still exist: ";
+    let gone = "The run deleted these access keys and sessions: ";
+
+    // The first table's read-back stops the run: its IDs are named and the
+    // session, which no delete reached, is not.
+    let store = catalog_with(&rows, &settings);
+    *store.lossy_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.contains("access_keys table still holds a row after the delete"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("{sent}AKIAKEY000000000001, AKIAKEY000000000002")),
+        "{message}"
+    );
+    assert!(!message.contains(gone), "{message}");
+    assert!(!message.contains("ASIASESSION00000001"), "{message}");
+
+    // The secret rows delete and the `encryption_key` row stays: every ID is
+    // named.
+    let store = catalog_with(&rows, &settings);
+    *store.lossy_setting_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.contains("encryption_key row is still there after the delete"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "{gone}AKIAKEY000000000001, AKIAKEY000000000002, ASIASESSION00000001"
+        )),
+        "{message}"
+    );
+    assert!(!message.contains(sent), "{message}");
+
+    // No secret row, nothing to name.
+    let store = catalog_with(&[], &settings);
+    *store.lossy_setting_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(!message.contains(gone), "{message}");
+    assert!(!message.contains(sent), "{message}");
+}
+
+/// A batch whose delete returned an error may have landed (on SQLite a
+/// delete can commit while the call fails at the WAL checkpoint), so the
+/// batch counts as sent before its call. A stop in a table lists the sent
+/// batches of that table under "may still exist", and the IDs of a table
+/// that read back empty as deleted. A batch after the failed one is not
+/// listed.
+#[tokio::test]
+async fn a_reset_that_stops_at_a_failed_delete_batch_names_the_batch() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+    use crate::key_pass::PAGE_SIZE;
+
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let sent = "some of them may still exist: ";
+    let gone = "The run deleted these access keys and sessions: ";
+
+    // Three batches of access keys; the second delete removes its rows and
+    // returns an error.
+    let ids: Vec<String> = (0..2 * PAGE_SIZE + 1)
+        .map(|i| format!("AKIAKEY{i:012}"))
+        .collect();
+    let mut rows: Vec<(&str, Under)> = ids.iter().map(|id| (id.as_str(), Under::Dek(1))).collect();
+    rows.push(("ASIASESSION00000001", Under::Dek(1)));
+    let store = catalog_with(&rows, &settings);
+    *store.failing_delete_call.lock().unwrap() = Some(1);
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.contains("storage error: the delete failed"),
+        "{message}"
+    );
+    let listed = &message[message.find(sent).expect("the sent list") + sent.len()..];
+    assert_eq!(listed, ids[..2 * PAGE_SIZE].join(", "));
+    assert!(!message.contains(gone), "{message}");
+    assert!(!message.contains("ASIASESSION00000001"), "{message}");
+
+    // `access_keys` reads back empty and the `iam_sessions` delete fails:
+    // the access key is deleted, and only the session may still exist.
+    let store = catalog_with(
+        &[
+            ("AKIAKEY000000000001", Under::Dek(1)),
+            ("ASIASESSION00000001", Under::Dek(1)),
+        ],
+        &settings,
+    );
+    *store.failing_delete_call.lock().unwrap() = Some(1);
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.ends_with(&format!(
+            "{gone}AKIAKEY000000000001. The run sent the delete of these access keys and \
+             sessions before it stopped, and {sent}ASIASESSION00000001"
+        )),
+        "{message}"
+    );
+}
+
+/// A `reset` that stops after its deletes names the IDs at every later stop
+/// too: the ring changed, the ring write failed, the connection string row
+/// write failed (PostgreSQL), and the rebuild of the file failed. Past the
+/// read-backs the rows are gone, so the text carries no "may still exist".
+/// A re-run after the last of these answers nothing to do, so the list is
+/// lost without the text.
+#[tokio::test]
+async fn a_reset_that_stops_after_its_deletes_names_the_ids_it_deleted() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+    use crate::secret_keys::DATA_CONNECTION_SETTING;
+
+    enum Stop {
+        RingChanged,
+        RingWriteFails,
+        ConnectionWriteFails,
+        RebuildFails,
+    }
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (CATALOG_KEY_SETTING, CATALOG_KEY_B64),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let rows = [
+        ("AKIAKEY000000000001", Under::Dek(1)),
+        ("ASIASESSION00000001", Under::Dek(1)),
+    ];
+    let cases = [
+        (Stop::RingChanged, "the key ring changed while", None),
+        (
+            Stop::RingWriteFails,
+            "storage error: the write failed",
+            None,
+        ),
+        (
+            Stop::ConnectionWriteFails,
+            "storage error: the write failed",
+            Some("postgres://made-up-host/made-up-db"),
+        ),
+        (Stop::RebuildFails, "the rebuild of the database file", None),
+    ];
+    for (index, (stop, text, connection)) in cases.into_iter().enumerate() {
+        let store = catalog_with(&rows, &settings);
+        match stop {
+            Stop::RingChanged => store
+                .written_before_replace
+                .lock()
+                .unwrap()
+                .push_back(Some(ring_text(&[0x6c; 32], &[1], false, None))),
+            Stop::RingWriteFails => store
+                .failing_setting_writes
+                .lock()
+                .unwrap()
+                .push(KEY_RING_SETTING.to_owned()),
+            Stop::ConnectionWriteFails => store
+                .failing_setting_writes
+                .lock()
+                .unwrap()
+                .push(DATA_CONNECTION_SETTING.to_owned()),
+            Stop::RebuildFails => *store.erase_fails.lock().unwrap() = true,
+        }
+        let stores = KeyStores {
+            management: &store,
+            settings: &store,
+        };
+        let message = reset(stores, &FakeKek::new(KEK), yes, true, connection)
+            .await
+            .expect_err("the run should stop")
+            .to_string();
+        assert!(message.contains(text), "case {index}: {message}");
+        assert!(
+            message.contains("The run deleted these access keys and sessions: "),
+            "case {index}: {message}"
+        );
+        for id in rows.map(|(id, _)| id) {
+            assert!(message.contains(id), "case {index}: {id}: {message}");
+        }
+        assert!(
+            !message.contains("may still exist"),
+            "case {index}: {message}"
+        );
+        assert!(store.rows.lock().unwrap().is_empty(), "case {index}");
+    }
+}
+
 /// The rebuild that erases replaced ciphertexts (SQLite's `VACUUM`) runs
 /// after the last write. A failed rebuild says that every row is written and
 /// that a run of the same command again rebuilds the file, and that run,

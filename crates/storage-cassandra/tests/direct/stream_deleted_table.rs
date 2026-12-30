@@ -22,7 +22,7 @@ async fn test_deleted_table_stream_stays_readable() {
         return;
     }
     let engine = setup_engine().await;
-    let (key_info, label) = setup_stream_table(&engine, "DeletedTableStream").await;
+    let (key_info, label, _dropped) = setup_stream_table(&engine, "DeletedTableStream").await;
     let account = key_info.account_id.clone();
     let arn =
         extenddb_storage::util::stream_arn("us-east-1", &account, &key_info.table_name, &label);
@@ -124,7 +124,7 @@ async fn test_deleting_the_account_removes_its_deleted_tables_streams() {
         return;
     }
     let engine = setup_engine().await;
-    let (key_info, label) = setup_stream_table(&engine, "DeletedAccountStream").await;
+    let (key_info, label, _dropped) = setup_stream_table(&engine, "DeletedAccountStream").await;
     let account = key_info.account_id.clone();
     let arn =
         extenddb_storage::util::stream_arn("us-east-1", &account, &key_info.table_name, &label);
@@ -188,7 +188,7 @@ async fn test_deleted_row_beside_its_live_table_is_ignored() {
         return;
     }
     let engine = setup_engine().await;
-    let (key_info, label) = setup_stream_table(&engine, "ShadowedDeletedRow").await;
+    let (key_info, label, _dropped) = setup_stream_table(&engine, "ShadowedDeletedRow").await;
     let account = key_info.account_id.clone();
     let arn =
         extenddb_storage::util::stream_arn("us-east-1", &account, &key_info.table_name, &label);

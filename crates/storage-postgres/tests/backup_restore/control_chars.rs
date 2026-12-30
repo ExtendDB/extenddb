@@ -169,7 +169,7 @@ async fn restore_keeps_control_characters_in_keys_indexes_and_items() {
             .collect();
         let got = s
             .engine
-            .get_item(&dst_key_info, &key)
+            .get_item(&dst_key_info, &key, ReadOptions::new(true))
             .await
             .expect("point read");
         assert_eq!(got.as_ref(), Some(item));

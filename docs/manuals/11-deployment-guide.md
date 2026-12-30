@@ -98,7 +98,9 @@ ENTRYPOINT ["tini", "--"]
 CMD ["/usr/local/bin/entrypoint.sh"]
 ```
 
-Run the server with `serve --foreground` (alias `--no-daemon`) so it stays PID 1's
+Run the server with `serve --foreground` (alias `--no-daemon`), or with
+`[server] foreground = true` in its configuration or
+`EXTENDDB__SERVER__FOREGROUND=1` in its environment, so it stays PID 1's
 child and receives `SIGTERM` directly. In foreground mode ExtendDB writes no PID
 file and never creates `run_dir`, so the root filesystem can be read-only. Use
 `tini` as PID 1 to reap any stray children and forward signals:
@@ -195,11 +197,9 @@ pool_size = 20
 Use `sslmode=require` (or `verify-full` with a CA certificate) for encrypted
 database connections.
 
-The Cassandra backend cannot encrypt its connection today: the driver is
-compiled without TLS, so credentials and item data cross the network in clear
-text and there is no config option to turn encryption on. Run ExtendDB and the
-Cassandra cluster on a trusted, isolated network; do not route Cassandra traffic
-over an untrusted network.
+The Cassandra backend connects in plaintext unless `[storage.cassandra.tls]`
+is set; see [Cassandra Connection Encryption](#cassandra-connection-encryption)
+below.
 
 ### Managed PostgreSQL services
 
@@ -238,7 +238,7 @@ Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = tran
 
 - [ ] TLS is always on; the server refuses to start with `tls.enabled = false`. Confirm the certificate and key paths in `extenddb.toml`
 - [ ] Replace the self-signed certificate with a CA-signed certificate
-- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. The Cassandra backend cannot encrypt its connection; place ExtendDB and the Cassandra cluster on a trusted, isolated network instead
+- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. For Cassandra, set `[storage.cassandra.tls]` ([Cassandra Connection Encryption](#cassandra-connection-encryption))
 
 ### Network
 
@@ -270,7 +270,12 @@ Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = tran
 
 ## systemd Service
 
-Example unit file for Linux:
+Example unit file for Linux. `Type=forking` expects `serve` to daemonize, so
+leave `[server] foreground` unset or `false` in the file the unit names. The
+`serve` flag has no negative form; when that file must set the key to `true`
+for another use, add `Environment=EXTENDDB__SERVER__FOREGROUND=0` under
+`[Service]`, which overrides it. Otherwise the server does not fork, systemd
+times the start out and stops it, and `Restart=on-failure` repeats that.
 
 ```ini
 [Unit]
@@ -395,6 +400,24 @@ requests over several connections also divides the stream-id space, which eases 
 driver-level stream-id reuse hazard seen under sustained load with a slow
 statement in flight.
 
+### Cassandra Connection Encryption
+
+Without `[storage.cassandra.tls]` the server connects to the nodes over plain
+TCP. On a network that is not private to the servers and the cluster, turn on
+`client_encryption_options` on the nodes and set the section:
+
+```toml
+[storage.cassandra.tls]
+ca_path = "/etc/extenddb/cassandra-ca.pem"   # the CA that signed the node certificates
+# server_name = "cassandra.example.internal"  # default: a contact point's host name, else each node's IP address
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"       # for require_client_auth
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"    # the KEK file's owner, mode and ACL checks
+```
+
+The node certificate and the server name are always checked, and TLS 1.2 is
+the lowest version. [Connection encryption](../cassandra-setup.md#connection-encryption)
+in the Cassandra setup guide has each key and the node side.
+
 ### PostgreSQL Tuning
 
 Key PostgreSQL settings for ExtendDB workloads:
@@ -454,20 +477,29 @@ request a second per operation, they grow with the request rate. Above it, and
 with the table count or uptime, they do not grow.
 
 With `throttling_enabled = true` the throttle manager keeps a read and a write
-token bucket for each account, table name and first value. The first value is
-the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
-UpdateItem or DeleteItem. That attribute comes first in name order, or in the
-request's order on a build with the MongoDB backend. So it can be the sort
-key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
-the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
-share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
-keys its buckets on the empty string. An `S` of `""` keys them there too.
+token bucket for each account, table name and partition key value. The
+partition key value is the value of the table's partition key attribute in the
+`Key` or `Item` of a GetItem, PutItem, UpdateItem or DeleteItem. An `N` value
+is normalized, so `10`, `10.0` and `1E1` share a pair. An `S` or `B` value keys
+its pair by its text, so an `S` or `B` of `""` keys it on the empty string. A
+request takes no pair when its `Key` or `Item` leaves out a key attribute or
+gives one a type other than the declared type, or when its `Key` has another
+member. A request for a table that does not exist, or that names its table by
+ARN, takes no pair either.
 
-The table name is the `TableName` string as the request sends it. So a table
-ARN and the bare name of the same table key two pairs. The throttle manager
-adds a pair before dispatch, so a request that the engine then refuses still
-adds one. It never drops a bucket. Resident memory then grows with the number
-of accounts, table names and values those requests carry.
+The throttle manager adds a pair before dispatch, so a request that the engine
+then refuses for another reason still adds one. It never drops a pair, even
+when the table is deleted. Resident memory then grows with the number of
+accounts, tables and partition key values those requests carry. With the table
+name `orders` and a 10-character value, a pair took 229 bytes at 100,000 values
+and 349 bytes at a million, so 100,000 partition key values of one table hold
+about 23 MB, and a million about 350 MB. The figure for one pair moves with the
+map, which doubles its capacity as it grows. Each further character of the
+value adds one byte, as measured with a 36-character value, and each further
+character of the table name adds one byte, as the key holds a copy of the name.
+These figures are the bytes allocated, measured on a release build with a
+counting allocator on 8 December 2026. The process's resident size can be
+larger, by the allocator's own overhead.
 
 Every release through 1.0.0 kept one latency segment record per request that
 reaches dispatch in memory for 24 hours. The upgrade manual's

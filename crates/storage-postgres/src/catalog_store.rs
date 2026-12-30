@@ -19,6 +19,8 @@ use sqlx::PgPool;
 
 use crate::data::catalog_check::CheckFailure;
 
+#[path = "catalog_rows_check.rs"]
+mod rows_check;
 #[path = "catalog_settings_read.rs"]
 mod settings_read;
 
@@ -264,6 +266,15 @@ impl extenddb_storage::diagnostics::DiagnosticsStore for PostgresCatalogStore {
                 .map_err(|e| catalog_check_error(&e, budget, "nothing was dropped"))
         })
     }
+    fn orphaned_index_entries(&self) -> BoxFuture<'_, DiagResult<Vec<String>>> {
+        Box::pin(rows_check::orphaned_index_entries(&self.pool))
+    }
+
+    fn stuck_transitions(
+        &self,
+    ) -> BoxFuture<'_, DiagResult<Vec<extenddb_storage::diagnostics::StuckTable>>> {
+        Box::pin(rows_check::stuck_transitions(&self.pool))
+    }
 }
 
 /// The error `catalog-check` reports when its catalog work fails. A wait for
@@ -475,7 +486,8 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let row: (i64,) = sqlx::query_as(
@@ -521,7 +533,8 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
             let result = sqlx::query(

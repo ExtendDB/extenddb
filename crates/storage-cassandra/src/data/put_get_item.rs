@@ -12,10 +12,18 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
 use super::ddl::data_table_name;
+use super::rows::PLANTED_COLUMNS;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
-use crate::cassandra_util::{Stmt, batch};
+use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
+
+/// What a conditional insert found: its answer, the old image being always
+/// absent, or a large delete's hold on the key, which the caller retries.
+enum Inserted {
+    Done(Option<Item>),
+    DeleteHold(uuid::Uuid),
+}
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::put_item`.
@@ -50,6 +58,8 @@ impl CassandraEngine {
                 )
                 .await
             {
+                // An answer the attempt marked final, a conflict included.
+                Ok(answer) => return answer,
                 Err(StorageError::TransactionConflict(message))
                     if attempt == TTL_CLAIM_MAX_RETRIES =>
                 {
@@ -66,7 +76,7 @@ impl CassandraEngine {
                 Err(StorageError::TransactionConflict(_)) => {
                     super::update_item::occ_backoff(&key_info.account_id, attempt).await;
                 }
-                other => return other,
+                Err(other) => return Err(other),
             }
         }
         unreachable!("loop returns on the final attempt")
@@ -74,8 +84,8 @@ impl CassandraEngine {
 
     /// The write a store-backed restore makes for one backup item, at the
     /// write timestamp `stamp` (microseconds since the epoch, the domain of
-    /// `version`): the base row and every GSI and LSI row of the item in one
-    /// logged batch carrying `USING TIMESTAMP stamp`, with no lightweight
+    /// `version`): the base row and every GSI and LSI row of the item in
+    /// logged batches carrying `USING TIMESTAMP stamp`, with no lightweight
     /// transaction and no read before it. A CREATING restore target has no
     /// writer but its restore job, whose writes are idempotent upserts of the
     /// backup's items, so the put path's version fence has nothing to
@@ -146,33 +156,35 @@ impl CassandraEngine {
                 ],
             )
         };
-        // The batch carries the timestamp, so the index statements pass none
-        // of their own (Cassandra refuses a batch with both).
-        let mut batch = batch()
-            .with_timestamp(stamp)
-            .add_query(cql, cdrs_tokio::query::QueryValues::SimpleValues(values));
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
-                &data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                indexes,
-                None,
-                Some(item),
-                0,
-                None,
-            )?;
-        }
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
-            StorageError::Internal(format!("put_restored_item_at batch: {error}"))
-        })?;
-        Ok(())
+        // Every batch carries the timestamp, so the index statements pass none
+        // of their own (Cassandra refuses a batch with both). A large item's
+        // rows run as several batches, base row first (`data::write_batches`).
+        // A failure between two leaves the item without some index rows, and
+        // the job fails with the error; a resumed or repeated job writes the
+        // item again.
+        let mut units = super::write_batches::Units::default();
+        units.push(cql, cdrs_tokio::query::QueryValues::SimpleValues(values));
+        units.push_index_rows(
+            &data_keyspace,
+            &key_info.key_schema,
+            &key_info.attribute_definitions,
+            indexes,
+            None,
+            Some(item),
+            0,
+            None,
+        )?;
+        self.run_units(
+            &data_keyspace,
+            units,
+            Some(stamp),
+            "put_restored_item_at batch",
+        )
+        .await
     }
 
+    /// One attempt of `put_item_impl`. An `Err` answer is retried by the loop
+    /// when it is a `TransactionConflict`; an `Ok` answer is sent as it is.
     #[allow(clippy::too_many_arguments)]
     async fn put_item_impl_inner(
         &self,
@@ -183,7 +195,7 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
         sys_delay_read: &tokio::sync::OnceCell<u64>,
-    ) -> Result<Option<Item>, StorageError> {
+    ) -> Result<Result<Option<Item>, StorageError>, StorageError> {
         let data_keyspace = self.account_keyspace(&key_info.account_id);
         let catalog_keyspace = self.catalog_keyspace();
         let ddb_table = data_table_name(&key_info.table_id);
@@ -233,8 +245,13 @@ impl CassandraEngine {
 
         let key_not_exists_condition =
             is_attribute_not_exists_key(condition, &key_attr_names, maps);
+        // Its answer is final: the conditional insert either applied or found
+        // the key taken, and a key a transaction holds answers a conflict at
+        // once, as the service does. A large delete's hold is as short-lived
+        // as a TTL claim and the service holds nothing for a DeleteItem, so the
+        // loop retries it as it does for the other writers.
         if key_not_exists_condition && ttl_config.is_none() {
-            return self
+            let inserted = self
                 .put_item_if_not_exists(
                     key_info,
                     item,
@@ -247,6 +264,13 @@ impl CassandraEngine {
                     sys_delay,
                 )
                 .await;
+            return match inserted {
+                Ok(Inserted::Done(old)) => Ok(Ok(old)),
+                Ok(Inserted::DeleteHold(owner)) => {
+                    Err(super::delete_item::concurrent_owner_error(false, owner))
+                }
+                Err(error) => Ok(Err(error)),
+            };
         }
 
         if let Some((sk_name, sk_type)) =
@@ -286,19 +310,20 @@ impl CassandraEngine {
                     (
                         item_data.map(json_to_item).transpose()?,
                         version,
-                        prepared_txn_id.is_some(),
+                        prepared_txn_id,
                     )
                 } else {
-                    (None, None, false)
+                    (None, None, None)
                 }
             } else {
-                (None, None, false)
+                (None, None, None)
             };
 
             // Reject if item is part of an in-flight transaction
-            if has_prepared_txn {
+            if let Some(owner) = has_prepared_txn {
                 return Err(super::delete_item::concurrent_owner_error(
                     ttl_config.is_some(),
+                    owner,
                 ));
             }
 
@@ -359,8 +384,9 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            // Released once the batches answered, as in `update_item_impl`.
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -373,7 +399,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         } else {
             // PK-only table (no sort key)
 
@@ -398,16 +424,17 @@ impl CassandraEngine {
                 (
                     item_data.map(json_to_item).transpose()?,
                     version,
-                    prepared_txn_id.is_some(),
+                    prepared_txn_id,
                 )
             } else {
-                (None, None, false)
+                (None, None, None)
             };
 
             // Reject if item is part of an in-flight transaction
-            if has_prepared_txn {
+            if let Some(owner) = has_prepared_txn {
                 return Err(super::delete_item::concurrent_owner_error(
                     ttl_config.is_some(),
+                    owner,
                 ));
             }
 
@@ -468,8 +495,9 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            // Released once the batches answered, as in `update_item_impl`.
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -482,7 +510,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         }
     }
 
@@ -509,7 +537,7 @@ impl CassandraEngine {
         item_text: &str,
         indexes: &[super::index::IndexMeta],
         sys_delay: u64,
-    ) -> Result<Option<Item>, StorageError> {
+    ) -> Result<Inserted, StorageError> {
         use cdrs_tokio::types::IntoRustByName as _;
 
         // A fresh row: its version is the clock, and the index rows written
@@ -568,7 +596,25 @@ impl CassandraEngine {
             .unwrap_or(true);
 
         if !applied {
-            // The LWT response includes the existing row — parse item_data from it.
+            // The LWT response includes the existing row's item_data and
+            // prepared_txn_id. A row under a transaction's marker is a key a
+            // transaction holds, and its item is not this request's old image.
+            // The service answers TransactionConflictException "Transaction is
+            // ongoing for the item" there (measured 2026-12-10).
+            let owner: Option<uuid::Uuid> = row.as_ref().and_then(|r| {
+                use cdrs_tokio::types::IntoRustByName as _;
+                r.get_by_name("prepared_txn_id").ok().flatten()
+            });
+            // A large delete's hold is not a transaction (`delete_item::is_delete_hold`).
+            if let Some(owner) = owner.filter(|owner| super::delete_item::is_delete_hold(*owner)) {
+                return Ok(Inserted::DeleteHold(owner));
+            }
+            if owner.is_some() {
+                let reason = extenddb_core::types::CancellationReason::transaction_conflict();
+                return Err(StorageError::TransactionConflict(
+                    reason.message.unwrap_or_default(),
+                ));
+            }
             let existing = row
                 .as_ref()
                 .and_then(|r| {
@@ -596,65 +642,33 @@ impl CassandraEngine {
             })
             .unzip();
         if indexes.is_empty() && stream_stmt.is_none() {
-            return Ok(None);
+            return Ok(Inserted::Done(None));
         }
         // The index statements carry the version; the queue rows and the
-        // stream record keep Cassandra's timestamp (`data::version`).
-        let mut batch = batch();
-
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
-                data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                indexes,
-                None,
-                Some(&item),
-                sys_delay,
-                Some(version),
-            )?;
-        }
-
-        let async_enqueued = if indexes.is_empty() {
-            0
-        } else {
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
+        // stream record keep Cassandra's timestamp (`data::version`). The
+        // effects run in the order `occ_write` gives them.
+        let (units, async_enqueued) = self
+            .write_effect_units(
                 data_keyspace,
                 key_info,
                 indexes,
                 None,
-                Some(&item),
+                &item,
                 sys_delay,
+                Some(version),
                 version,
+                None,
+                stream_stmt.zip(stream_unstored),
             )
-            .await?
-        };
-
-        if let Some(stmt) = stream_stmt {
-            batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-        }
-
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
-            vec![built],
-            stream_unstored,
-            &key_info.account_id,
-        )
-        .await
-        .map_err(|error| {
-            StorageError::Internal(format!("put_item_if_not_exists batch: {error}"))
-        })?;
+            .await?;
+        self.run_units(data_keyspace, units, None, "put_item_if_not_exists batch")
+            .await?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
         }
-        Ok(None) // return_old is always None — item didn't exist
+        // The old image is absent: the item did not exist.
+        Ok(Inserted::Done(None))
     }
 
     /// Read an item at `LOCAL_QUORUM` for a TTL decision.
@@ -709,7 +723,8 @@ impl CassandraEngine {
         item_data.map(json_to_item).transpose()
     }
 
-    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`.
+    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`. A row under
+    /// a transaction's marker reads as `marked_rows` says.
     pub(crate) async fn get_item_impl(
         &self,
         key_info: &TableKeyInfo,
@@ -735,7 +750,7 @@ impl CassandraEngine {
             let sk_col = sk_column(sk_type);
 
             let query = format!(
-                "SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
             );
 
             let result =
@@ -748,14 +763,23 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)
         } else {
             // PK-only table
-            let query = format!("SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
+            let query = format!(
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ?"
+            );
 
             let result = super::run(
                 &self.session,
@@ -772,8 +796,15 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)

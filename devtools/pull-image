@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pull a container image, and pull it again when the registry answers an
+# error (#2620):
+#
+#     devtools/pull-image <image>
+#
+# Up to five pulls, with waits of 15, 30, 60 and 120 seconds between them,
+# as the pull steps of release-image.yml and release-dev-image.yml make.
+# Exits with the status of the fifth pull when all five fail.
+set -euo pipefail
+image=${1:?usage: devtools/pull-image <image>}
+for delay in 15 30 60 120; do
+    docker pull -q "$image" && exit 0
+    echo "Pulling ${image} failed; retrying in ${delay} seconds"
+    sleep "$delay"
+done
+docker pull -q "$image"

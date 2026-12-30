@@ -36,8 +36,9 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import ENABLE_REFUSED, RESTORE_REFUSED, wait_for_active
+from conftest import ENABLE_REFUSED, RESTORE_REFUSED, forge_shard_iterator, wait_for_active
 from management_helpers import ManagementClient
+from python.helpers import STREAM_DOES_NOT_EXIST
 from test_backup_restore_fidelity import _delete_backup_when_available
 
 
@@ -313,11 +314,16 @@ class TestExplicitDenyOnResourceArn:
             StreamArn=table["stream_arn"], ShardId=shard_id,
             ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
         s.get_records(ShardIterator=real_it)  # control: real shard reads
-        now = int(time.time())
-        forged_raw = f"shardId-forged-0000000000000000|AFTER_SEQUENCE_NUMBER||{now}|{table['stream_arn']}"
-        forged = base64.standard_b64encode(forged_raw.encode()).decode()
-        with pytest.raises(ClientError):
+        # Control: the helper's token of the real shard reads too, so the
+        # refusal below comes from the shard, not from the token.
+        s.get_records(ShardIterator=forge_shard_iterator(shard_id, table["stream_arn"]))
+        forged = forge_shard_iterator("shardId-forged-0000000000000000", table["stream_arn"])
+        with pytest.raises(ClientError) as exc:
             s.get_records(ShardIterator=forged)
+        assert exc.value.response["Error"] == {
+            "Code": "ResourceNotFoundException",
+            "Message": STREAM_DOES_NOT_EXIST,
+        }
 
     def test_delete_backup_deny_blocks(self, table):
         d = self._ddb(_allow_all_deny("DeleteBackup", table["backup_arn"]))
@@ -1000,6 +1006,16 @@ class TestArnKindValidationMessages:
         d = self._ddb(ALLOW_ALL)
         self._assert_validation(
             lambda: d.delete_backup(BackupArn=self._tarn()), "Invalid Backup ARN")
+
+    def test_blank_backup_id_is_invalid_backup_arn_before_authz(self):
+        # A backup id of one or two whitespace characters, counted as sent
+        # with its line terminator, sent by a principal with no policy
+        # (measured on 2026-12-08).
+        d = self._ddb({"Version": "2012-10-17", "Statement": []})
+        for backup_id in (" ", "  ", "\t", "\n\n"):
+            arn = self._tarn() + "/backup/" + backup_id
+            for call in (d.describe_backup, d.delete_backup):
+                self._assert_validation(lambda c=call, a=arn: c(BackupArn=a), "Invalid Backup ARN")
 
     # -- export: unparseable refused before authz; well-formed wrong-kind after --
 

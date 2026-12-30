@@ -186,5 +186,5 @@ pub(super) fn syntax_error(src: &str, toks: &[Tok], at: usize) -> String {
         &src[cur.start..cur.end]
     };
     let near = &src[near_start..near_end];
-    format!("Syntax error; token: \"{token}\", near: \"{near}\"").replace('\0', "")
+    crate::expression::tokenizer::syntax_error(token, near).replace('\0', "")
 }

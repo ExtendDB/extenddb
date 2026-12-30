@@ -90,14 +90,14 @@ def test_query_count_with_projection_prefix(dynamodb_client, table):
     )
 
 
-def test_scan_count_with_projection_no_prefix(dynamodb_client, table):
-    # Scan (unlike Query) has NO "1 validation error detected: " prefix here.
+def test_scan_count_with_projection_prefix(dynamodb_client, table):
     with pytest.raises(ClientError) as ei:
         dynamodb_client.scan(
             TableName=table, Select="COUNT", ProjectionExpression="pk"
         )
     assert ei.value.response["Error"]["Message"] == (
-        "Cannot specify the ProjectionExpression when choosing to get only the Count"
+        "1 validation error detected: Cannot specify the ProjectionExpression "
+        "when choosing to get only the Count"
     )
 
 

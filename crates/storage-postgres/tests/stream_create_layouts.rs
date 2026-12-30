@@ -258,7 +258,7 @@ macro_rules! on_both_layouts {
     };
 }
 
-/// One database for catalog and data tables. Migration 14 drops the foreign
+/// One database for catalog and data tables. Migration 16 drops the foreign
 /// key from `stream_shards` to `tables`, so a deleted table keeps its stream.
 async fn shared_layout() -> Scratch {
     scratch().await

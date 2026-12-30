@@ -43,6 +43,18 @@ We suggest following the workflow below for proposing and contributing improveme
  PR description the commit message. The PR title check (`devtools/check-pr-title`) relies on these
  settings and lists the accepted types. To revert a change, title the PR
  `revert: <the reverted title>`; GitHub's default `Revert "..."` title fails the check.
+1. release-please (`.github/workflows/release.yml`) reads the commit message on `main`, which is
+ the PR title and description. Every release from `main` is a minor release, so `feat` and `fix`
+ both go into the next one. A `!` before the colon (`feat(engine)!: ...`), a line that starts with
+ `BREAKING CHANGE:` (also inside a fenced code block), or `BREAKING-CHANGE:` anywhere lists the
+ change under breaking changes, and the release is still a minor one. A paragraph that starts like
+ a commit subject (`feat(engine): ...`) counts as another change, also inside a fenced code block.
+ A line that starts with a word and an unclosed or nested parenthesis, such as `#[cfg(not(test))]`
+ or `foo(bar`, makes release-please skip the whole change, so indent such a line by four spaces. A
+ `Release-As: X.Y.Z` line as the last paragraph of the description, after the DCO paragraph, sets
+ the next version, for a patch or a major release. A change that `docs/versioning.md` allows only in
+ a major release, such as the removal of a deprecated item, carries a `Release-As: X+1.0.0` line.
+ A revert titled `revert: <the reverted title>` is listed under Reverts in the changelog.
 
 ### Build
 
@@ -650,7 +662,7 @@ Two scripts check SQLite end to end with a release binary, as CI's
 ```bash
 cargo build --release -p extenddb --no-default-features --features sqlite
 devtools/check-sqlite-catalog-lock ./target/release/extenddb 18450
-docker pull extenddb/extenddb-dev:0.1.14
+devtools/pull-image extenddb/extenddb-dev:0.1.14
 devtools/check-sqlite-older-binary ./target/release/extenddb \
     crates/storage-sqlite/tests/fixtures/released/dev-image-0.1.14.sql \
     extenddb/extenddb-dev:0.1.14 18451
@@ -674,7 +686,7 @@ given:
 cargo build --release -p extenddb
 devtools/check-postgres-catalog-lock ./target/release/extenddb \
     postgresql://postgres:devpass@127.0.0.1:5432 18452
-docker pull extenddb/extenddb-postgres:0.1.14
+devtools/pull-image extenddb/extenddb-postgres:0.1.14
 devtools/check-postgres-older-binary ./target/release/extenddb \
     postgresql://postgres:devpass@127.0.0.1:5432 \
     crates/storage-postgres/tests/fixtures/released/0.1.14 \

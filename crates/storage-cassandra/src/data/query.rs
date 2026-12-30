@@ -30,7 +30,10 @@ use super::query_helpers::{
     query_with_pk_sks,
 };
 use super::resolve_expr_to_av;
-use super::rows::{RUN_READ_ROWS, read_halving, row_items, row_sort_key, row_written, rows_of};
+use super::rows::{
+    PLANTED_COLUMNS, RUN_READ_ROWS, marked_items, read_halving, read_row_item, row_sort_key,
+    row_written, rows_of,
+};
 use super::sk_range::SkRange;
 use crate::CassandraEngine;
 use crate::cassandra_util;
@@ -95,7 +98,7 @@ impl CassandraEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
-    ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
+    ) -> extenddb_storage::ReadRowsResult {
         // Determine table to query (base or index)
         let (table_name, query_key_schema, is_lsi) = if let Some(idx_name) = index_name {
             let catalog_keyspace = self.catalog_keyspace();
@@ -154,11 +157,18 @@ impl CassandraEngine {
         // Step 3: Build query
         let account_keyspace = self.account_keyspace(&key_info.account_id);
 
+        // A base-table read also selects the columns that tell a row a
+        // transaction's PREPARE planted (`rows::planted_by_prepare`).
+        let planted = if index_name.is_none() {
+            format!(", {PLANTED_COLUMNS}")
+        } else {
+            String::new()
+        };
         let sk_select = read_on_sk
             .map(|sk_type| format!(", {}", sk_column(sk_type)))
             .unwrap_or_default();
         let mut query = format!(
-            "SELECT item_data{sk_select} FROM {account_keyspace}.{table_name} WHERE pk = ?"
+            "SELECT item_data{planted}{sk_select} FROM {account_keyspace}.{table_name} WHERE pk = ?"
         );
 
         // Step 4: the sort key range the key condition asks for.
@@ -678,6 +688,9 @@ impl CassandraEngine {
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
         let mut timeouts = 0;
+        // A base-table row under a transaction's marker reads as
+        // `marked_rows` says; a key the transaction holds is a held row.
+        let mut marked = super::marked_rows::MarkedRows::new(self);
         // Whether `rows` holds only sort keys and write times.
         let mut passing = false;
         let (items, full) = loop {
@@ -691,7 +704,8 @@ impl CassandraEngine {
                     .transpose()?;
                 (Vec::new(), first)
             } else {
-                (row_items(&rows, "query")?, None)
+                let marked = index_name.is_none().then_some((&mut marked, key_info));
+                (marked_items(&rows, marked, "query").await?, None)
             };
             let next = next.or(rows
                 .last()
@@ -708,10 +722,10 @@ impl CassandraEngine {
             let col = sk_column(sk_type);
             let (cmp, dir) = if forward { (">", "ASC") } else { ("<", "DESC") };
             let (select, eq, wanted) = if take {
-                ("item_data", "=", fetch_limit)
+                (format!("item_data{planted}"), "=", fetch_limit)
             } else {
                 (
-                    "writetime(item_data) AS written",
+                    "writetime(item_data) AS written".to_owned(),
                     "",
                     read_limit.saturating_mul(2),
                 )
@@ -744,13 +758,14 @@ impl CassandraEngine {
         // this page short; the caller reads on from the last item.
         let has_more = full || items.len() > actual_limit;
 
-        let final_items: Vec<Item> = items.into_iter().take(actual_limit).collect();
+        let final_items: Vec<extenddb_storage::ReadRow> =
+            items.into_iter().take(actual_limit).collect();
 
         let last_key = if has_more {
-            // Build LastEvaluatedKey from the last returned item
-            final_items
-                .last()
-                .map(|item| extenddb_core::types::extract_key(item, &key_info.key_schema))
+            // Build LastEvaluatedKey from the last returned row
+            final_items.last().map(|row| {
+                extenddb_core::types::extract_key(read_row_item(row), &key_info.key_schema)
+            })
         } else {
             None
         };
