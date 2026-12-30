@@ -307,6 +307,11 @@ fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
 /// about 1.8 times the body, are alive together, and each grows by doubling.
 const CAPACITY_RETRY_FACTOR: usize = 6;
 
+/// The most the check holds, as a multiple of the body, for one object of
+/// the shortest distinct names. Measured: 3.00 times the body. Whole names
+/// in the repeat set instead of hashes held 4.93 times.
+const WIDE_OBJECT_FACTOR: usize = 4;
+
 #[test]
 fn the_retry_of_capacity_figures_holds_a_bounded_copy() {
     // The shortest figure the rewrite writes longer, `1e309`, after the
@@ -334,7 +339,7 @@ fn the_retry_of_capacity_figures_in_one_wide_object_holds_a_bounded_copy() {
     assert_copies_within(
         "capacity figure in a wide object, retry",
         &body,
-        CAPACITY_RETRY_FACTOR,
+        WIDE_OBJECT_FACTOR,
     );
 }
 

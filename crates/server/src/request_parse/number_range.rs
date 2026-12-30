@@ -126,10 +126,9 @@ fn string_end(body: &[u8], start: usize) -> Option<usize> {
 /// us-east-1, beside `1e400` in the same object, in another object and at
 /// the top level), where the parse would read the last value. It reads a
 /// repeated name it does not model, which this pass cannot tell apart
-/// (#1844). The
-/// pass keeps a 64-bit hash of each name of each open object. With one
-/// object of the shortest distinct names, the whole check peaked at 3.7 times
-/// the body (`request_parse_memory_tests`).
+/// (#1844). The pass keeps a 64-bit hash of each name of each open object.
+/// With one object of the shortest distinct names, the whole check peaked at
+/// 3.00 times the body (`request_parse_memory_tests`).
 pub(super) fn saturate_capacity_figures(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     // The index of the first byte not yet copied to `out`.
@@ -326,6 +325,9 @@ mod tests {
             "1e-9223372036854775808",
             "-1e-9223372036854775808",
             "1e9223372036854775807",
+            // In range once the leading zeros go; the parse reads it.
+            "007",
+            "05",
         ] {
             let body = format!(r#"{{"WriteCapacityUnits":{number}}}"#);
             assert_eq!(saturated(&body), None, "{number}");

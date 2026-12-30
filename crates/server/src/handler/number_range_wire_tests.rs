@@ -171,4 +171,9 @@ async fn a_capacity_figure_past_the_float_range_is_read_as_the_service_reads_it(
         assert_eq!(status, 400, "{shown}: {answer}");
         assert_eq!(&answer, want, "{shown}");
     }
+    // In range once the leading zeros go, so the parse reads it. The service
+    // also names the table in the message (#1055).
+    let (status, answer) = call_raw(&state, "UpdateTable", update("5", "007")).await;
+    let not_found = json!("com.amazonaws.dynamodb.v20120810#ResourceNotFoundException");
+    assert_eq!((status, &answer["__type"]), (400, &not_found), "{answer}");
 }

@@ -268,8 +268,9 @@ def long_int(head: str, length: int) -> str:
 # largest figure of the token's sign, or 0 once the value's exponent reaches
 # 2147483647, and refuses a written exponent past 2147483647. Measured on
 # 2026-12-29: a token over 100 characters with integer part 0 and 23 zeros or
-# more at the start of its fraction reads as 0. Measured on 2026-12-30: such a
-# token, counted as sent, with a nonzero integer part reads 0 from 2147483648.
+# more at the start of its fraction reads as 0. Measured on 2026-12-30: a
+# token over 100 characters, counted as sent, with a nonzero integer part
+# reads 0 from 2147483648.
 RAW_ROWS = [
     ("5", "1e400", INVALID, bounds(MAX)),
     ("5", "1E400", INVALID, bounds(MAX)),
