@@ -31,7 +31,7 @@ struct Fixture {
     settings: CassandraCatalogStore,
     key_info: TableKeyInfo,
     account_keyspace: String,
-    /// Held so its keyspaces are queued for dropping when the test ends.
+    /// Held so its keyspaces are dropped when the test ends.
     /// Read only by the `test-hooks` test, for its keyspace prefix.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     isolated: crate::helpers::IsolatedEngine,

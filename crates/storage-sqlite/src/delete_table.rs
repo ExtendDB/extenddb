@@ -298,10 +298,10 @@ mod tests {
         );
     }
 
-    /// A CREATING table keeps the existing answer: the new sentence is for
-    /// DELETING only.
+    /// A CREATING table that is not a restore target is refused as being
+    /// created, from the read that refuses it.
     #[tokio::test]
-    async fn update_table_on_a_creating_table_keeps_table_not_active() {
+    async fn update_table_on_a_creating_table_is_table_being_created() {
         let engine = engine_with_deleting_table().await;
         sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 't'")
             .execute(&engine.pool)
@@ -317,8 +317,8 @@ mod tests {
             .await
             .expect_err("UpdateTable on a CREATING table");
         assert!(
-            matches!(&err, StorageError::TableNotActive(name) if name == "t"),
-            "expected TableNotActive(\"t\"), got {err:?}"
+            matches!(&err, StorageError::TableBeingCreated(name) if name == "t"),
+            "expected TableBeingCreated(\"t\"), got {err:?}"
         );
     }
 

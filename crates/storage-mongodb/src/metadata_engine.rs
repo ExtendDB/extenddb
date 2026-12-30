@@ -5,6 +5,7 @@
 //!
 //! Handles TTL configuration, resource tags, and table size bookkeeping.
 
+use crate::data::stored::StoredDoc;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use mongodb::IndexModel;
@@ -25,7 +26,7 @@ mod ttl_query;
 use ttl_query::{stored_ttl_epoch, ttl_candidate_query};
 
 /// Forget the TTL sweep's resume key of the data collection `coll`.
-pub(crate) fn forget_ttl_cycle(coll: &mongodb::Collection<Document>) {
+pub(crate) fn forget_ttl_cycle(coll: &mongodb::Collection<StoredDoc>) {
     ttl_query::forget(&coll.namespace().to_string());
 }
 
@@ -324,7 +325,7 @@ impl MetadataEngine for MongoEngine {
                 .map_err(|_| StorageError::Internal("missing table_id".to_string()))?;
 
             let coll_name = data_collection_name(table_id);
-            let data_coll = self.data_db.collection::<Document>(&coll_name);
+            let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
             let index_name = format!("idx_ttl_{ttl_attribute}");
             let index_key = format!("item_data.{ttl_attribute}.N");
@@ -388,7 +389,7 @@ impl MetadataEngine for MongoEngine {
             let index_name = format!("idx_ttl_{ttl_attribute}");
 
             let coll_name = data_collection_name(table_id);
-            let data_coll = self.data_db.collection::<Document>(&coll_name);
+            let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
             forget_ttl_cycle(&data_coll);
 
             // Dotted attributes no longer create physical indexes because
@@ -436,7 +437,7 @@ impl MetadataEngine for MongoEngine {
                 .map_err(|_| StorageError::Internal("missing table_id".to_string()))?;
 
             let coll_name = data_collection_name(table_id);
-            let data_coll = self.data_db.collection::<Document>(&coll_name);
+            let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
             let now_epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -476,7 +477,7 @@ impl MetadataEngine for MongoEngine {
                 .map_err(|_| StorageError::Internal("missing table_id".to_string()))?;
 
             let coll_name = data_collection_name(table_id);
-            let data_coll = self.data_db.collection::<Document>(&coll_name);
+            let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
             let item_count = data_coll
                 .count_documents(doc! {})

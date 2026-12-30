@@ -682,6 +682,108 @@ fn other_ne_and_contains_clauses_keep_their_refusal() {
     );
 }
 
+/// A `:value` or a `size` call of a path or a `:value` as the first operand
+/// of `begins_with` is refused by its type, a `size` call as `N`, after an
+/// undefined value written before it, and so is a second operand of the
+/// wrong type. A `size` call of another `size` call is refused by `size` as
+/// `N`. A string or a binary value is refused because the first
+/// operand is not the key attribute, after every undefined value, with a
+/// second condition on the sort key beside it, and at the place of the call
+/// among the clauses (measured 2026-12-18, us-east-1, two sends each).
+#[test]
+fn begins_with_value_or_size_first_operand() {
+    const OPERAND_TYPE_N: &str = "Invalid KeyConditionExpression: Incorrect operand type for \
+                                  operator or function; operator or function: begins_with, \
+                                  operand type: N";
+    const SIZE_N: &str = "Invalid KeyConditionExpression: Incorrect operand type for operator \
+                          or function; operator or function: size, operand type: N";
+    const NOT_KEY_FIRST: &str = "Invalid condition in KeyConditionExpression: begins_with \
+                                 operator must have the key attribute as its first operand";
+    let mut values = values_of(":p :s :v");
+    values.insert("n".to_owned(), AttributeValue::N("1".to_owned()));
+    values.insert("b".to_owned(), AttributeValue::B(b"ab".to_vec()));
+    let none = HashMap::new();
+    let undefined_q = undefined_value("q");
+    for (expr, want) in [
+        ("pk = :p AND begins_with(:n, sk)", OPERAND_TYPE_N),
+        ("pk = :p AND begins_with(size(sk), :v)", OPERAND_TYPE_N),
+        ("pk = :p AND begins_with(:s, sk)", NOT_KEY_FIRST),
+        ("pk = :p AND begins_with(:b, sk)", NOT_KEY_FIRST),
+        ("pk = :q AND begins_with(:n, sk)", undefined_q.as_str()),
+        ("begins_with(:s, sk) AND pk = :q", undefined_q.as_str()),
+        ("pk = :p AND begins_with(:s, :n)", OPERAND_TYPE_N),
+        ("pk = :p AND sk = :v AND begins_with(:s, sk)", NOT_KEY_FIRST),
+        // The call is refused at its place among the clauses, and ahead of
+        // `<>` and `contains` wherever they are written.
+        ("pk <> :p AND begins_with(:s, sk)", NOT_KEY_FIRST),
+        ("begins_with(:s, sk) AND pk <> :p", NOT_KEY_FIRST),
+        ("contains(pk, :p) AND begins_with(:s, sk)", NOT_KEY_FIRST),
+        ("begins_with(:s, sk) AND contains(pk, :p)", NOT_KEY_FIRST),
+        (
+            "pk = :p AND pk = :v AND begins_with(:s, sk)",
+            ONE_CONDITION_PER_KEY_ERR,
+        ),
+        ("pk = :p AND begins_with(:s, sk) AND pk = :v", NOT_KEY_FIRST),
+        ("begins_with(:s, sk) AND pk = :p AND pk = :v", NOT_KEY_FIRST),
+        ("begins_with(:s, sk) AND pk.x = :p", NOT_KEY_FIRST),
+        ("pk = :p AND begins_with(size(:v), :s)", OPERAND_TYPE_N),
+        ("pk = :p AND begins_with(size(size(sk)), :v)", SIZE_N),
+        ("pk = :p AND begins_with(size(size(:v)), :s)", SIZE_N),
+        ("pk = :p AND begins_with(size(size(:n)), :s)", SIZE_N),
+    ] {
+        assert_refused(parse_with(expr, &none, &values), want, expr);
+    }
+}
+
+/// A run of 150,000 `size` calls as the first operand of `begins_with`, with
+/// the expression limits raised to let it through, is refused as two calls
+/// are: for the fault of the inner call, or for the type N of the outer one.
+#[test]
+fn a_long_run_of_size_calls_is_refused_as_two_calls() {
+    let mut values = values_of(":p :s");
+    values.insert("b".to_owned(), AttributeValue::Bool(true));
+    let maps = ExpressionMaps::new(HashMap::new(), values);
+    let (open, close) = ("size(".repeat(150_000), ")".repeat(150_000));
+    for (inner, code) in [("sk", "N"), (":s", "N"), (":b", "BOOL")] {
+        let expr = format!("pk = :p AND begins_with({open}{inner}{close}, :s)");
+        let tokens = crate::expression::tokenize_with_limit(&expr, 2_000_000).unwrap();
+        assert_refused(
+            parse_key_condition_with_maps(&tokens, &expr, &maps).and_then(|parsed| parsed),
+            &format!(
+                "Invalid KeyConditionExpression: Incorrect operand type for operator or \
+                 function; operator or function: size, operand type: {code}"
+            ),
+            inner,
+        );
+    }
+}
+
+/// Authorization reads two conditions on one key attribute as a duplicate
+/// when they are written before a `begins_with` whose first operand is a
+/// `:value`, a nested path after the call included, and as no duplicate
+/// when the call comes first. It reads two conditions on a nested path as
+/// no duplicate.
+#[test]
+fn duplicate_beside_a_value_first_begins_with() {
+    for (expr, want) in [
+        ("begins_with(:s, sk) AND pk = :p AND pk = :v", false),
+        ("pk = :p AND begins_with(:s, sk)", false),
+        ("begins_with(:s, sk) AND pk.x = :p AND pk.x = :v", false),
+        ("pk = :p AND pk = :v AND begins_with(:s, sk)", true),
+        (
+            "pk = :p AND pk = :v AND begins_with(:s, sk) AND pk.x = :p",
+            true,
+        ),
+    ] {
+        let tokens = tokenize(expr).unwrap();
+        assert_eq!(
+            has_duplicate_key_condition(&tokens, &HashMap::new()),
+            want,
+            "{expr}"
+        );
+    }
+}
+
 /// A key condition whose only fault is its shape passes the checks, and
 /// its refusal comes inside `Ok`, for the engine to answer after the
 /// table checks.

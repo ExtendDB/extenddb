@@ -32,7 +32,7 @@ use crate::helpers::{DropKeyspacesOnDrop, ensure_test_account, setup_engine, uni
 
 /// A table keyed on `id` and `sort`, with the LSI `lsi` on (`id`, `zl`) and
 /// the GSI `gsi` on `zg`, both projecting every attribute, and the guard that
-/// queues its keyspace for drop when the test ends.
+/// drops its keyspace when the test ends.
 pub(crate) async fn indexed_table(
     engine: &CassandraEngine,
     name: &str,

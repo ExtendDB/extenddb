@@ -11,6 +11,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     CreateTableInput, DescribeTableInput, ListTablesInput, TableDescription, UpdateTableInput,
+    epoch_seconds_now,
 };
 use extenddb_core::validation::provisioned_limits::{self as limits, CapacityUnits};
 use extenddb_storage::error::StorageError;
@@ -21,13 +22,30 @@ use crate::create_table::storage_err_to_dynamo;
 /// The page size the account's tables are listed in.
 const LIST_PAGE: i32 = 100;
 
+/// How long after a table's `CreationDateTime` a `CreateTable` of its name
+/// gets `Table is being created` while `CreateTable` is still creating it, in
+/// seconds. After that the service answers `Table already exists`, the table
+/// still `CREATING`: on eight tables the answer changed between about 1.3 and
+/// 3 s after the first `CreateTable` answered, at a different time on each
+/// (measured on 2026-12-19). An `UpdateTable` gets `Table is being created`
+/// for the whole window. `CreationDateTime` is in whole seconds on SQLite and
+/// on the database clock on PostgreSQL. On Cassandra it is taken before
+/// `CreateTable` creates the tables, so a `CreateTable` that takes 2 s or
+/// more leaves no `Table is being created` answer after its own answer
+/// (#2604).
+const BEING_CREATED_SECONDS: f64 = 2.0;
+
 /// Refuse a `CreateTable`, or the table of an `ImportTable`, that the
 /// account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
-/// the account already holds gets the backend's `ResourceInUseException`
-/// here. A `DeleteTable` of that name between this read and the create then
-/// cannot let the create through unchecked. After that, the capacity a
+/// the account already holds gets `ResourceInUseException` here: from
+/// `taken_name` for a `CreateTable`, and `Table already exists` for an
+/// `ImportTable` (`import`). The service gives an `ImportTable` of a `CREATING` table's
+/// name that text from 1.25 to 3.5 s after the `CreateTable` on, and accepted
+/// it before that (measured on 2026-12-19). A `DeleteTable` of that name
+/// between this read and the create then cannot let the create through
+/// unchecked. After that, the capacity a
 /// provisioned table asks for, then the table quota. Nothing holds the
 /// account between this read and the create, so concurrent requests can each
 /// pass a check: the account can end over a capacity maximum, or over the
@@ -41,12 +59,15 @@ const LIST_PAGE: i32 = 100;
 pub(crate) async fn enforce_create_table(
     ctx: &OperationContext,
     input: &CreateTableInput,
+    import: bool,
 ) -> Result<(), DynamoDbError> {
     let names = table_names(ctx).await?;
     if names.contains(&input.table_name) {
-        return Err(storage_err_to_dynamo(StorageError::TableAlreadyExists(
-            input.table_name.clone(),
-        )));
+        return Err(if import {
+            storage_err_to_dynamo(StorageError::TableAlreadyExists(input.table_name.clone()))
+        } else {
+            taken_name(ctx, &input.table_name).await
+        });
     }
     if limits::create_table_capacity(input).is_some() {
         let reserved = reserved_capacity(ctx, &names).await?;
@@ -105,6 +126,33 @@ async fn table_names(ctx: &OperationContext) -> Result<Vec<String>, DynamoDbErro
             _ => return Ok(names),
         }
     }
+}
+
+/// The refusal of a `CreateTable` of the name `name`, which the account
+/// holds: `Table is being created` when [`being_created_at`] the time of the
+/// read, and `Table already exists` in every other case, a `CREATING` restore
+/// target included. The service answered a `CreateTable` of a restore
+/// target's name `Table is being used: <name>` up to 20 s after the restore,
+/// and `Table already exists` after 20 to 30 s.
+pub(crate) async fn taken_name(ctx: &OperationContext, name: &str) -> DynamoDbError {
+    let input = DescribeTableInput {
+        table_name: name.to_owned(),
+    };
+    let described = ctx.storage.describe_table(&ctx.account_id, input).await;
+    if described.is_ok_and(|desc| being_created_at(&desc, epoch_seconds_now())) {
+        return crate::create_table::table_being_created(name);
+    }
+    storage_err_to_dynamo(StorageError::TableAlreadyExists(name.to_owned()))
+}
+
+/// Whether a `CreateTable` of the name of the table `desc` describes, at
+/// `now` (seconds since the epoch), gets `Table is being created`: the table
+/// is being created and less than [`BEING_CREATED_SECONDS`] old.
+fn being_created_at(desc: &TableDescription, now: f64) -> bool {
+    crate::create_table::is_being_created(desc)
+        && desc
+            .creation_date_time
+            .is_some_and(|at| now - at < BEING_CREATED_SECONDS)
 }
 
 /// What the tables `names` and their global secondary indexes hold.

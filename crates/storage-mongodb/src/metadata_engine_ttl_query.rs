@@ -3,6 +3,7 @@
 
 //! The TTL sweep's candidate query for `MongoDB`.
 
+use crate::data::stored::StoredDoc;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -194,7 +195,7 @@ fn internal(e: impl std::fmt::Display) -> StorageError {
 /// of the TTL index (see [`SweepWindows`]); a dotted name runs its `$expr`
 /// query over the collection.
 pub(super) async fn find_expired(
-    coll: &Collection<Document>,
+    coll: &Collection<StoredDoc>,
     ttl_attribute: &str,
     now_epoch: i64,
     limit: usize,
@@ -294,7 +295,7 @@ fn bound(filter: &mut Document, ttl_field: &str, bound: Option<(&str, &str)>) {
 /// `direction` (1 ascending, -1 descending; `keys` 0 reads the first), read
 /// from the index alone; `None` when fewer entries remain.
 async fn index_text(
-    coll: &Collection<Document>,
+    coll: &Collection<StoredDoc>,
     ttl_field: &str,
     after: Option<&str>,
     keys: u64,
@@ -311,7 +312,7 @@ async fn index_text(
         .skip(keys.saturating_sub(1))
         .await
         .map_err(internal)?;
-    let mut value = last.as_ref().map(|d| Bson::Document(d.clone()));
+    let mut value = last.as_ref().map(|d| Bson::Document(d.0.clone()));
     for part in ttl_field.split('.') {
         value = value.and_then(|v| v.as_document().and_then(|d| d.get(part)).cloned());
     }
@@ -331,7 +332,7 @@ impl Found {
     /// those whose stored text is an expiry time.
     async fn read(
         &mut self,
-        coll: &Collection<Document>,
+        coll: &Collection<StoredDoc>,
         filter: Document,
         sort: Document,
         ttl_attribute: &str,

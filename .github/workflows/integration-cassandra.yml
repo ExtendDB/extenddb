@@ -39,6 +39,14 @@ concurrency:
 # auth (no auth challenge) before the patch step runs. After the restart a
 # second wait loop confirms the node is back up with PasswordAuthenticator
 # active. cassandra-two-nodes keeps the default AllowAllAuthenticator.
+#
+# The same patch sets each *request_timeout of the node, and its
+# native_transport_timeout (12 s by default, absent from the image's file),
+# to 120 s, the bound HEARTBEAT_TIMEOUT gives the server's driver
+# (crates/storage-cassandra/src/session.rs). The CI node stops for seconds
+# at a time under the suites' load. A request the node had taken before it
+# stopped outlived its timeout, the node answered it with a timeout, and
+# the server answered 500. With 120 s the stop delays that request.
 
 # On a push to main by the merge queue the test-only jobs and the summary job
 # are skipped; see the note in integration.yml. cassandra-rust builds only
@@ -79,7 +87,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -211,7 +221,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -307,7 +319,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -408,7 +422,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -551,6 +567,35 @@ jobs:
           docker rm -f -v cassandra-1 cassandra-2 || true
           docker network rm cassandra-two-nodes || true
 
+  # [storage.cassandra.tls] against a node that requires TLS, one that also
+  # requires a client certificate, and one whose certificate is for localhost
+  # only (tests/tls.rs), with the client_encryption_options of
+  # docs/cassandra-setup.md.
+  cassandra-tls:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Start the TLS nodes
+        run: devtools/start-cassandra-tls-nodes "$RUNNER_TEMP/cassandra-tls" cassandra-tls 9142 >> "$GITHUB_ENV"
+      - name: TLS integration tests
+        run: cargo test -p extenddb-storage-cassandra --test tls
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
+      # The containers carry fixed names and publish 9142 to 9144, so a
+      # runner that is not ephemeral needs them gone before its next run.
+      - name: Remove the TLS nodes
+        if: always()
+        run: docker rm -f -v cassandra-tls-tls cassandra-tls-mtls cassandra-tls-dns || true
+
   # init, migrate, serve and CreateAccount with the application role init
   # creates, on a node that enforces permissions.
   cassandra-authorizer:
@@ -580,6 +625,8 @@ jobs:
           docker exec ${{ job.services.cassandra.id }} sed -i \
             -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
             -e 's/^authorizer: .*/authorizer: CassandraAuthorizer/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -619,6 +666,7 @@ jobs:
       - cassandra-production-build
       - cassandra-catalog-checks
       - cassandra-two-nodes
+      - cassandra-tls
       - cassandra-authorizer
     # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
     if: always() && (github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]')
@@ -630,6 +678,7 @@ jobs:
              [ "${{ needs.cassandra-production-build.result }}" != "success" ] || \
              [ "${{ needs.cassandra-catalog-checks.result }}" != "success" ] || \
              [ "${{ needs.cassandra-two-nodes.result }}" != "success" ] || \
+             [ "${{ needs.cassandra-tls.result }}" != "success" ] || \
              [ "${{ needs.cassandra-authorizer.result }}" != "success" ]; then
             exit 1
           fi

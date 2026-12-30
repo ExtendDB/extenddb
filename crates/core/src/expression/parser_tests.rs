@@ -305,3 +305,21 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
         "got {fault:?}"
     );
 }
+
+/// `parse_condition_right_nested` nests each chain from the right and keeps
+/// a parenthesized chain as one term; `parse_condition` keeps its balanced
+/// tree.
+#[test]
+fn a_right_nested_parse_keeps_the_grouping_of_a_chain() {
+    let right = |input: &str| parse_condition_right_nested(&tokenize(input).unwrap(), input, 150);
+    let chain = right("a = :a AND b = :b AND c = :c").unwrap();
+    assert_eq!(chain, right("a = :a AND (b = :b AND c = :c)").unwrap());
+    assert_ne!(chain, right("(a = :a AND b = :b) AND c = :c").unwrap());
+    assert_eq!(
+        right("a = :a AND b = :b").unwrap(),
+        right("(a = :a) AND b = :b").unwrap()
+    );
+    assert!(matches!(&chain, Expr::And(_, r) if matches!(**r, Expr::And(..))));
+    let balanced = parse("a = :a AND b = :b AND c = :c").unwrap();
+    assert!(matches!(&balanced, Expr::And(l, _) if matches!(**l, Expr::And(..))));
+}

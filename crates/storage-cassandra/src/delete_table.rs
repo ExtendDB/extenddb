@@ -170,8 +170,10 @@ impl CassandraEngine {
         self.drop_data_table(&account_keyspace, &table_id)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // After the drop, so a read that fails answers 500.
         self.clear_ttl_entries_for_table_id(account_id, &table_id)
-            .await?;
+            .await
+            .map_err(crate::cassandra_util::written)?;
 
         // Delete index data tables
         for idx_row in &index_rows {

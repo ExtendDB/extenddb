@@ -44,14 +44,12 @@
 //! target), and a registration that wins makes the DeleteBackup `BackupInUse`.
 //! From then on the CREATING target is what keeps DeleteBackup and other
 //! restores of the backup out, until the target is ACTIVE, as the service
-//! answers. Both in-use checks read at the transaction read concern
-//! (`transaction_read_concern`, `snapshot` by default), which is
-//! majority-committed data, while `DescribeTable` reads the catalog at
-//! `local`: a client whose `DescribeTable` has just shown the target ACTIVE
-//! can be answered `BackupInUse` by a RestoreTableFromBackup or DeleteBackup
-//! issued within the majority-commit lag (the journal flush, and any
-//! concurrent batch write still holding an earlier oplog slot), and the
-//! retry succeeds. That lock replaces the claim markers earlier releases wrote on
+//! answers. Both transactions read at `majority`
+//! (`crate::data_engine::catalog_transaction_options`), which in a
+//! transaction reads the newest committed data, as `DescribeBackup` and
+//! `DescribeTable` do at `local`, so a restore or a `DeleteBackup` sent
+//! after they show the backup AVAILABLE and its last target ACTIVE finds
+//! that state. That lock replaces the claim markers earlier releases wrote on
 //! the `backups` document (`restore_in_progress`, `delete_in_progress` and
 //! their heartbeats): nothing writes or reads them now, and a marker a dead
 //! process left no longer blocks the backup until a sweep clears it. Once
@@ -92,6 +90,7 @@
 //! data database, where nothing in the catalog points at them and no sweep
 //! removes them yet; the log line names them for an operator to drop.
 
+use crate::data::stored::StoredDoc;
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
@@ -125,7 +124,8 @@ use crate::backup_catalog::{
 };
 use crate::data::{data_collection_name, document_to_item};
 use crate::data_engine::{
-    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, is_duplicate_key,
+    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, catalog_transaction_options,
+    is_duplicate_key,
 };
 
 /// The definition version stored on a backup document written by this build.
@@ -609,7 +609,7 @@ impl MongoEngine {
         let target_table_name = input.table_name.as_str();
         let backups_coll = self.catalog_db.collection::<Document>("backups");
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
                 .start_transaction()
@@ -948,7 +948,7 @@ impl MongoEngine {
 
             let item_count = self
                 .data_db
-                .collection::<Document>(&new_coll_name)
+                .collection::<StoredDoc>(&new_coll_name)
                 .estimated_document_count()
                 .await
                 .map_err(internal)?;
@@ -1125,7 +1125,7 @@ impl MongoEngine {
     ) -> Result<Option<Document>, StorageError> {
         let backups_coll = self.catalog_db.collection::<Document>("backups");
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
                 .start_transaction()
@@ -1549,7 +1549,7 @@ impl LegacyBackupReader for MongoEngine {
             let dst_coll_name = backup_collection_name(&backup_id);
             self.out_copy(&src_coll_name, &dst_coll_name).await?;
 
-            let dst_coll = self.data_db.collection::<Document>(&dst_coll_name);
+            let dst_coll = self.data_db.collection::<StoredDoc>(&dst_coll_name);
             let actual_count =
                 i64::try_from(dst_coll.count_documents(doc! {}).await.map_err(internal)?)
                     .unwrap_or(i64::MAX);
@@ -2022,7 +2022,7 @@ impl LegacyBackupReader for MongoEngine {
             };
             let cursor = self
                 .data_db
-                .collection::<Document>(&backup_collection_name(collection_id))
+                .collection::<StoredDoc>(&backup_collection_name(collection_id))
                 .find(doc! {})
                 .batch_size(u32::try_from(paging::DEFAULT_FETCH_BATCH).unwrap_or(u32::MAX))
                 .await

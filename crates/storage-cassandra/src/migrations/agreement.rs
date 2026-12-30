@@ -16,7 +16,7 @@
 //! report down, and that does not answer the version read within the
 //! request timeout, is still in the topology the next statement is routed
 //! over, so its schema is unknown and the wait goes on; when the agreement
-//! timeout passes the error names it. cdrs-tokio 9.0.2 has no agreement wait
+//! timeout passes the error names it. cdrs-tokio 9.1.0 has no agreement wait
 //! of its own.
 
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use cdrs_tokio::transport::CdrsTransport;
 use extenddb_storage::migrations::MigrationError;
 
 use super::connect::{REQUEST_TIMEOUT, column};
-use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::{CassandraSession, on_session};
 
 /// How long the runner waits for agreement before it fails the step, and
 /// CreateTable or a control-plane round before it leaves a new table
@@ -150,48 +150,49 @@ pub(crate) fn agree(versions: &[NodeVersion]) -> bool {
 /// node that cannot be reached, or does not answer, within the request
 /// timeout.
 async fn live_versions(session: &CassandraSession) -> Vec<NodeVersion> {
-    let metadata = session.cluster_metadata();
     let mut versions = Vec::new();
-    for node in metadata.nodes().values() {
-        if node.state() == NodeState::Down {
-            continue;
+    on_session!(session, session => {
+        for node in session.cluster_metadata().nodes().values() {
+            if node.state() == NodeState::Down {
+                continue;
+            }
+            let address = node.broadcast_rpc_address().to_string();
+            let read = async {
+                let connection = node.persistent_connection().await.ok()?;
+                let envelope = Envelope::new_req_query(
+                    "SELECT schema_version FROM system.local".to_owned(),
+                    Consistency::One,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Flags::empty(),
+                    Version::V4,
+                );
+                let answer = connection.write_envelope(&envelope, false).await.ok()?;
+                let row = answer
+                    .response_body()
+                    .ok()?
+                    .into_rows()?
+                    .into_iter()
+                    .next()?;
+                let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
+                Some(version.to_string())
+            };
+            let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
+                .await
+                .ok()
+                .flatten();
+            versions.push(NodeVersion {
+                node: address,
+                version,
+            });
         }
-        let address = node.broadcast_rpc_address().to_string();
-        let read = async {
-            let connection = node.persistent_connection().await.ok()?;
-            let envelope = Envelope::new_req_query(
-                "SELECT schema_version FROM system.local".to_owned(),
-                Consistency::One,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Flags::empty(),
-                Version::V4,
-            );
-            let answer = connection.write_envelope(&envelope, false).await.ok()?;
-            let row = answer
-                .response_body()
-                .ok()?
-                .into_rows()?
-                .into_iter()
-                .next()?;
-            let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
-            Some(version.to_string())
-        };
-        let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten();
-        versions.push(NodeVersion {
-            node: address,
-            version,
-        });
-    }
+    });
     versions.sort_by(|a, b| a.node.cmp(&b.node));
     versions
 }

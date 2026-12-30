@@ -426,6 +426,40 @@ def test_respelled_stream_arn_in_another_account(env, table, policy, known):
 
 @pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
 @pytest.mark.parametrize("policy", [NO_POLICY, ALLOW_ALL], ids=["no-policy", "admin"])
+def test_getrecords_iterator_with_a_stream_arn_of_another_account(env, table, policy, known):
+    """A GetRecords iterator whose first segment is a stream ARN in another
+    account gets the answer that GetShardIterator gives for that StreamArn,
+    before the rest of the iterator is read. In an account that does not
+    exist that is "Access is denied" (measured 2026-12-16 and 2026-12-17).
+    In one that exists the canonical spelling gets the resource-policy denial,
+    and another partition, service or region gets "Invalid ShardIterator",
+    where GetShardIterator answers "Invalid StreamArn". The service's answers
+    in an account that exists need a second account and are not measured."""
+    streams = _principal(env, policy)["dynamodbstreams"]
+    account = env["known"] if known else env["unknown"]
+
+    def read(arn: str) -> tuple[str, str]:
+        return _error(lambda: streams.get_records(ShardIterator=f"{arn}|1|garbage"))
+
+    respelled = _respelled_stream_arns(env, account, table)
+    for label in ("aws-cn", "DYNAMODB", "other-region"):
+        expected = ("ValidationException", "Invalid ShardIterator") if known else ACCESS_IS_DENIED
+        assert read(respelled[label]) == expected, (label, respelled[label])
+    arn = _stream_arn(env, account, table)
+    code, msg = read(arn)
+    if not known:
+        assert (code, msg) == ACCESS_IS_DENIED, msg
+        return
+    assert code == "AccessDeniedException", msg
+    assert msg.startswith(f"User: arn:aws:iam::{env['caller']}:user/"), msg
+    assert msg.endswith(
+        f" is not authorized to perform: dynamodb:GetRecords on resource: {arn} "
+        "because no resource-based policy allows the dynamodb:GetRecords action"
+    ), msg
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
+@pytest.mark.parametrize("policy", [NO_POLICY, ALLOW_ALL], ids=["no-policy", "admin"])
 def test_stream_arn_in_another_account_in_a_tag_operation(env, table, policy, known):
     """A stream ARN in another account in the ResourceArn of ListTagsOfResource,
     TagResource and UntagResource, canonical or with another partition, service
@@ -510,20 +544,22 @@ def test_list_streams_refuses_a_table_arn_as_its_table_name(env, table):
 
 
 def test_import_table_name_is_read_as_a_name(env, table):
-    # Measured 2026-11-03: the service authorizes ImportTable on
-    # table/<value as written> in the caller's account, also for an ARN.
-    d = _principal(env, NO_POLICY)["dynamodb"]
+    # Measured 2026-11-03 and 2026-12-18: the service names the resource as
+    # table/<value as written> in the caller's account, for an ARN too, and
+    # denies it to every caller with no reason clause (#797).
     value = f"arn:aws:dynamodb:{env['region']}:{env['known']}:table/{table['name']}"
-    code, msg = _error(lambda: d.import_table(
-        S3BucketSource={"S3Bucket": "b"},
-        InputFormat="DYNAMODB_JSON",
-        TableCreationParameters={
-            "TableName": value,
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "BillingMode": "PAY_PER_REQUEST",
-        },
-    ))
-    expected = f"arn:aws:dynamodb:{env['region']}:{env['caller']}:table/{value}"
-    assert code == "AccessDeniedException", (code, msg)
-    assert f"dynamodb:ImportTable on resource: {expected}" in msg, msg
+    for policy in (NO_POLICY, ALLOW_ALL):
+        d = _principal(env, policy)["dynamodb"]
+        code, msg = _error(lambda: d.import_table(
+            S3BucketSource={"S3Bucket": "b"},
+            InputFormat="DYNAMODB_JSON",
+            TableCreationParameters={
+                "TableName": value,
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "BillingMode": "PAY_PER_REQUEST",
+            },
+        ))
+        expected = f"arn:aws:dynamodb:{env['region']}:{env['caller']}:table/{value}"
+        assert code == "AccessDeniedException", (policy, code, msg)
+        assert msg.endswith(f"dynamodb:ImportTable on resource: {expected}"), (policy, msg)

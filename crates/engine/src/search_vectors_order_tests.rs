@@ -9,7 +9,8 @@
 //! "<map> must not be empty" against a missing table and with a two-element
 //! `SearchVector` on a four-dimension index; with valid maps the same
 //! requests answer ResourceNotFoundException and the dimension message. The
-//! combined size check answers ahead of a missing table too.
+//! combined size check answers ahead of a missing table too. A search of an
+//! index that reports `Backfilling` true answers the backfilling refusal.
 
 use std::time::Duration;
 
@@ -209,6 +210,85 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
             validation(&format!("missing field `{named}`"))(&refused),
             "without {removed:?}: {refused:?}"
         );
+    }
+}
+
+/// With the body as received, a missing member's answer ends with the line
+/// and byte column of the closing brace. Each row is the service's answer to
+/// the same bytes (measured on 2026-12-24 in us-east-1, twice each), except
+/// the last row. That row pins ExtendDB's own text for a body with a repeated
+/// member: the service answers ``duplicate field `IndexName` at line 1 column
+/// 56`` there, which is #1690.
+#[tokio::test]
+async fn a_missing_member_names_the_position_of_the_closing_brace() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    let t = r#""TableName": "missing""#;
+    let i = r#""IndexName": "vix""#;
+    let v = r#""SearchVector": [{"N": "1"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]"#;
+    let k = r#""TopK": 5"#;
+    let rows = [
+        (
+            format!("{{{t}, {i}, {v}}}"),
+            "missing field `TopK` at line 1 column 110",
+        ),
+        (
+            format!("{{\n  {t},\n  {i},\n  {v}\n}}"),
+            "missing field `TopK` at line 5 column 1",
+        ),
+        (
+            format!("{{\r\n  {t},\r\n  {i}\r\n}}"),
+            "missing field `SearchVector` at line 4 column 1",
+        ),
+        (
+            format!("{{\t{t},\t{i},\t{v}\t}}"),
+            "missing field `TopK` at line 1 column 112",
+        ),
+        (
+            format!("  \n {{{t}, {i}, {v}}}  \n"),
+            "missing field `TopK` at line 2 column 111",
+        ),
+        (
+            format!("{{{t}, {v}, {k}     }}"),
+            "missing field `IndexName` at line 1 column 106",
+        ),
+        (
+            format!("{{{t}, \"IndexName\": \"v\u{e9}\u{e9}\u{e9}\u{4e2d}\", {v}}}"),
+            "missing field `TopK` at line 1 column 117",
+        ),
+        (
+            format!("{{{t},\n{i}, {v}}}"),
+            "missing field `TopK` at line 2 column 85",
+        ),
+        (
+            format!(r#"{{{i}, {v}, {k}, "Foo": {{"a": [1, 2]}}}}"#),
+            "missing field `TableName` at line 1 column 119",
+        ),
+        (
+            "{}".to_owned(),
+            "missing field `IndexName` at line 1 column 2",
+        ),
+        (
+            "{\n}".to_owned(),
+            "missing field `IndexName` at line 2 column 1",
+        ),
+        (format!("{{{t}, {i}, {i}, {v}}}"), "missing field `TopK`"),
+    ];
+    for (text, expected) in rows {
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let refused = match crate::check_search_vectors_request(
+            &body,
+            text.as_bytes(),
+            &ctx.storage,
+            &ctx.account_id,
+            &ctx.limits,
+        )
+        .await
+        {
+            Ok(_) => panic!("{text:?} was accepted"),
+            Err(e) => e,
+        };
+        assert!(validation(expected)(&refused), "{text:?}: {refused:?}");
     }
 }
 
@@ -451,4 +531,58 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
         let refused = answer(&ctx, body).await;
         assert!(!enum_error(&refused), "{changes}: {refused:?}");
     }
+}
+
+/// A search of a vector index that `UpdateTable` adds, once the index reports
+/// `Backfilling` true, answers `ValidationException` "Cannot search
+/// backfilling vector index: vix" (measured in us-east-1 on 2026-12-16). The
+/// phase lasts `vector_index_min_creating_ms` (1 s by default) here.
+#[tokio::test]
+async fn a_search_of_a_backfilling_index_names_the_backfill() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    crate::handle_create_table(
+        json!({
+            "TableName": "tbl",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}]
+        }),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable");
+    crate::handle_update_table(
+        json!({"TableName": "tbl", "VectorIndexUpdates": [{"Create": {
+            "IndexName": "vix",
+            "Dimensions": 4,
+            "DistanceFunction": "COSINE",
+            "VectorAttribute": {"AttributeName": "emb"},
+            "Projection": {"ProjectionType": "ALL"}
+        }}]}),
+        &ctx,
+    )
+    .await
+    .expect("UpdateTable");
+    let describe = json!({"TableName": "tbl"});
+    for _ in 0..100 {
+        let table = crate::handle_describe_table(describe.clone(), &ctx)
+            .await
+            .expect("DescribeTable");
+        if table["Table"]["VectorIndexes"][0]["Backfilling"] == json!(true) {
+            let mut search = request("tbl", 4, None, None);
+            search
+                .as_object_mut()
+                .unwrap()
+                .remove("SearchConditionExpression");
+            let refused = answer(&ctx, search).await;
+            assert!(
+                validation("Cannot search backfilling vector index: vix")(&refused),
+                "{refused:?}"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the vector index did not report Backfilling true");
 }

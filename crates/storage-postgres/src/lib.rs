@@ -47,10 +47,11 @@ pub mod stream_records_sql;
 mod table_engine;
 mod table_helpers;
 mod ttl_worker;
+mod unread_parameters;
 mod update_table;
 mod vector;
 mod vector_search;
-mod vector_search_filtered;
+mod vector_search_band;
 mod vector_search_scan;
 mod warm_throughput;
 mod worker_store;
@@ -169,6 +170,9 @@ pub fn backend() -> extenddb_storage::Backend {
         storage_config: |table| {
             let config: PostgresStorageConfig =
                 extenddb_storage::config::parse_table(table, "postgres")?;
+            // Every command loads its configuration here; the driver's own
+            // warning about these parameters is not logged (it prints values).
+            unread_parameters::warn_once(&config.connection_string, unread_parameters::CONFIGURED);
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         settings_store: |connection_string| {
@@ -483,6 +487,9 @@ impl PostgresEngine {
             DataConnection::Opened(value) => value.map(|v| zeroize::Zeroizing::new(v.to_owned())),
         };
         let mut shared_data_pool = false;
+        if let Some(data_conn) = row.as_deref() {
+            unread_parameters::warn_once(data_conn, unread_parameters::STORED_DATA);
+        }
         let data_pool = match row.as_deref() {
             Some(data_conn) if !data_conn.is_empty() => pool_options()
                 .max_connections(pool_size)
@@ -743,25 +750,31 @@ impl PostgresEngine {
         }
     }
 
-    /// Milliseconds to hold a new vector index in the resource-allocation phase.
+    /// How long a new vector index stays in the resource-allocation phase:
+    /// `control_plane_delay_seconds`, or the `vector_allocation_phase_delay_ms`
+    /// test lever when that is longer.
     ///
-    /// A test lever, zero in production, read live for the same reason the batch
-    /// delay is. Held inside the detached build task rather than in the request
-    /// path, because the phase is only observable to a client after `UpdateTable`
-    /// has returned.
-    pub(crate) async fn vector_allocation_phase_delay(&self) -> u64 {
-        let live: Result<Option<(String,)>, _> =
-            sqlx::query_as("SELECT value FROM settings WHERE key = $1")
-                .bind(extenddb_core::settings_keys::VECTOR_ALLOCATION_PHASE_DELAY_MS)
-                .fetch_optional(&self.pool)
-                .await;
-        match live {
-            Ok(row) => row.and_then(|(v,)| v.parse::<u64>().ok()).unwrap_or(0),
-            Err(e) => {
+    /// Both are read live, for the same reason the batch delay is. Held inside
+    /// the detached build task rather than in the request path, because the
+    /// phase is only observable to a client after `UpdateTable` has returned.
+    pub(crate) async fn vector_allocation_phase_delay(&self) -> std::time::Duration {
+        let lever: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = $1")
+            .bind(extenddb_core::settings_keys::VECTOR_ALLOCATION_PHASE_DELAY_MS)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap_or_else(|e| {
                 tracing::debug!("vector_allocation_phase_delay: live read failed, using 0: {e:?}");
-                0
-            }
+                None
+            });
+        let control_plane = match self.pool.acquire().await {
+            Ok(mut conn) => Self::control_plane_delay_secs(&mut conn).await.ok(),
+            Err(_) => None,
         }
+        .unwrap_or(DEFAULT_CONTROL_PLANE_DELAY_SECONDS);
+        extenddb_storage::vector_lifecycle::allocation_phase(
+            lever.as_ref().map(|(v,)| v.as_str()),
+            control_plane,
+        )
     }
 
     /// Whether the data database has pgvector, as probed at construction.
