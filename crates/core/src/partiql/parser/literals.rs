@@ -366,13 +366,18 @@ impl Parser {
     }
 
     /// Whether the `not` at the cursor is followed by an operand start, which
-    /// includes `true`, `false`, `null`, `missing`, `not` and `exec`.
+    /// includes `true`, `false`, `null`, `missing` and `exec`. A following
+    /// `not` counts only when an operand follows it: `not not }` has none.
     fn not_has_operand(&self) -> bool {
-        self.term_starts_at(1)
-            || matches!(self.nth_kind(1), Some(TokenKind::Ident(w))
+        self.not_has_operand_at(1)
+    }
+
+    fn not_has_operand_at(&self, n: usize) -> bool {
+        self.term_starts_at(n)
+            || matches!(self.nth_kind(n), Some(TokenKind::Ident(w))
                 if word_class(w) == WordClass::Literal
-                    || w.eq_ignore_ascii_case("not")
-                    || w.eq_ignore_ascii_case("exec"))
+                    || w.eq_ignore_ascii_case("exec")
+                    || (w.eq_ignore_ascii_case("not") && self.not_has_operand_at(n + 1)))
     }
 
     /// The answer for the reserved word [`Parser::at_reserved_word_in_literal`]

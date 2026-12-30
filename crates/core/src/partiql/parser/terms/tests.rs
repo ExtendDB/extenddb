@@ -378,6 +378,16 @@ fn a_reserved_word_in_a_nested_literal() {
     }
 }
 
+/// `not not` with no operand after it reads the first NOT as a term word, as
+/// the service does (measured 2026-12-29: "Unexpected term" for both).
+#[test]
+fn not_not_without_an_operand_is_a_term_error() {
+    for member in ["'v': not not}", "'v': [not not]"] {
+        let statement = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'sk': 's', {member}}}");
+        assert_eq!(answer(&statement), wf("Unexpected term"), "{member}");
+    }
+}
+
 /// The forms the literal rule leaves with the answer they had before: EXEC,
 /// NOT before an operand (including `true`, `false`, `null`, `missing`, `not`
 /// and `exec`), a call, and the four literal words.
