@@ -195,7 +195,7 @@ async fn other_query_strings_reach_authentication() {
         let (status, body) = answer(&state, uri, target, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
         assert_eq!(
-            body["__type"], "com.amazonaws.dynamodb.v20120810#AccessDeniedException",
+            body["__type"], "com.amazon.coral.service#AccessDeniedException",
             "{uri} {body}"
         );
     }

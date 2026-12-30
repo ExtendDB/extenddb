@@ -213,6 +213,85 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
     }
 }
 
+/// With the body as received, a missing member's answer ends with the line
+/// and byte column of the closing brace. Each row is the service's answer to
+/// the same bytes (measured on 2026-12-24 in us-east-1, twice each), except
+/// the last row. That row pins ExtendDB's own text for a body with a repeated
+/// member: the service answers ``duplicate field `IndexName` at line 1 column
+/// 56`` there, which is #1690.
+#[tokio::test]
+async fn a_missing_member_names_the_position_of_the_closing_brace() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    let t = r#""TableName": "missing""#;
+    let i = r#""IndexName": "vix""#;
+    let v = r#""SearchVector": [{"N": "1"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]"#;
+    let k = r#""TopK": 5"#;
+    let rows = [
+        (
+            format!("{{{t}, {i}, {v}}}"),
+            "missing field `TopK` at line 1 column 110",
+        ),
+        (
+            format!("{{\n  {t},\n  {i},\n  {v}\n}}"),
+            "missing field `TopK` at line 5 column 1",
+        ),
+        (
+            format!("{{\r\n  {t},\r\n  {i}\r\n}}"),
+            "missing field `SearchVector` at line 4 column 1",
+        ),
+        (
+            format!("{{\t{t},\t{i},\t{v}\t}}"),
+            "missing field `TopK` at line 1 column 112",
+        ),
+        (
+            format!("  \n {{{t}, {i}, {v}}}  \n"),
+            "missing field `TopK` at line 2 column 111",
+        ),
+        (
+            format!("{{{t}, {v}, {k}     }}"),
+            "missing field `IndexName` at line 1 column 106",
+        ),
+        (
+            format!("{{{t}, \"IndexName\": \"v\u{e9}\u{e9}\u{e9}\u{4e2d}\", {v}}}"),
+            "missing field `TopK` at line 1 column 117",
+        ),
+        (
+            format!("{{{t},\n{i}, {v}}}"),
+            "missing field `TopK` at line 2 column 85",
+        ),
+        (
+            format!(r#"{{{i}, {v}, {k}, "Foo": {{"a": [1, 2]}}}}"#),
+            "missing field `TableName` at line 1 column 119",
+        ),
+        (
+            "{}".to_owned(),
+            "missing field `IndexName` at line 1 column 2",
+        ),
+        (
+            "{\n}".to_owned(),
+            "missing field `IndexName` at line 2 column 1",
+        ),
+        (format!("{{{t}, {i}, {i}, {v}}}"), "missing field `TopK`"),
+    ];
+    for (text, expected) in rows {
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let refused = match crate::check_search_vectors_request(
+            &body,
+            text.as_bytes(),
+            &ctx.storage,
+            &ctx.account_id,
+            &ctx.limits,
+        )
+        .await
+        {
+            Ok(_) => panic!("{text:?} was accepted"),
+            Err(e) => e,
+        };
+        assert!(validation(expected)(&refused), "{text:?}: {refused:?}");
+    }
+}
+
 /// A `ReturnConsumedCapacity` outside its set answers after a missing member,
 /// as the service does (the review of #1568 measured `TopK` missing with
 /// "BAD" and "total", and each other member missing with "BAD"). A value of

@@ -10,7 +10,7 @@
 
 use serde_json::{Value, json};
 
-use super::{validate_create_table, validate_vector_index_updates};
+use super::{validate_create_table, validate_vector_index_update_members};
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
 use crate::types::VectorIndexUpdate;
@@ -94,7 +94,7 @@ fn refusal(member: Member, name: &str) -> String {
         ),
         Some(updates) => {
             let updates: Vec<VectorIndexUpdate> = serde_json::from_value(updates).unwrap();
-            validate_vector_index_updates(Some(&updates))
+            validate_vector_index_update_members(Some(&updates))
         }
     };
     match result {
