@@ -73,6 +73,9 @@ pub async fn handle_get_item(
         ));
     }
 
+    // A null name comes after the parameter checks (see `refuse_deferred_names`).
+    extenddb_core::serde_helpers::refuse_deferred_names(input.expression_attribute_names.as_ref())?;
+
     // M2: Use name placeholders to avoid reserved-word collisions when
     // desugaring legacy AttributesToGet into a ProjectionExpression.
     let (effective_projection, extra_proj_names) = if input.projection_expression.is_some() {

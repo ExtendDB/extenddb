@@ -25,6 +25,7 @@ use crate::expression_helpers::build_expression_maps;
 use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
+use extenddb_core::serde_helpers::refuse_deferred_names;
 
 /// Bytes of returned items (after the projection) a `BatchGetItem` reads
 /// before it leaves the remaining keys of every table in `UnprocessedKeys`.
@@ -103,10 +104,31 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
-    let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
-        Ok(()) => fault,
-    })?;
+    // The tables in the order the service checks their names maps when one
+    // holds a null name: a Java `HashMap` of 16 buckets filled in the order
+    // written (measured 2026-12-29, each body twice: `oracle-1662p-u`,
+    // bucket 4, ahead of `oracle-1662p-t`, bucket 11, in either written
+    // order; `oracle-1662m-t` ahead of `oracle-1662m-nosuch` written after
+    // it, both in bucket 8).
+    let null_name_tables: Option<Vec<String>> = body
+        .get("RequestItems")
+        .and_then(Value::as_object)
+        .filter(|tables| tables.values().any(crate::query_key_values::has_null_name))
+        .map(|tables| {
+            extenddb_core::map_order::hash_set_order(tables.keys().map(String::as_str), 16)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        });
+    let null_name = null_name_tables.is_some();
+    let input: BatchGetItemInput =
+        extenddb_core::serde_helpers::read_deferring_names(null_name, || {
+            request_limits::read(body)
+        })
+        .map_err(|fault| match &total {
+            Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
+            Ok(()) => fault,
+        })?;
     bounds?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
@@ -132,6 +154,24 @@ pub(crate) fn check_request(
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
     let mut table_projections = TableProjections::new();
+    // With a null name in any table, the names maps come first, in the
+    // order of `null_name_tables`.
+    for ka in null_name_tables
+        .iter()
+        .flatten()
+        .filter_map(|table_name| input.request_items.get(table_name))
+    {
+        extenddb_core::expression::validate_expression_param_usage(
+            ka.expression_attribute_names.as_ref(),
+            ka.projection_expression
+                .as_ref()
+                .is_some_and(|s| !s.is_empty()),
+            None,
+            true,
+            &[],
+        )?;
+        refuse_deferred_names(ka.expression_attribute_names.as_ref())?;
+    }
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),

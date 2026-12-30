@@ -108,6 +108,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
+    let null_name_values = crate::expression_helpers::null_names::null_name_values(&body);
     let input: PutItemInput = crate::read_single_item_write(body)?;
 
     // An attribute name over the size limit is input validation: the service
@@ -157,6 +158,13 @@ pub(crate) async fn handle_put_item_with(
     // the other expression checks and the table lookup (measured 2026-10-27
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
+    // A null name's keys come ahead of the values (see
+    // `refuse_deferred_name_keys`).
+    crate::expression_helpers::null_names::refuse_null_name_faults(
+        input.expression_attribute_names.as_ref(),
+        has_expression,
+        null_name_values.as_ref(),
+    )?;
     extenddb_core::validation::number::operations::put_item_values(&input)?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
@@ -188,6 +196,9 @@ pub(crate) async fn handle_put_item_with(
     .map_err(single_item_write_prefix)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+    // A null name comes after the parameter and value checks (see
+    // `refuse_deferred_names`).
+    extenddb_core::serde_helpers::refuse_deferred_names(input.expression_attribute_names.as_ref())?;
 
     // Validate expressions/`Expected` before the existence check,
     // so a malformed request to a missing table returns ValidationException,

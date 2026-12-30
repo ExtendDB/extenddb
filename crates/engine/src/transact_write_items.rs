@@ -66,8 +66,11 @@ pub(crate) async fn handle_compared_transact_write_items(
     ctx: &OperationContext,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactWriteItemsInput =
-        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
+    let input: TransactWriteItemsInput = extenddb_core::serde_helpers::read_deferring_names(
+        crate::expression_helpers::null_names::transact_has_null_name(&body),
+        || crate::read_body(body.clone()),
+    )
+    .map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
@@ -595,19 +598,6 @@ fn parse_write_expressions(
     // ahead of every other check on that member.
     validate_member_attribute_name_sizes(twi, limits)?;
 
-    // The member's numbers come next, ahead of its item size, so a Put item
-    // is not sized while it holds a number the service cannot read: sizing
-    // one builds a string as long as the exponent and ends the process.
-    // Within an action the service answers the number ahead of a missing
-    // table, a condition or update syntax error, an unused value, an empty
-    // key, a key update and an item over the size limit (6 of 6 sends each,
-    // measured 2026-11-12); beside a value nested too deep it answered either
-    // (2 and 4 of 6). Across actions an earlier action's condition syntax
-    // error or unused value comes first, and a later action's number comes
-    // ahead of an earlier action's missing table (6 of 6), since every table
-    // lookup follows this phase.
-    extenddb_core::validation::number::operations::transact_write_item(twi)?;
-
     let (names, values, condition_expression, update_expression) = if let Some(put) = &twi.put {
         (
             put.expression_attribute_names.as_ref(),
@@ -643,6 +633,24 @@ fn parse_write_expressions(
         ));
     };
 
+    // A null name's keys come ahead of the numbers when the item has an
+    // expression (see `refuse_deferred_name_keys`).
+    if condition_expression.is_some() || update_expression.is_some() {
+        extenddb_core::serde_helpers::refuse_deferred_name_keys(names, true)?;
+    }
+    // The member's numbers come next, ahead of its item size, so a Put item
+    // is not sized while it holds a number the service cannot read: sizing
+    // one builds a string as long as the exponent and ends the process.
+    // Within an action the service answers the number ahead of a missing
+    // table, a condition or update syntax error, an unused value, an empty
+    // key, a key update and an item over the size limit (6 of 6 sends each,
+    // measured 2026-11-12); beside a value nested too deep it answered either
+    // (2 and 4 of 6). Across actions an earlier action's condition syntax
+    // error or unused value comes first, and a later action's number comes
+    // ahead of an earlier action's missing table (6 of 6), since every table
+    // lookup follows this phase.
+    extenddb_core::validation::number::operations::transact_write_item(twi)?;
+
     // A Put's Item nesting comes before every check of the item's expressions
     // and before the item's size (measured 2026-11-12). An Item attribute 33
     // maps deep answers the nesting error beside a condition fault. The
@@ -668,6 +676,9 @@ fn parse_write_expressions(
     if condition_expression.is_some() || update_expression.is_some() {
         validate_value_map_nesting(values)?;
         extenddb_core::expression::check_expression_values_size(values, limits)?;
+        // A null name in an item with no expression is not read (see
+        // `refuse_deferred_names`).
+        extenddb_core::serde_helpers::refuse_deferred_names(names)?;
     }
 
     // The service answers a fault of an Update item's ConditionExpression (a
