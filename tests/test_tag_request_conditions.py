@@ -326,8 +326,10 @@ class TestTagRequestConditions:
         assert self._stored_tags()["owner"] == "prod"
 
     def test_request_tag_duplicate_key_reads_its_last_value(self):
-        # TagResource upserts in request order on SQLite, PostgreSQL and MongoDB,
-        # so the last value is the one stored; authorization reads the same one.
+        # Authorization reads the last value and runs before the tag checks,
+        # which refuse the repeat. The service refuses the repeat first, so
+        # the fix for #2801 changes this answer to the repeat's
+        # ValidationException.
         client, _ = self._restricted(_deny({"StringEquals": {"aws:RequestTag/env": "prod"}}))
         self._assert_denied(
             client.tag_resource,
