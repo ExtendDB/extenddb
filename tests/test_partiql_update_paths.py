@@ -36,17 +36,6 @@ CONFLICT = (
     "paths; path one: {}, path two: {}"
 )
 
-# ExtendDB translates set_add and set_delete into the ADD and DELETE update
-# actions, which it applies only to an attribute in a map. The service applies
-# set_add to a list element (measured 2026-11-02).
-SET_FUNCTION_ON_A_LIST_ELEMENT = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="ExtendDB applies ADD and DELETE only to an attribute in a map",
-    raises=ClientError,
-    strict=True,
-)
-
-
 @pytest.fixture(scope="module")
 def table(dynamodb_client):
     name = f"extenddb-measure-pqp-{uuid.uuid4().hex[:12]}"
@@ -181,7 +170,6 @@ def test_set_add_and_set_delete_apply_through_a_map_path(dynamodb_client, table)
     )
 
 
-@SET_FUNCTION_ON_A_LIST_ELEMENT
 def test_set_add_applies_to_a_list_element(dynamodb_client, table):
     key = insert_nested(dynamodb_client, table)
     added = update(dynamodb_client, table, key, "SET l[0] = set_add(l[0], <<'b'>>)")

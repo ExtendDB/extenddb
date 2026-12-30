@@ -54,21 +54,36 @@ pub(crate) fn apply_update(
             appends.push((idx, position));
         }
     }
-    // shortcut: a SET-only expression keeps the written order, which #2106
-    // changes to index order; drop this guard once that lands.
-    if !appends
+    // shortcut: an expression without an ADD keeps the written order, which
+    // #2106 changes to index order; drop this guard once that lands.
+    let has_add = actions
         .iter()
-        .any(|&(_, p)| matches!(actions[p], UpdateAction::Add { .. }))
-    {
+        .any(|a| matches!(a, UpdateAction::Add { .. }));
+    if !has_add {
         appends.clear();
+    }
+    // An ADD at a list index is applied, but a DELETE at a list index is not
+    // (#812), so the pair is refused as it was before ADD learned the index.
+    if has_add
+        && actions.iter().any(|a| {
+            matches!(a, UpdateAction::Add { path, .. } if matches!(path.last(), Some(PathElement::Index(_))))
+        })
+        && actions.iter().any(|a| {
+            matches!(a, UpdateAction::Delete { path, .. } if matches!(path.last(), Some(PathElement::Index(_))))
+        })
+    {
+        return Err(add_path_invalid());
     }
     appends.sort_by_key(|&(idx, _)| idx);
     let is_append = |position: usize| appends.iter().any(|&(_, p)| p == position);
     for (position, action) in actions.iter().enumerate() {
-        if let UpdateAction::Set { .. } = action
-            && !is_append(position)
-        {
-            apply_set(action, &snapshot, item, maps, each_first)?;
+        if let UpdateAction::Set { value, .. } = action {
+            if is_append(position) {
+                // The operand is read now, so its fault wins over an ADD fault.
+                evaluate_set_value(value, &snapshot, maps, each_first)?;
+            } else {
+                apply_set(action, &snapshot, item, maps, each_first)?;
+            }
         }
     }
     for (position, action) in actions.iter().enumerate() {

@@ -20,6 +20,7 @@ from conftest import scoped_table
 
 INVALID = "The document path provided in the update expression is invalid for update"
 TYPE = "An operand in the update expression has an incorrect data type"
+MISSING = "The provided expression refers to an attribute that does not exist in the item"
 ONE = {":v": {"N": "1"}}
 NS2 = {":v": {"NS": ["2"]}}
 
@@ -91,6 +92,7 @@ REFUSED = [
     ("missing_list", {}, "ADD a[0] :v", ONE, INVALID),
     ("string_parent", {"a": {"S": "x"}}, "ADD a[0] :v", ONE, INVALID),
     ("map_parent", {"a": {"M": {"x": n("1")}}}, "ADD a[0] :v", ONE, INVALID),
+    ("set_operand_fault_first", {"a": lst({"S": "s"})}, "SET a[5] = b ADD a[0] :v, a[7] :v", ONE, MISSING),
     ("missing_inner_list", {"a": lst(lst())}, "ADD a[1][0] :v", {":v": n("2")}, INVALID),
 ]
 
@@ -129,6 +131,9 @@ ORDERED = [
     ("set_in_range_add_next", {"a": lst(n("5"))}, "SET a[0] = :x ADD a[1] :y", lst(n("10"), n("20"))),
     ("set_and_two_adds", {"a": lst()}, "SET a[5] = :x ADD a[3] :y, a[1] :z", lst(n("30"), n("20"), n("10"))),
     ("set_between_adds", {"a": lst(n("5"))}, "SET a[2] = :x ADD a[4] :y, a[3] :z", lst(n("5"), n("10"), n("30"), n("20"))),
+    ("sets_past_end_add_in_range", {"a": lst(n("5"))}, "SET a[3] = :x, a[2] = :y ADD a[0] :z", lst(n("35"), n("20"), n("10"))),
+    ("sets_past_end_add_other_list", {"a": lst(n("5")), "b": lst(n("1"))}, "SET a[3] = :x, a[2] = :y ADD b[0] :z", lst(n("5"), n("20"), n("10"))),
+    ("three_sets_past_end_add_in_range", {"a": lst(n("1"))}, "SET a[9] = :x, a[4] = :y, a[6] = :z ADD a[0] :x", lst(n("11"), n("20"), n("30"), n("10"))),
     ("nested_past_end", {"a": lst(lst(n("1")))}, "ADD a[2] :x, a[0][0] :y", lst(lst(n("21")), n("10"))),
     ("inner_lists", {"a": lst(lst(), lst())}, "ADD a[1][3] :x, a[1][1] :y, a[0][2] :z", lst(lst(n("30")), lst(n("20"), n("10")))),
 ]

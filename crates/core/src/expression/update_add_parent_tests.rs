@@ -331,3 +331,61 @@ fn an_append_and_a_set_of_another_attribute_both_apply() {
     assert_eq!(item["a"], nl(&["1"]));
     assert_eq!(item["b"], n("1"));
 }
+
+/// Measured on live DynamoDB 2026-12-23, twice: a SET past the end joins the
+/// index order when the expression holds any ADD, in range or on another list.
+#[test]
+fn sets_past_the_end_append_in_index_order_when_the_add_is_in_range() {
+    let cases: Vec<(&str, AttributeValue, &[&str])> = vec![
+        (
+            "SET a[3] = :x, a[2] = :y ADD a[0] :z",
+            nl(&["5"]),
+            &["35", "20", "10"],
+        ),
+        (
+            "SET a[9] = :x, a[4] = :y, a[6] = :z ADD a[0] :x",
+            nl(&["1"]),
+            &["11", "20", "30", "10"],
+        ),
+        (
+            "SET a[3] = :x, a[2] = :y ADD b[0] :z",
+            nl(&["5"]),
+            &["5", "20", "10"],
+        ),
+    ];
+    for (expr, before, after) in cases {
+        let item = BTreeMap::from([("a".to_owned(), before), ("b".to_owned(), nl(&["1"]))]);
+        let item = run(expr, item, XYZ);
+        assert_eq!(item["a"], nl(after), "{expr}");
+    }
+}
+
+/// Measured on live DynamoDB 2026-12-23, twice: the operand fault of a SET
+/// past the end wins over the type fault of an ADD.
+#[test]
+fn a_set_operand_fault_past_the_end_wins_over_an_add_fault() {
+    let mut item = BTreeMap::from([(
+        "a".to_owned(),
+        AttributeValue::L(vec![AttributeValue::S("s".to_owned())]),
+    )]);
+    match add("SET a[5] = b ADD a[0] :one, a[7] :one", &mut item) {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
+            msg,
+            "The provided expression refers to an attribute that does not exist in the item"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A DELETE at a list index does nothing (#812), so it is refused beside an
+/// ADD at a list index, as main refused the pair before ADD took the index.
+#[test]
+fn a_delete_at_a_list_index_beside_an_add_at_one_is_refused() {
+    let list = AttributeValue::L(vec![AttributeValue::SS(["a".to_owned()].into())]);
+    for expr in [
+        "ADD a[3] :one DELETE a[0] :one",
+        "SET a[2] = :one ADD a[3] :one DELETE a[0] :one",
+    ] {
+        refused(expr, BTreeMap::from([("a".to_owned(), list.clone())]));
+    }
+}
