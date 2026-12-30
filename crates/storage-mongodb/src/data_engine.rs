@@ -3221,7 +3221,10 @@ impl MongoEngine {
     // GSI sync, no stream record. The compiled filter merges with the
     // key filter so the operator matches only when both apply. On null
     // return, we follow up with a `find_one` against the key alone to
-    // distinguish "key doesn't exist" from "condition failed".
+    // distinguish "key doesn't exist" from "condition failed". If the item
+    // that read finds satisfies the condition, a concurrent writer changed
+    // it between the two reads, and the write falls back to the
+    // session-scoped path (the "raced by concurrent writer" sentinel).
 
     async fn delete_item_pushdown(
         &self,

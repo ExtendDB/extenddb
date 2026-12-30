@@ -516,7 +516,11 @@ that a static analyzer certifies as safe. The path is gated on:
 Under those guards, single-document `find_one_and_replace` /
 `find_one_and_delete` provides atomicity: no session, no GSI sync, no
 stream write. The compiled filter is merged with the primary-key filter
-under `$and`.
+under `$and`. When that filter matches nothing, a read by key tells a
+missing item from a failed condition. If the item read by key satisfies
+the condition, a concurrent writer changed it between the two reads, and
+the conditional update or delete falls back to the session-scoped path
+instead of answering `ConditionalCheckFailedException`.
 
 The **compiler** (`condition.rs`) is intentionally broader than
 production usage: it translates
