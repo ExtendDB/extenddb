@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Number checks for the keys, items and expression attribute values that the
-//! `PutItem` item check and the `UpdateItem` value checks do not cover, with
+//! `UpdateItem` value checks do not cover, with
 //! the text each operation answers.
 //!
 //! Every operation here reads a number as [`validate_and_normalize_number`]
@@ -218,15 +218,15 @@ pub fn condition_values(
 /// that answered the same on both sends; two other rows answered nesting on
 /// one send and the number on the other.
 ///
-/// The nesting message carries the prefix. The number message carries none
-/// here, though the service prefixes it (measured 2026-12-18); that is a
-/// separate divergence.
+/// A number fault answers with the prefix, and an empty `N` with the colon,
+/// at the top level and inside an `NS`, `L` or `M` (measured 2026-12-24,
+/// each request twice).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    crate::validation::validate_item_numbers(&input.item)?;
+    item_numbers(EmptyText::WithColon, &input.item).map_err(single_write)?;
     item_nesting(&input.item)
 }
 

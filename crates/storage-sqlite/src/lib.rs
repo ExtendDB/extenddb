@@ -173,6 +173,8 @@ pub mod config;
 mod create_table;
 mod credential_store;
 mod data;
+#[cfg(test)]
+mod delete_during_ttl_build_tests;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
