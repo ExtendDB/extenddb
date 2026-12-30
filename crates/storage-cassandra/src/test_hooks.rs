@@ -202,7 +202,7 @@ mod armed {
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
         pub(super) before_takeover_write: HashMap<String, Arc<Pause>>,
-        pub(super) read_timeouts: HashMap<String, usize>,
+        pub(super) read_timeouts: HashMap<String, (usize, usize)>,
         pub(super) before_restore_takeover: HashMap<String, Arc<Pause>>,
         pub(super) before_restore_registration: HashMap<String, Arc<Pause>>,
         pub(super) restore_batch_size: HashMap<String, usize>,
@@ -357,12 +357,14 @@ pub fn set_heartbeat_interval(account_id: &str, interval: Duration) {
     });
 }
 
-/// Make the next `count` reads of the data table `table` (`<keyspace>.items_<id>`)
-/// answer a `ReadTimeout` without reaching Cassandra.
+/// Make `count` reads whose CQL names `table` (`<keyspace>.<table>`, or the
+/// start of such a name, such as `<keyspace>.items_` for every data table),
+/// the ones after its next `after` reads, answer a `ReadTimeout` without
+/// reaching Cassandra. The reads are those sent with `PolicySession::run`.
 #[cfg(feature = "test-hooks")]
-pub fn time_out_reads(table: &str, count: usize) {
+pub fn time_out_reads(table: &str, after: usize, count: usize) {
     armed::with_hooks(|hooks| {
-        hooks.read_timeouts.insert(table.to_owned(), count);
+        hooks.read_timeouts.insert(table.to_owned(), (after, count));
     });
 }
 
@@ -1263,15 +1265,22 @@ pub(crate) fn heartbeat_interval(account_id: &str) -> Duration {
 pub(crate) fn read_timeout(query: &str) -> Option<cdrs_tokio::error::Error> {
     #[cfg(feature = "test-hooks")]
     {
-        let table = armed::with_hooks(|hooks| {
-            let table = hooks
+        let timed_out = armed::with_hooks(|hooks| {
+            let (_, (after, count)) = hooks
                 .read_timeouts
-                .keys()
-                .find(|table| query.contains(table.as_str()))?
-                .clone();
-            take_loss(&mut hooks.read_timeouts, &table).then_some(())
+                .iter_mut()
+                .find(|(table, _)| query.contains(table.as_str()))?;
+            if *after > 0 {
+                *after -= 1;
+                None
+            } else if *count > 0 {
+                *count -= 1;
+                Some(())
+            } else {
+                None
+            }
         });
-        if table.is_some() {
+        if timed_out.is_some() {
             return Some(read_error(0x1200));
         }
     }

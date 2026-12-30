@@ -22,6 +22,35 @@ fn no_migration_is_additive_before_the_old_binary_job() {
     refuse_additive("cassandra", migration).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// The text a stored creation time reads as, which a principal's
+/// `aws:userid` hashes: what an earlier release read
+/// (`from_unix_timestamp(millis / 1000)`), what this release reads, and what
+/// it reads once migration 14 has set the time to whole seconds, which is
+/// the earlier release's text. `time` writes no fraction for a whole second
+/// in RFC 3339. The last row is before 1970, where `/ 1000` divides toward
+/// zero.
+#[test]
+fn migration_14_gives_a_creation_time_the_text_an_earlier_release_read() {
+    use crate::cassandra_util::timestamp_to_datetime;
+    use extenddb_storage::management_store::OpError;
+    use time::format_description::well_known::Rfc3339;
+
+    let text = |time: time::OffsetDateTime| time.format(&Rfc3339).expect("RFC 3339");
+    let read = |millis| text(timestamp_to_datetime::<OpError>(millis, "test").expect("a time"));
+    for (stored, earlier, now) in [
+        (1_123, "1970-01-01T00:00:01Z", "1970-01-01T00:00:01.123Z"),
+        (1_999, "1970-01-01T00:00:01Z", "1970-01-01T00:00:01.999Z"),
+        (1_000, "1970-01-01T00:00:01Z", "1970-01-01T00:00:01Z"),
+        (-1_500, "1969-12-31T23:59:59Z", "1969-12-31T23:59:58.5Z"),
+    ] {
+        let before = time::OffsetDateTime::from_unix_timestamp(stored / 1000).expect("a time");
+        assert_eq!(text(before), earlier, "{stored}");
+        assert_eq!(read(stored), now, "{stored}");
+        let migrated = super::m0014_principal_creation_seconds::whole_seconds(stored);
+        assert_eq!(read(migrated), earlier, "{stored}");
+    }
+}
+
 /// Every `ALTER TABLE ... ADD` of migration 1's catalog body is read as a
 /// column that may be missing from a table an `init` left, and each one is
 /// a column of migration 1's schema.
@@ -103,13 +132,13 @@ fn the_baselines_write_no_setting_except_deleting_the_marker() {
 }
 
 #[test]
-fn migration_14_creates_deleted_table_streams_in_the_catalog_and_runs_again() {
+fn migration_16_creates_deleted_table_streams_in_the_catalog_and_runs_again() {
     let migration = migration(MigrationId::DeletedTableStreams);
     assert_eq!(migration.store_kinds(), [StoreKind::Catalog]);
     let Body::File { text, .. } = &migration.bodies()[0].body else {
-        panic!("migration 14's body is a file");
+        panic!("migration 16's body is a file");
     };
-    let statements = super::cql::statements("ks", "0014", text).expect("qualified");
+    let statements = super::cql::statements("ks", "0016", text).expect("qualified");
     let texts: Vec<&str> = statements.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert!(texts[0].starts_with("CREATE TABLE IF NOT EXISTS ks.deleted_table_streams"));

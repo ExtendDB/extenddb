@@ -3,6 +3,8 @@
 //! The server's own throttle refusal, driven through `handle_request` against
 //! an in-memory engine: the error class, the reasons field and its casing, the
 //! reason text and the table ARN the body carries for each bucket that refuses.
+//! Also the metrics `handle_request` records for a batch a backend throttled,
+//! against the engine tests' storage double.
 
 use std::sync::Arc;
 
@@ -53,7 +55,26 @@ fn cache_cfg(name: &'static str) -> extenddb_cache::SwrCacheConfig {
 /// catalog, the stub auth bound to the default account, throttling on, and
 /// `dev_mode` on. Returns the state and the account id the stub answers with,
 /// so the expected ARN can be formed.
-async fn build_state() -> (Arc<AppState>, String) {
+pub(super) async fn build_state() -> (Arc<AppState>, String) {
+    build_state_with(None, stub_auth, None).await
+}
+
+/// The stub auth provider bound to `account_id`: `build_state`'s provider,
+/// and the one for a test that replaces the storage but not the auth.
+pub(super) fn stub_auth(account_id: String) -> Arc<dyn AuthProvider> {
+    Arc::new(StubAuth { account_id })
+}
+
+/// `build_state` with `storage`, when given, in place of the SQLite engine
+/// for the table and item calls (the catalog and the authorization stores
+/// stay on SQLite), with the auth provider built by `auth` from the
+/// bootstrapped default account id, and with an optional request observer,
+/// for a test that needs its own provider or observer.
+pub(super) async fn build_state_with(
+    storage: Option<Arc<dyn extenddb_storage::StorageEngine>>,
+    auth: impl FnOnce(String) -> Arc<dyn AuthProvider>,
+    request_observer: Option<Arc<dyn crate::extensions::RequestObserver>>,
+) -> (Arc<AppState>, String) {
     let _ = extenddb_storage::set_backend(extenddb_storage_sqlite::backend());
     let config = extenddb_storage_sqlite::SqliteConfig {
         path: ":memory:".to_owned(),
@@ -84,8 +105,9 @@ async fn build_state() -> (Arc<AppState>, String) {
             max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         },
     ));
+    let engine = storage.unwrap_or_else(|| components.engine.clone());
     let table_key_info_cache = Arc::new(crate::CachedTableKeyInfoStore::pass_through(
-        components.engine.clone(),
+        engine.clone(),
         cache_cfg("table_key_info"),
     ));
     let limits = Arc::new(extenddb_core::limits::LimitsConfig::default());
@@ -97,11 +119,9 @@ async fn build_state() -> (Arc<AppState>, String) {
     ));
 
     let state = Arc::new(AppState {
-        storage: components.engine,
+        storage: engine,
         backup_runtime: Arc::new(extenddb_engine::BackupRuntime::new(1)),
-        auth: Arc::new(StubAuth {
-            account_id: account_id.clone(),
-        }),
+        auth: auth(account_id.clone()),
         throttle,
         limits,
         region: Arc::from("us-east-1"),
@@ -120,12 +140,13 @@ async fn build_state() -> (Arc<AppState>, String) {
         table_key_info_cache,
         config_entries: Vec::new(),
         docs_store: None,
+        request_observer,
         admission: crate::registration::Admission::default(),
     });
     (state, account_id)
 }
 
-async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Value) {
+pub(super) async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -152,7 +173,7 @@ async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Valu
 /// Create `table` with the given billing fields and wait for ACTIVE. No
 /// worker runs in this test, so the CREATING to ACTIVE transition is driven
 /// here.
-async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
+pub(super) async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
     let mut create = json!({
         "TableName": table,
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
@@ -419,4 +440,129 @@ async fn requests_with_capacity_are_served() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["Item"]["pk"], json!({"S": "k"}));
+}
+
+#[path = "../../../engine/tests/batch_partial/failing_store.rs"]
+#[allow(dead_code)]
+mod failing_store;
+
+/// The metrics of a batch a backend throttled, read from the collector after
+/// `handle_request`. On a 200, the batch's throttle events in one data point
+/// per table, and no `ThrottledRequests`: one write event per throttled
+/// request, and on a read one event per started 16 throttled keys of the
+/// table (the engine's `read_throttle_events`), whatever reason the throttle
+/// names. When every entry was throttled, the same events,
+/// `ThrottledRequests` and no `UserErrors`; the `ThrottledRequests` point
+/// carries the table when the batch names one table, and no table when it
+/// names two (measured 2026-12-05 on BatchGetItem). A batch that answers
+/// another error keeps the dimensions it had: a `BatchWriteItem` with one
+/// throttled and one conflicted request answers 503, counts in
+/// `SystemErrors` with no table and records no throttle point. Each row: the
+/// operation, the reason the backend's throttle names, the request, the
+/// status, and the (sum, data points) expected for each metric,
+/// `ThrottledRequests` and `SystemErrors` both for every table and for
+/// table TTT.
+#[tokio::test]
+async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
+    use extenddb_core::metrics::MetricName;
+    let puts = |pks: &[&str]| -> Value {
+        pks.iter()
+            .map(|pk| json!({"PutRequest": {"Item": {"pk": {"S": pk}}}}))
+            .collect()
+    };
+    let keys = |pks: &[&str]| -> Value { pks.iter().map(|pk| json!({"pk": {"S": pk}})).collect() };
+    let table = "TableReadProvisionedThroughputExceeded";
+    let key_range = "TableReadKeyRangeThroughputExceeded";
+    let z: (f64, u64) = (0.0, 0);
+    let rows = [
+        (
+            "BatchGetItem",
+            table,
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k1", "k2", "k3"])}}}),
+            200,
+            [(1.0, 1), z, z, z, z, z, z],
+        ),
+        (
+            "BatchGetItem",
+            key_range,
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k1", "k2", "k3"])}}}),
+            200,
+            [(1.0, 1), z, z, z, z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"TTT": puts(&["p1", "k2"])}}),
+            200,
+            [z, (1.0, 1), z, z, z, z, z],
+        ),
+        (
+            "BatchGetItem",
+            table,
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k2", "k3"])}}}),
+            400,
+            [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchGetItem",
+            key_range,
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k2", "k3"])}}}),
+            400,
+            [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchGetItem",
+            table,
+            json!({"RequestItems": {
+                "TTT": {"Keys": keys(&["k2"])},
+                "UUU": {"Keys": keys(&["k3"])}
+            }}),
+            400,
+            [(2.0, 2), z, (1.0, 1), z, z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"TTT": puts(&["k2", "k3"])}}),
+            400,
+            [z, (2.0, 1), (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"TTT": puts(&["k2", "c1"])}}),
+            503,
+            [z, z, z, z, z, (1.0, 1), z],
+        ),
+    ];
+    for (operation, reason, request, status, expected) in rows {
+        let store = failing_store::FailingStore::new(failing_store::throttle_error(reason))
+            .with_items(&["k1", "k2", "k3"])
+            .failing_on(&["k2", "k3"])
+            .failing_storage(
+                "c1",
+                extenddb_storage::error::StorageError::TransactionConflict("held".to_owned()),
+            );
+        let (state, account_id) = build_state_with(Some(Arc::new(store)), stub_auth, None).await;
+        let (got, body) = call(&state, operation, request).await;
+        assert_eq!(got, status, "{operation}: {body}");
+        for ((metric, table), want) in [
+            (MetricName::ReadThrottleEvents, None),
+            (MetricName::WriteThrottleEvents, None),
+            (MetricName::ThrottledRequests, None),
+            (MetricName::ThrottledRequests, Some("TTT")),
+            (MetricName::UserErrors, None),
+            (MetricName::SystemErrors, None),
+            (MetricName::SystemErrors, Some("TTT")),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let got = crate::throttle_helpers::points(&state.metrics, &account_id, metric, table);
+            assert_eq!(
+                got, want,
+                "{operation} {reason} {status}: {metric:?} {table:?}"
+            );
+        }
+    }
 }

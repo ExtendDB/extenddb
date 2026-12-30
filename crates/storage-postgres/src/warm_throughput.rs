@@ -72,7 +72,12 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
             let existing = existing.map(|v| v.to_string());
-            let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay_secs);
+            let record = warm_throughput_record_for_update(
+                existing.as_deref(),
+                spec,
+                delay_secs,
+                input.provisioned_throughput.as_ref(),
+            );
             sqlx::query(
                 "UPDATE tables SET warm_throughput = $1 WHERE account_id = $2 AND table_name = $3",
             )
@@ -98,7 +103,8 @@ impl PostgresEngine {
                 return Err(StorageError::IndexNotFound(index_name.clone()));
             };
             let existing = existing.map(|v| v.to_string());
-            let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay_secs);
+            let record =
+                warm_throughput_record_for_update(existing.as_deref(), spec, delay_secs, None);
             sqlx::query(
                 "UPDATE indexes SET warm_throughput = $1 WHERE table_id = $2 AND index_name = $3",
             )

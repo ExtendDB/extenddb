@@ -34,7 +34,7 @@
 //! and a throughput member below 1, are refused with the request's shape,
 //! before any storage read (`validate_override_shape`). A GSI throughput
 //! below 1 on a PROVISIONED restore and the rest of CreateTable's rules are
-//! left to `validate_create_table` on the result. When an index list is
+//! left to `validate_recorded_table` on the result. When an index list is
 //! given, the attribute definitions only the dropped indexes used go with
 //! them, as CreateTable refuses unused definitions.
 //!

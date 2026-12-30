@@ -4,6 +4,7 @@
 //! Unit tests for the helpers the batch and transaction executors share.
 
 use super::*;
+use extenddb_core::partiql::plan::CONDITION_KEY_REFUSAL;
 use serde_json::json;
 
 #[test]
@@ -12,7 +13,8 @@ fn a_conditional_failure_carries_its_item_on_the_error() {
     item.insert("pk".to_owned(), AttributeValue::S("k".to_owned()));
     let err = DynamoDbError::ConditionalCheckFailedException(
         "The conditional request failed".to_owned(),
-        Some(item),
+        Some(Box::new(item)),
+        1.0,
     );
     assert_eq!(
         StatementError::from_error(&err).into_entry(Some("t")),
@@ -115,12 +117,42 @@ fn a_path_into_a_key_tested_against_values_is_refused_in_statement_order() {
     }
 }
 
+/// A table keyed on `pk` and `sk`, with the local index `lsi2` (sort key
+/// `lsi2sk`).
+fn indexed_table() -> TableKeyInfo {
+    use extenddb_core::types::{IndexType, Projection, ProjectionType};
+    let key = |name: &str, key_type| KeySchemaElement {
+        attribute_name: name.to_owned(),
+        key_type,
+    };
+    TableKeyInfo {
+        key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
+        local_secondary_indexes: vec![IndexInfo {
+            index_name: "lsi2".to_owned(),
+            index_id: "lsi2".to_owned(),
+            index_type: IndexType::Lsi,
+            key_schema: vec![key("pk", KeyType::Hash), key("lsi2sk", KeyType::Range)],
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+        }],
+        ..TableKeyInfo::default()
+    }
+}
+
 #[test]
 fn a_path_into_a_key_among_the_other_conditions_names_the_sort_key_first() {
     let refusal = |condition: &str| {
-        condition_key_refusal(&where_of(condition), "pk", Some("sk"), &[])
-            .map(|m| m.strip_prefix(CONDITION_KEY_REFUSAL).unwrap().to_owned())
+        condition_key_refusal(&where_of(condition), &indexed_table(), &[]).map(|m| {
+            let key = m.strip_prefix(CONDITION_KEY_REFUSAL).map(str::to_owned);
+            key.unwrap_or(m)
+        })
     };
+    let index_key = format!(
+        "{}lsi2sk",
+        CONDITION_KEY_REFUSAL.replace("Key: ", "IndexKey: ")
+    );
     for (condition, want) in [
         ("pk = 'k' AND sk = 'b' AND NOT pk.c = 1", Some("pk")),
         ("pk = 'k' AND sk = 'b' AND (a = 1 OR pk.c = 1)", Some("pk")),
@@ -143,9 +175,28 @@ fn a_path_into_a_key_among_the_other_conditions_names_the_sort_key_first() {
             Some("pk"),
         ),
         ("pk = 'k' AND sk = 'b' AND NOT a.c = 1", None),
+        // A key of a secondary index, after the table's keys (measured
+        // 2026-12-15).
+        (
+            "pk = 'k' AND sk = 'b' AND lsi2sk.c = 1",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND NOT lsi2sk.c = 1",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND a = lsi2sk.c",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND lsi2sk.c = 1 AND NOT pk.c = 1",
+            Some("pk"),
+        ),
         // Not a pinned item: refused before.
         ("pk = 'k' AND NOT pk.c = 1", None),
         ("pk = 'k' AND sk = 'b' AND pk.c = 1", None),
+        ("pk = 'k' AND lsi2sk.c = 1", None),
     ] {
         assert_eq!(refusal(condition).as_deref(), want, "{condition}");
     }
@@ -179,6 +230,52 @@ fn an_error_of_the_item_operation_names_the_batch_table() {
                 .into_entry(Some("t"))
                 .get("TableName")
                 .is_none()
+        );
+    }
+}
+
+/// An error of the item operation keeps its class as the code the API
+/// Reference lists for a batch statement's error (BatchStatementError), with
+/// its message and the statement's table: a backend throttle or fault on one
+/// statement is not a validation error.
+#[test]
+fn an_error_of_the_item_operation_keeps_the_listed_code_of_its_class() {
+    for (error, code) in [
+        (
+            DynamoDbError::provisioned_throughput_exceeded(
+                "The level of configured provisioned throughput for the table was exceeded.",
+                vec![],
+            ),
+            "ProvisionedThroughputExceeded",
+        ),
+        (
+            DynamoDbError::throttling("Throughput exceeds the current capacity.", vec![]),
+            "ThrottlingError",
+        ),
+        (
+            DynamoDbError::request_limit_exceeded("Throughput exceeds the account quota.", vec![]),
+            "RequestLimitExceeded",
+        ),
+        (
+            DynamoDbError::ItemCollectionSizeLimitExceededException(
+                "Item collection size limit exceeded.".to_owned(),
+            ),
+            "ItemCollectionSizeLimitExceeded",
+        ),
+        (
+            DynamoDbError::InternalServerError(
+                "The server encountered an internal error.".to_owned(),
+            ),
+            "InternalServerError",
+        ),
+    ] {
+        assert_eq!(
+            StatementError::from_item_error(&error).into_entry(Some("t")),
+            json!({
+                "Error": { "Code": code, "Message": error.message() },
+                "TableName": "t",
+            }),
+            "{error:?}"
         );
     }
 }
@@ -218,6 +315,7 @@ fn a_conditional_failure_without_an_item_has_none() {
     let err = DynamoDbError::ConditionalCheckFailedException(
         "The conditional request failed".to_owned(),
         None,
+        1.0,
     );
     assert_eq!(
         StatementError::from_error(&err).into_entry(Some("t")),

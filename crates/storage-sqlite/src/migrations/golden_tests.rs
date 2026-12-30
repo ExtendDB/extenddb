@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Golden tests for SQLite migrations 2 to 4, 6, 9 and 14, each run on a released
+//! Golden tests for SQLite migrations 2 to 4, 6, 9, 15 and 16, each run on a released
 //! catalog with the damage or the content its body handles, and migration
 //! 1's accepted and converged pre-release shapes.
 
@@ -784,20 +784,57 @@ async fn migration_9_adds_the_warm_throughput_columns() {
     golden("0009_warm_throughput", &text);
 }
 
-/// Migration 14 creates `deleted_table_streams` and rebuilds `stream_shards`
+/// Migration 15 adds `table_class_updates` to `tables` of a released catalog,
+/// leaving every existing row NULL (no recorded change), and running it again
+/// changes nothing.
+#[tokio::test]
+async fn migration_15_adds_the_table_class_updates_column() {
+    let db = temp_db("m15");
+    load_dump(&db, DEV_0_1_14).await;
+    let columns =
+        "SELECT COUNT(*) FROM pragma_table_info('tables') WHERE name = 'table_class_updates'";
+    assert_eq!(
+        count(&db, columns).await,
+        0,
+        "the 0.1.14 catalog predates it"
+    );
+    run(&db).await.expect("migrate");
+    let report = reconverge(&db).await.expect("reconverge");
+    assert!(report.applied.iter().any(|s| s.id == 15), "{report:?}");
+    assert_eq!(
+        status(&db).await,
+        CatalogStatus::Current { version: LATEST }
+    );
+    let mut text = dump(
+        &db,
+        "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('tables') \
+         WHERE name = 'table_class_updates'",
+    )
+    .await;
+    text.push_str(
+        &dump(
+            &db,
+            "SELECT table_name, table_class_updates FROM tables ORDER BY table_name",
+        )
+        .await,
+    );
+    golden("0015_table_class_updates", &text);
+}
+
+/// Migration 16 creates `deleted_table_streams` and rebuilds `stream_shards`
 /// of a released catalog without its key to `tables`, keeping every shard and
 /// record and the shard index, and running it again changes nothing. After
 /// it, deleting a table row leaves the table's shards and records.
 #[tokio::test]
-async fn migration_14_keeps_every_stream_shard_and_drops_the_key_to_tables() {
-    let db = temp_db("m14");
+async fn migration_16_keeps_every_stream_shard_and_drops_the_key_to_tables() {
+    let db = temp_db("m16");
     load_dump(&db, DEV_0_1_14).await;
     let rows = "SELECT * FROM stream_shards ORDER BY shard_id";
     let records = "SELECT * FROM stream_records ORDER BY shard_id, sequence_number";
     let before = (dump(&db, rows).await, dump(&db, records).await);
     run(&db).await.expect("migrate");
     let report = reconverge(&db).await.expect("reconverge");
-    assert!(report.applied.iter().any(|s| s.id == 14), "{report:?}");
+    assert!(report.applied.iter().any(|s| s.id == 16), "{report:?}");
     assert_eq!(
         status(&db).await,
         CatalogStatus::Current { version: LATEST }
@@ -822,7 +859,7 @@ async fn migration_14_keeps_every_stream_shard_and_drops_the_key_to_tables() {
         );
     }
     text.push_str(&before.0);
-    golden("0014_deleted_table_streams", &text);
+    golden("0016_deleted_table_streams", &text);
     exec(&db, "DELETE FROM tables").await;
     assert_eq!(count(&db, "SELECT COUNT(*) FROM stream_shards").await, 4);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM stream_records").await, 10);

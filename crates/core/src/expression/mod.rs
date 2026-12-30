@@ -19,6 +19,7 @@ mod kind;
 mod operator_count;
 mod parser;
 mod parser_common;
+mod path_length;
 mod projection;
 mod reserved_words;
 mod resolver;
@@ -35,14 +36,17 @@ mod update_evaluator;
 mod update_parser;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
+pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
-    key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
+    key_condition_clause_count, key_condition_clause_operands, parse_key_condition,
+    parse_key_condition_with_maps,
 };
 pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
-    refuse_read_path_into_key, refuse_write_path_into_key, update_operand_paths, update_paths,
+    refuse_read_path_into_key, refuse_statement_path_into_key, refuse_write_path_into_key,
+    update_operand_paths, update_paths,
 };
 pub use kind::{
     ExpressionKind, check_expression_size, check_expression_size_with,
@@ -51,7 +55,7 @@ pub use kind::{
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
-    parse_condition_with_depth_limit,
+    parse_condition_right_nested, parse_condition_with_depth_limit,
 };
 pub use parser_common::list_index_out_of_range;
 #[cfg(feature = "partiql")]
@@ -61,6 +65,7 @@ pub use projection::{
     paths_meeting, render_path,
 };
 pub use reserved_words::validate_no_reserved_words;
+pub(crate) use resolver::number_value;
 pub use resolver::{
     ExpressionMaps, attribute_type_code, collect_value_placeholders, resolve_element_name,
     resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
@@ -76,7 +81,8 @@ pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
-    ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
+    ParsedUpdate, UpdateSection, parse_translated_update, parse_update, parse_update_from,
+    parse_update_sections, parse_update_sections_reserved,
 };
 
 /// The refusal of a first operand that is repeated among the other operands

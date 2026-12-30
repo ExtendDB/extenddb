@@ -9,7 +9,6 @@
 
 use super::ast::{Operand, Statement};
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
-use super::operand_types::unorderable_types;
 use super::{PARSE_ERROR_PREFIX, parse_error};
 use crate::types::AttributeValue;
 
@@ -23,7 +22,10 @@ mod statements;
 mod terms;
 mod walk;
 
-pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators};
+use super::values::SetTokens;
+pub use limits::{
+    MAX_OPERATORS, MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators,
+};
 use limits::{Nest, Nesting};
 use operands::Brackets;
 use walk::Findings;
@@ -217,7 +219,6 @@ fn parse_attempt_into(
         parameter_values: parameters
             .map(<[AttributeValue]>::to_vec)
             .unwrap_or_default(),
-        parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
         parameter_not_numbers: parameters
             .map(|values| {
                 (0..values.len())
@@ -245,6 +246,8 @@ fn parse_attempt_into(
         brackets: Brackets::Refused,
         bracket_groups: None,
         number_sets: Vec::new(),
+        set_tokens: None,
+        set_calls_seen: Default::default(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -288,9 +291,6 @@ struct Parser {
     parameters: Option<usize>,
     /// The values of the parameters the request gives, by position.
     parameter_values: Vec<AttributeValue>,
-    /// For each parameter the request gives, its type code when an ordering
-    /// operator refuses it (see [`operand_types::ordering_fault`]).
-    parameter_types: Vec<Option<&'static str>>,
     /// For each parameter the request gives, whether `+` and `-` refuse it
     /// for its type (see [`Operand::not_a_number`]).
     parameter_not_numbers: Vec<bool>,
@@ -352,6 +352,11 @@ struct Parser {
     /// The number sets read so far: whether each is in the WHERE condition and
     /// its members' texts in the order written.
     number_sets: Vec<(bool, Vec<String>)>,
+    /// What the tokens say about the calls in the SET values, read when the
+    /// first SET value ends (see [`Parser::note_set_value_call`]).
+    set_tokens: Option<SetTokens>,
+    /// How many calls of each name the SET values read so far hold.
+    set_calls_seen: std::collections::HashMap<String, usize>,
 }
 
 impl Parser {

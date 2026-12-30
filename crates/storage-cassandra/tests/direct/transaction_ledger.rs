@@ -13,7 +13,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::data::transaction_ledger::TransactionState;
 use uuid::Uuid;
 
-use crate::helpers::{ensure_test_account, setup_engine, unique_test_account};
+use crate::helpers::{ensure_test_account, setup_engine, unique_dropped_test_account};
 
 #[tokio::test]
 async fn test_write_and_read_ledger_entry() {
@@ -21,7 +21,7 @@ async fn test_write_and_read_ledger_entry() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 
@@ -64,7 +64,7 @@ async fn test_write_duplicate_txn_id_fails() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 
@@ -113,7 +113,7 @@ async fn test_update_ledger_state() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 
@@ -168,7 +168,7 @@ async fn test_delete_ledger_entry() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 
@@ -220,7 +220,7 @@ async fn test_scan_old_transactions() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 
@@ -288,7 +288,7 @@ async fn test_read_nonexistent_ledger_entry() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     ensure_test_account(&engine, &account_id).await.unwrap();
     let keyspace = engine.account_keyspace(&account_id);
 

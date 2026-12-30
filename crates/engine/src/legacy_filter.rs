@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, missed_range_element};
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
     attribute_type_code, compare_orderable,
@@ -35,10 +35,10 @@ use extenddb_core::validation::validate_no_empty_key_value;
 ///    does not match schema type`, and a hash key with an operator other than
 ///    `EQ` answers `Query key condition not supported` (the type is checked
 ///    first: `pk LT N` on an S key names the type);
-/// 2. a condition on an attribute outside the key schema answers `Query
-///    condition missed key schema element: <hash>` (the service names the
-///    first absent key, and refuses three conditions on a two-key schema with
-///    its own message; neither is changed here).
+/// 2. a condition on an attribute outside the key schema is left out here;
+///    [`refuse_non_key_entry`] refuses it after the Select checks, which the
+///    service reports first. More conditions than key attributes are refused
+///    by the caller with the count message before this runs.
 ///
 /// The Query handler runs [`validate_key_conditions`] before the table
 /// lookup, so every entry has passed the value checks and the non-indexable
@@ -94,15 +94,6 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
-    // Check for non-key attributes in KeyConditions (invalid)
-    for attr_name in conditions.keys() {
-        if attr_name != hash_attr && range_attr != Some(attr_name.as_str()) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Query condition missed key schema element: {hash_attr}"
-            )));
-        }
-    }
-
     let mut values = HashMap::new();
     let pk_placeholder = "_kc_pk".to_owned();
     values.insert(
@@ -130,6 +121,31 @@ pub fn desugar_key_conditions(
         },
         maps,
     ))
+}
+
+/// Refuse an entry of legacy `KeyConditions` on an attribute outside a
+/// one-HASH key schema with the missed-element message for the RANGE
+/// attribute, the first absent key (measured 2026-12-14). The Query handler
+/// calls it after the Select checks and after [`desugar_key_conditions`]
+/// found the HASH entry, and has already refused a count over the key
+/// attributes.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for such an entry.
+pub fn refuse_non_key_entry(
+    conditions: &HashMap<String, Condition>,
+    key_schema: &[KeySchemaElement],
+) -> Result<(), DynamoDbError> {
+    if conditions
+        .keys()
+        .any(|name| key_schema.iter().all(|ks| ks.attribute_name != *name))
+    {
+        return Err(DynamoDbError::ValidationException(missed_range_element(
+            key_schema,
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a key condition value whose type is not the key's
@@ -193,7 +209,7 @@ fn not_indexable() -> DynamoDbError {
 pub fn validate_key_conditions(
     conditions: &HashMap<String, Condition>,
 ) -> Result<(), DynamoDbError> {
-    validate_legacy_conditions(conditions)?;
+    validate_legacy_conditions(conditions, "keyConditions")?;
     if conditions
         .values()
         .any(|cond| NON_INDEXABLE.contains(&cond.comparison_operator.as_str()))
@@ -476,6 +492,7 @@ fn rename_placeholders(
 pub fn desugar_filter(
     filter: &HashMap<String, Condition>,
     conditional_operator: ConditionalOperator,
+    field: &str,
 ) -> Result<(Expr, ExpressionMaps), DynamoDbError> {
     if filter.is_empty() {
         return Err(DynamoDbError::ValidationException(
@@ -492,24 +509,18 @@ pub fn desugar_filter(
 
     for (attr_name, cond) in sorted_entries {
         let path = Expr::Path(vec![PathElement::Attribute(attr_name.clone())]);
-        let expr = desugar_one_filter_condition(&path, cond, &mut value_map, &mut counter)?;
+        let member = format!("{field}.{attr_name}");
+        let expr =
+            desugar_one_filter_condition(&path, cond, &member, &mut value_map, &mut counter)?;
         conditions.push(expr);
     }
 
-    let combined = if conditions.len() == 1 {
-        conditions.into_iter().next().unwrap()
-    } else {
-        match conditional_operator {
-            ConditionalOperator::And => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::And(Box::new(acc), Box::new(c)))
-                .unwrap(),
-            ConditionalOperator::Or => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::Or(Box::new(acc), Box::new(c)))
-                .unwrap(),
-        }
+    let join = match conditional_operator {
+        ConditionalOperator::And => Expr::And,
+        ConditionalOperator::Or => Expr::Or,
     };
+    let combined =
+        Expr::join_balanced(conditions, join).expect("an empty filter is refused before this");
 
     let maps = ExpressionMaps::new(HashMap::new(), value_map);
     Ok((combined, maps))
@@ -534,7 +545,10 @@ fn refuse(text: &str) -> Result<(), DynamoDbError> {
 ///    converted to a numeric value: <value>`, with those digits read, or the
 ///    overflow, underflow and 38-digit messages; no prefix; see
 ///    `condition_values`);
-/// 2. the operator is one of the thirteen (`Invalid comparison operator`);
+/// 2. the operator is one of the thirteen (`Value '<op>' at
+///    '<field>.<attribute>.member.comparisonOperator' failed to satisfy
+///    constraint: Member must satisfy enum value set: [...]`, with no
+///    `validation error detected` prefix, measured 2026-12-24);
 /// 3. the value count fits the operator: none for `NULL` and `NOT_NULL`, two
 ///    for `BETWEEN`, one or more for `IN`, one otherwise (`Invalid number of
 ///    argument(s) for the <op> ComparisonOperator`);
@@ -561,9 +575,10 @@ fn refuse(text: &str) -> Result<(), DynamoDbError> {
 pub fn validate_legacy_condition(
     operator: &str,
     values: &[AttributeValue],
+    member: &str,
 ) -> Result<(), DynamoDbError> {
     check_condition_numbers(values)?;
-    check_condition_operator(operator, values)
+    check_condition_operator(operator, values, member)
 }
 
 fn check_condition_numbers(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
@@ -577,6 +592,7 @@ fn check_condition_numbers(values: &[AttributeValue]) -> Result<(), DynamoDbErro
 fn check_condition_operator(
     operator: &str,
     values: &[AttributeValue],
+    member: &str,
 ) -> Result<(), DynamoDbError> {
     let count_ok = match operator {
         "NULL" | "NOT_NULL" => values.is_empty(),
@@ -585,7 +601,13 @@ fn check_condition_operator(
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "CONTAINS" | "NOT_CONTAINS" | "BEGINS_WITH" => {
             values.len() == 1
         }
-        _ => return refuse("Invalid comparison operator"),
+        _ => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Value '{operator}' at '{member}.member.comparisonOperator' failed to satisfy \
+                 constraint: {}",
+                crate::enum_constraint(crate::older_form::COMPARISON_OPERATORS)
+            )));
+        }
     };
     if !count_ok {
         return refuse(&format!(
@@ -657,12 +679,17 @@ pub fn validate_legacy_values(
 /// The first entry's error, in attribute name order.
 pub fn validate_legacy_conditions(
     conditions: &HashMap<String, Condition>,
+    field: &str,
 ) -> Result<(), DynamoDbError> {
     let mut names: Vec<&String> = conditions.keys().collect();
     names.sort();
     for name in names {
         let cond = &conditions[name];
-        validate_legacy_condition(&cond.comparison_operator, &cond.attribute_value_list)?;
+        validate_legacy_condition(
+            &cond.comparison_operator,
+            &cond.attribute_value_list,
+            &format!("{field}.{name}"),
+        )?;
     }
     Ok(())
 }
@@ -670,6 +697,7 @@ pub fn validate_legacy_conditions(
 fn desugar_one_filter_condition(
     path: &Expr,
     cond: &Condition,
+    member: &str,
     values: &mut HashMap<String, AttributeValue>,
     counter: &mut u32,
 ) -> Result<Expr, DynamoDbError> {
@@ -680,7 +708,11 @@ fn desugar_one_filter_condition(
         check_condition_numbers(std::slice::from_ref(value))?;
         extenddb_core::validation::validate_expression_value_nesting_depth(value)
     })?;
-    check_condition_operator(&cond.comparison_operator, &cond.attribute_value_list)?;
+    check_condition_operator(
+        &cond.comparison_operator,
+        &cond.attribute_value_list,
+        member,
+    )?;
     match cond.comparison_operator.as_str() {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
             let placeholder = format!("_f{counter}");

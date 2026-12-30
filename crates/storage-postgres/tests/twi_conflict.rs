@@ -15,8 +15,9 @@
 //!
 //! Requires `EXTENDDB_TEST_PG_CONNECTION_STRING`, a base URL with no database
 //! component (for example `postgresql://postgres@127.0.0.1:5432`), pointing at a
-//! server whose role may create and drop databases. Without it every test here
-//! reports a skip and passes, the same convention the wire suites use.
+//! server whose role may create and drop databases and set `deadlock_timeout`
+//! (a superuser setting). Without it every test here reports a skip and passes,
+//! the same convention the wire suites use.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -251,9 +252,15 @@ async fn a_deadlock_cancels_with_transaction_conflict_on_the_waiting_item() {
 
     // An outside transaction holds `b`. The write transaction locks `a`, then
     // waits on `b`. The outside transaction then asks for `a`, which closes the
-    // cycle. The write transaction waited first, so its deadlock check runs
-    // first and PostgreSQL aborts it.
+    // cycle. A waiting backend checks for a deadlock once, `deadlock_timeout`
+    // after it starts to wait, and aborts itself if it finds one. The outside
+    // transaction's check is set past the 30 s bound below, so only the write
+    // transaction's check can find the cycle, and PostgreSQL aborts it.
     let mut holder = s.db.begin().await.expect("begin the outside transaction");
+    sqlx::query("SET LOCAL deadlock_timeout = '1min'")
+        .execute(&mut *holder)
+        .await
+        .expect("set the outside transaction's deadlock_timeout");
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await
@@ -279,12 +286,14 @@ async fn a_deadlock_cancels_with_transaction_conflict_on_the_waiting_item() {
         .expect("the outside transaction gets a once the write transaction aborts");
     };
     // Bounded, so a transaction that never closes the cycle fails the test
-    // instead of hanging it.
+    // instead of hanging it. The bound is reached when the outside transaction
+    // asks for `a` more than 1 s after the write transaction starts to wait:
+    // the write transaction's only check has then run and found no cycle.
     let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(twi, close_cycle)
     })
     .await
-    .expect("the write transaction finished");
+    .expect("the write transaction's deadlock check found the cycle within 30 s");
     holder.rollback().await.expect("release the outside locks");
 
     match result {

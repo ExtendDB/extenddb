@@ -462,6 +462,15 @@ async fn describe_stream_serves_the_children_of_the_named_shard() {
         .await
         .expect("the stream is described");
     assert_eq!(shard_ids(&all), (0..8).map(id).collect::<Vec<_>>());
+    let shards = all["StreamDescription"]["Shards"]
+        .as_array()
+        .expect("a Shards list");
+    assert!(
+        shards
+            .iter()
+            .all(|s| s["SequenceNumberRange"]["StartingSequenceNumber"] == "100010000000000000000"),
+        "{all}"
+    );
     let rows: [(usize, Vec<usize>); 8] = [
         (1, vec![4, 5]),
         (4, vec![6]),
@@ -491,6 +500,11 @@ async fn describe_stream_serves_the_children_of_the_named_shard() {
                 .map(|s| &s["ParentShardId"])
                 .collect();
             assert!(parents.iter().all(|p| *p == &json!(id(parent))), "{row}");
+            // A child copies its sibling's stored start of zero.
+            for s in desc["Shards"].as_array().expect("a Shards list") {
+                let start = &s["SequenceNumberRange"]["StartingSequenceNumber"];
+                assert_eq!(start, "100010000000000000000", "{row}");
+            }
         }
     }
 }

@@ -34,16 +34,32 @@ impl SqliteEngine {
         let now = format_timestamp(time::OffsetDateTime::now_utc());
         let mut transitions = Vec::new();
 
-        // CREATING → ACTIVE. The table flip and the with-table index flip below
+        // CREATING → ACTIVE. The table flip and the with-table index flips
         // ride one transaction so no DescribeTable can observe the table ACTIVE
         // with its own creation-time index still CREATING: measured against the
         // service (2026-08-21, eu-west-2, three runs at 250ms), both reach
-        // ACTIVE in the same poll with no gap in either direction.
+        // ACTIVE in the same poll with no gap in either direction. The same
+        // holds for a GSI created with its table.
         let mut activate_tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // The GSIs of the tables the statement below activates. UpdateTable
+        // adds no index to a CREATING table, so each CREATING GSI of such a
+        // table was created with it. A GSI that UpdateTable is building sits
+        // on an ACTIVE table and is not selected.
+        sqlx::query(
+            "UPDATE indexes SET index_status = 'ACTIVE' \
+             WHERE index_status = 'CREATING' AND table_id IN ( \
+               SELECT table_id FROM tables \
+               WHERE table_status = 'CREATING' AND status_transition_at IS NOT NULL \
+                 AND status_transition_at <= ?)",
+        )
+        .bind(&now)
+        .execute(&mut *activate_tx)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
         let activated: Vec<(String,)> = sqlx::query_as(
             "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
              WHERE table_status = 'CREATING' AND status_transition_at IS NOT NULL \
@@ -68,6 +84,8 @@ impl SqliteEngine {
         .execute(&mut *activate_tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
+        #[cfg(feature = "test-hooks")]
+        crate::activation_pause::reached(self, &mut activate_tx, &activated).await;
         activate_tx
             .commit()
             .await

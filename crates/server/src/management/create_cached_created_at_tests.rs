@@ -30,6 +30,7 @@ use extenddb_storage_sqlite::{SqliteCatalogStore, SqliteEngine};
 use serde_json::{Value, json};
 
 use super::ManagementState;
+use super::body::json_request;
 use super::hooked_catalog_tests::{BeforeCreate, HookedCatalog};
 use super::{iam_role, iam_user};
 use crate::authorization::check_authorization;
@@ -43,7 +44,7 @@ use crate::rate_limit::tests::peer;
 // so tests that share an address can be answered 429 when they run together.
 pub(crate) const ACCOUNT: &str = "123456789012";
 pub(crate) const ADMIN: &str = "root";
-const PASSWORD: &str = "correct horse";
+pub(crate) const PASSWORD: &str = "correct horse";
 /// bcrypt's lowest cost, to keep the admin hash fast.
 const TEST_COST: u32 = 4;
 const TABLE: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/t";
@@ -75,7 +76,17 @@ impl Fixture {
             .migrate()
             .await
             .expect("migrate the catalog");
-        let catalog = Arc::new(SqliteCatalogStore::new(pool));
+        // The store writes the role session `role_session_may_get_item` needs
+        // only with a key holder.
+        let key = extenddb_storage::bootstrapper::helpers::generate_encryption_key()
+            .expect("a catalog key");
+        let keys =
+            extenddb_storage::secret_keys::SecretKeys::catalog_key(&key).expect("key holder");
+        let catalog = Arc::new(SqliteCatalogStore::with_secret_keys(
+            pool,
+            Some(Arc::new(keys)),
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
         let admin_hash = bcrypt::hash(PASSWORD, TEST_COST).expect("hash the password");
         catalog
             .create_admin(ADMIN, &admin_hash)
@@ -254,11 +265,29 @@ impl Fixture {
             .put_policy(ACCOUNT, "role", role, "by-userid", &doc)
             .await
             .expect("attach the policy");
+        // A request of a role session is authorized only while the session is
+        // stored, so store one for this role and name, under its own key.
+        let access_key_id = format!("ASIATEST{role}{session}");
+        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        self.catalog
+            .store_session(
+                &format!("{access_key_id}-token"),
+                &access_key_id,
+                b"placeholder for an encrypted secret",
+                ACCOUNT,
+                role,
+                session,
+                &None,
+                &None,
+                expires_at.replace_nanosecond(0).unwrap_or(expires_at),
+            )
+            .await
+            .expect("store the session");
         let identity = AuthIdentity::RoleSession {
             account_id: ACCOUNT.to_owned(),
             role_name: role.to_owned(),
             session_name: session.to_owned(),
-            access_key_id: "ASIATESTSESSION".to_owned(),
+            access_key_id,
         };
         match check_authorization(
             &self.authz,
@@ -324,7 +353,7 @@ async fn management_create_user_gives_the_first_request_its_own_userid() {
         Fixture::admin_headers(),
         ConnectInfo(peer("203.0.113.11")),
         Path(ACCOUNT.to_owned()),
-        axum::Json(serde_json::from_value(json!({"user_name": "dave"})).expect("request")),
+        json_request(&json!({"user_name": "dave"})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -350,10 +379,7 @@ async fn management_create_role_gives_the_role_its_own_creation_time() {
         Fixture::admin_headers(),
         ConnectInfo(peer("203.0.113.12")),
         Path(ACCOUNT.to_owned()),
-        axum::Json(
-            serde_json::from_value(json!({"role_name": "app", "trust_policy": trust_policy()}))
-                .expect("request"),
-        ),
+        json_request(&json!({"role_name": "app", "trust_policy": trust_policy()})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -376,16 +402,13 @@ async fn management_create_role_gives_the_role_its_own_creation_time() {
 }
 
 /// The request body of a `create_user` call for `name`.
-fn user_body(name: &str) -> axum::Json<iam_user::CreateUserRequest> {
-    axum::Json(serde_json::from_value(json!({"user_name": name})).expect("request"))
+fn user_body(name: &str) -> axum::extract::Request {
+    json_request(&json!({"user_name": name}))
 }
 
 /// The request body of a `create_role` call for `name`.
-fn role_body(name: &str) -> axum::Json<iam_role::CreateRoleRequest> {
-    axum::Json(
-        serde_json::from_value(json!({"role_name": name, "trust_policy": trust_policy()}))
-            .expect("request"),
-    )
+fn role_body(name: &str) -> axum::extract::Request {
+    json_request(&json!({"role_name": name, "trust_policy": trust_policy()}))
 }
 
 /// A create that fails after the store committed the row still drops the

@@ -49,7 +49,7 @@ mod m0010_account_metrics;
 mod m0012_unique_access_key_ids;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
-mod m0014_deleted_table_streams;
+mod m0016_deleted_table_streams;
 mod postcheck;
 
 use std::time::Duration;
@@ -219,6 +219,33 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "8f75c4ecb2d85528b031853c48639403253a1da4c20e146e40dd9483810eeb89",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "d33fd352075013d84adf12a74556fcd6daac7737bb3237e772fa522fc27e3bfe",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "d127641b8b509a01cb011fe72d2ebd75099d0c7ebd77d405246764397b799bde",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -334,6 +361,14 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the MongoDB store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::NotApplicable(
+            "the catalog collections have no validator, so a table document carries a \
+             table_class_updates field without a schema change",
+        ),
         // Breaking: a binary without it removes a deleted table's stream
         // and never sweeps the collection.
         MigrationId::DeletedTableStreams => Migration::Applies {
@@ -341,8 +376,8 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
             convergent: true,
             bodies: vec![StoreBody::code(
                 StoreKind::Catalog,
-                &m0014_deleted_table_streams::DeletedTableStreams,
-                m0014_deleted_table_streams::SOURCE,
+                &m0016_deleted_table_streams::DeletedTableStreams,
+                m0016_deleted_table_streams::SOURCE,
             )],
         },
     }
