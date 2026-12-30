@@ -202,6 +202,16 @@ pub(crate) fn check_table_name_chars(
             string_member(input, "BackupArn")?;
             with_str(input, "BackupArn", arn_gate::check_backup_arn)
         }
+        "CreateBackup" => {
+            extenddb_engine::check_create_backup_member_types(input)?;
+            check_name(
+                input.get("TableName"),
+                "tableName",
+                operation,
+                account_id,
+                region,
+            )
+        }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
             check_name(
@@ -1103,6 +1113,35 @@ mod tests {
                 refused.map(|m| format!("Start of structure or map found where not expected: {m}"));
             assert_eq!(answer, expected, "{op} {input}");
         }
+    }
+
+    /// Measured on DynamoDB on 25 Dec 2026: a `CreateBackup` `TableName` or
+    /// `BackupName` of another JSON type is answered ahead of a name outside
+    /// the pattern and of a table ARN of another account or region.
+    #[test]
+    fn a_create_backup_member_of_another_json_type_is_answered_first() {
+        let number = "NUMBER_VALUE cannot be converted to String";
+        for input in [
+            json!({ "TableName": "a!", "BackupName": 5 }),
+            json!({ "TableName": "", "BackupName": 5 }),
+            json!({ "TableName": format!("{ARN}x"), "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/abc", "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-west-9:123456789012:table/abc", "BackupName": 5 }),
+            json!({ "TableName": 5, "BackupName": "a!" }),
+        ] {
+            match chars("CreateBackup", &input) {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, number, "{input}"),
+                other => panic!("{input}: unexpected answer {other:?}"),
+            }
+        }
+        // A string pair is left to the name checks.
+        assert!(matches!(
+            chars(
+                "CreateBackup",
+                &json!({ "TableName": "a!", "BackupName": "bk" })
+            ),
+            Err(DynamoDbError::ValidationException(_))
+        ));
     }
 
     /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
