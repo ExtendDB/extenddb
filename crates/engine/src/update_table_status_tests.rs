@@ -261,11 +261,14 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
     }
 }
 
-/// While a table is CREATING the service answers `UpdateTimeToLive` as for a
-/// missing table, an enable and a disable alike, and `DescribeTimeToLive`
-/// with its CREATING sentence (measured 2026-12-24, twice each).
+/// While `CreateTable` creates a table, the service answers `UpdateTimeToLive`
+/// as for a missing table for the first 1.4 to 2.9 s, an enable and a disable
+/// alike. After that it answers an enable `Table <name> is being created` and
+/// a disable `TimeToLive is already disabled`. `DescribeTimeToLive` gets its
+/// CREATING sentence throughout (measured 2026-12-24 and 2026-12-30, twice
+/// each).
 #[tokio::test]
-async fn update_time_to_live_answers_a_creating_table_as_missing() {
+async fn update_time_to_live_on_a_creating_table_answers_by_its_age() {
     let (ctx, settings) = context().await;
     set_delay(&settings, "3600").await;
     let mut body = request("tbl", &on_demand());
@@ -273,21 +276,38 @@ async fn update_time_to_live_answers_a_creating_table_as_missing() {
     body["AttributeDefinitions"] = json!([{"AttributeName": KEY, "AttributeType": "S"}]);
     call(&ctx, "CreateTable", body).await.expect("CreateTable");
     assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
-
-    for enabled in [true, false] {
-        let err = call(
+    let ttl = |enabled: bool| {
+        call(
             &ctx,
             "UpdateTimeToLive",
             json!({"TableName": "tbl",
                 "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
         )
-        .await
-        .expect_err("refused while CREATING");
+    };
+
+    for enabled in [true, false] {
+        let err = ttl(enabled).await.expect_err("refused while CREATING");
         assert!(
             matches!(&err, DynamoDbError::ResourceNotFoundException(_)),
-            "Enabled {enabled}: {err:?}"
+            "new, Enabled {enabled}: {err:?}"
         );
     }
+    // CreationDateTime is in whole seconds on SQLite.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let err = ttl(true).await.expect_err("enable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ResourceInUseException(m)
+            if m == "Attempt to change a resource which is still in use: Table tbl is being created"),
+        "old, enable: {err:?}"
+    );
+    let err = ttl(false)
+        .await
+        .expect_err("disable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m == "TimeToLive is already disabled"),
+        "old, disable: {err:?}"
+    );
     let err = call(&ctx, "DescribeTimeToLive", json!({"TableName": "tbl"}))
         .await
         .expect_err("refused while CREATING");

@@ -20,8 +20,8 @@
 //! seven and three, where it sent one. `UpdateTimeToLive` sends the six or two
 //! more, after its write, and on a `DELETING` table it skips the TTL read after
 //! the write and the index statements. A request that a TTL state check or the
-//! write refuses reads it instead, to answer a `CREATING` table as a missing
-//! one.
+//! write refuses reads it instead, to answer a `CREATING` table as the service
+//! does.
 
 use extenddb_core::types::{DescribeTableInput, TableDescription};
 use extenddb_storage::error::StorageError;

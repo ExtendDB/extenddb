@@ -327,8 +327,8 @@ mod tests {
     /// the service runs its ordinary TTL rules in the window (measured
     /// 2026-10-25), and the write leaves the status alone. A CREATING table
     /// keeps `TableNotActive` and a missing one `TableNotFound`; the engine
-    /// answers both as a missing table, as the service does (measured
-    /// 2026-12-24).
+    /// turns a CREATING refusal into the service's answer for the table's age
+    /// and kind (#1455).
     #[tokio::test]
     async fn update_ttl_by_table_status() {
         // (status of `t`, table named, the calls' `enabled` in order, the TTL
