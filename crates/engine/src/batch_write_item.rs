@@ -165,8 +165,9 @@ pub async fn handle_batch_write_item(
 
 /// [`handle_batch_write_item`], adding the throttled requests of each table,
 /// by catalog name, to `throttled_tables`. A 200 moves them to
-/// `DispatchMetrics::throttled_tables`; a batch whose every request was
-/// throttled answers the throttle error and leaves them there.
+/// `DispatchMetrics::throttled_tables`; a batch that applied nothing, with a
+/// throttle and no storage fault among its deferrals, answers the throttle
+/// error and leaves them there.
 pub(crate) async fn batch_write_item(
     body: Value,
     ctx: &OperationContext,
@@ -328,14 +329,15 @@ async fn write_batch(
     // can spend 25 budgets before it answers. On MongoDB the requests also
     // share one contention deadline, measured from the start of the batch
     // (the request clock scope `batch_write_item` opens), and no transaction
-    // retry starts once it has passed. When every request of the batch was
-    // throttled, the batch answers the first throttle error instead, with its
+    // retry starts once it has passed. When a request of the batch was
+    // throttled and every other deferral was a throttle or a conflict, the
+    // batch answers the first throttle error instead, with its
     // ThrottlingReasons: the API reference documents
     // ProvisionedThroughputExceededException or ThrottlingException for a
     // batch that cannot process any item because of throttling (measured
-    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A throttle
-    // beside a conflict, with nothing applied, answers 500 (not measured on
-    // the service).
+    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A throttled put
+    // beside a put on a held item, with nothing applied, answered the
+    // throttle error in either order and never 500 (measured 2026-12-30).
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
@@ -500,9 +502,10 @@ async fn write_batch(
 
     if !unprocessed.is_empty() {
         let not_applied: usize = unprocessed.values().map(Vec::len).sum();
-        let all_throttled = throttled_tables.values().sum::<u32>() as usize == not_applied;
-        let outcome = if applied == 0 && all_throttled {
-            "every request was throttled and the batch answers the first throttle error"
+        // A conflict beside a throttle still answers the throttle error.
+        let answer_throttle = first_throttle.is_some() && !storage_fault;
+        let outcome = if applied == 0 && answer_throttle {
+            "no request applied and the batch answers the first throttle error"
         } else if applied == 0 && storage_fault {
             "no request applied and the batch answers 503"
         } else if applied == 0 {
@@ -519,7 +522,7 @@ async fn write_batch(
         );
         if applied == 0 {
             if let Some(e) = first_throttle
-                && all_throttled
+                && answer_throttle
             {
                 return Err(e);
             }

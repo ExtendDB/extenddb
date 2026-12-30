@@ -77,15 +77,18 @@ async fn unprocessed_items_hold_only_the_failed_requests_and_capacity_the_applie
 /// replays it at full speed. Every request is tried first. The service answered
 /// 500 InternalServerError for such a batch whose requests were all on held
 /// items (measured 2026-10-27 and 2026-12-23). A deferral for a storage fault
-/// answers 503 ServiceUnavailable instead. A throttle beside a conflict answers
-/// the conflict's 500: only a batch of which every request was throttled
-/// answers the throttle error.
+/// answers 503 ServiceUnavailable instead. A throttle beside a conflict, in
+/// either order, answers the throttle error: the service answered 400
+/// ProvisionedThroughputExceededException for a throttled put beside a put on
+/// a held item and never 500 (measured 2026-12-30).
 #[tokio::test]
 async fn a_batch_where_nothing_applied_answers_after_trying_every_request() {
     for (first, second, status) in [
         (transient(), transient(), 503),
         (conflict(), conflict(), 500),
-        (throttle(), conflict(), 500),
+        (throttle(), conflict(), 400),
+        (conflict(), throttle(), 400),
+        (throttle(), throttle(), 400),
         (conflict(), transient(), 503),
         (transient(), conflict(), 503),
         (throttle(), transient(), 503),
@@ -100,7 +103,12 @@ async fn a_batch_where_nothing_applied_answers_after_trying_every_request() {
             status,
             "{first:?}, {second:?} gave {err:?}"
         );
-        let (class, message) = if status == 500 {
+        let (class, message) = if status == 400 {
+            (
+                "ProvisionedThroughputExceededException",
+                extenddb_core::error::PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+            )
+        } else if status == 500 {
             ("InternalServerError", "Internal server error")
         } else {
             ("ServiceUnavailable", "Service is temporarily unavailable")
