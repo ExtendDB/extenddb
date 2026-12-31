@@ -645,6 +645,7 @@ impl Parser {
             update.operator_count_refused =
                 self.value_operators > MAX_OPERATORS && !found.arithmetic_type_first;
             update.set_call_refusal = set_call;
+            update.sets_within_operator_limit = self.sets_within_operator_limit;
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {
