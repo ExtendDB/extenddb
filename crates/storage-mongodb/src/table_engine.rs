@@ -1016,6 +1016,15 @@ impl MongoEngine {
         if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // A request that sets units writes only over the units it read, so of
+        // decreases sent at the same moment with no window (a delay of 0) each
+        // one counts.
+        let units_read = input.provisioned_throughput.is_some().then(|| {
+            table_doc
+                .get("provisioned_throughput")
+                .cloned()
+                .unwrap_or(bson::Bson::Null)
+        });
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that
         // names a TableClass matches only the value read, so of class changes
@@ -1230,6 +1239,9 @@ impl MongoEngine {
                     transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
                 );
             }
+            if let Some(read) = &units_read {
+                filter.insert("provisioned_throughput", read.clone());
+            }
             if input.table_class.is_some() {
                 filter.insert(
                     "table_class_updates",
@@ -1256,6 +1268,14 @@ impl MongoEngine {
                     .await?;
                 let current_at = current.get_datetime("status_transition_at").ok().copied();
                 if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
+                if let Some(read) = &units_read
+                    && current
+                        .get("provisioned_throughput")
+                        .unwrap_or(&bson::Bson::Null)
+                        != read
+                {
                     return Err(capacity_change_in_window(&input.table_name));
                 }
                 if input.table_class.is_some()
