@@ -47,26 +47,32 @@ struct Nesting<'c> {
     /// Report a reserved word written ahead of the crossing before the
     /// refusal of the crossing (see [`parse_update_sections_reserved`]).
     reserved_ahead: bool,
+    /// Let a group that is a function operand or an operand of `+` or `-`
+    /// hold a sum, as the `PartiQL` translation writes one (see
+    /// [`parse_single_operand`]).
+    sums_in_groups: bool,
     /// With chunks, a call that crosses the limit ends the chunk (see
     /// `deep_nest`).
     cuts: Option<&'c mut Cuts>,
 }
 
 impl<'c> Nesting<'c> {
-    fn new(max_depth: usize, reserved_ahead: bool) -> Self {
+    fn new(max_depth: usize, reserved_ahead: bool, sums_in_groups: bool) -> Self {
         Self {
             depth: 0,
             max_depth,
             reserved_ahead,
+            sums_in_groups,
             cuts: None,
         }
     }
 
-    fn cutting(max_depth: usize, cuts: &'c mut Cuts) -> Self {
+    fn cutting(max_depth: usize, sums_in_groups: bool, cuts: &'c mut Cuts) -> Self {
         Self {
             depth: 0,
             max_depth,
             reserved_ahead: false,
+            sums_in_groups,
             cuts: Some(cuts),
         }
     }
@@ -149,6 +155,26 @@ pub fn parse_update_from(
     Ok(parsed.actions)
 }
 
+/// [`parse_update_from`] for an update translated from a `PartiQL`
+/// statement, where a group may hold a sum: the service runs
+/// `SET a = if_not_exists(q, (a + 1) + 1)` in a statement (measured
+/// 2026-11-06), and the translation writes the argument as
+/// `((a + 1) + 1)`. It runs `SET a = (n + 1) + 1` and `SET a = n + (1 + 1)`
+/// too (measured 2026-12-25).
+///
+/// # Errors
+///
+/// As [`parse_update_from`].
+pub fn parse_translated_update(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+) -> Result<Vec<UpdateAction>, DynamoDbError> {
+    let parsed = parse_update_sections_reserved(tokens, source, max_depth, false, true)?;
+    check_sections_unique(&parsed.sections)?;
+    Ok(parsed.actions)
+}
+
 /// Grammar pass over an `UpdateExpression`.
 ///
 /// Only syntax is checked here: the section keywords, the shape of each
@@ -175,13 +201,16 @@ pub fn parse_update_sections(
     source: &str,
     max_depth: usize,
 ) -> Result<ParsedUpdate, DynamoDbError> {
-    parse_update_sections_reserved(tokens, source, max_depth, false)
+    parse_update_sections_reserved(tokens, source, max_depth, false, false)
 }
 
 /// [`parse_update_sections`], and with `reserved_ahead` a reserved word
 /// written ahead of the call or parenthesis that crosses `max_depth` is
 /// reported instead of the crossing's own refusal (measured 2026-12-16:
 /// `SET out = :n, b = ` and 151 nested `list_append(b, ` report `out`).
+/// With `sums_in_groups` a group that is a function operand or an operand
+/// of `+` or `-` may hold a sum, as in an update translated from `PartiQL` (see
+/// [`parse_translated_update`]).
 ///
 /// # Errors
 ///
@@ -191,8 +220,13 @@ pub fn parse_update_sections_reserved(
     source: &str,
     max_depth: usize,
     reserved_ahead: bool,
+    sums_in_groups: bool,
 ) -> Result<ParsedUpdate, DynamoDbError> {
-    parse_sections(tokens, source, &mut Nesting::new(max_depth, reserved_ahead))
+    parse_sections(
+        tokens,
+        source,
+        &mut Nesting::new(max_depth, reserved_ahead, sums_in_groups),
+    )
 }
 
 /// [`parse_update_sections`] cutting the expression into chunks at the
@@ -201,9 +235,14 @@ pub(super) fn parse_sections_cutting(
     tokens: &[Token],
     source: &str,
     max_depth: usize,
+    sums_in_groups: bool,
     cuts: &mut Cuts,
 ) -> Result<ParsedUpdate, DynamoDbError> {
-    parse_sections(tokens, source, &mut Nesting::cutting(max_depth, cuts))
+    parse_sections(
+        tokens,
+        source,
+        &mut Nesting::cutting(max_depth, sums_in_groups, cuts),
+    )
 }
 
 /// Parse the SET operand at `*pos`, a call that crossed `max_depth`, as a
@@ -213,9 +252,11 @@ pub(super) fn parse_operand_cutting(
     source: &str,
     pos: &mut usize,
     max_depth: usize,
+    sums_in_groups: bool,
     cuts: &mut Cuts,
 ) -> Result<Expr, DynamoDbError> {
-    parse_set_operand(tokens, source, pos, &mut Nesting::cutting(max_depth, cuts))
+    let nesting = &mut Nesting::cutting(max_depth, sums_in_groups, cuts);
+    parse_set_operand(tokens, source, pos, nesting)
 }
 
 fn parse_sections(
@@ -363,6 +404,11 @@ fn parse_remove_actions(
 }
 
 /// Parse a SET value expression: `operand` or `operand +/- operand`.
+///
+/// A group that holds a sum is a whole SET value, never an operand of `+`
+/// or `-`: `SET a = (z + :v) + s` answers token "+", near ") + s", and
+/// `SET a = s + (z + :v)` answers token "+", near "z + :v" (measured
+/// 2026-12-25).
 fn parse_value_expr(
     tokens: &[Token],
     src: &str,
@@ -378,8 +424,12 @@ fn parse_value_expr(
             _ => None,
         };
         if let Some(op) = arith_op {
+            // Only a group yields an Arithmetic operand here.
+            if !nesting.sums_in_groups && matches!(left, Expr::Arithmetic { .. }) {
+                return Err(syntax_error(KIND, src, tokens, *pos));
+            }
             *pos += 1;
-            let right = parse_set_operand(tokens, src, pos, nesting)?;
+            let right = parse_single_operand(tokens, src, pos, nesting)?;
             return Ok(Expr::Arithmetic {
                 left: Box::new(left),
                 op,
@@ -488,14 +538,39 @@ fn parse_set_function_call(
             "Invalid UpdateExpression: Syntax error; token: \")\", near: \"()\"",
         ));
     }
-    let mut args = vec![parse_set_operand(tokens, src, pos, nesting)?];
+    let mut args = vec![parse_single_operand(tokens, src, pos, nesting)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Comma {
         *pos += 1;
-        args.push(parse_set_operand(tokens, src, pos, nesting)?);
+        args.push(parse_single_operand(tokens, src, pos, nesting)?);
     }
 
     parser_common::expect_token(tokens, pos, &Token::RParen, ")", "UpdateExpression")?;
     Ok(Expr::Function { name, args })
+}
+
+/// Parse a function operand or the right operand of `+` or `-`. A group
+/// here holds one operand, never a sum: `if_not_exists(a, (:n + :n))`
+/// answers token "+", near ":n + :n", where `if_not_exists(a, (:n))` and
+/// `SET a = (:n + :n)` are accepted (measured 2026-12-24).
+fn parse_single_operand(
+    tokens: &[Token],
+    src: &str,
+    pos: &mut usize,
+    nesting: &mut Nesting<'_>,
+) -> Result<Expr, DynamoDbError> {
+    if nesting.sums_in_groups || tokens.get(*pos) != Some(&Token::LParen) {
+        return parse_set_operand(tokens, src, pos, nesting);
+    }
+    *pos += 1; // consume '('
+    nesting.check_ahead(tokens, *pos)?;
+    nesting.enter()?;
+    let expr = parse_single_operand(tokens, src, pos, nesting)?;
+    nesting.leave();
+    if tokens.get(*pos) != Some(&Token::RParen) {
+        return Err(syntax_error(KIND, src, tokens, *pos));
+    }
+    *pos += 1; // consume ')'
+    Ok(expr)
 }
 
 /// Parse ADD actions: `ADD path value (, path value)*`

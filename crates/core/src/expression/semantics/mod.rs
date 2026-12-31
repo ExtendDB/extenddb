@@ -36,7 +36,8 @@
 //!
 //! Condition expression, per node:
 //! - a document path: as in an update expression (measured 2026-12-13:
-//!   `foo(a) AND l[2147483648] = :v` reports `foo`);
+//!   `foo(a) AND l[2147483648] = :v` reports `foo`), except that a bare
+//!   reserved word is checked only for a key condition;
 //! - operands of a comparison, `BETWEEN`, or `IN` are walked first; a
 //!   function in operand position must be `size`, and `size` in condition
 //!   position is refused (`attribute_exists(pk) = :v`, `size(pk)`);

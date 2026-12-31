@@ -214,7 +214,8 @@ fn first_fault(
 /// The answer to an `UpdateExpression` whose function calls nest past
 /// `max_depth`, `None` when no call crosses the limit. The first syntax
 /// error, then the first fault of `validate_update_semantics` over the whole
-/// tree, then the nesting depth refusal.
+/// tree, then the nesting depth refusal. `translated` is set for an update
+/// translated from a `PartiQL` statement (see `parse_translated_update`).
 #[must_use]
 pub fn update_past_depth(
     tokens: &[Token],
@@ -223,10 +224,13 @@ pub fn update_past_depth(
     list_index: Option<&str>,
     maps: &ExpressionMaps,
     enforce_reserved: bool,
+    translated: bool,
 ) -> Option<DynamoDbError> {
     let parsed = parse_chunks(
-        |cuts| update_parser::parse_sections_cutting(tokens, source, max_depth, cuts),
-        |cuts, pos| update_parser::parse_operand_cutting(tokens, source, pos, max_depth, cuts),
+        |cuts| update_parser::parse_sections_cutting(tokens, source, max_depth, translated, cuts),
+        |cuts, pos| {
+            update_parser::parse_operand_cutting(tokens, source, pos, max_depth, translated, cuts)
+        },
     );
     let Chunked {
         root,
@@ -291,10 +295,11 @@ pub fn condition_past_depth(
                 maps,
                 kind,
                 function_operands,
+                false,
             )
         },
         |expr, function_operands| {
-            semantics::walk_condition_chunk(expr, list_index, maps, kind, function_operands)
+            semantics::walk_condition_chunk(expr, list_index, maps, kind, function_operands, false)
         },
     );
     Some(fault.unwrap_or_else(|| {

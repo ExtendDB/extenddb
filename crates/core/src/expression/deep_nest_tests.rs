@@ -42,7 +42,7 @@ fn message(err: Option<DynamoDbError>) -> String {
 
 fn update(expr: &str) -> Option<DynamoDbError> {
     let tokens = tokenize_with_limit(expr, usize::MAX).expect("tokens");
-    update_past_depth(&tokens, expr, LIMIT, None, &maps(), true)
+    update_past_depth(&tokens, expr, LIMIT, None, &maps(), true, false)
 }
 
 fn filter(expr: &str) -> Option<DynamoDbError> {
@@ -320,7 +320,7 @@ fn a_limit_of_zero_answers_the_depth_refusal() {
     let answers = within_10_s("max_expression_depth 0", || {
         let update_expr = "SET a = if_not_exists(a, :v)";
         let tokens = tokenize_with_limit(update_expr, usize::MAX).expect("tokens");
-        let update = update_past_depth(&tokens, update_expr, 0, None, &maps(), true);
+        let update = update_past_depth(&tokens, update_expr, 0, None, &maps(), true, false);
         (
             message(update),
             message(condition("size(a) = :n", 0, false)),
@@ -332,5 +332,36 @@ fn a_limit_of_zero_answers_the_depth_refusal() {
             UPDATE_TOO_DEEP.to_owned(),
             "Invalid ConditionExpression: expression nesting depth exceeded".to_owned()
         )
+    );
+}
+
+/// An update translated from `PartiQL` may hold a sum in a function
+/// operand's group past the limit too: the service runs the statement
+/// (measured 2026-12-31, ExecuteStatement UPDATE with 151 nested
+/// `if_not_exists(q, ` around `(a + 1) + 1`, twice), and a caller's
+/// `UpdateExpression` of that shape answers the `+` (UpdateItem, twice).
+#[test]
+fn a_translated_update_holds_sums_past_the_limit() {
+    let deep = "SET a = ".to_owned() + &nest("if_not_exists(a, ", 151, "(:n + :n)");
+    let answer = |expr: &str, translated| {
+        let tokens = tokenize_with_limit(expr, usize::MAX).expect("tokens");
+        message(update_past_depth(
+            &tokens,
+            expr,
+            LIMIT,
+            None,
+            &maps(),
+            true,
+            translated,
+        ))
+    };
+    assert_eq!(answer(&deep, true), UPDATE_TOO_DEEP);
+    assert_eq!(
+        answer(&(deep.clone() + ", b = :u"), true),
+        UPDATE_UNDEFINED_U
+    );
+    assert_eq!(
+        answer(&deep, false),
+        "Invalid UpdateExpression: Syntax error; token: \"+\", near: \":n + :n\""
     );
 }

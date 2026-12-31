@@ -123,6 +123,7 @@ fn check_begins_with_operands(
                     maps,
                     ExpressionKind::KeyCondition,
                     false,
+                    false,
                 )?;
             }
             _ => {}
