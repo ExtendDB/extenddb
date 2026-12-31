@@ -951,7 +951,8 @@ async fn reserve_missing_item(
     key: &Item,
 ) -> Result<Option<Item>, TxnOpError> {
     if holds_nul_key(key, &key_info.key_schema) {
-        // No write can create the key, so there is nothing to hold.
+        // No write can create the key, so there is nothing to hold. The
+        // caller's `fetch_item_for_update` has already read the table.
         return Ok(None);
     }
     for _ in 0..MAX_CREATE_RACE_ATTEMPTS {

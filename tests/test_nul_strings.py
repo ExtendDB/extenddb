@@ -475,6 +475,55 @@ REFUSED = [
             ]
         ),
     ),
+    (
+        "UpdateItem, upsert",
+        "update_item",
+        lambda t: dict(
+            TableName=t,
+            Key=NUL_KEY,
+            UpdateExpression="SET v = :v",
+            ExpressionAttributeValues={":v": {"S": "1"}},
+        ),
+    ),
+    # The next four store nothing, and the service answers them without the
+    # refusal (#2871).
+    (
+        "PutItem, attribute_exists",
+        "put_item",
+        lambda t: dict(TableName=t, Item=NUL_KEY, ConditionExpression="attribute_exists(pk)"),
+    ),
+    (
+        "UpdateItem, attribute_exists",
+        "update_item",
+        lambda t: dict(
+            TableName=t,
+            Key=NUL_KEY,
+            UpdateExpression="SET v = :v",
+            ConditionExpression="attribute_exists(pk)",
+            ExpressionAttributeValues={":v": {"S": "1"}},
+        ),
+    ),
+    (
+        "UpdateItem, REMOVE only",
+        "update_item",
+        lambda t: dict(TableName=t, Key=NUL_KEY, UpdateExpression="REMOVE v"),
+    ),
+    (
+        "PartiQL UPDATE",
+        "execute_statement",
+        lambda t: dict(
+            Statement=f'UPDATE "{t}" SET v = 1 WHERE pk = ? AND sk = ?',
+            Parameters=[NUL_KEY["pk"], NUL_KEY["sk"]],
+        ),
+    ),
+    (
+        "PartiQL INSERT",
+        "execute_statement",
+        lambda t: dict(
+            Statement=f"INSERT INTO \"{t}\" VALUE {{'pk': ?, 'sk': ?}}",
+            Parameters=[NUL_KEY["pk"], NUL_KEY["sk"]],
+        ),
+    ),
     *[
         (
             f"Query, sort key bound {op}",

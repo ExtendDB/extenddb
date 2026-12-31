@@ -486,8 +486,11 @@ The PostgreSQL backend uses two categories of tables:
   inside `item_data` (vector search filters) uses the escaped name.
   PostgreSQL `TEXT` rejects the byte too. The key columns are not escaped:
   they hold the key text as an earlier release stored it, and
-  `data::key_text` refuses a table or index key value that holds U+0000 with
-  a `ValidationException` (see
+  `data::key_text` refuses a write of a table or index key value, a Query
+  sort key bound and an `ExclusiveStartKey` that hold U+0000 with a
+  `ValidationException`. No row holds such a key, so a read, a
+  delete or a condition check of one answers as for a missing item, after a
+  statement that reads no row (see
   [Differences from DynamoDB](../differences-from-dynamodb.md)). The MongoDB
   backend escapes the BSON field names of a document in which a name holds
   U+0000 and marks the document with `names_escaped`; it decodes only marked

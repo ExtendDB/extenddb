@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! Reads and deletes of a key that holds U+0000 on a table whose data table
-//! is gone.
+//! Reads, deletes and condition checks of a key that holds U+0000 on a table
+//! whose data table is gone, in and outside a transaction.
 //!
 //! No row holds such a key, so these requests find no item without reading
 //! one. A server whose cached key info still names a table that another node
@@ -15,10 +15,13 @@ mod catalog_nul_support;
 use std::collections::BTreeMap;
 
 use catalog_nul_support::{ACCOUNT, Options, base_conn, key, s_attr, scratch, skip};
-use extenddb_core::expression::{ExpressionMaps, parse_key_condition, tokenize};
-use extenddb_core::types::{AttributeValue, BillingMode, CreateTableInput, Item, KeyType};
+use extenddb_core::expression::{ExpressionMaps, parse_condition, parse_key_condition, tokenize};
+use extenddb_core::types::{
+    AttributeValue, BillingMode, CreateTableInput, Item, KeyType,
+    ReturnValuesOnConditionCheckFailure,
+};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, ReadOptions, TableEngine};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine, TransactGetOp, TransactWriteOp};
 
 const TABLE: &str = "nul_key_dropped";
 
@@ -104,4 +107,48 @@ async fn a_nul_key_on_a_dropped_data_table_is_table_not_found() {
         )
         .await;
     assert!(is_table_not_found(&query), "Query: {query:?}");
+
+    let key = nul_key();
+    let get = s
+        .engine
+        .transact_get_items(&[TransactGetOp {
+            key_info: &key_info,
+            key: &key,
+        }])
+        .await;
+    assert!(is_table_not_found(&get), "TransactGetItems: {get:?}");
+    let delete = s
+        .engine
+        .transact_write_items(
+            &[TransactWriteOp::Delete {
+                key_info: &key_info,
+                key: &key,
+                condition: None,
+                maps: &maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            }],
+            None,
+        )
+        .await;
+    assert!(
+        is_table_not_found(&delete),
+        "TransactWriteItems Delete: {delete:?}"
+    );
+    let condition =
+        parse_condition(&tokenize("attribute_not_exists(pk)").expect("tokens")).expect("condition");
+    let check = s
+        .engine
+        .transact_write_items(
+            &[TransactWriteOp::ConditionCheck {
+                key_info: &key_info,
+                key: &key,
+                condition: &condition,
+                maps: &maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            }],
+            None,
+        )
+        .await;
+    assert!(is_table_not_found(&check), "ConditionCheck: {check:?}");
 }

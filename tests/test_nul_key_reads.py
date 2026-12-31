@@ -16,7 +16,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table, wait_for_gsi_items
+from conftest import _is_real_dynamodb, configured_backend, scoped_table, wait_for_gsi_items
 
 NUL = "\u0000"
 CONTROL = {
@@ -282,6 +282,15 @@ MULTI_KEY_QUERIES = [
 ]
 
 
+# The MongoDB and Cassandra backends refuse a key condition on a RANGE
+# attribute after the first, as tests/test_gsi_multi_range_query.py pins.
+FIRST_RANGE_ONLY_BACKENDS = ("mongodb", "cassandra")
+FIRST_RANGE_ONLY_MARK = (
+    "Key condition on r2: the {} backend applies a key condition to the first RANGE "
+    "attribute of a multi-attribute index only"
+)
+
+
 @pytest.mark.parametrize("expr,nul_values", MULTI_KEY_QUERIES)
 def test_query_of_a_multi_attribute_key_matches_no_item(
     dynamodb_client, multi_key_table, expr, nul_values
@@ -297,6 +306,17 @@ def test_query_of_a_multi_attribute_key_matches_no_item(
             ExpressionAttributeValues={k: {"S": v} for k, v in values.items()},
         )
 
+    backend = None if _is_real_dynamodb() else configured_backend()
+    if backend in FIRST_RANGE_ONLY_BACKENDS and "r2" in expr:
+        with pytest.raises(ClientError) as refused:
+            query()
+        error = refused.value.response["Error"]
+        name = {"mongodb": "MongoDB", "cassandra": "Cassandra"}[backend]
+        assert (error["Code"], error["Message"]) == (
+            "ValidationException",
+            FIRST_RANGE_ONLY_MARK.format(name),
+        )
+        return
     assert len(wait_for_gsi_items(lambda: query()["Items"], 1)) == 1, "the control finds the item"
     values.update(nul_values)
     resp = query()

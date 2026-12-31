@@ -10,10 +10,11 @@
 //! refuse a string key value that holds U+0000 with a `ValidationException`
 //! ([`NUL_IN_KEY`]) instead of a statement that fails. So no row holds such a
 //! key, and a read, a delete or a condition check of one ([`holds_nul_key`])
-//! answers as for a missing item without a statement. Numbers and base64
-//! binaries never hold U+0000. The item documents in `item_data` hold U+0000
-//! through the escape of `data::item_to_json`; the key columns are not escaped,
-//! so a key keeps the bytes and the length an earlier release stored for it.
+//! answers as for a missing item through [`read_no_row`], a statement that
+//! reads no row. Numbers and base64 binaries never hold U+0000. The item
+//! documents in `item_data` hold U+0000 through the escape of
+//! `data::item_to_json`; the key columns are not escaped, so a key keeps the
+//! bytes and the length an earlier release stored for it.
 //!
 //! Every site in this crate that produces key column text imports these three
 //! functions instead of the shared ones, so a write, a read, an index row and a
@@ -82,11 +83,14 @@ pub(crate) fn holds_nul(value: &AttributeValue) -> bool {
 /// The answer to a read of a key no row holds: a statement that reads no
 /// row, so a table that another node dropped still answers 42P01, which the
 /// callers map to the table not found.
-pub(crate) async fn read_no_row(table: &str, pool: &sqlx::PgPool) -> Result<(), StorageError> {
+pub(crate) async fn read_no_row<'c, E>(table: &str, executor: E) -> Result<(), StorageError>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM {table} WHERE false"
     )))
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(db_error)?;
     Ok(())
