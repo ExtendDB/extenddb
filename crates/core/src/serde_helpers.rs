@@ -276,6 +276,47 @@ pub fn check_types(
     value: &Value,
     decode: fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    check_payloads(value, decode, false)
+}
+
+/// [`check_types`] for the values a `PutItem` or `BatchWriteItem` writes,
+/// where the service reads a `BOOL` or `NULL` payload written as one of the
+/// strings in [`reads_as_boolean`] as a boolean. The other readers keep
+/// refusing them (#1424).
+///
+/// # Errors
+///
+/// As [`check_types`].
+pub fn check_written_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    check_payloads(value, decode, true)
+}
+
+/// The strings the service reads as a boolean, in any ASCII case: the first
+/// five as true, the others as false. It refuses every other string with
+/// `SerializationException`. Measured 2026-11-10 for each of them in
+/// `UpdateContinuousBackups` `PointInTimeRecoveryEnabled`, 2026-11-11 for
+/// `"yes"` and `"TRUE"` in `GetItem` `ConsistentRead` and `"no"` in `Query`
+/// `ScanIndexForward`, and 2026-11-23 on `Query` for `"T"`, `"0"` and the
+/// refused `"on"`.
+pub const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
+
+/// Whether the service reads `text` in a `BOOL` or `NULL` payload as a
+/// boolean: one of [`BOOLEAN_TEXTS`] (measured 2026-12-28, us-east-1, two
+/// sends per string; `on`, `off`, the empty string and `x` are refused).
+fn reads_as_boolean(text: &str) -> bool {
+    BOOLEAN_TEXTS
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+fn check_payloads(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+    boolean_text: bool,
+) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -285,6 +326,7 @@ pub fn check_types(
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
+            ("NULL" | "BOOL", Value::String(text)) if boolean_text && reads_as_boolean(text) => {}
             ("B", Value::String(text)) => drop(decode(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
@@ -305,12 +347,12 @@ pub fn check_types(
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member, decode)?;
+                    check_payloads(member, decode, boolean_text)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item, decode)?;
+                    check_payloads(item, decode, boolean_text)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),
@@ -403,10 +445,67 @@ where
     Ok(Some(out))
 }
 
+/// Whether the JSON number token `text`, as written, is a decimal: it has a
+/// fraction or an exponent (`1.0`, `-0.0`, `1e5`, `1E5`, `1e20`). The service
+/// reads any other token, digits with an optional leading `-`, as an integer
+/// however large, `-0` included (measured 2026-12-14, us-east-1). A parsed
+/// `Number` has lost this: `18446744073709551616` and `18446744073709551616.0`
+/// parse to the same `f64`.
+#[must_use]
+pub fn is_decimal_token(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn written_types_read_a_boolean_string_and_check_types_does_not() {
+        let decode = decode_padded_base64;
+        for word in [
+            "true", "FALSE", "t", "Yes", "y", "1", "false", "F", "no", "N", "0",
+        ] {
+            for tag in ["BOOL", "NULL"] {
+                let value = serde_json::json!({ tag: word });
+                assert_eq!(check_written_types(&value, decode), Ok(()), "{value}");
+                assert!(check_types(&value, decode).is_err(), "{value}");
+            }
+        }
+        for word in ["on", "off", "", "x"] {
+            let value = serde_json::json!({"BOOL": word});
+            assert!(check_written_types(&value, decode).is_err(), "{value}");
+        }
+        let in_map = serde_json::json!({"M": {"a": {"BOOL": "y"}, "b": {"NULL": "f"}}});
+        assert_eq!(check_written_types(&in_map, decode), Ok(()));
+        assert!(check_types(&in_map, decode).is_err());
+        let nested = serde_json::json!({"L": [{"BOOL": "true"}, {"NS": [1]}]});
+        assert!(check_written_types(&nested, decode).is_err());
+    }
+
+    #[test]
+    fn a_token_is_a_decimal_when_it_has_a_fraction_or_an_exponent() {
+        for text in [
+            "1.0",
+            "-0.0",
+            "1e5",
+            "1E5",
+            "1e20",
+            "18446744073709551616.0",
+        ] {
+            assert!(is_decimal_token(text), "{text}");
+        }
+        for text in [
+            "0",
+            "-0",
+            "1",
+            "18446744073709551616",
+            "-9223372036854775809",
+        ] {
+            assert!(!is_decimal_token(text), "{text}");
+        }
+    }
 
     #[derive(Debug, Deserialize)]
     struct TestNames {
