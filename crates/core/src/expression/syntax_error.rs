@@ -57,9 +57,9 @@ pub fn token_text(token: &Token) -> String {
 
 /// Whether `token` is an operator (`=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`) or
 /// a keyword (`AND`, `OR`, `NOT`, `BETWEEN`, `IN`, `SET`, `REMOVE`, `ADD`,
-/// `DELETE`): the token classes measured to answer the service's syntax error
-/// when they appear where an operand or a connector is required. Punctuation
-/// and operands are not in the measured set and keep their previous texts.
+/// `DELETE`). The key condition parser answers the service's syntax error for
+/// these where an operand is required. It runs after the condition grammar,
+/// which answers that error for every token it reads.
 #[must_use]
 pub fn is_operator_or_keyword(token: &Token) -> bool {
     !matches!(
@@ -130,6 +130,11 @@ pub fn syntax_error(
     tokens: &[Token],
     pos: usize,
 ) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!("Invalid {kind}: {}", body(source, tokens, pos)))
+}
+
+/// `Syntax error; token: "<t>", near: "<window>"` for the token at `pos`.
+fn body(source: &str, tokens: &[Token], pos: usize) -> String {
     // The token is shown as the client wrote it: a lower-case `and` answers
     // `token: "and"` (measured 2026-10-25 on FilterExpression,
     // ConditionExpression and KeyConditionExpression).
@@ -143,10 +148,7 @@ pub fn syntax_error(
     };
     let near = near_window(source, tokens, pos);
     let (token, near) = leading_zero_number(source, tokens, pos, &spans).unwrap_or((token, near));
-    DynamoDbError::ValidationException(format!(
-        "Invalid {kind}: {}",
-        tokenizer::syntax_error(&token, &near)
-    ))
+    tokenizer::syntax_error(&token, &near)
 }
 
 /// The token and window the service gives a number that starts with `0` and
@@ -185,8 +187,9 @@ fn leading_zero_number(
 /// whitespace kept (measured 2026-10-25: `  = #v = :v` answers
 /// `near: "  = #v"`). At end of input the window is the last token and the
 /// rest of the source, trailing whitespace kept (measured 2026-11-19:
-/// `SET #v = :v,   ` answers `near: ",   "`). A faulty last token keeps it
-/// too (measured 2026-11-24: `#v = 12   ` answers `near: "= 12   "`).
+/// `SET #v = :v,   ` answers `near: ",   "`).
+/// A faulty last token ends the window at the end of the source in the same
+/// way (measured 2026-12-30: `a b   ` answers `near: "a b   "`).
 fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
     if tokens.is_empty() {
         return String::new();

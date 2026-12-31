@@ -1,0 +1,5 @@
+### Condition, filter and key condition expressions refuse a number where an operand starts
+
+**What changed** (#1420). `PutItem`, `UpdateItem`, `DeleteItem`, `TransactWriteItems`, `Scan` and `Query` refuse a `ConditionExpression`, `FilterExpression` or `KeyConditionExpression` that has a bare number where an operand starts, such as `attribute_not_exists(1)`, `n > 0` or `1(#v)`. The answer is the syntax error that Amazon DynamoDB sends, at the number (measured 2026-12-29 and 2026-12-31). Before this change, ExtendDB served these requests: a `PutItem` with `attribute_not_exists(1)` wrote the item, and a `Scan` with the filter `n > 0` answered 200. A number in brackets, such as `#v[1]`, is still a list index and is still served. The `near` text of a syntax error in any expression now keeps the white space after a faulty last token.
+
+**Who is affected.** Clients that send a bare number as an operand in a condition, filter or key condition expression. No catalog migration or configuration change is required.

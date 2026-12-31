@@ -26,7 +26,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Per-account RCU (provisioned) | 80,000 | Partial | `LimitsConfig::per_account_max_rcu`, configurable. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
 | Per-account WCU (provisioned) | 80,000 | Partial | `LimitsConfig::per_account_max_wcu`, configurable. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
 | Minimum throughput per table/GSI | 1 RCU / 1 WCU | Enforced | `validate_provisioned_throughput` rejects < 1 |
-| Provisioned capacity decrease limit | 27 per day (4 + 1/hour) | Not enforced | No decrease tracking implemented |
+| Provisioned capacity decrease limit | 27 per day (4 + 1/hour) | Not enforced | UpdateTable counts the decreases of a table in `NumberOfDecreasesToday` and reports the instant of the latest in `LastDecreaseDateTime`, but does not refuse a decrease past the limit |
 | Table class changes | 2 per table in 30 days | Enforced | UpdateTable counts the changes of a table's class. After two in 30 days, it refuses a `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS` with no other member, the class in force included, with `LimitExceededException`. A `TableClass` equal to the class in force and the class that CreateTable sets are not counted. UpdateTable serves a `TableClass` beside another member and does not count it |
 | Reserved capacity per account | 1,000,000 units | N/A | ExtendDB has no reserved capacity concept |
 
@@ -38,7 +38,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Table size | No practical limit | Enforced | ExtendDB has no table size limit |
 | Table name length | 3 to 255 characters | Enforced | `validate_table_name`, `LimitsConfig` |
 | Table name character set | `[a-zA-Z0-9_.-]` | Enforced | `validate_table_name_chars` |
-| Key attribute name length | 1 to 255 characters | Partial | `validate_key_attribute_name_lengths` checks the key schemas and attribute definitions of a CreateTable. UpdateTable's GSI `Create`, ImportTable and RestoreTableFromBackup do not check the length. DynamoDB also refuses a key attribute name of more than 255 UTF-8 bytes, which ExtendDB accepts |
+| Key attribute name length | 1 to 255 characters | Partial | CreateTable and UpdateTable check the key schemas and attribute definitions, UpdateTable's GSI `Create` included, and count characters (`table_constraints.rs`). ImportTable and RestoreTableFromBackup do not check the length. DynamoDB also refuses a key attribute name of more than 255 UTF-8 bytes, which ExtendDB accepts |
 
 ## Items
 
@@ -74,7 +74,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Update expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Key condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Condition or filter expression with its names and values | 1 MB (1,048,576 bytes): the text plus, once per use, each name and value it holds | Enforced | `check_resolved_expression_size`, `LimitsConfig::max_resolved_expression_bytes`; not applied to PartiQL statements |
-| Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions, not on TransactWriteItems |
+| Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions; on TransactWriteItems the condition of each member is counted, after the semantic pass and before the UpdateExpression and every table lookup. An UpdateExpression is not counted |
 | Operands of an `IN` list | 100 | Enforced | `MAX_IN_OPERANDS`. The semantic pass (`walk_condition`) checks it after the operands of the list in condition, filter and key condition expressions, TransactWriteItems included. The PartiQL parser and the SearchVectors filter walk check the same limit. The legacy `ScanFilter`, `QueryFilter` and `Expected` are not counted, as on DynamoDB (measured 2026-12-15) |
 | Document path length in an expression | 32 elements (each attribute name and list index counts as one) | Enforced | Every expression kind: `Invalid <Kind>: The document path has too many nesting levels; nesting levels: <n>`. Checked path by path in the order the paths appear, after each path's `#name` references, so an undefined `#name` in an earlier path or inside the long path is reported first, as on the service. A KeyConditionExpression checks its `:value` references in the same pass. A syntax error anywhere in the expression is reported first. Outside an UpdateExpression, ExtendDB checks reserved words on the whole expression before any path, where the service checks them in the same walk, so a long path followed by a reserved word answers the reserved word error |
 | Expression attribute names | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
@@ -187,7 +187,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 
 The following unenforced limits are tracked in the repository's [technical debt ledger](https://github.com/ExtendDB/extenddb/blob/main/docs/technical-debt.md):
 
-1. **Provisioned capacity decrease limit** (27/day): would require per-table decrease counter with hourly replenishment
+1. **Provisioned capacity decrease limit** (27/day): would require the hourly replenishment on top of the per-day count that UpdateTable keeps
 2. **LSI item collection size** (10 GB): requires per-partition size tracking in storage layer
 3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
 4. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking

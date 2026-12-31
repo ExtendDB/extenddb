@@ -90,7 +90,7 @@ fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), Dynam
             Token::Ident(_) if tokens.get(pos + 1) == Some(&Token::LParen) => pos += 1,
             // `parse_clauses` refuses a list index out of range before this.
             Token::Ident(_) | Token::NameRef(_) => {
-                let path = parser_common::parse_path(tokens, &mut pos)?;
+                let path = parser_common::parse_path(kind, tokens, "", &mut pos)?;
                 check_path_refs(&path, None, maps, kind)?;
             }
             _ => pos += 1,
@@ -122,6 +122,7 @@ fn check_begins_with_operands(
                     None,
                     maps,
                     ExpressionKind::KeyCondition,
+                    false,
                     false,
                 )?;
             }
@@ -891,7 +892,7 @@ fn parse_key_operand(
     match &tokens[*pos] {
         token if is_number(token) => Err(src.syntax_error(*pos)),
         Token::Ident(_) | Token::NameRef(_) => {
-            let path = parser_common::parse_path(tokens, pos)?;
+            let path = parser_common::parse_path(ExpressionKind::KeyCondition, tokens, "", pos)?;
             Ok(KeyOperand::Path(path))
         }
         Token::Placeholder(_) => {
@@ -920,7 +921,9 @@ fn parse_key_operand_path(
 
     match &tokens[*pos] {
         token if is_number(token) => Err(src.syntax_error(*pos)),
-        Token::Ident(_) | Token::NameRef(_) => parser_common::parse_path(tokens, pos),
+        Token::Ident(_) | Token::NameRef(_) => {
+            parser_common::parse_path(ExpressionKind::KeyCondition, tokens, "", pos)
+        }
         token if is_operator_or_keyword(token) => Err(src.syntax_error(*pos)),
         _ => Err(validation_err(
             "Invalid KeyConditionExpression: expected attribute path",

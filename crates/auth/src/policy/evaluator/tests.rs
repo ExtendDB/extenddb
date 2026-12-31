@@ -67,6 +67,7 @@ mod condition_variables_arn;
 mod condition_variables_arn_context;
 mod condition_variables_operators;
 mod core;
+mod deny_source;
 mod empty_values;
 mod quoted_defaults;
 mod resource_variables;
