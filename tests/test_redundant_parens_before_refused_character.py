@@ -8,8 +8,8 @@ character outside the expression grammar, and the character when it comes
 first. A group the grammar has not settled yet when it reaches the character,
 such as the argument of an unclosed function call, answers the character. The
 `(` of a function call or an `IN` list does not double the `(` after it. Every
-row is a request and the answer the service gave it in us-east-1 on 2026-12-24,
-each request twice with the same answer.
+row is a request and the answer the service gave it in us-east-1 on 2026-12-24
+or 2026-12-31, each request twice with the same answer.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -76,6 +76,8 @@ def update(client, table, expr):
         ),
         ("SET a = :w + (((:v)) $", PREFIX + UPDATE_PARENS),
         ("SET a = (:v + ((:v)) $", PREFIX + UPDATE_PARENS),
+        ("SET a = (((:v)) - :v $", PREFIX + UPDATE_PARENS),
+        ("SET a = ((:v)) REMOVE b $", PREFIX + UPDATE_PARENS),
         ("SET a = (((:v)) $", PREFIX + syntax("UpdateExpression", ") $")),
         ("SET a = :w, b = (((:v)) $", PREFIX + syntax("UpdateExpression", ") $")),
         ("SET a = if_not_exists((a), :v) $", PREFIX + syntax("UpdateExpression", ") $")),
@@ -86,15 +88,52 @@ def test_update_expression(dynamodb_client, table, expr, message):
     assert update(dynamodb_client, table, expr) == message
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "SET a = (((:v)) , b = :w $",
+        "SET a = (((:v)) SET b = :w $",
+        "SET ((a)) = :v $",
+        "REMOVE ((a)) $",
+        "ADD ((a)) :v $",
+        "SET a = :v REMOVE ((b)) $",
+    ],
+)
+def test_update_syntax_error_after_the_group(dynamodb_client, table, expr):
+    # The service answers the syntax error at the token after the group, or
+    # at the first `(` of a REMOVE or ADD, which extenddb does not report
+    # before the `$` (#2681, #2702). Only the parentheses answer is ruled out.
+    assert "redundant parentheses" not in update(dynamodb_client, table, expr)
+
+
 def test_transact_write_items_update(dynamodb_client, table):
-    update = {
+    action = {
         "TableName": table,
         "Key": KEY,
         "UpdateExpression": "SET a = ((:v)) $",
         "ExpressionAttributeValues": VALUES,
     }
-    message = refused(lambda: dynamodb_client.transact_write_items(TransactItems=[{"Update": update}]))
+    message = refused(lambda: dynamodb_client.transact_write_items(TransactItems=[{"Update": action}]))
     assert message == UPDATE_PARENS
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("ConditionCheck", {"Key": KEY}),
+        ("Put", {"Item": KEY}),
+        ("Delete", {"Key": KEY}),
+    ],
+)
+def test_transact_write_items_condition(dynamodb_client, table, kind, body):
+    action = {
+        "TableName": table,
+        "ConditionExpression": "((a = :v)) $",
+        "ExpressionAttributeValues": VALUES,
+        **body,
+    }
+    message = refused(lambda: dynamodb_client.transact_write_items(TransactItems=[{kind: action}]))
+    assert message == CONDITION_PARENS
 
 
 @pytest.mark.parametrize(
@@ -116,6 +155,15 @@ def test_transact_write_items_update(dynamodb_client, table):
         ("((a)) $", PREFIX + syntax("ConditionExpression", ") $")),
         ("(((size(a))) $", PREFIX + syntax("ConditionExpression", ") $")),
         ("attribute_exists(((a)) $", PREFIX + syntax("ConditionExpression", ") $")),
+        ("a BETWEEN :v AND ((:w)) $", PREFIX + CONDITION_PARENS),
+        ("a BETWEEN :v AND ((:w)) #", PREFIX + CONDITION_PARENS),
+        ("NOT a BETWEEN :v AND ((:w)) $", PREFIX + CONDITION_PARENS),
+        ("b = :w AND a BETWEEN :v AND ((:w)) $", PREFIX + CONDITION_PARENS),
+        ("a BETWEEN :v AND :w AND ((b)) $", PREFIX + syntax("ConditionExpression", ") $")),
+        ("((a)) IN (:v) $", PREFIX + CONDITION_PARENS),
+        ("((a)) <> :v $", PREFIX + CONDITION_PARENS),
+        ("((a)) BETWEEN $", PREFIX + CONDITION_PARENS),
+        ("a = :v OR ((b)) $", PREFIX + syntax("ConditionExpression", ") $")),
     ],
 )
 def test_condition_expression(dynamodb_client, table, expr, message):
@@ -123,6 +171,20 @@ def test_condition_expression(dynamodb_client, table, expr, message):
         TableName=table, Item=KEY, ConditionExpression=expr, ExpressionAttributeValues=VALUES
     )
     assert refused(call) == message
+
+
+@pytest.mark.parametrize(
+    "expr",
+    ["((a)) AND b = :v $", "((a)) OR ((b)) $", "NOT ((a)) AND $", "a = :v AND ((b)) OR $"],
+)
+def test_condition_syntax_error_after_the_group(dynamodb_client, table, expr):
+    # The service answers the syntax error at the AND or OR, which extenddb
+    # does not report before the `$` (#2681, #2702). Only the parentheses
+    # answer is ruled out.
+    call = lambda: dynamodb_client.put_item(  # noqa: E731
+        TableName=table, Item=KEY, ConditionExpression=expr, ExpressionAttributeValues=VALUES
+    )
+    assert "redundant parentheses" not in refused(call)
 
 
 def test_delete_and_update_item_condition_expression(dynamodb_client, table):
@@ -147,6 +209,7 @@ def test_delete_and_update_item_condition_expression(dynamodb_client, table):
         ("((a = :v)) $", FILTER_PARENS),
         ("a = (((:v)) $", FILTER_PARENS),
         ("attribute_exists((a)) $", syntax("FilterExpression", ") $")),
+        ("a BETWEEN :v AND ((:w)) $", FILTER_PARENS),
     ],
 )
 def test_filter_expression(dynamodb_client, table, expr, message):
@@ -166,10 +229,18 @@ def test_query_filter_expression(dynamodb_client, table):
     assert refused(call) == FILTER_PARENS
 
 
-@pytest.mark.parametrize("expr", ["((pk = :v)) $", "((pk = :v)) \u00e9"])
-def test_key_condition_expression(dynamodb_client, table, expr):
+@pytest.mark.parametrize(
+    ("expr", "message"),
+    [
+        ("((pk = :v)) $", KEY_PARENS),
+        ("((pk = :v)) \u00e9", KEY_PARENS),
+        ("pk = :v AND sk BETWEEN :v AND ((:w)) $", KEY_PARENS),
+        ("((pk)) $", syntax("KeyConditionExpression", ") $")),
+    ],
+)
+def test_key_condition_expression(dynamodb_client, table, expr, message):
     call = lambda: dynamodb_client.query(  # noqa: E731
         TableName=table, KeyConditionExpression=expr, ExpressionAttributeValues=VALUES
     )
-    assert refused(call) == KEY_PARENS
+    assert refused(call) == message
 

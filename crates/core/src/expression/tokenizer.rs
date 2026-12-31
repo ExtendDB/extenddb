@@ -6,6 +6,7 @@
 //! Handles the complete `DynamoDB` expression grammar including identifiers,
 //! `#name` references, `:value` placeholders, operators, and keywords.
 
+use super::redundant_parens::parens_ahead;
 use crate::error::DynamoDbError;
 
 /// Token produced by the tokenizer.
@@ -387,32 +388,6 @@ pub fn tokenize_for(
 /// caller gives an empty expression its own message first.
 fn end_of_expression_error(input: &str) -> String {
     syntax_error("<EOF>", input)
-}
-
-/// Amazon `DynamoDB` reports redundant parentheses written before a character
-/// the tokenizer refuses (or a bare `#` or `:`) ahead of that character. On
-/// `UpdateExpression`, `ConditionExpression`, `FilterExpression` and
-/// `KeyConditionExpression`, `SET a = ((:v)) $` answers the parentheses and
-/// `SET a = $ ((:v))` and `SET a = ((:v) $)` answer the `$` (measured
-/// 2026-12-24 in us-east-1, each request twice). The rule for which groups
-/// count is on [`super::parser_common::prefix_has_redundant_parens`]. A
-/// `ProjectionExpression` is left as it is. With no `kind` the tokens are a
-/// condition's and the caller adds the prefix.
-fn parens_ahead(
-    tokens: &[Token],
-    kind: Option<super::ExpressionKind>,
-) -> Result<(), DynamoDbError> {
-    use super::ExpressionKind::{Projection, Update};
-    if kind == Some(Projection)
-        || !super::parser_common::prefix_has_redundant_parens(tokens, kind == Some(Update))
-    {
-        return Ok(());
-    }
-    let body = "The expression has redundant parentheses;";
-    Err(validation_err(&match kind {
-        Some(kind) => format!("Invalid {kind}: {body}"),
-        None => body.to_owned(),
-    }))
 }
 
 fn push_token(
