@@ -150,14 +150,15 @@ fn import_table_lists_gsis_then_billing_then_input_format() {
 
 #[test]
 fn null_or_missing_projection_types_are_recorded_with_a_stand_in() {
-    let gsi = |projection: Value| json!({"IndexName": "idx", "Projection": projection});
+    let keys = json!([{"AttributeName": "g", "KeyType": "HASH"}]);
+    let gsi = |projection: Value| json!({"IndexName": "idx", "KeySchema": keys, "Projection": projection});
     let mut body = json!({
         "LocalSecondaryIndexes": [gsi(json!({}))],
         "GlobalSecondaryIndexes": [
             gsi(json!({"ProjectionType": "ALL"})),
             gsi(json!({"NonKeyAttributes": ["n"]})),
             gsi(json!({"ProjectionType": null})),
-            {"IndexName": "no-projection"},
+            {"IndexName": "no-projection", "KeySchema": keys},
         ],
     });
     let faults = EnumFaults::create_table(&mut body).expect("no member of the wrong type");
@@ -170,7 +171,17 @@ fn null_or_missing_projection_types_are_recorded_with_a_stand_in() {
             at(IndexList::Global, 2)
         ]
     );
-    assert_eq!(message(&faults), None);
+    // An index without a `Projection` is the typed read's, and the member
+    // constraints name it.
+    assert_eq!(
+        message(&faults),
+        Some(
+            "1 validation error detected: Value null at \
+             'globalSecondaryIndexes.4.member.projection' failed to satisfy constraint: Member \
+             must not be null"
+                .to_owned()
+        )
+    );
     let types: Vec<&Value> = body["GlobalSecondaryIndexes"]
         .as_array()
         .expect("a list")

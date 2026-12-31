@@ -501,9 +501,36 @@ fn a_fault_after_or_inside_a_path_answers_the_syntax_error() {
 }
 
 #[test]
-fn other_projection_texts_are_unchanged() {
-    assert_eq!(
-        proj_msg("#v, )"),
-        "Invalid expression: expected attribute name"
-    );
+fn every_projection_fault_answers_the_syntax_error() {
+    // Measured 2026-12-24 (us-east-1), GetItem, each request twice.
+    let rows = [
+        ("#v, )", ")", ", )"),
+        ("l[-1]", "-", "[-1"),
+        ("l[]", "]", "[]"),
+        ("l[1.5]", ".", "1.5"),
+        ("a[1", "<EOF>", "1"),
+        ("a..b", ".", "..b"),
+        ("a.[0]", "[", ".[0"),
+        ("a[0]b", "b", "]b"),
+        ("a b", "b", "a b"),
+        ("a#b", "#b", "a#b"),
+        ("size(a)", "(", "size(a"),
+        (",a", ",", ",a"),
+        (":v", ":v", ":v"),
+        ("[0]", "[", "[0"),
+        ("a, and", "and", ", and"),
+        ("(", "(", "("),
+        ("a[0x1]", "x1", "0x1]"),
+        ("some-name", "-", "some-name"),
+        ("a.1", "1", ".1"),
+    ];
+    for (src, token, near) in rows {
+        assert_eq!(
+            proj_msg(src),
+            format!(
+                "Invalid ProjectionExpression: Syntax error; token: \"{token}\", near: \"{near}\""
+            ),
+            "{src}"
+        );
+    }
 }

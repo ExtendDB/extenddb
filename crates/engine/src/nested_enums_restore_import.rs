@@ -40,8 +40,8 @@ const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
 const RESTORE: &[(&str, Shape)] = &[
     ("BackupArn", Text),
     ("BillingModeOverride", Enum),
-    ("GlobalSecondaryIndexOverride", Shape::Entries(INDEX)),
-    ("LocalSecondaryIndexOverride", Shape::Entries(LOCAL_INDEX)),
+    ("GlobalSecondaryIndexOverride", Shape::List(INDEX)),
+    ("LocalSecondaryIndexOverride", Shape::List(LOCAL_INDEX)),
     ("OnDemandThroughputOverride", ON_DEMAND),
     ("ProvisionedThroughputOverride", PROVISIONED),
     ("SSESpecificationOverride", SSE),
@@ -99,7 +99,7 @@ impl EnumFaults {
                 let path = format!("provisionedThroughputOverride.{}", lower_camel(member));
                 faults
                     .0
-                    .push((units.to_string(), path, AT_LEAST_ONE.to_owned()));
+                    .push((Some(units.to_string()), path, AT_LEAST_ONE.to_owned()));
             }
         }
         faults.one_of(

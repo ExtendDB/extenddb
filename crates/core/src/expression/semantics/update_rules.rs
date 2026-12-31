@@ -7,12 +7,12 @@
 use super::super::ast::PathElement;
 use super::super::ast::{ArithOp, Expr, UpdateAction};
 use super::super::kind::ExpressionKind;
-use super::super::reserved_words::is_reserved;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
+use super::condition_rules::distinct_first_operand;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_path_refs_reserved, check_value_defined};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -76,28 +76,15 @@ struct Refs<'a> {
 }
 
 impl Refs<'_> {
-    /// Check each element of `path` in written order: a reserved word, then
-    /// the `#name` and list index rules. Then `check_path_refs` on the whole
-    /// path, whose elements have passed, checks its length.
+    /// See `check_path_refs_reserved`.
     fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
-        for element in path {
-            if self.enforce_reserved
-                && let PathElement::Attribute(name) = element
-                && is_reserved(name)
-            {
-                return Err(validation(
-                    ExpressionKind::Update,
-                    &format!("Attribute name is a reserved keyword; reserved keyword: {name}"),
-                ));
-            }
-            check_path_refs(
-                std::slice::from_ref(element),
-                self.list_index,
-                self.maps,
-                ExpressionKind::Update,
-            )?;
-        }
-        check_path_refs(path, self.list_index, self.maps, ExpressionKind::Update)
+        check_path_refs_reserved(
+            path,
+            self.list_index,
+            self.maps,
+            ExpressionKind::Update,
+            self.enforce_reserved,
+        )
     }
 }
 
@@ -142,6 +129,9 @@ fn walk_set_value(expr: &Expr, refs: &Refs<'_>, nested: bool) -> Result<(), Dyna
             }
             if name == "if_not_exists" && !matches!(args[0], Expr::Path(_)) {
                 return Err(requires_document_path(kind, name));
+            }
+            if name == "if_not_exists" {
+                distinct_first_operand(name, &args[0], &args[1..], maps, kind)?;
             }
             if name == "list_append" {
                 for arg in args {

@@ -118,8 +118,10 @@ pub(super) fn validate_gsi_throughput_specified(
     for (earlier, gsi) in gsis[..position].iter().enumerate() {
         validate_gsi_key_schema_list(
             input,
+            limits,
             std::slice::from_ref(gsi),
             refuse_repeated_key_attribute,
+            null_projections,
         )?;
         validate_index_key_definitions(&gsi.key_schema, &input.attribute_definitions, recorded)?;
         null_fault(null_projections, IndexList::Global, earlier)?;
