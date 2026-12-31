@@ -58,6 +58,14 @@ pub fn parse_path(
     Ok(elements)
 }
 
+/// Whether an identifier can name an attribute or a function: it does not start
+/// with a digit. The service reads `1(a)` as the number `1` and refuses it at
+/// the `1` (measured 2026-12-30: `1(a) = :v` answers token "1", near "1(").
+#[must_use]
+pub fn starts_like_a_name(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
 /// One attribute name of a path: an identifier that starts with a letter, or a
 /// `#name`.
 fn parse_name(
@@ -67,7 +75,7 @@ fn parse_name(
     pos: &mut usize,
 ) -> Result<PathElement, DynamoDbError> {
     let element = match tokens.get(*pos) {
-        Some(Token::Ident(name)) if !name.starts_with(|c: char| c.is_ascii_digit()) => {
+        Some(Token::Ident(name)) if starts_like_a_name(name) => {
             PathElement::Attribute(name.clone())
         }
         Some(Token::NameRef(name)) => PathElement::Attribute(format!("#{name}")),
@@ -143,14 +151,18 @@ pub fn expect_token(
 /// Returns the bare error body so each parser can prefix its own expression type.
 pub fn check_redundant_parens(tokens: &[Token]) -> Result<(), String> {
     // Single-pass stack: one bool per unmatched '('.
-    // true = the preceding token was also '(' (double-open).
+    // true = the preceding token was also '(' (double-open), and that '(' is
+    // not the parenthesis of a call or of an IN list: the service does not
+    // count `size((a))`, `attribute_exists((a))` or `a IN ((:v))` (measured
+    // 2026-12-30), and counts `size(((a)))`.
     // On ')', if popped is true AND the next token is ')', the group is redundant.
     let mut stack: Vec<bool> = Vec::new();
+    let opens_a_call = |i: usize| i > 0 && matches!(tokens[i - 1], Token::Ident(_) | Token::In);
 
     for (i, token) in tokens.iter().enumerate() {
         match token {
             Token::LParen => {
-                stack.push(i > 0 && tokens[i - 1] == Token::LParen);
+                stack.push(i > 0 && tokens[i - 1] == Token::LParen && !opens_a_call(i - 1));
             }
             Token::RParen => {
                 if let Some(true) = stack.pop()

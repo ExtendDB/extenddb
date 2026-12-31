@@ -270,6 +270,29 @@ fn parse_primary(
                 "Invalid ConditionExpression: expression nesting depth exceeded",
             ));
         }
+        // The service reads `(a) = :v`: a parenthesised operand in front of a
+        // comparator. This parser refuses it as it refuses `a = (b)` (#1507),
+        // so a reserved word elsewhere still answers first. Without a
+        // comparator after the `)`, a token other than a function call is the
+        // syntax error there (measured 2026-12-30: `(a) AND b = :v` answers
+        // token "AND", near ") AND b"; `a = :v AND (a)` token "<EOF>", near
+        // ")").
+        let (mut ahead, mut ahead_depth) = (*pos, *depth);
+        if let Ok(operand) = parse_operand(tokens, src, &mut ahead, &mut ahead_depth, max_depth)
+            && tokens.get(ahead) == Some(&Token::RParen)
+        {
+            let after = ahead + 1;
+            if tokens.get(after).is_some_and(|t| {
+                try_comparator(t).is_some() || matches!(t, Token::Between | Token::In)
+            }) {
+                return Err(validation_err(
+                    "Invalid ConditionExpression: expected attribute path or value placeholder",
+                ));
+            }
+            if !matches!(operand, Expr::Function { .. }) {
+                return Err(syntax_fault(src, tokens, after));
+            }
+        }
         let expr = parse_or(tokens, src, pos, depth, max_depth, join)?;
         *depth -= 1;
         expect(tokens, src, pos, &Token::RParen)?;
@@ -376,7 +399,10 @@ fn parse_operand(
             // level. Its name is checked by `validate_condition_semantics`.
             // When this call crosses the limit, that pass never runs, so its
             // name is checked here (see `depth_tests.rs`).
-            if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
+            if *pos + 1 < tokens.len()
+                && tokens[*pos + 1] == Token::LParen
+                && parser_common::starts_like_a_name(name)
+            {
                 *depth += 1;
                 if *depth > max_depth {
                     check_condition_call_name(name, true, ExpressionKind::Condition)?;
@@ -476,7 +502,7 @@ fn try_comparator(token: &Token) -> Option<CompareOp> {
 /// `BETWEEN` or `IN` after its closing parenthesis, that is, a call that is
 /// the condition itself and not an operand.
 fn is_condition_call(tokens: &[Token], pos: usize) -> bool {
-    if !matches!(tokens.get(pos), Some(Token::Ident(_)))
+    if !matches!(tokens.get(pos), Some(Token::Ident(name)) if parser_common::starts_like_a_name(name))
         || tokens.get(pos + 1) != Some(&Token::LParen)
     {
         return false;

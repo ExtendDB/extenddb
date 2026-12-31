@@ -300,6 +300,17 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
         ("#v BETWEEN :v OR :v", "OR", ":v OR :v"),
         ("attribute_exists(pk AND", "AND", "pk AND"),
         ("status", "<EOF>", "status"),
+        // Measured 2026-12-30 (us-east-1), Scan and PutItem, each twice.
+        ("(a) AND #v = :v", "AND", ") AND #v"),
+        ("NOT (a) AND #v = :v", "AND", ") AND #v"),
+        ("a = :v AND (a)", "<EOF>", ")"),
+        ("(a b) = :v", "b", "a b)"),
+        ("1(a) = :v", "1", "1("),
+        ("0(a) = :v", "0", "0("),
+        ("a = :v AND 9(b)", "9", "AND 9("),
+        ("1(status) = :v", "1", "1("),
+        ("a b   ", "b", "a b   "),
+        ("a b c  ", "b", "a b c"),
     ] {
         let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
         let want = format!(
@@ -337,6 +348,51 @@ fn the_classified_parse_tells_a_syntax_error_from_the_other_refusals() {
                 if msg == "Invalid ConditionExpression: expression nesting depth exceeded"),
             "{src}: got {fault:?}"
         );
+    }
+}
+
+#[test]
+fn a_parenthesised_operand_in_front_of_a_comparator_is_not_a_syntax_error() {
+    // The service reads these (measured 2026-12-30), so a reserved word
+    // elsewhere in the text answers first: the refusal is the other variant.
+    for src in [
+        "(a) = :v",
+        "(:v) = a",
+        "(size(a)) = :n",
+        "(a) < :v",
+        "(a) BETWEEN :v AND :v",
+        "(a) IN (:v)",
+        "size((a)) = :n",
+        "attribute_exists((a))",
+        "a IN ((:v))",
+    ] {
+        let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150);
+        assert!(
+            !matches!(fault, Err(ConditionFault::Syntax(_))),
+            "{src}: got {fault:?}"
+        );
+    }
+    // A group around a call is still a group.
+    assert!(parse("(attribute_exists(a))").is_ok());
+}
+
+#[test]
+fn redundant_parentheses_do_not_count_the_parenthesis_of_a_call_or_an_in_list() {
+    // Measured 2026-12-30 (us-east-1), Scan, each twice.
+    let message = |src: &str| {
+        let fault = parse_condition_classified(&tokenize(src).unwrap(), src, 150).unwrap_err();
+        DynamoDbError::from(fault).to_string()
+    };
+    for src in [
+        "size(((a))) = :n",
+        "a IN (((:v)))",
+        "a IN (:v, ((:v)))",
+        "((a)) = :v",
+    ] {
+        assert!(message(src).contains("redundant parentheses"), "{src}");
+    }
+    for src in ["size((a)) = :n", "attribute_exists((a))", "a IN ((:v))"] {
+        assert!(!message(src).contains("redundant parentheses"), "{src}");
     }
 }
 

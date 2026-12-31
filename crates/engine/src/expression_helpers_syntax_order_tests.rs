@@ -99,6 +99,30 @@ fn a_key_condition_answers_the_syntax_error_ahead_of_a_reserved_word() {
 }
 
 #[test]
+fn a_reserved_word_answers_ahead_of_the_refusals_that_are_no_syntax_error() {
+    // Measured 2026-12-30 (us-east-1), Scan and PutItem, each twice. The
+    // service reads each of these, so the reserved word is the answer.
+    let kind = ExpressionKind::Condition;
+    let label = "ConditionExpression";
+    for expr in [
+        "status = (:v)",
+        "(a) = :v AND status = :v",
+        "(:v) = a AND status = :v",
+        "(size(a)) = :v AND status = :v",
+        "size((a)) = :v AND status = :v",
+        "attribute_exists((a)) AND status = :v",
+        "a IN ((:v)) AND status = :v",
+    ] {
+        assert_eq!(condition(expr, kind), reserved(label, "status"), "{expr}");
+    }
+    // A syntax error still comes first.
+    assert_eq!(
+        condition("(a) AND status = :v", kind),
+        syntax(label, "AND", ") AND status")
+    );
+}
+
+#[test]
 fn without_the_reserved_word_check_a_syntax_error_still_answers() {
     let limits = LimitsConfig {
         enforce_reserved_keywords: false,

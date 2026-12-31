@@ -162,7 +162,7 @@ fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
         .flatten()
     {
         let start = if pos == 0 { 0 } else { spans[first].start };
-        let end = if pos >= tokens.len() {
+        let end = if pos + 1 >= tokens.len() {
             source.len()
         } else {
             spans[last].end

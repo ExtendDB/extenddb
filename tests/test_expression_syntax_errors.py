@@ -6,13 +6,17 @@
 Amazon DynamoDB answers every grammar fault with ``Invalid <Kind>: Syntax
 error; token: "<t>", near: "<window>"``. The token is the one where the
 grammar stops, or ``<EOF>``, and the window runs from the token before it to
-the token after it. The tokenizer reads ``0`` as a number of its own. The
+the token after it. The tokenizer reads ``0`` as a number of its own. A name that starts with a
+digit is no function name: ``1(a)`` stops at the ``1``. A window that ends the
+source keeps its trailing whitespace. A parenthesised operand in front of a
+comparator, and a call or IN list that holds one group, are no syntax error
+and no redundant parentheses. The
 syntax error and redundant parentheses come ahead of a reserved word. On
 PutItem, UpdateItem and DeleteItem the message starts with ``1 validation
 error detected: ``.
 
 Every expected text was measured against Amazon DynamoDB (us-east-1) on
-2026-12-24, each request twice with the same answer, with no item stored
+2026-12-24 and 2026-12-30, each request twice with the same answer, with no item stored
 under the key. Each ``#x`` in an expression is defined as ``x`` and each
 ``:x`` as an S value, ``:n`` as the N value 1. The projection requests
 send no values.
@@ -68,6 +72,27 @@ FILTER_ROWS = [
     ("a = 10", "Invalid FilterExpression: Syntax error; token: \"10\", near: \"= 10\""),
     ("a = 0", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"= 0\""),
     ("#v = :v AND ((status = :v))", "Invalid FilterExpression: The expression has redundant parentheses;"),
+    ("(a) = :v AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(:v) = a AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(size(a)) = :n AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(a) < :v AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(a) AND status = :v", "Invalid FilterExpression: Syntax error; token: \"AND\", near: \") AND status\""),
+    ("a = :v AND (a)", "Invalid FilterExpression: Syntax error; token: \"<EOF>\", near: \")\""),
+    ("NOT (a) AND status = :v", "Invalid FilterExpression: Syntax error; token: \"AND\", near: \") AND status\""),
+    ("(a b) = :v AND status = :v", "Invalid FilterExpression: Syntax error; token: \"b\", near: \"a b)\""),
+    ("(a) BETWEEN :v AND :v AND zone = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: zone"),
+    ("size((a)) = :n AND zone = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: zone"),
+    ("attribute_exists((a)) AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("a IN ((:v)) AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("size(((a))) = :n AND zone = :v", "Invalid FilterExpression: The expression has redundant parentheses;"),
+    ("((a)) = :v AND status = :v", "Invalid FilterExpression: The expression has redundant parentheses;"),
+    ("a b   ", "Invalid FilterExpression: Syntax error; token: \"b\", near: \"a b   \""),
+    ("a b c  ", "Invalid FilterExpression: Syntax error; token: \"b\", near: \"a b c\""),
+    ("1(a) = :v", "Invalid FilterExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("0(a) = :v", "Invalid FilterExpression: Syntax error; token: \"0\", near: \"0(\""),
+    ("a = :v AND 9(b)", "Invalid FilterExpression: Syntax error; token: \"9\", near: \"AND 9(\""),
+    ("1(status) = :v", "Invalid FilterExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("a1(b) = :v", "Invalid FilterExpression: Invalid function name; function: a1"),
 ]
 
 CONDITION_ROWS = [
@@ -85,6 +110,12 @@ CONDITION_ROWS = [
     ("attribute_exists()", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \")\", near: \"()\""),
     ("((status = :v))", "1 validation error detected: Invalid ConditionExpression: The expression has redundant parentheses;"),
     ("status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(a) = :v AND status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("size((a)) = :v AND status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("attribute_exists((a)) AND status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("1(a) = :v", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("a b  ", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"b\", near: \"a b  \""),
+    ("(a) AND status = :v", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"AND\", near: \") AND status\""),
 ]
 
 UPDATE_ROWS = [
@@ -124,6 +155,11 @@ UPDATE_ROWS = [
     ("SET status = :v", "1 validation error detected: Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: status"),
     ("SET status", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"status\""),
     ("SET a = status", "1 validation error detected: Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("SET a b  ", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"b\", near: \"a b  \""),
+    ("SET a = 1(:v)", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"1\", near: \"= 1(\""),
+    ("SET a = list_append(1(b), :v)", "1 validation error detected: Invalid UpdateExpression: Syntax error; token: \"1\", near: \"(1(\""),
+    ("SET a = if_not_exists(b, ((:v))) REMOVE zone", "1 validation error detected: Invalid UpdateExpression: The expression has redundant parentheses;"),
+    ("SET a = if_not_exists(b, (((:v)))) REMOVE zone", "1 validation error detected: Invalid UpdateExpression: The expression has redundant parentheses;"),
 ]
 
 KEY_CONDITION_ROWS = [
@@ -141,6 +177,10 @@ KEY_CONDITION_ROWS = [
     ("((status = :p))", "Invalid KeyConditionExpression: The expression has redundant parentheses;"),
     ("pk = :p AND ((status = :s))", "Invalid KeyConditionExpression: The expression has redundant parentheses;"),
     ("status = :p", "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("(pk) = :p AND status = :s", "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("pk = :p AND sk :s  ", "Invalid KeyConditionExpression: Syntax error; token: \":s\", near: \"sk :s  \""),
+    ("1(pk) = :p", "Invalid KeyConditionExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("pk = :p AND (sk) AND status = :s", "Invalid KeyConditionExpression: Syntax error; token: \"AND\", near: \") AND status\""),
 ]
 
 GET_PROJECTION_ROWS = [
@@ -166,6 +206,8 @@ GET_PROJECTION_ROWS = [
     ("status", "Invalid ProjectionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
     ("01", "Invalid ProjectionExpression: Syntax error; token: \"0\", near: \"01\""),
     ("l[01]", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \"01]\""),
+    ("a.1 ", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \".1 \""),
+    ("a b  ", "Invalid ProjectionExpression: Syntax error; token: \"b\", near: \"a b  \""),
 ]
 
 QUERY_PROJECTION_ROWS = [
@@ -183,6 +225,12 @@ OPERATION_ROWS = [
     ("scan_projection", "a.1", "Invalid ProjectionExpression: Syntax error; token: \"1\", near: \".1\""),
     ("batch_get_item", "a,,b", "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""),
     ("transact_get_items", "some-name", "Invalid ProjectionExpression: Syntax error; token: \"-\", near: \"some-name\""),
+    ("delete_item", "(a) = :v AND status = :v", "1 validation error detected: Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("delete_item", "1(a) = :v", "1 validation error detected: Invalid ConditionExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("transact_condition_check", "(a) = :v AND status = :v", "Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("transact_condition_check", "1(a) = :v", "Invalid ConditionExpression: Syntax error; token: \"1\", near: \"1(\""),
+    ("query_filter", "(a) = :v AND status = :v", "Invalid FilterExpression: Attribute name is a reserved keyword; reserved keyword: status"),
+    ("query_filter", "1(a) = :v", "Invalid FilterExpression: Syntax error; token: \"1\", near: \"1(\""),
 ]
 
 
