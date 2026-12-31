@@ -55,7 +55,9 @@ pub async fn handle_transact_write_items(
 /// (see `partiql::write::compared_member`).
 ///
 /// Classic writes check the exact decimal vector bound. PartiQL checks for
-/// finite `f32` components, with or without a request token.
+/// finite `f32` components, with or without a request token. A false
+/// `strict_vector_bound` also marks a PartiQL write, whose `Update` members
+/// are sized on the finished item and not by their statement.
 ///
 /// # Errors
 ///

@@ -21,26 +21,32 @@ Dual-target against Amazon DynamoDB and extenddb.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
 
-# The at-limit cases need the PostgreSQL or SQLite storage layer, which size the
-# finished item as the service does. The Cassandra layer sizes it against a
-# fixed 409,600 bytes and the MongoDB layer applies no limit on updates (see
-# docs/differences-from-dynamodb.md).
-on_default_backends_only = pytest.mark.skipif(
-    os.environ.get("EXTENDDB_TEST_BACKEND", "") in {"mongodb", "cassandra"},
-    reason="UpdateItem is sized on the finished item (Cassandra) or unbounded (MongoDB); "
-    "see docs/differences-from-dynamodb.md",
-)
-
 MAX = 409_600
 UPDATE_WORDING = "Item size to update has exceeded the maximum allowed size"
 OVERSIZED = "SET c = if_not_exists(c, :v)"
+
+
+@pytest.fixture(scope="module")
+def vector_table(dynamodb_client):
+    """A table keyed on a string pk, with a 4 dimension vector index on emb."""
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+        VectorIndexes=[{
+            "IndexName": "vix",
+            "VectorAttribute": {"AttributeName": "emb"},
+            "Dimensions": 4,
+            "DistanceFunction": "COSINE",
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
+        }],
+    ) as name:
+        yield name
 
 
 @pytest.fixture(scope="module")
@@ -104,7 +110,6 @@ class TestTransactedUpdateStatementRule:
         got = dynamodb_client.get_item(TableName=table, Key={"pk": {"S": "u1"}}, ConsistentRead=True)
         assert got["Item"]["c"] == {"S": "x"}
 
-    @on_default_backends_only
     @pytest.mark.parametrize("expr,size", [
         ("SET c = if_not_exists(c, :v)", MAX - 1),
         ("SET cccccccccc = if_not_exists(cccccccccc, :v)", MAX - 10),
@@ -112,7 +117,6 @@ class TestTransactedUpdateStatementRule:
     def test_statement_at_the_limit_runs(self, dynamodb_client, table, expr, size):
         self._run(dynamodb_client, table, _txn_update({"S": "u1"}, expr, size))
 
-    @on_default_backends_only
     def test_the_limit_holds_for_each_update_not_the_sum(self, dynamodb_client, table):
         self._run(
             dynamodb_client, table,
@@ -203,3 +207,35 @@ class TestTransactedUpdateStatementRule:
             _txn_update({"S": "u1"}, OVERSIZED, MAX),
             {"Put": {"Item": {"pk": {"S": "u3"}, "gk": {"N": "1"}}}},
         )
+
+    @pytest.mark.parametrize("expr,extra", [
+        ("SET c = if_not_exists(c, :v), pk.a = :v", {}),
+        (OVERSIZED, {"ConditionExpression": "attribute_exists(pk.a)"}),
+    ], ids=["path-in-set", "path-in-condition"])
+    def test_it_comes_ahead_of_its_own_path_into_a_key(self, dynamodb_client, table, expr, extra):
+        self._assert_update_wording(dynamodb_client, table, _txn_update({"S": "u1"}, expr, MAX, **extra))
+
+
+class TestTransactedUpdateStatementRuleWithVectors:
+    """A vector fault of an earlier Put holds back the paths of later items, not the sizing."""
+
+    def _reasons(self, client, table, *items):
+        for item in items:
+            for op in item.values():
+                op.setdefault("TableName", table)
+        with pytest.raises(ClientError) as exc_info:
+            client.transact_write_items(TransactItems=list(items))
+        return exc_info.value.response
+
+    @pytest.mark.parametrize("earlier,wording", [
+        ({"Put": {"Item": {"pk": {"S": "v2"}, "emb": {"L": [{"N": "1"}, {"N": "2"}]}}}}, True),
+        ({"Update": {"Key": {"pk": {"S": "v2"}}, "UpdateExpression": "SET emb = :e",
+                     "ExpressionAttributeValues": {":e": {"L": [{"N": "1"}, {"N": "2"}]}}}}, False),
+    ], ids=["put", "update"])
+    def test_an_earlier_vector_fault(self, dynamodb_client, vector_table, earlier, wording):
+        err = self._reasons(dynamodb_client, vector_table, earlier, _txn_update({"S": "v1"}, OVERSIZED, MAX))
+        if wording:
+            assert (err["Error"]["Code"], err["Error"]["Message"]) == ("ValidationException", UPDATE_WORDING)
+        else:
+            assert err["Error"]["Code"] == "TransactionCanceledException"
+            assert [r["Code"] for r in err["CancellationReasons"]] == ["ValidationError", "None"]
