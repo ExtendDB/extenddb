@@ -22,9 +22,9 @@ use super::{
 /// row after row. DELETING is admitted beside ACTIVE in both directions, the
 /// way the service runs its ordinary TTL rules in the window (measured
 /// 2026-10-25): the write lands on the row and leaves the status alone. A
-/// CREATING table keeps `TableNotActive` and a missing one `TableNotFound`,
-/// ExtendDB's current answers: the service answers `ResourceNotFoundException`
-/// for a CREATING table (measured 2026-11-20).
+/// CREATING table keeps `TableNotActive` and a missing one `TableNotFound`;
+/// the engine turns a CREATING refusal into the service's answer for the
+/// table's age and kind (#1455).
 #[tokio::test]
 async fn update_ttl_by_table_status() {
     // (status of `TABLE`, table named, the calls' `enabled` in order, the
@@ -190,6 +190,97 @@ async fn update_ttl_disable_during_the_window_sends_no_drop_index() {
     );
     drop(ctx);
     assert_disabled_without_drop_index(&s, &built).await;
+
+    s.cleanup().await;
+}
+
+/// UpdateTimeToLive on a CREATING table, through the engine handler, gets the
+/// service's answers (measured 2026-12-30, two tables each). The enable
+/// reaches the storage refusal, the disable the TTL state check. A table less
+/// than 2 s old answers both forms as missing. An older one answers the enable
+/// `Table <name> is being created` and the disable `TimeToLive is already
+/// disabled`. A restore target answers both forms as still in use.
+#[tokio::test]
+async fn update_ttl_on_a_creating_table_gets_the_service_answers() {
+    use extenddb_core::error::DynamoDbError;
+    if base_conn().is_none() {
+        return skip("update_ttl_on_a_creating_table_gets_the_service_answers");
+    }
+    let s = scratch().await;
+    create_table_named(&s, TABLE).await;
+    let set = |sql: &'static str| {
+        let catalog = s.catalog.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(ACCOUNT)
+                .bind(TABLE)
+                .execute(&catalog)
+                .await
+                .expect(sql);
+        }
+    };
+    let ctx = engine_context(&s);
+    let send = |enabled: bool| {
+        extenddb_engine::handle_update_time_to_live(
+            json!({"TableName": TABLE,
+                   "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
+            &ctx,
+        )
+    };
+    let in_use = "Attempt to change a resource which is still in use";
+    let created = format!("{in_use}: Table {TABLE} is being created");
+
+    set(
+        "UPDATE tables SET table_status = 'CREATING', creation_date_time = now() \
+         WHERE account_id = $1 AND table_name = $2",
+    )
+    .await;
+    for enabled in [true, false] {
+        let err = send(enabled).await.expect_err("refused while CREATING");
+        assert!(
+            matches!(&err, DynamoDbError::ResourceNotFoundException(_)),
+            "new, Enabled {enabled}: {err:?}"
+        );
+    }
+
+    set(
+        "UPDATE tables SET creation_date_time = now() - interval '10 seconds' \
+         WHERE account_id = $1 AND table_name = $2",
+    )
+    .await;
+    let err = send(true).await.expect_err("enable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ResourceInUseException(m) if *m == created),
+        "old, enable: {err:?}"
+    );
+    let err = send(false)
+        .await
+        .expect_err("disable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m == "TimeToLive is already disabled"),
+        "old, disable: {err:?}"
+    );
+
+    set(
+        "INSERT INTO table_restores (table_id, source_backup_arn, source_table_arn, \
+         restore_date_time, status, kind, owner_generation, heartbeat_at) \
+         SELECT table_id, 'arn:b', 'arn:t', now(), 'RUNNING', 'manifest', 1, now() FROM tables \
+         WHERE account_id = $1 AND table_name = $2",
+    )
+    .await;
+    for enabled in [true, false] {
+        let err = send(enabled).await.expect_err("refused while restoring");
+        assert!(
+            matches!(&err, DynamoDbError::ResourceInUseException(m) if m == in_use),
+            "restore target, Enabled {enabled}: {err:?}"
+        );
+    }
+    drop(ctx);
+    assert_eq!(
+        status_of(&s.catalog, TABLE).await.as_deref(),
+        Some("CREATING")
+    );
 
     s.cleanup().await;
 }
