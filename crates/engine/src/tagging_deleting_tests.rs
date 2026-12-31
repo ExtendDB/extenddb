@@ -141,8 +141,6 @@ async fn a_write_that_changes_no_tag_is_served_on_a_deleting_table() {
             false,
         ),
         ("UntagResource", untag(vec!["k1"]), false),
-        ("TagResource", tags(vec![]), false),
-        ("UntagResource", untag(vec![]), false),
         ("UntagResource", untag(vec!["absent", "k1"]), false),
     ];
     for (op, body, expected) in rows {
@@ -151,6 +149,18 @@ async fn a_write_that_changes_no_tag_is_served_on_a_deleting_table() {
             expected,
             "{op} {body}"
         );
+    }
+    // An empty list is refused ahead of the DELETING refusal (#1237).
+    for (op, body) in [
+        ("TagResource", tags(vec![])),
+        ("UntagResource", untag(vec![])),
+    ] {
+        match call(&ctx, op, body).await {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert!(m.starts_with("Atleast one Tag"), "{op}: {m}");
+            }
+            other => panic!("{op}: {other:?}"),
+        }
     }
     let listed = call(&ctx, "ListTagsOfResource", json!({"ResourceArn": arn}))
         .await
