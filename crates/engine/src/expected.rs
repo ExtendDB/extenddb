@@ -18,6 +18,7 @@ use extenddb_core::types::{
 use extenddb_core::validation::number::operations::{expected_value, single_write};
 
 use crate::older_form::COMPARISON_OPERATORS;
+use extenddb_core::map_order::hash_map_order;
 
 /// Desugar a legacy `Expected` map into a condition expression AST and maps.
 ///
@@ -209,50 +210,49 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
 
 /// The answer to `err`, the refusal of [`desugar_expected`], in the older form
 /// of a request of 128 JSON levels or more. There the service checks one
-/// entry after another in name order, each entry's fields and then the depth
-/// of its values. So a value nested past the limit in an entry comes ahead
-/// of a field fault in a later entry, where [`desugar_expected`] checks the
-/// fields of every entry first (measured 2026-12-24 on `PutItem`,
-/// `UpdateItem` and `DeleteItem`, also on a table that does not exist: `a`
-/// with a `Value` of 62 maps beside `z` holding `{}`, `Exists` true and no
-/// `Value`, or `Exists` false and a `Value`). Any other `err` stays as it is.
+/// entry after another in the order [`hash_map_order`] gives, each entry's
+/// fields and then the depth of its values. So a value nested past the limit
+/// in an entry comes ahead of a field fault in a later entry, where
+/// [`desugar_expected`] checks the fields of every entry first (measured
+/// 2026-12-24 and 2026-12-31 on `PutItem`, `UpdateItem` and `DeleteItem`, also
+/// on a table that does not exist: `ca` with a `Value` of 62 maps beside `d`
+/// holding `{}` gives `d`'s text, and the reverse gives the nesting text).
+/// `expected` holds the entries in the order of the request. Any other `err`
+/// stays as it is.
 ///
 /// shortcut: only the depth of an earlier entry is placed ahead; its numbers
-/// and value count were not measured in this form.
+/// and value count come ahead too on the service (#3123).
 #[must_use]
 pub fn older_form_expected_fault(
-    expected: &HashMap<String, ExpectedAttributeValue>,
+    expected: &[(String, ExpectedAttributeValue)],
     err: DynamoDbError,
 ) -> DynamoDbError {
-    let mut sorted: Vec<_> = expected.iter().collect();
-    sorted.sort_by_key(|(name, _)| *name);
-    let Some((i, Err(fault))) = sorted
-        .iter()
-        .map(|(name, entry)| check_shape(name, entry))
-        .enumerate()
-        .find(|(_, shape)| shape.is_err())
-    else {
-        return err;
-    };
-    let same = matches!(
-        (&fault, &err),
-        (DynamoDbError::ValidationException(a), DynamoDbError::ValidationException(b)) if a == b
-    );
-    if !same {
+    let field_fault = expected.iter().any(|(name, entry)| {
+        matches!(
+            (check_shape(name, entry), &err),
+            (Err(DynamoDbError::ValidationException(a)), DynamoDbError::ValidationException(b)) if a == *b
+        )
+    });
+    if !field_fault {
         return err;
     }
-    sorted[..i]
-        .iter()
-        .flat_map(|(_, entry)| {
-            entry
-                .value
-                .iter()
-                .chain(entry.attribute_value_list.iter().flatten())
-        })
-        .find_map(|value| {
-            extenddb_core::validation::validate_expression_value_nesting_depth(value).err()
-        })
-        .map_or(err, prefixed)
+    let entries = expected.iter().map(|(name, entry)| (name.as_str(), entry));
+    for (name, entry) in hash_map_order(entries) {
+        if let Err(fault) = check_shape(name, entry) {
+            return fault;
+        }
+        let deep = entry
+            .value
+            .iter()
+            .chain(entry.attribute_value_list.iter().flatten())
+            .find_map(|value| {
+                extenddb_core::validation::validate_expression_value_nesting_depth(value).err()
+            });
+        if let Some(deep) = deep {
+            return prefixed(deep);
+        }
+    }
+    err
 }
 
 /// A `ValidationException` of a check of an `Expected` value, with the prefix
@@ -308,12 +308,14 @@ fn desugar_one(
 ) -> Result<Expr, DynamoDbError> {
     let path = &Expr::Path(vec![PathElement::Attribute(attr_name.to_owned())]);
     // Case 1: Exists. [`check_shape`] leaves `Exists: true` with a `Value`
-    // and `Exists: false` without one.
+    // and `Exists: false` without one. `Exists: true` without a `Value` is
+    // refused here too, so the write never runs under a negated condition.
     if let Some(exists) = expected.exists {
-        debug_assert!(
-            !exists || expected.value.is_some(),
-            "check_shape refuses Exists true without a Value"
-        );
+        if exists && expected.value.is_none() {
+            return Err(single_write(format!(
+                "{NO_VALUE_WITH_EXISTS_TRUE}{attr_name}"
+            )));
+        }
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
             check_value(val)?;

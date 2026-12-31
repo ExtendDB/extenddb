@@ -953,8 +953,35 @@ class TestNestingDepth:
         # The request body holds 128 JSON levels or more.
         pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
         # There each entry's fields and then the depth of its values come
-        # ahead of the next entry, in name order, and the field texts lose
-        # the prefix (us-east-1, 2026-12-24, each request twice).
+        # ahead of the next entry, in Java HashMap order, and the field texts
+        # lose the prefix (us-east-1, 2026-12-24 and 2026-12-31, each request
+        # twice). `a` comes before `z`, `d` before `ca`, and `q` before `b`.
+        pytest.param(
+            {"ca": {"Value": _deep_map(62)}, "d": {}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: d"),
+            id="hash-order-value-maps-62-then-empty",
+        ),
+        pytest.param({"d": {"Value": _deep_map(62)}, "ca": {}}, EXPECTED_NESTED_BARE, id="hash-order-empty-after-value-maps-62"),
+        pytest.param(
+            {"d": {"Value": _deep_map(62)}, "ca": {"Exists": True}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-exists-true-after-value-maps-62",
+        ),
+        pytest.param(
+            {"b": {"Exists": True}, "q": {"Exists": True, "Value": _deep_map(62)}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-exists-true-after-exists-value-maps-62",
+        ),
+        pytest.param(
+            {"ca": {"Exists": True}, "b": {}, "d": {"Value": _deep_map(62)}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-three-entries",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(62)]}, "z": {}},
+            EXPECTED_NESTED_BARE,
+            id="list-maps-62-then-empty",
+        ),
         pytest.param(
             {"a": {"Value": _deep_map(62)}, "z": {"Exists": True}},
             EXPECTED_NESTED_BARE,
@@ -1095,6 +1122,37 @@ class TestNestingDepth:
         err = ei.value.response["Error"]
         assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
         assert (err["Code"], err["Message"]) == answer
+
+    @pytest.mark.parametrize("missing", [False, True], ids=["table", "missing-table"])
+    @pytest.mark.parametrize(
+        ("wrappers", "answer"),
+        [(33, EXPECTED_NESTED), (62, EXPECTED_NESTED_BARE)],
+    )
+    def test_attribute_updates_nesting_comes_ahead_of_an_expected_field_fault(
+        self, dynamodb_client_no_validation, nest_table, missing, wrappers, answer
+    ):
+        # An AttributeUpdates value nested past the limit beside an Expected
+        # entry of {"Exists": true} gets the nesting text, also on a table
+        # that does not exist (us-east-1, 2026-12-24 and 2026-12-31, each
+        # request twice).
+        client = dynamodb_client_no_validation
+        table = "extenddb-test-missing-" + uuid.uuid4().hex[:12] if missing else nest_table
+        item = {"pk": {"S": "exp-au-" + uuid.uuid4().hex[:8]}, "a": {"S": "x"}}
+        if not missing:
+            client.put_item(TableName=table, Item=item)
+        with pytest.raises(ClientError) as ei:
+            client.update_item(
+                TableName=table,
+                Key={"pk": item["pk"]},
+                AttributeUpdates={"x": {"Action": "PUT", "Value": self._deep_map(wrappers)}},
+                Expected={"z": {"Exists": True}},
+            )
+        err = ei.value.response["Error"]
+        assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert (err["Code"], err["Message"]) == answer
+        if not missing:
+            stored = client.get_item(TableName=table, Key={"pk": item["pk"]}, ConsistentRead=True)
+            assert stored["Item"] == item
 
     def test_transact_write_items_condition_check_deep_eav_accepted(
         self, dynamodb_client, nest_table

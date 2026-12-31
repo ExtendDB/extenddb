@@ -106,9 +106,10 @@ fn exists_faults_empty_entry_and_unknown_operator_get_the_measured_text() {
 
 /// In the older form an entry's value nested past the limit comes ahead of a
 /// field fault in a later entry, and a field fault comes ahead of the depth
-/// of its own value and of a later entry's (measured 2026-12-24 on
-/// `PutItem`, `UpdateItem` and `DeleteItem` with values of 62 maps, each
-/// request twice).
+/// of its own value and of a later entry's. The entries come in Java
+/// `HashMap` order: `a` before `z`, `d` before `ca`, `q` before `b`, and `d`,
+/// `ca`, `b` for three (measured 2026-12-24 and 2026-12-31 on `PutItem`,
+/// `UpdateItem` and `DeleteItem` with values of 62 maps, each request twice).
 #[test]
 fn the_older_form_puts_an_earlier_deep_value_ahead_of_a_field_fault() {
     const PREFIX: &str = "1 validation error detected: One or more parameter values were invalid: ";
@@ -123,17 +124,24 @@ fn the_older_form_puts_an_earlier_deep_value_ahead_of_a_field_fault() {
         ..tested
     };
     let deep_entry = make_expected(None, None, Some(deep.clone()));
-    let answer = |map: &HashMap<String, ExpectedAttributeValue>| {
-        let err = desugar_expected(map, ConditionalOperator::And).expect_err("refused");
-        message(Err(older_form_expected_fault(map, err)))
+    let deep_list = make_expected(Some("EQ"), Some(vec![deep.clone()]), None);
+    let empty = make_expected(None, None, None);
+    let answer = |entries: &[(&str, &ExpectedAttributeValue)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, entry)| ((*name).to_owned(), (*entry).clone()))
+            .collect();
+        let map: HashMap<_, _> = entries.iter().cloned().collect();
+        let err = desugar_expected(&map, ConditionalOperator::And).expect_err("refused");
+        message(Err(older_form_expected_fault(&entries, err)))
     };
     for (z, text) in [
         (
-            exists(true, make_expected(None, None, None)),
+            exists(true, empty.clone()),
             "Value must be provided when Exists is true for Attribute: z",
         ),
         (
-            make_expected(None, None, None),
+            empty.clone(),
             "Value must be provided when Exists is null for Attribute: z",
         ),
         (
@@ -141,35 +149,66 @@ fn the_older_form_puts_an_earlier_deep_value_ahead_of_a_field_fault() {
             "Value cannot be used when Exists is false for Attribute: z",
         ),
     ] {
-        let after = HashMap::from([
-            ("a".to_owned(), deep_entry.clone()),
-            ("z".to_owned(), z.clone()),
-        ]);
-        assert_eq!(answer(&after), NEST, "{z:?} after a deep value");
-        let before = HashMap::from([
-            ("a".to_owned(), z.clone()),
-            ("z".to_owned(), deep_entry.clone()),
-        ]);
         assert_eq!(
-            answer(&before),
+            answer(&[("a", &deep_entry), ("z", &z)]),
+            NEST,
+            "{z:?} after a deep value"
+        );
+        assert_eq!(
+            answer(&[("a", &z), ("z", &deep_entry)]),
             format!("{PREFIX}{}", text.replace(": z", ": a")),
             "{z:?} before"
         );
     }
-    let own = HashMap::from([(
-        "a".to_owned(),
-        exists(false, make_expected(None, None, Some(deep))),
-    )]);
+    let own = exists(false, make_expected(None, None, Some(deep.clone())));
     assert_eq!(
-        answer(&own),
+        answer(&[("a", &own)]),
         format!("{PREFIX}Value cannot be used when Exists is false for Attribute: a")
     );
-    // An error that is not the first field fault stays as it is.
+    // An earlier `AttributeValueList` of 62 maps comes ahead too.
+    assert_eq!(answer(&[("a", &deep_list), ("z", &empty)]), NEST);
+    assert_eq!(
+        answer(&[("z", &deep_list), ("a", &empty)]),
+        format!("{PREFIX}Value must be provided when Exists is null for Attribute: a")
+    );
+    // Hash order, where it differs from name order.
+    let exists_true = exists(true, empty.clone());
+    let deep_true = exists(true, make_expected(None, None, Some(deep)));
+    for (entries, text) in [
+        (
+            vec![("ca", &deep_entry), ("d", &empty)],
+            "Value must be provided when Exists is null for Attribute: d",
+        ),
+        (vec![("d", &deep_entry), ("ca", &empty)], ""),
+        (vec![("d", &deep_entry), ("ca", &exists_true)], ""),
+        (
+            vec![("ca", &deep_entry), ("d", &exists_true)],
+            "Value must be provided when Exists is true for Attribute: d",
+        ),
+        (
+            vec![("b", &deep_true), ("q", &empty)],
+            "Value must be provided when Exists is null for Attribute: q",
+        ),
+        (vec![("b", &exists_true), ("q", &deep_true)], ""),
+        (
+            vec![("b", &deep_entry), ("ca", &empty), ("d", &empty)],
+            "Value must be provided when Exists is null for Attribute: d",
+        ),
+        (
+            vec![("ca", &exists_true), ("b", &empty), ("d", &deep_entry)],
+            "",
+        ),
+    ] {
+        let expected = if text.is_empty() {
+            NEST.to_owned()
+        } else {
+            format!("{PREFIX}{text}")
+        };
+        assert_eq!(answer(&entries), expected, "{entries:?}");
+    }
+    // An error that is not a field fault stays as it is.
     let other = DynamoDbError::ValidationException("other".to_owned());
-    let after = HashMap::from([
-        ("a".to_owned(), deep_entry),
-        ("z".to_owned(), make_expected(None, None, None)),
-    ]);
+    let after = vec![("a".to_owned(), deep_entry), ("z".to_owned(), empty)];
     assert_eq!(
         message(Err(older_form_expected_fault(&after, other))),
         "other"

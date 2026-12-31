@@ -198,6 +198,16 @@ pub(crate) async fn handle_update_item_with(
     )
     .map_err(single_item_write_prefix)?;
 
+    // An `AttributeUpdates` value nested past the limit comes ahead of an
+    // `Expected` field fault and of the table lookup (measured 2026-12-31: a
+    // PUT of 33 or 62 maps beside `{"Exists": true}` gets the nesting text on
+    // a table that does not exist). The `Key` depth of #2499 stays after.
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::number::operations::single_write_values_nesting(
+            updates.values().filter_map(|u| u.value.as_ref()),
+        )?;
+    }
+
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
     // UpdateExpression: a request with a defect in each reports the

@@ -16,7 +16,6 @@ use extenddb_engine::{
     NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE,
 };
 use serde_json::Value;
-use std::collections::HashMap;
 
 use crate::request_parse::nesting_depth;
 
@@ -46,17 +45,20 @@ pub(super) fn expected_nesting_is_bare(older: bool, input: &Value) -> bool {
             .is_none_or(Value::is_null)
 }
 
-/// The `Expected` map of a request in the [`older_form`] (`older`), for
+/// The entries of the `Expected` map of a request in the [`older_form`]
+/// (`older`), in the order of the request (`preserve_order`), for
 /// `extenddb_engine::older_form_expected_fault`. `None` for any other request,
 /// or when the map does not read as one.
 pub(super) fn older_form_expected(
     older: bool,
     input: &Value,
-) -> Option<HashMap<String, ExpectedAttributeValue>> {
+) -> Option<Vec<(String, ExpectedAttributeValue)>> {
     older
-        .then(|| input.get("Expected"))
-        .flatten()
-        .and_then(|expected| serde_json::from_value(expected.clone()).ok())
+        .then(|| input.get("Expected")?.as_object())
+        .flatten()?
+        .iter()
+        .map(|(name, entry)| Some((name.clone(), serde_json::from_value(entry.clone()).ok()?)))
+        .collect()
 }
 
 /// The JSON levels of `input` counted over the members that the operation
