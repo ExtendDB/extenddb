@@ -331,7 +331,7 @@ fn answer(
         let shape = match operation {
             "TagResource" | "UntagResource" | "ListTagsOfResource" => {
                 super::validate_tag_resource_arn_shape(resource)
-                    .and_then(|()| crate::request_tags::validate_request_tags(operation, input))
+                    .and_then(|()| crate::request_tags::validate_tag_contents(operation, input))
             }
             "GetRecords" => {
                 super::stream_scope::check_stream_arn_scope(resource, region).map_err(|_| {
