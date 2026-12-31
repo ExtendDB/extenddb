@@ -107,8 +107,9 @@ fn exists_faults_empty_entry_and_unknown_operator_get_the_measured_text() {
 /// In the older form an entry's value nested past the limit comes ahead of a
 /// field fault in a later entry, and a field fault comes ahead of the depth
 /// of its own value and of a later entry's. The entries come in Java
-/// `HashMap` order: `a` before `z`, `d` before `ca`, `q` before `b`, and `d`,
-/// `ca`, `b` for three (measured 2026-12-24 and 2026-12-31 on `PutItem`,
+/// `HashMap` order: `a` before `z`, `d` before `ca`, `q` before `b`, and `d`
+/// before `ca` and `b`, which share a bucket and keep the request's order
+/// (measured 2026-12-24 and 2026-12-31 on `PutItem`,
 /// `UpdateItem` and `DeleteItem` with values of 62 maps, each request twice).
 #[test]
 fn the_older_form_puts_an_earlier_deep_value_ahead_of_a_field_fault() {

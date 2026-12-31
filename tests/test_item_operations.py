@@ -977,6 +977,20 @@ class TestNestingDepth:
             EXPECTED_NESTED_BARE,
             id="hash-order-three-entries",
         ),
+        # `Aa` and `BB` share a Java hash, so the request's order decides
+        # (us-east-1, 2026-12-31, each request twice).
+        pytest.param({"Aa": {"Value": _deep_map(62)}, "BB": {}}, EXPECTED_NESTED_BARE, id="same-hash-value-maps-62-then-empty"),
+        pytest.param(
+            {"BB": {}, "Aa": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: BB"),
+            id="same-hash-empty-then-value-maps-62",
+        ),
+        pytest.param(
+            {"Aa": {"Exists": True}, "BB": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is true for Attribute: Aa"),
+            id="same-hash-exists-true-then-value-maps-62",
+        ),
+        pytest.param({"BB": {"Value": _deep_map(62)}, "Aa": {"Exists": True}}, EXPECTED_NESTED_BARE, id="same-hash-value-maps-62-then-exists-true"),
         pytest.param(
             {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(62)]}, "z": {}},
             EXPECTED_NESTED_BARE,
