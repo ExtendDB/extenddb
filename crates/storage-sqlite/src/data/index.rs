@@ -85,7 +85,9 @@ pub(crate) async fn delay_behind_queue(
             ));
         }
     }
-    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(table_id).bind(partition);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(table_id)
+        .bind(partition);
     for fragment in &fragments {
         query = query.bind(fragment);
     }
