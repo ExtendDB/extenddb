@@ -407,6 +407,12 @@ def test_a_wrong_type_beside_well_typed_members_is_a_serialization_fault(dynamod
 
 
 LONG = "n" * 65536
+# The name the rows on the order of the service were measured with.
+LONG_A = "a" * 65536
+
+
+def filler(n: int) -> dict:
+    return {f"k{i}": {"S": "v"} for i in range(1, n + 1)}
 
 
 @pytest.mark.parametrize(
@@ -419,6 +425,15 @@ LONG = "n" * 65536
         ({"pk": {"N": "abc"}, "x": in_maps(63)}, NEST),
         ({LONG: {"S": "a"}, "x": in_maps(63)}, TOO_LARGE),
         ({LONG: in_maps(62)}, "1 validation error detected: " + TOO_LARGE),
+        # Not the order of the body: a deep `pk` or `a` comes after these names.
+        ({"pk": in_maps(63), LONG_A: {"S": "x"}}, TOO_LARGE),
+        ({"a": in_maps(63), LONG_A: {"S": "x"}}, TOO_LARGE),
+        ({"pk": in_maps(63), "": {"S": "x"}}, "Empty attribute name"),
+        # The order changes with the number of attributes.
+        ({"d": in_maps(63), LONG_A: {"S": "x"}, **filler(1)}, NEST),
+        ({"d": in_maps(63), LONG_A: {"S": "x"}, **filler(2)}, TOO_LARGE),
+        ({"d": in_maps(63), LONG_A: {"S": "x"}, **filler(11)}, NEST),
+        ({LONG_A: {"S": "x"}, "a": in_maps(63), **filler(11)}, NEST),
     ],
 )
 @pytest.mark.parametrize("operation", ["DeleteItem", "UpdateItem"])
@@ -469,3 +484,12 @@ def test_an_exists_text_in_the_older_form_is_read_as_a_boolean(dynamodb_client, 
         "ValidationException",
         "ExpressionAttributeValues can only be specified when using expressions: ConditionExpression is null",
     )
+
+
+@pytest.mark.parametrize("value", ["ALL_NEW", "UPDATED_NEW"])
+@pytest.mark.parametrize("operation", ["PutItem", "DeleteItem"])
+def test_a_return_values_refusal_comes_ahead_of_the_older_form_key(dynamodb_client, operation, value):
+    member = "Item" if operation == "PutItem" else "Key"
+    body = {"TableName": missing(), member: {"pk": {"S": "a"}, "x": in_maps(63)}, "ReturnValues": value}
+    expected = (400, "ValidationException", "ReturnValues can only be ALL_OLD or NONE")
+    assert answer(dynamodb_client, operation, body) == expected
