@@ -10,6 +10,8 @@ sends each with the same answer. Table ``t`` has HASH ``pk`` (S) and an index
 - No key condition, then an empty legacy ``KeyConditions``, then the Select
   checks, come ahead of a table that does not exist, an index that does not
   exist and a ``ConsistentRead`` on a GSI.
+- A ``TableName`` of a bad length comes ahead of all of them (measured
+  2026-12-31).
 """
 
 from __future__ import annotations
@@ -144,3 +146,61 @@ def test_all_projected_attributes_without_an_index_comes_before_the_table(dynamo
         Select="ALL_PROJECTED_ATTRIBUTES",
         **KEY_CONDITION,
     )
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"KeyConditionExpression": "pk > :v", "ExpressionAttributeValues": {":v": {"S": "a"}}},
+        {"KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}}},
+    ],
+    ids=["range on the HASH key", "legacy KeyConditions"],
+)
+def test_a_select_fault_with_other_key_conditions_comes_before_the_table(dynamodb_client, condition):
+    _refused(
+        dynamodb_client,
+        _projection_beside("only the Count"),
+        TableName=unique_name("qsel-absent"),
+        Select="COUNT",
+        ProjectionExpression="a",
+        **condition,
+    )
+
+
+# Measured on the service in us-east-1 on 2026-12-31, two sends each.
+NAME_FAULTS = [
+    (
+        "",
+        "1 validation error detected: Value at 'TableName' failed to satisfy constraint: "
+        "Member must have length greater than or equal to 1",
+    ),
+    (
+        "ab",
+        "1 validation error detected: Value 'ab' at 'tableName' failed to satisfy "
+        "constraint: Member must have length greater than or equal to 3",
+    ),
+    (
+        "a" * 300,
+        f"1 validation error detected: Value '{'a' * 300}' at 'tableName' failed to "
+        "satisfy constraint: Member must have length less than or equal to 255",
+    ),
+    (
+        "a" * 1025,
+        "1 validation error detected: Value at 'TableName' failed to satisfy constraint: "
+        "Member must have length less than or equal to 1024",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {**KEY_CONDITION, "Select": "COUNT", "ProjectionExpression": "a"},
+        {},
+        {"KeyConditions": {}},
+    ],
+    ids=["Select fault", "no key condition", "empty KeyConditions"],
+)
+@pytest.mark.parametrize("name, message", NAME_FAULTS, ids=["empty", "2", "300", "1025"])
+def test_a_table_name_of_a_bad_length_comes_first(raw_client, name, message, extra):
+    _refused(raw_client, message, TableName=name, **extra)

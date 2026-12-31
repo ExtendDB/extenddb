@@ -3822,7 +3822,7 @@
       ]
     },
     {
-      "name": "table names: Query with a TableName outside the pattern answers ResourceNotFoundException",
+      "name": "table names: Query with a TableName outside the pattern answers the pattern clause",
       "op": "Query",
       "body": {
         "TableName": "bad name!",
@@ -3833,11 +3833,11 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },

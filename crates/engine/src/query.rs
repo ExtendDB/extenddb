@@ -69,7 +69,15 @@ pub async fn handle_query(
     // table and index lookups, a ConsistentRead on a GSI, the key condition
     // checks and the vector index refusal (measured 2026-12-25, two sends
     // each). The empty KeyConditions is refused here, before its desugar
-    // below reports a missing key schema element.
+    // below reports a missing key schema element. A table name of a bad
+    // length comes ahead of both (measured 2026-12-31, two sends each); an
+    // ARN is checked in the request checks.
+    if !input.table_name.starts_with("arn:") {
+        extenddb_core::validation::table_name_length::validate_item_table_name(
+            &input.table_name,
+            &ctx.limits,
+        )?;
+    }
     refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
     validate_select(&input)?;
 

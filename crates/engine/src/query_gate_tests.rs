@@ -584,4 +584,29 @@ async fn select_faults_come_before_the_table_and_index_lookups() {
             "{body}"
         );
     }
+    // A table name of a bad length comes ahead of all of these (measured
+    // 2026-12-31, us-east-1, two sends each).
+    let long = "a".repeat(300);
+    let longer = "a".repeat(1025);
+    let names = [
+        ("", "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned()),
+        ("ab", "1 validation error detected: Value 'ab' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3".to_owned()),
+        (long.as_str(), format!("1 validation error detected: Value '{long}' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255")),
+        (longer.as_str(), "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length less than or equal to 1024".to_owned()),
+    ];
+    for (name, want) in &names {
+        for extra in [faults[0].0.clone(), json!({}), json!({"KeyConditions": {}})] {
+            let base = if extra.get("KeyConditions").is_some() {
+                json!({"TableName": name})
+            } else {
+                with(&absent_table, &json!({"TableName": name}))
+            };
+            for body in [
+                with(&base, &extra),
+                with(&json!({"TableName": name}), &extra),
+            ] {
+                assert_eq!(refusal(&ctx, body.clone()).await, *want, "{body}");
+            }
+        }
+    }
 }
