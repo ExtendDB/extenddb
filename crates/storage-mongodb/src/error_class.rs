@@ -59,7 +59,10 @@ fn is_unreachable(e: &DriverError) -> bool {
 /// status on two paths: the server's authorization path reads key info before
 /// dispatch (`key_info_for_authz`) and the engine reads it again for the
 /// operation itself. Both run the result through `storage_err_to_dynamo`, so
-/// this classification is what the client sees.
+/// this classification is what the client sees. The control plane's reads
+/// use it too: the table document, the index list, the ListTables read and
+/// UpdateTable's billing mode, stream change and attribute definitions reads.
+/// A read after the request has written maps the result with `written`.
 pub(crate) fn catalog_read_err(e: &DriverError) -> StorageError {
     if is_unreachable(e) {
         StorageError::Transient(e.to_string())

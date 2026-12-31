@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A storage backend that cannot be reached answers the control plane with a
-//! retryable 503 ServiceUnavailable, the answer the service documents for a
-//! temporary failure, and a fault after a write keeps the 500. The storage
-//! double fails every table call with the chosen storage error.
+//! 503 ServiceUnavailable, the answer the service documents for a temporary
+//! failure, and an `Internal` fault keeps the 500. The storage double fails
+//! every table call with the chosen storage error. The backends report a
+//! fault after a write as `Internal` (`written`); their own tests pin that.
 
 // Only the table calls of the shared double are used here.
 #[allow(dead_code)]

@@ -460,8 +460,8 @@ fn an_internal_failure_is_still_an_internal_server_error() {
     assert!(matches!(err, DynamoDbError::InternalServerError(_)));
 }
 
-/// A storage backend that cannot be reached gets the 503 CreateTable gives,
-/// which the SDKs retry, not a 500.
+/// A storage backend that cannot be reached gets the 503 CreateTable gives.
+/// The SDKs retry a 500 as they retry a 503; the 503 says nothing applied.
 #[test]
 fn a_fault_that_clears_on_retry_is_service_unavailable() {
     for error in [
@@ -476,6 +476,24 @@ fn a_fault_that_clears_on_retry_is_service_unavailable() {
             }
             other => panic!("{what} answered {other:?}"),
         }
+    }
+}
+
+/// The same faults after the request has written (`written`) keep the 500,
+/// because the change can have applied.
+#[test]
+fn a_fault_after_a_write_is_an_internal_server_error() {
+    for error in [
+        StorageError::Transient("server selection timeout".to_owned()),
+        StorageError::Connection("connection refused".to_owned()),
+        StorageError::SnapshotExpired("snapshot too old".to_owned()),
+    ] {
+        let what = format!("{error:?}");
+        let err = update_table_err_to_dynamo(extenddb_storage::error::written(error), "t");
+        assert!(
+            matches!(err, DynamoDbError::InternalServerError(_)),
+            "{what} answered {err:?}"
+        );
     }
 }
 
