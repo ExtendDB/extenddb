@@ -2,27 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The member constraints of a vector index: checks `validate_one_vector_index`
-//! makes, and that `CreateTable` makes before its GSI throughput check and
-//! before an empty index list.
+//! makes, that `CreateTable` makes before its GSI throughput check, before an
+//! empty index list and before the projection count, and that `UpdateTable`
+//! makes before its billing and index update rules.
 
 use crate::error::DynamoDbError;
 
 /// The member constraints of each vector index of a `CreateTable` request,
-/// at `vectorIndexes.<n>.member` from 1: a missing `Projection`, the index
-/// name, `Dimensions` below 1 and an empty vector attribute name. The service
-/// reports them before the throughput check of a provisioned table's GSI
-/// (measured 2026-12-09 beside a GSI without throughput).
+/// at `vectorIndexes.<n>.member` from 1. The service reports them before the
+/// throughput check of a provisioned table's GSI (measured 2026-12-09 beside a
+/// GSI without throughput), and those of a later index before the projection
+/// count of an earlier one (measured 2026-12-15).
 pub(super) fn validate_vector_index_member_constraints(
     input: &crate::types::CreateTableInput,
 ) -> Result<(), DynamoDbError> {
     for (position, vi) in input.vector_indexes.iter().flatten().enumerate() {
-        let member_path = format!("vectorIndexes.{}.member", position + 1);
-        validate_vector_index_projection_present(vi, &member_path)?;
-        super::validate_index_name(&vi.index_name, &format!("{member_path}.indexName"))?;
-        validate_vector_index_dimensions_at_least_one(vi, &member_path)?;
-        validate_vector_attribute_named(vi)?;
+        validate_vector_index_members(vi, &format!("vectorIndexes.{}.member", position + 1))?;
     }
     Ok(())
+}
+
+/// The member constraints of one vector index at `member_path`: a missing
+/// `Projection`, the index name, `Dimensions` below 1 and an empty vector
+/// attribute name.
+pub(super) fn validate_vector_index_members(
+    vi: &crate::types::VectorIndexSpecification,
+    member_path: &str,
+) -> Result<(), DynamoDbError> {
+    validate_vector_index_projection_present(vi, member_path)?;
+    super::validate_index_name(&vi.index_name, &format!("{member_path}.indexName"))?;
+    validate_vector_index_dimensions_at_least_one(vi, member_path)?;
+    validate_vector_attribute_named(vi)
 }
 
 pub(super) fn validate_vector_index_projection_present(
