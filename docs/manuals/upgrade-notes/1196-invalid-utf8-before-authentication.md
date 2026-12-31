@@ -9,6 +9,5 @@ These bodies still get another answer than DynamoDB gives:
 - a lone surrogate escape, the bytes ED A0 to ED BF, or a bad byte in a member the operation does not read, which DynamoDB serves (#2868)
 - a number outside the double range in a member the operation does not read (#2077)
 - `\u12G4`, NUL, VT or FF in a body of 127 levels or less with no bad string before it, which is refused before authentication (#1433)
-- bytes other than white space after the first value (#1008)
 
 **Who is affected.** A client, a test or an alarm that matches the old answer to these bodies. No catalog migration or configuration change is required.

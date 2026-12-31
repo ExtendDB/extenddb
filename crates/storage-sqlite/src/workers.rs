@@ -472,7 +472,7 @@ async fn next_ready_delay(engine: &SqliteEngine) -> Result<Option<Duration>, Sto
 /// concurrent caller existed. tokio's Mutex, because the guard is held across
 /// awaits.
 #[cfg(test)]
-static DRAIN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static DRAIN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 static INJECT_TRANSIENT_ONCE: std::sync::atomic::AtomicBool =
@@ -510,7 +510,7 @@ async fn apply_pending_row(
 /// (under the write lock). Claim + apply share the transaction, so a crash
 /// rolls back and the rows are retried — at-least-once, and the index writes
 /// are idempotent. Returns the number of rows processed.
-async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError> {
+pub(crate) async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError> {
     let _writer = engine.write_lock.lock().await;
     let mut tx = engine
         .pool
