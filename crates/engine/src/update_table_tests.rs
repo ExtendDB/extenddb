@@ -103,12 +103,127 @@ fn a_stream_change_refuses_its_companions() {
         ),
         (serde_json::json!({}), None),
     ] {
-        assert_eq!(stream_change_companion(&with(&extra)), expected, "{extra}");
+        assert_eq!(
+            stream_change_companion(&with(&extra), true),
+            expected,
+            "{extra}"
+        );
     }
     let no_stream: UpdateTableInput =
         serde_json::from_value(serde_json::json!({"TableName": "t", "BillingMode": "PROVISIONED"}))
             .unwrap();
-    assert_eq!(stream_change_companion(&no_stream), None);
+    assert_eq!(stream_change_companion(&no_stream, true), None);
+    // A table that does not exist (measured 2026-12-24): the sentences stand
+    // except for a billing mode change without ProvisionedThroughput.
+    let missing = |extra: Value| stream_change_companion(&with(&extra), false);
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PAY_PER_REQUEST"})),
+        None
+    );
+    assert_eq!(
+        missing(serde_json::json!({"ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": true})
+        ),
+        Some(protection)
+    );
+    assert_eq!(
+        missing(serde_json::json!({"VectorIndexUpdates": [{"Delete": {"IndexName": "v"}}]})),
+        Some(index)
+    );
+    // Measured 2026-12-30: protection answers ahead of an index WarmThroughput.
+    let warm_update = serde_json::json!({"Update": {
+        "IndexName": "g",
+        "WarmThroughput": {"ReadUnitsPerSecond": 5, "WriteUnitsPerSecond": 5}
+    }});
+    let mut protected = gsi(warm_update.clone());
+    protected["DeletionProtectionEnabled"] = Value::Bool(true);
+    assert_eq!(missing(protected.clone()), Some(protection));
+    assert_eq!(stream_change_companion(&with(&protected), true), Some(warm));
+    assert_eq!(missing(gsi(warm_update)), Some(warm));
+}
+
+#[test]
+fn a_missing_table_answers_the_index_sentence_beside_a_billing_mode() {
+    // Measured 2026-12-30 on a table name no table carries, twice per row.
+    let with = |extra: Value| -> UpdateTableInput {
+        let mut request = serde_json::json!({
+            "TableName": "t",
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(request).unwrap()
+    };
+    let units = serde_json::json!({"ReadCapacityUnits": 6, "WriteCapacityUnits": 6});
+    let warm = serde_json::json!({"Update": {
+        "IndexName": "w",
+        "WarmThroughput": {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000}
+    }});
+    let bare = serde_json::json!({"Update": {"IndexName": "b"}});
+    let with_units =
+        serde_json::json!({"Update": {"IndexName": "p", "ProvisionedThroughput": units}});
+    let create = serde_json::json!({"Create": {
+        "IndexName": "c",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"}
+    }});
+    let only = "One or more parameter values were invalid: WarmThroughput must be the only \
+                operation in the request for index: ";
+    let unspecified = "One or more parameter values were invalid: ProvisionedThroughput is not specified for index: ";
+    for (extra, expected) in [
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [bare, warm]}),
+            Some(format!("{only}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": true,
+                "GlobalSecondaryIndexUpdates": [warm]}),
+            Some(format!("{only}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [bare]}),
+            None,
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [with_units, warm]}),
+            Some(format!("{unspecified}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [create]}),
+            Some(format!("{unspecified}c")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [with_units]}),
+            None,
+        ),
+        (
+            serde_json::json!({"ProvisionedThroughput": units, "GlobalSecondaryIndexUpdates": [warm]}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            missing_table_index_sentence(&with(extra.clone())),
+            expected,
+            "{extra}"
+        );
+    }
+    let mut no_stream = with(serde_json::json!({"BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexUpdates": [warm]}));
+    no_stream.stream_specification = None;
+    assert_eq!(missing_table_index_sentence(&no_stream), None);
 }
 
 #[test]
@@ -487,14 +602,15 @@ fn a_deleting_table_has_its_own_sentence() {
 /// refuses it as a `SerializationException`, as before the member check.
 #[test]
 fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
+    use crate::nested_enums::EnumFaults;
     let null_member = "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null";
     for spec in [
         serde_json::json!({}),
         serde_json::json!({"StreamViewType": "KEYS_ONLY"}),
         serde_json::json!({"StreamEnabled": null}),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        match crate::require_stream_enabled_member(&body) {
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        match EnumFaults::update_table(&mut body).and_then(|faults| faults.check()) {
             Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, null_member),
             other => panic!("{other:?}"),
         }
@@ -505,8 +621,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
         serde_json::json!([]),
         serde_json::json!(true),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        crate::require_stream_enabled_member(&body).expect("not the member check's case");
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        EnumFaults::update_table(&mut body)
+            .and_then(|faults| faults.check())
+            .expect("not the member check's case");
         let err = serde_json::from_value::<UpdateTableInput>(body)
             .map_err(crate::deserialize_error)
             .expect_err("a non-object specification does not deserialise");
@@ -515,8 +633,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
             "{err:?}"
         );
     }
-    let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
-    crate::require_stream_enabled_member(&body).expect("an absent member");
+    let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
+    EnumFaults::update_table(&mut body)
+        .and_then(|faults| faults.check())
+        .expect("an absent member");
 }
 
 /// A table that is not ACTIVE, and an index `Create` naming an index the

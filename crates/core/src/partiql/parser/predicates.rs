@@ -6,7 +6,7 @@
 
 use super::limits::TOO_DEEP;
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser, forms};
-use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
+use crate::partiql::ast::{CompareOp, Operand, TypeName, WhereExpr};
 use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
 use crate::partiql::operand_types::{ordering_fault, statement_call_fault};
 use crate::types::AttributeValue;
@@ -245,7 +245,7 @@ impl Parser {
         {
             self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
                 operator,
-                &printed_path(path),
+                &path.printed(),
             ));
         }
     }
@@ -718,16 +718,3 @@ impl Parser {
 
 #[cfg(test)]
 mod tests;
-
-/// A path as the service prints it in the refusal of a repeated first
-/// operand: `[a]`, `[a, b]`, `[a, [0]]`.
-fn printed_path(path: &Path) -> String {
-    let mut parts = vec![path.root.clone()];
-    for step in &path.steps {
-        parts.push(match step {
-            PathStep::Attribute(name) => name.clone(),
-            PathStep::Index(i) => format!("[{i}]"),
-        });
-    }
-    format!("[{}]", parts.join(", "))
-}
