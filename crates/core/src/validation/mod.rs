@@ -1726,7 +1726,12 @@ fn validate_gsi_provisioned_throughput(
     if billing != BillingMode::PayPerRequest {
         return Ok(());
     }
-    for gsi in input.global_secondary_indexes.iter().flatten().take(through) {
+    for gsi in input
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .take(through)
+    {
         validate_gsi_billing(gsi, billing)?;
     }
     Ok(())
