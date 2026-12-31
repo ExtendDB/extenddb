@@ -18,32 +18,30 @@ enum Kind {
     Value,
 }
 
-/// The fault of the first value in written order with one, in each member
-/// that holds AttributeValues, chosen by member as the service does. Measured
-/// 2026-12-31 on Query and Scan, each body twice, with a null, `{"S": null}`,
-/// `{"X": "1"}`, an empty `NS` or a duplicate `SS` in two members, in both
-/// written orders:
+/// The value fault a failed read of `T` answers, chosen by member as the
+/// service does. Measured 2026-12-31 on Query and Scan, each body twice, with
+/// a null, `{"S": null}`, `{"X": "1"}`, an empty `NS` or a duplicate `SS` in
+/// two members, in both written orders:
 ///
 /// 1. a fault in `QueryFilter` or `ScanFilter`;
-/// 2. an `ExclusiveStartKey` value the service cannot read;
+/// 2. an `ExclusiveStartKey` that holds a value the service cannot read;
 /// 3. a value fault in `ExpressionAttributeValues` or `KeyConditions`;
 /// 4. a value fault in `ExclusiveStartKey`;
-/// 5. a `KeyConditions` value the service cannot read.
+/// 5. a `KeyConditions` that holds a value the service cannot read.
 ///
 /// One pair differs: a value fault in `ExpressionAttributeValues` is the
 /// answer ahead of a value fault in a filter, in both written orders.
 ///
-/// In one member the service visits the keys in the order
-/// [`hash_map_order`] gives, and the first value with a fault is the answer.
-/// Measured 2026-12-31 on maps of 2 to 13 keys in `KeyConditions`,
+/// A member that holds a value the service cannot read takes that rank, and
+/// the text is that of its first fault in [`hash_map_order`]. Measured
+/// 2026-12-31 on maps of 2 to 13 keys in `KeyConditions`,
 /// `ExclusiveStartKey`, `QueryFilter` and `ScanFilter`, a null beside an
 /// empty `NS`, each body twice: 120 of 120 bodies. Between two value faults
 /// in one member the service named either one from one send to the next.
 ///
-/// A value the
-/// service cannot read in `ExpressionAttributeValues` is left to the
-/// request-time checks (see [`super::unreadable_value_checks`]). `None` when
-/// no member holds a fault the read of `T` sees.
+/// A value the service cannot read in `ExpressionAttributeValues` is left to
+/// the request-time checks (see [`super::unreadable_value_checks`]). `None`
+/// when no member holds a fault the read of `T` sees.
 pub(crate) fn member_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
     let filter = ["QueryFilter", "ScanFilter"]
         .into_iter()
@@ -74,26 +72,40 @@ fn split(fault: Option<(Kind, DynamoDbError)>) -> (Option<DynamoDbError>, Option
     }
 }
 
-/// The first value of member `name` with a fault, and its error.
+/// The first fault of member `name` in [`hash_map_order`], and its error.
+/// The kind is [`Kind::Unreadable`] when any value of the member is one the
+/// service cannot read.
 fn first_member_fault<T: DeserializeOwned>(
     body: &Value,
     name: &str,
 ) -> Option<(Kind, DynamoDbError)> {
     let member = body.get(name)?.as_object()?;
+    let lists = !matches!(name, "ExpressionAttributeValues" | "ExclusiveStartKey");
+    let mut first = None;
+    let mut any_unreadable = false;
     for (key, entry) in hash_map_order(member) {
-        let values: Vec<&Value> = match name {
-            "ExpressionAttributeValues" | "ExclusiveStartKey" => vec![entry],
-            _ => match entry.get("AttributeValueList") {
-                Some(Value::Array(items)) => items.iter().collect(),
-                _ => Vec::new(),
-            },
+        let items = match entry.get("AttributeValueList") {
+            Some(Value::Array(items)) if lists => items.as_slice(),
+            _ if lists => &[],
+            _ => std::slice::from_ref(entry),
         };
-        for value in values {
-            let one = match name {
-                "ExpressionAttributeValues" | "ExclusiveStartKey" => value.clone(),
-                _ => condition_of(entry, value),
-            };
-            let one = solo(name, Map::from_iter([(key.clone(), one)]));
+        if items.is_empty() {
+            continue;
+        }
+        // One body per entry; each value is put in its slot in turn.
+        let slot = if lists {
+            condition_of(entry)
+        } else {
+            Value::Null
+        };
+        let mut one = solo(name, Map::from_iter([(key.clone(), slot)]));
+        for value in items {
+            let slot = &mut one[name][key.as_str()];
+            if lists {
+                slot["AttributeValueList"] = Value::Array(vec![value.clone()]);
+            } else {
+                *slot = value.clone();
+            }
             // A member the read of `T` does not know, or a value with no fault.
             let Err(err) = read_request(|| T::deserialize(&one)) else {
                 continue;
@@ -107,32 +119,46 @@ fn first_member_fault<T: DeserializeOwned>(
                 if name == "ExpressionAttributeValues" {
                     continue;
                 }
-                let reason = fault.reason();
-                let msg = if start_key {
-                    format!("{INVALID_START_KEY}: {reason}")
-                } else {
-                    reason
-                };
-                return Some((Kind::Unreadable, DynamoDbError::ValidationException(msg)));
+                any_unreadable = true;
+                first.get_or_insert_with(|| {
+                    let reason = fault.reason();
+                    DynamoDbError::ValidationException(if start_key {
+                        format!("{INVALID_START_KEY}: {reason}")
+                    } else {
+                        reason
+                    })
+                });
+            } else if first.is_none() {
+                first = Some(crate::deserialize_error(err));
             }
-            return Some((Kind::Value, crate::deserialize_error(err)));
+            if any_unreadable || (first.is_some() && name == "ExpressionAttributeValues") {
+                break;
+            }
+        }
+        if first.is_some() && (any_unreadable || name == "ExpressionAttributeValues") {
+            break;
         }
     }
-    None
+    let kind = if any_unreadable {
+        Kind::Unreadable
+    } else {
+        Kind::Value
+    };
+    first.map(|err| (kind, err))
 }
 
-/// `entry` with `item` as its only list value. A string `ComparisonOperator`
-/// is replaced by an empty one and other members are left out, so that the
-/// copy costs the size of `item`, not of the whole entry: the read checks
-/// only their JSON types.
-fn condition_of(entry: &Value, item: &Value) -> Value {
+/// `entry` with an empty list in place of its values. A string
+/// `ComparisonOperator` is replaced by an empty one and other members are
+/// left out, so that the copy costs the size of the operator, made once per
+/// entry: the read checks only their JSON types.
+fn condition_of(entry: &Value) -> Value {
     let Some(entry) = entry.as_object() else {
         return entry.clone();
     };
     let one = entry
         .iter()
         .filter_map(|(field, value)| match (field.as_str(), value) {
-            ("AttributeValueList", _) => Some((field.clone(), Value::Array(vec![item.clone()]))),
+            ("AttributeValueList", _) => Some((field.clone(), Value::Array(Vec::new()))),
             ("ComparisonOperator", Value::String(_)) => Some((field.clone(), Value::from(""))),
             ("ComparisonOperator", _) => Some((field.clone(), value.clone())),
             _ => None,

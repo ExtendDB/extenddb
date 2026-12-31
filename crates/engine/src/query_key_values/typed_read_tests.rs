@@ -293,6 +293,62 @@ fn the_value_fault_inside_a_member_is_chosen_in_hash_map_order() {
                 matches!(scan(&body), DynamoDbError::ValidationException(msg) if msg == text),
                 "{body}"
             );
+            let body = json!({"TableName": "t", "QueryFilter": pairs(&condition)});
+            assert!(
+                matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == text),
+                "{body}"
+            );
         }
     }
+}
+
+/// A member that holds a value the service cannot read takes the rank of an
+/// unreadable member, with the text of its first fault in hash order
+/// (measured 2026-12-31, each body twice in both written orders).
+#[test]
+fn a_member_with_an_unreadable_value_is_ranked_as_unreadable() {
+    let condition =
+        |value: Value| json!({"ComparisonOperator": "EQ", "AttributeValueList": [value]});
+    let dup = json!({"SS": ["x", "x"]});
+    for body in [
+        json!({"TableName": "t",
+               "KeyConditions": {"sk": condition(dup.clone()), "pk": condition(Value::Null)},
+               "ExclusiveStartKey": {"pk": {"NS": []}}}),
+        json!({"TableName": "t",
+               "KeyConditions": {"pk": {"ComparisonOperator": "BETWEEN",
+                                        "AttributeValueList": [dup.clone(), null]}},
+               "ExclusiveStartKey": {"pk": {"NS": []}}}),
+        json!({"TableName": "t", "ExclusiveStartKey": {"sk": {"NS": []}, "pk": null},
+               "KeyConditions": {"pk": condition(dup.clone())}}),
+    ] {
+        assert!(
+            matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
+            "{body}"
+        );
+    }
+}
+
+/// A valid list value ahead of a faulty one is read beside the operator.
+#[test]
+fn a_valid_list_value_ahead_of_a_faulty_one_is_no_fault() {
+    let body = json!({"TableName": "t", "KeyConditions": {"pk": {
+        "ComparisonOperator": "BETWEEN", "AttributeValueList": [{"S": "a"}, {"NS": []}]}}});
+    assert!(
+        matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
+        "{body}"
+    );
+}
+
+/// The cost of a refused read grows with the body, not its square: a
+/// `ComparisonOperator` of another JSON type is copied once per entry.
+#[test]
+fn a_long_list_beside_a_non_string_operator_is_read_in_linear_time() {
+    let n = 20_000;
+    let items: Vec<Value> = (0..n).map(|_| json!({"S": "a", "X": "1"})).collect();
+    let body = json!({"TableName": "t", "Select": "NOPE", "QueryFilter": {"a": {
+        "ComparisonOperator": vec![0; n], "AttributeValueList": items}}});
+    let started = std::time::Instant::now();
+    let _ = query(&body);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }
