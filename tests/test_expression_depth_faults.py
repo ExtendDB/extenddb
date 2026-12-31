@@ -136,7 +136,9 @@ FILTERS = [
     (nest("size(", 320, "a") + " > :n", SIZE_OF_N),
     (nest("size(", 200, nest("foo(", 120, "a")) + " > :n", NO_FOO),
     (nest("size(", 160, nest("size(", 160, "a")) + " > :n AND foo(a) = :n", SIZE_OF_N),
-    # 700 sibling calls past the limit, 3956 bytes (measured 2026-12-31).
+    # Two leaves in one chunk, and 700 sibling calls past the limit, 3956
+    # bytes (measured 2026-12-31).
+    (nest("foo(", 150, "foo(:u), foo(:w)") + " = :n", UNDEFINED_U),
     ("f(" * 150 + "f(a)," * 700 + "a" + ")" * 150 + " = :n", "Invalid function name; function: f"),
 ]
 

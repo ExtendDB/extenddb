@@ -273,6 +273,15 @@ fn faults_keep_written_order_across_chunks() {
             nest("size(", 160, &nest("size(", 160, "a")) + " > :n AND foo(a) = :n",
             FILTER_SIZE_OF_N,
         ),
+        // Two leaves in one chunk (measured 2026-12-31, twice each order).
+        (
+            nest("foo(", 150, "foo(:u), foo(:w)") + " = :n",
+            FILTER_UNDEFINED_U,
+        ),
+        (
+            nest("foo(", 150, "foo(:w), foo(:u)") + " = :n",
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :w",
+        ),
     ];
     for (expr, expected) in filters {
         assert_eq!(message(filter(&expr)), expected, "{expr}");
