@@ -243,6 +243,55 @@ ROWS = [
         },
         SAME_NAME,
     ),
+    # An LSI rule answers ahead of every GSI fault.
+    *[
+        (
+            f"lsi_rule_ahead_of_gsi_{label}",
+            PK_SK,
+            ["pk", "sk", "h", "x"],
+            {"GlobalSecondaryIndexes": [index("ix1", gsi_keys)], "LocalSecondaryIndexes": [index("idx", PP)]},
+            SAME_NAME,
+        )
+        for label, gsi_keys in [
+            ("range_only", ks(("h", "RANGE"))),
+            ("range_then_hash", ks(("h", "RANGE"), ("x", "HASH"))),
+            ("hash_twice", ks(("h", "HASH"), ("h", "HASH"))),
+            ("five_hash", ks(*[(n, "HASH") for n in "abcde"])),
+        ]
+    ],
+    (
+        "lsi_rule_ahead_of_gsi_range_only_provisioned",
+        PK_SK,
+        ["pk", "sk", "h"],
+        {
+            "GlobalSecondaryIndexes": [index("ix1", ks(("h", "RANGE")), ProvisionedThroughput=ONE)],
+            "LocalSecondaryIndexes": [index("idx", PP)],
+            **PROVISIONED,
+        },
+        SAME_NAME,
+    ),
+    # The GSI billing check reads the GSIs up to the one that answers.
+    (
+        "gsi_rule_before_a_later_gsi_throughput",
+        PK,
+        ["pk", "g", "h"],
+        {"GlobalSecondaryIndexes": [index("ix1", GG), index("ix2", ks(("h", "HASH")), ProvisionedThroughput=ONE)]},
+        SAME_NAME,
+    ),
+    (
+        "gsi_rule_before_a_later_gsi_with_an_undefined_key",
+        PK,
+        ["pk", "g"],
+        {"GlobalSecondaryIndexes": [index("ix1", GG), index("ix2", ks(("h", "HASH")))]},
+        SAME_NAME,
+    ),
+    (
+        "lsi_rule_before_two_lsis_of_one_name",
+        PK_SK,
+        ["pk", "sk", "l"],
+        {"LocalSecondaryIndexes": [index("idx", PP), index("idx", ks(("pk", "HASH"), ("l", "RANGE")))]},
+        SAME_NAME,
+    ),
     # The projection of an earlier index answers ahead of a later rule.
     (
         "gsi_after_a_gsi_include_without_non_key_attributes",

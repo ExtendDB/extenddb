@@ -324,3 +324,113 @@ fn a_later_lsi_answers_after_the_rule() {
     );
     assert!(message.ends_with(SAME_NAME), "{message}");
 }
+
+/// An LSI whose HASH and RANGE elements name one attribute answers ahead of
+/// every fault of a GSI key schema (measured 2026-12-24, twice each), and the
+/// GSI billing check reads only the GSIs up to the one that answers. The last
+/// three rows pin the order of the checks that run before a GSI's rule.
+#[test]
+fn an_lsi_rule_answers_ahead_of_gsi_faults() {
+    let pk = json!([key("pk", "HASH")]);
+    let pk_sk = json!([key("pk", "HASH"), key("sk", "RANGE")]);
+    let pp = json!([key("pk", "HASH"), key("pk", "RANGE")]);
+    let lsi_pp = json!([index("lsi", &pp)]);
+    let one = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let gsi_with = |name: &str, keys: &Value| {
+        let mut gsi = index(name, keys);
+        gsi["ProvisionedThroughput"] = one.clone();
+        gsi
+    };
+    let provisioned = |gsis: Vec<Value>| {
+        json!({
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": one,
+            "GlobalSecondaryIndexes": gsis,
+            "LocalSecondaryIndexes": lsi_pp,
+        })
+    };
+    let beside_lsi = |keys: Value| json!({"GlobalSecondaryIndexes": [index("ix1", &keys)], "LocalSecondaryIndexes": lsi_pp});
+    let hash_range_h = json!([key("h", "HASH"), key("h", "RANGE")]);
+    let hash_only = json!([key("h", "HASH")]);
+    let rows = [
+        (
+            "gsi_range_only",
+            &pk_sk,
+            beside_lsi(json!([key("h", "RANGE")])),
+        ),
+        (
+            "gsi_range_only_provisioned",
+            &pk_sk,
+            provisioned(vec![gsi_with("ix1", &json!([key("h", "RANGE")]))]),
+        ),
+        (
+            "gsi_range_then_hash",
+            &pk_sk,
+            beside_lsi(json!([key("h", "RANGE"), key("x", "HASH")])),
+        ),
+        (
+            "gsi_hash_twice",
+            &pk_sk,
+            beside_lsi(json!([key("h", "HASH"), key("h", "HASH")])),
+        ),
+        (
+            "gsi_five_hash",
+            &pk_sk,
+            beside_lsi(json!(["a", "b", "c", "d", "e"].map(|n| key(n, "HASH")))),
+        ),
+        // A GSI listed before the one with a throughput on an on-demand table.
+        (
+            "gsi_rule_before_a_later_gsi_throughput",
+            &pk,
+            json!({"GlobalSecondaryIndexes": [index("ix1", &hash_range_h), gsi_with("ix2", &hash_only)]}),
+        ),
+        // A later GSI's undefined key answers after an earlier GSI's rule.
+        (
+            "gsi_rule_before_a_later_undefined_key",
+            &pk,
+            json!({"GlobalSecondaryIndexes": [index("ix1", &hash_range_h), index("ix2", &hash_only)]}),
+        ),
+        // Two LSIs of one name answer after the LSI rule.
+        (
+            "lsi_rule_before_duplicate_lsi_names",
+            &pk_sk,
+            json!({"LocalSecondaryIndexes": [index("lsi", &pp), index("lsi", &json!([key("pk", "HASH"), key("l", "RANGE")]))]}),
+        ),
+    ];
+    for (label, keys, members) in rows {
+        let defs: &[&str] = if label == "gsi_rule_before_a_later_undefined_key" {
+            &["pk", "g"]
+        } else {
+            &["pk", "sk", "h", "g"]
+        };
+        let message = answer(keys, defs, &members);
+        assert!(message.ends_with(SAME_NAME), "{label}: {message}");
+    }
+}
+
+/// The checks that answer ahead of an LSI faults and a GSI rule, one row each
+/// (measured 2026-12-24). The GSI definition count and two LSIs of one name
+/// answer after the LSI faults.
+#[test]
+fn lsi_faults_answer_ahead_of_the_gsi_count_and_lsi_names() {
+    let gg = index("idx", &json!([key("g", "HASH"), key("g", "RANGE")]));
+    let lsi_l = index("lsi", &json!([key("pk", "HASH"), key("l", "RANGE")]));
+    let no_range = answer(
+        &json!([key("pk", "HASH")]),
+        &["pk"],
+        &json!({"GlobalSecondaryIndexes": [gg], "LocalSecondaryIndexes": [lsi_l]}),
+    );
+    assert!(
+        no_range.contains("Table KeySchema does not have a range key"),
+        "{no_range}"
+    );
+    let undefined = answer(
+        &json!([key("pk", "HASH"), key("sk", "RANGE")]),
+        &["pk", "sk", "g"],
+        &json!({"GlobalSecondaryIndexes": [gg], "LocalSecondaryIndexes": [lsi_l, lsi_l]}),
+    );
+    assert!(
+        undefined.contains("Some index key attributes are not defined in AttributeDefinitions"),
+        "{undefined}"
+    );
+}
