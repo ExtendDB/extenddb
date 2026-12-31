@@ -29,7 +29,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
     }
 }
 
-fn check(body: &Value) -> Option<String> {
+pub(super) fn check(body: &Value) -> Option<String> {
     message(validate_scan_request_body(body))
 }
 
@@ -751,6 +751,8 @@ fn with_member(mut body: Value, member: &str, value: &Value) -> Value {
 
 #[test]
 fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
+    let operator_bad = "1 validation error detected: Value 'XOR' at 'conditionalOperator' \
+                        failed to satisfy constraint: Member must satisfy enum value set: [OR, AND]";
     let empty_value = "ExpressionAttributeValues contains invalid value: Supplied AttributeValue \
                        is empty, must contain exactly one of the supported datatypes for key :v";
     for (member, value) in members_checked_first() {
@@ -770,13 +772,19 @@ fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer()
         // With a Limit of 0, the usual Limit text.
         let body = with_member(body, "Limit", &json!(0));
         assert_eq!(check(&body).as_deref(), Some(LIMIT_BELOW_ONE), "{body}");
-        // A value in ExpressionAttributeValues: the text of the value.
+        // A value in ExpressionAttributeValues: the text of the value, or
+        // the counted operator clause main gives for XOR.
         let body = with_member(
             json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {}}}),
             member,
             &value,
         );
-        assert_eq!(check(&body).as_deref(), Some(empty_value), "{body}");
+        let expected = if member == "ConditionalOperator" {
+            operator_bad
+        } else {
+            empty_value
+        };
+        assert_eq!(check(&body).as_deref(), Some(expected), "{body}");
     }
 }
 
