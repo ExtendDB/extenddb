@@ -7,8 +7,7 @@ use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::types::{CreateTableInput, CreateTableOutput, TableDescription, TableStatus};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
-    validate_tags_member,
+    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -20,11 +19,26 @@ use crate::serialize_output;
 fn input_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("missing field") && msg.contains("TableName") {
-        return DynamoDbError::ValidationException(
-            "The parameter 'TableName' is required but was not present in the request".to_owned(),
-        );
+        return missing_table_name();
     }
     crate::deserialize_error(e)
+}
+
+/// The service's answer to an empty `TableName` on `CreateTable` and
+/// `UpdateTable`: the length clause of its bound of 3 and the pattern
+/// clause (measured 2026-12-24).
+pub(crate) fn empty_table_name() -> DynamoDbError {
+    use extenddb_core::validation::table_name_length::{PATTERN_CLAUSE, TOO_SHORT};
+    DynamoDbError::ValidationException(extenddb_core::error::validation_errors(&[
+        ("", "tableName", TOO_SHORT),
+        ("", "tableName", PATTERN_CLAUSE),
+    ]))
+}
+
+fn missing_table_name() -> DynamoDbError {
+    DynamoDbError::ValidationException(
+        "The parameter 'TableName' is required but was not present in the request".to_owned(),
+    )
 }
 
 /// Whether a deserialization message reports a member of the wrong JSON type,
@@ -55,11 +69,9 @@ pub async fn handle_create_table(
     // outside its set, PROVISIONED without throughput, a missing KeySchema) is
     // refused for the tag (measured 2026-11-20). So the body is deserialized
     // here and a type fault returned at once, while every other failure waits
-    // behind the checks below, where the deserialization ran before. A missing
-    // TableName beside an enum value outside its set still gets the enum error
-    // (#1109). CreateTable stores its Tags through the same rows TagResource
-    // writes, so the same grammar applies. Restore and import build their own
-    // CreateTableInput further in and do not pass through this handler.
+    // behind the checks below, where the deserialization ran before. Tags go
+    // through the same rows TagResource writes, so the same grammar applies.
+    // Restore and import build their own CreateTableInput further in.
     let parsed = match CreateTableInput::deserialize(&body).map_err(input_error) {
         Err(DynamoDbError::SerializationException(msg)) if is_type_fault(&msg) => {
             return Err(DynamoDbError::SerializationException(msg));
@@ -67,38 +79,41 @@ pub async fn handle_create_table(
         parsed => parsed,
     };
 
+    // A missing TableName answers ahead of the tags and of every member
+    // constraint fault (measured 2026-11-23 and 2026-12-24). A null one is
+    // #1108.
+    if body.get("TableName").is_none() {
+        return Err(missing_table_name());
+    }
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        if name.is_empty() {
+            return Err(empty_table_name());
+        }
         validate_table_name(name, &ctx.limits)?;
         validate_tags_member(&body)?;
         // The service answers a TableClass outside its set after the table
-        // name and the tags, and ahead of the rest of the request: the
-        // BillingMode fault, a missing StreamEnabled or KeySchema, and a
-        // KeyType or AttributeType outside its set. A missing TableName
-        // answers first (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+        // name and the tags, and ahead of the member constraint faults
+        // (measured 2026-11-18, 2026-12-14 and 2026-12-18).
         if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
             return Err(fault);
         }
     }
-
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "BillingMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("billingMode"),
-            },
-            crate::EnumField {
-                json_name: "TableThroughputMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("tableThroughputMode"),
-            },
-        ],
-    )?;
-
-    crate::require_stream_enabled_member(&body)?;
-    let mut input = parsed?;
+    // Then every member constraint fault in one message, the key attribute
+    // names of a bad length among them, and then a missing KeySchema or
+    // AttributeDefinitions of the table (see `crate::table_constraints`).
     enum_faults.check()?;
+    for (member, path) in [
+        ("KeySchema", "keySchema"),
+        ("AttributeDefinitions", "attributeDefinitions"),
+    ] {
+        if body.get(member).is_none_or(Value::is_null) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Value null at '{path}' failed to satisfy \
+                 constraint: Member must not be null"
+            )));
+        }
+    }
+    let mut input = parsed?;
     input.resolve_table_throughput_mode();
 
     // A key that starts with `aws:` once U+017F is read as `s` is refused
@@ -109,15 +124,6 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
-    //
-    // A key attribute name of a bad length comes after the table name and
-    // before that tag key, the billing checks, a key with no definition and
-    // a third key schema element (measured 2026-12-15). The service lists
-    // its clauses in one message with those of the other member constraint
-    // faults, by member position (#1109). Here the first check that fails
-    // answers alone: the `BillingMode` check above, then this one, then the
-    // index names and the capacity.
-    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
     // The service answers the `SSESpecification` sentences after the
@@ -227,12 +233,29 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
 /// `"false"`, `"no"`, `"f"`, `"0"` and `"N"` read as false, `"TRUE"`,
 /// `"true"`, `"t"` and `"1"` as true, and `""`, `"on"` and `"maybe"` answer
 /// `Unexpected token received from parser`.
+///
+/// An `Enabled` that is absent or null reads as true when the specification
+/// names an `SSEType` or a `KMSMasterKeyId`, and as false otherwise. Measured
+/// on CreateTable on 2026-12-24, each body twice: `{"SSEType": "KMS"}` and
+/// the same with `"Enabled": null` enable KMS, `{"SSEType": "AES256"}` and
+/// `{"KMSMasterKeyId": "alias/no-such-key"}` get the refusals that
+/// `Enabled` true gets, and `{}` creates a table without encryption.
 fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
-    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+    let Some(spec) = spec.and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    if let Some(text) = enabled.as_str() {
-        *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
+    match spec.get_mut("Enabled") {
+        Some(enabled) if !enabled.is_null() => {
+            if let Some(text) = enabled.as_str() {
+                *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
+            }
+        }
+        _ => {
+            let named = |member: &str| spec.get(member).is_some_and(Value::is_string);
+            if named("SSEType") || named("KMSMasterKeyId") {
+                spec.insert("Enabled".to_owned(), Value::Bool(true));
+            }
+        }
     }
     Ok(())
 }
@@ -521,6 +544,81 @@ mod input_error_tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod sse_enabled_tests {
+    use serde_json::{Value, json};
+
+    use super::{check_sse_specification, read_sse_enabled};
+
+    fn read_spec(mut spec: Value) -> (Value, Option<String>) {
+        read_sse_enabled(Some(&mut spec)).expect("a boolean or absent Enabled reads");
+        let fault = check_sse_specification(Some(&spec))
+            .err()
+            .map(|e| e.to_string());
+        (spec, fault)
+    }
+
+    /// Measured on CreateTable on 2026-12-24, each body twice.
+    #[test]
+    fn an_absent_or_null_enabled_follows_the_other_members() {
+        for spec in [
+            json!({"SSEType": "KMS"}),
+            json!({"SSEType": "KMS", "Enabled": null}),
+        ] {
+            let (read, fault) = read_spec(spec);
+            assert_eq!(read["Enabled"], json!(true));
+            assert_eq!(fault, None);
+        }
+        let (read, fault) = read_spec(json!({"SSEType": "AES256"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType AES256 is not supported")));
+        let (read, fault) = read_spec(json!({"KMSMasterKeyId": "alias/k"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType KMS is required")));
+        let (read, fault) = read_spec(json!({}));
+        assert!(read.get("Enabled").is_none());
+        assert_eq!(fault, None);
+    }
+
+    /// A null member is not named, and neither is a member of another JSON
+    /// type, which the service refuses while it reads the body.
+    #[test]
+    fn a_null_or_mistyped_member_does_not_enable() {
+        for spec in [
+            json!({"SSEType": null}),
+            json!({"Enabled": null, "SSEType": null, "KMSMasterKeyId": null}),
+            json!({"Enabled": null}),
+            json!({"SSEType": 1}),
+            json!({"SSEType": true}),
+            json!({"KMSMasterKeyId": ["k"]}),
+        ] {
+            let (read, fault) = read_spec(spec.clone());
+            assert!(read.get("Enabled").is_none_or(Value::is_null), "{spec}");
+            assert_eq!(fault, None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_type_follows_the_type() {
+        let (read, fault) = read_spec(json!({"SSEType": "KMS", "KMSMasterKeyId": null}));
+        assert_eq!((read["Enabled"].clone(), fault), (json!(true), None));
+        let (_, fault) = read_spec(json!({"SSEType": "AES256", "KMSMasterKeyId": "alias/k"}));
+        assert!(fault.is_some_and(|m| m.contains("only supported for KMS")));
+        let (read, fault) = read_spec(json!({"SSEType": null, "KMSMasterKeyId": "alias/k"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType KMS is required")));
+    }
+
+    #[test]
+    fn a_given_enabled_is_kept() {
+        let (read, fault) = read_spec(json!({"Enabled": false}));
+        assert_eq!(read["Enabled"], json!(false));
+        assert_eq!(fault, None);
+        let (read, _) = read_spec(json!({"Enabled": "true", "SSEType": "KMS"}));
+        assert_eq!(read["Enabled"], json!(true));
     }
 }
 
