@@ -76,6 +76,17 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         let depth = nesting_depth(body);
         let parsed = parse_request_value(body, depth).map(drop);
         let checked_value = check_request_value(body, depth);
+        // Only the parse refuses bytes after a top-level array or scalar:
+        // then the value alone must pass it.
+        if let (Err(_), Ok(())) = (&parsed, &checked_value)
+            && let Ok(end) = crate::request_syntax::skip_value(body)
+            && crate::request_syntax::first_token(body) != Some(b'{')
+            && end < body.len()
+            && parse_request_value(&body[..end], depth).is_ok()
+        {
+            checked += 1;
+            return;
+        }
         assert_eq!(
             parsed.is_ok(),
             checked_value.is_ok(),
@@ -83,7 +94,16 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
             String::from_utf8_lossy(body)
         );
         if let (Err(a), Err(b)) = (&parsed, &checked_value) {
-            assert_eq!(a.to_string(), b.to_string());
+            // After authentication an invalid UTF-8 byte names its offset; the
+            // check before authentication never sends a text.
+            if a.to_string().contains("malformed input around byte") {
+                assert!(
+                    matches!(b, DynamoDbError::SerializationException(m) if m.is_empty()),
+                    "{b:?}"
+                );
+            } else {
+                assert_eq!(a.to_string(), b.to_string());
+            }
             refused += 1;
         }
         checked += 1;
@@ -172,16 +192,15 @@ fn nested(levels: usize, leaf: &[u8]) -> Vec<u8> {
 fn the_check_covers_a_body_nested_to_exactly_the_unauthenticated_depth() {
     // A body at `UNAUTHENTICATED_PARSE_DEPTH` levels gets the check that reads
     // it as the parse does, so a fault the parse refuses and the syntax walk
-    // passes (a lone surrogate, a byte after the value, an invalid UTF-8
-    // byte) is refused. A body one level deeper gets the syntax walk, which
-    // passes them. This fails if the comparison in
-    // `check_before_authentication` moves by one level.
+    // passes (a bad `\u` escape, a number ending in `e`) is refused. A body
+    // one level deeper gets the syntax walk, which passes them. This fails if
+    // the comparison in `check_before_authentication` moves by one level. A
+    // lone surrogate and an invalid UTF-8 byte pass at every depth (#1196).
     let with_tail =
         |levels: usize, leaf: &[u8], tail: &[u8]| [nested(levels, leaf), tail.to_vec()].concat();
-    let rows: [(&str, &[u8], &[u8]); 3] = [
-        ("lone surrogate", br#""\ud800""#, b""),
-        ("invalid UTF-8 byte", b"\"\xff\"", b""),
-        ("byte after the value", b"1", b"x"),
+    let rows: [(&str, &[u8], &[u8]); 2] = [
+        ("bad escape", br#""\u12G4""#, b""),
+        ("number ending in e", b"1e", b""),
     ];
     for (name, leaf, tail) in rows {
         let at = with_tail(UNAUTHENTICATED_PARSE_DEPTH, leaf, tail);

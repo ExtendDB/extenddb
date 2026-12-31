@@ -435,14 +435,23 @@ impl PostgresEngine {
         }
 
         // Apply provisioned throughput change.
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
+        let throughput_record = if let Some(pt) = &input.provisioned_throughput {
+            Some(TableThroughputRecord::for_update(
                 stored_throughput,
                 stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
                 now,
                 updating_until,
-            );
+            ))
+        } else if opens_window {
+            // A window a raise opened has ended: fold it before this one.
+            stored_throughput
+                .map(|r| r.folded(now))
+                .filter(|f| Some(*f) != stored_throughput)
+        } else {
+            None
+        };
+        if let Some(record) = throughput_record {
             let pt_json =
                 serde_json::to_value(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("UPDATE tables SET provisioned_throughput = $1 WHERE account_id = $2 AND table_name = $3")

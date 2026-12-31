@@ -55,6 +55,7 @@ pub(crate) async fn handle_update_item_with(
     finished_item_sizing: bool,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("UpdateItem", &body, &ctx.limits)?;
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
     // aggregate all of theirs. Measured 2026-08-24 (us-east-1): ReturnValues
@@ -197,6 +198,16 @@ pub(crate) async fn handle_update_item_with(
         input.expected.as_ref().map_or(0, HashMap::len),
     )
     .map_err(single_item_write_prefix)?;
+
+    // An `AttributeUpdates` value nested past the limit comes ahead of an
+    // `Expected` field fault and of the table lookup (measured 2026-12-31: a
+    // PUT of 33 or 62 maps beside `{"Exists": true}` gets the nesting text on
+    // a table that does not exist). The `Key` depth of #2499 stays after.
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::number::operations::single_write_values_nesting(
+            updates.values().filter_map(|u| u.value.as_ref()),
+        )?;
+    }
 
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the

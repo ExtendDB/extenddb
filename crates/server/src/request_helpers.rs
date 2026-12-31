@@ -209,6 +209,11 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
+    // TransactWriteItems lists its token, count and member-bound name faults
+    // ahead of a name outside the pattern (see `transact_write_members`).
+    if operation == "TransactWriteItems" {
+        extenddb_engine::check_transact_write_members(input, &state.limits)?;
+    }
     crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);
@@ -273,6 +278,11 @@ pub(crate) async fn authorize_request(
         && !arn.is_empty()
     {
         authz_resource::validate_tag_resource_arn_shape(arn)?;
+        // An empty tag list on a table ARN is refused before the IAM decision,
+        // and on a stream ARN by the engine after it (measured 2026-12-24).
+        if extenddb_core::arn::parse(arn).is_some_and(|r| r.sub.is_none()) {
+            crate::request_tags::refuse_empty_tag_list(operation, input)?;
+        }
     }
 
     // A Query's and a Scan's request-time checks run before the IAM decision,
