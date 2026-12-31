@@ -39,11 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures. Batch requests carry no
-/// top-level `TableName`, so this returns `None` for them. TransactGetItems
-/// and TransactWriteItems ignore a stray top-level `TableName` of any type
-/// (#1535), so this returns it for them when it is a string; callers must not
-/// treat it as the table the request acts on. The authorization resource is
+/// operations embed table names in nested structures. They and the PartiQL
+/// operations take no top-level `TableName` and ignore a stray one (#1535,
+/// #1688), and this still returns it when it is a string. Callers must not
+/// treat it as the table the request acts on unless [`acts_on_table_name`]
+/// holds. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -69,6 +69,11 @@ pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
 /// metrics must not take one from the request either: a `BatchWriteItem` with
 /// an extra `TableName` would otherwise record its metrics under a table it
 /// never touched.
+///
+/// Through [`acts_on_table_name`] the list also decides the throttle: the
+/// table a request is checked against and charged to, and the table whose
+/// buckets `CreateTable`, `UpdateTable`, `DescribeTable` and `DeleteTable`
+/// register, update or remove. An edit made for the metrics changes those too.
 const TABLE_NAME_OPERATIONS: &[&str] = &[
     "CreateBackup",
     "CreateTable",
@@ -88,6 +93,12 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
     "UpdateTimeToLive",
 ];
 
+/// Whether `operation` acts on the table its top-level `TableName` names
+/// ([`TABLE_NAME_OPERATIONS`]). For any other operation the member is stray.
+pub(crate) fn acts_on_table_name(operation: &str) -> bool {
+    TABLE_NAME_OPERATIONS.contains(&operation)
+}
+
 /// The table name a request's metrics are recorded under, or `None` when the
 /// request names no valid table.
 ///
@@ -105,7 +116,7 @@ pub(crate) fn metric_table_name(
     input: &Value,
     limits: &extenddb_core::limits::LimitsConfig,
 ) -> Option<String> {
-    if !TABLE_NAME_OPERATIONS.contains(&operation) {
+    if !acts_on_table_name(operation) {
         return None;
     }
     let sent = input.get("TableName")?.as_str()?;
@@ -197,6 +208,11 @@ pub(crate) async fn authorize_request(
     // checks (see `table_name_gate`).
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
+    }
+    // TransactWriteItems lists its token, count and member-bound name faults
+    // ahead of a name outside the pattern (see `transact_write_members`).
+    if operation == "TransactWriteItems" {
+        extenddb_engine::check_transact_write_members(input, &state.limits)?;
     }
     crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
@@ -313,9 +329,7 @@ pub(crate) async fn authorize_request(
                 ));
             }
             authz_resource::GetRecordsResource::Invalid => {
-                return Err(DynamoDbError::ValidationException(
-                    "Invalid ShardIterator".to_owned(),
-                ));
+                return Err(extenddb_engine::get_records_iterator_fault(input));
             }
         }
     } else {
@@ -333,7 +347,24 @@ pub(crate) async fn authorize_request(
     // still evaluated against IAM and denied in a dev-mode build while single
     // item operations passed. Any future operation-specific branch must be added
     // below this point, or it will reintroduce that defect.
+    // A new table name the service reads as a sub-resource path (a table ARN
+    // included) is denied to every caller, before the IAM decision, for
+    // ImportTable (#797). RestoreTableFromBackup is denied after its backup ARN
+    // is authorized, here in developer mode and at the end below.
+    let denied_name = |op: &str| {
+        authz_resource::sub_resource_name::deny(
+            op,
+            input,
+            &authz_resource::cross_account::principal_arn(identity),
+            &state.region,
+            account_id,
+        )
+    };
+    if operation == "ImportTable" {
+        denied_name(operation)?;
+    }
     if state.dev_mode {
+        denied_name(operation)?;
         return Ok(authorized_key_info);
     }
 
@@ -571,7 +602,14 @@ pub(crate) async fn authorize_request(
         // the request-level params; a Deny on any required resource fails the
         // request. The pairs are checked in the order `authz_targets` returns
         // them, and the first denied pair is the one the denial names.
-        for target in &targets {
+        // A restore target the service denies to every caller is not
+        // evaluated: only the backup ARN, the first target, is (#797).
+        let evaluated = if authz_resource::sub_resource_name::is_denied_name(operation, input) {
+            &targets[..1]
+        } else {
+            &targets[..]
+        };
+        for target in evaluated {
             authorization::check_authorization(
                 state.authz_cache.as_ref(),
                 identity,
@@ -583,6 +621,7 @@ pub(crate) async fn authorize_request(
         }
     }
 
+    denied_name(operation)?;
     Ok(authorized_key_info)
 }
 

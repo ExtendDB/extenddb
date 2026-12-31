@@ -39,7 +39,9 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+pub use backup_requests::{
+    check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
+};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -124,6 +126,7 @@ mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
+mod transact_write_members;
 mod ttl;
 mod update_item;
 mod update_table;
@@ -158,12 +161,15 @@ pub use search_vectors_extended::{install_search_filter_settings, search_filter_
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
+    get_records_iterator_fault, list_streams_member_error, list_streams_start_arn_in_bounds,
+};
+pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
 };
-pub use streams::{list_streams_member_error, list_streams_start_arn_in_bounds};
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
+pub use transact_write_members::check_transact_write_members;
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;

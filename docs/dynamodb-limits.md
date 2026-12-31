@@ -74,7 +74,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Update expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Key condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Condition or filter expression with its names and values | 1 MB (1,048,576 bytes): the text plus, once per use, each name and value it holds | Enforced | `check_resolved_expression_size`, `LimitsConfig::max_resolved_expression_bytes`; not applied to PartiQL statements |
-| Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions, not on TransactWriteItems |
+| Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions; on TransactWriteItems the condition of each member is counted, after the semantic pass and before the UpdateExpression and every table lookup. An UpdateExpression is not counted |
 | Operands of an `IN` list | 100 | Enforced | `MAX_IN_OPERANDS`. The semantic pass (`walk_condition`) checks it after the operands of the list in condition, filter and key condition expressions, TransactWriteItems included. The PartiQL parser and the SearchVectors filter walk check the same limit. The legacy `ScanFilter`, `QueryFilter` and `Expected` are not counted, as on DynamoDB (measured 2026-12-15) |
 | Document path length in an expression | 32 elements (each attribute name and list index counts as one) | Enforced | Every expression kind: `Invalid <Kind>: The document path has too many nesting levels; nesting levels: <n>`. Checked path by path in the order the paths appear, after each path's `#name` references, so an undefined `#name` in an earlier path or inside the long path is reported first, as on the service. A KeyConditionExpression checks its `:value` references in the same pass. A syntax error anywhere in the expression is reported first. Outside an UpdateExpression, ExtendDB checks reserved words on the whole expression before any path, where the service checks them in the same walk, so a long path followed by a reserved word answers the reserved word error |
 | Expression attribute names | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
@@ -85,7 +85,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Limit | DynamoDB Value | Status | Notes |
 |-------|---------------|--------|-------|
 | BatchGetItem: max keys | 100 | Enforced | `MAX_BATCH_GET_KEYS` in `batch_get_item.rs` |
-| BatchGetItem: response size | 16 MB | Not enforced | No aggregate response size limit |
+| BatchGetItem: response size | 16 MB | Enforced as measured | Keys over a per-table and a per-request byte budget go to `UnprocessedKeys` (`RESPONSE_BYTES_BUDGET`, `table_bytes_budget` in `batch_get_item.rs`); fitted to 389 KB items under distinct partition keys: a table of 20 keys or fewer is read whole, and a table of 21 keys or more is cut as 21 to 40 keys are. The service cuts a table of 11 to 20 keys on every key set measured, so such a table returns more items here (one table of 20 keys with ProjectionExpression `pk`: 20 here at 1920.0, 12 on the service at 1160.0; two such tables: 40 here, 26 or 28 on the service). From 7 to 10 keys the service cuts only some key names. Items of 200 KB, keys under one partition key and lists of 100 keys come back with more items than on the service |
 | BatchWriteItem: max operations | 25 | Enforced | `MAX_BATCH_WRITE_ITEMS` in `batch_write_item.rs` |
 | BatchWriteItem: max item size | 400 KB | Enforced | Item size validated per item |
 | BatchWriteItem: max request size | 16 MB | Not enforced | No aggregate request size limit |
@@ -174,14 +174,14 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Items | 6 | 0 | 0 | 0 |
 | Secondary Indexes | 5 | 0 | 1 | 0 |
 | Query/Scan | 2 | 0 | 5 | 0 |
-| Batch Operations | 3 | 0 | 2 | 0 |
+| Batch Operations | 4 | 0 | 1 | 0 |
 | Transactions | 4 | 0 | 1 | 0 |
 | Streams | 3 | 0 | 1 | 0 |
 | API-Level | 3 | 0 | 1 | 1 |
 | Import/Export/Backup | 2 | 2 | 0 | 7 |
 | Global Tables | 0 | 0 | 0 | 2 |
 | Contributor Insights | 0 | 0 | 0 | 1 |
-| **Total** | **37** | **2** | **12** | **13** |
+| **Total** | **38** | **2** | **11** | **13** |
 
 ### Unenforced Limits Requiring Tracking
 
@@ -190,10 +190,9 @@ The following unenforced limits are tracked in the repository's [technical debt 
 1. **Provisioned capacity decrease limit** (27/day): would require per-table decrease counter with hourly replenishment
 2. **LSI item collection size** (10 GB): requires per-partition size tracking in storage layer
 3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
-4. **BatchGetItem response size** (16 MB): requires aggregate response size tracking
-5. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
-6. **Transaction request size** (4 MB): requires aggregate request size tracking
-7. **Tag count per resource** (50): requires count validation in TagResource
+4. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
+5. **Transaction request size** (4 MB): requires aggregate request size tracking
+6. **Tag count per resource** (50): requires count validation in TagResource
 
 ---
 
