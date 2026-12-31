@@ -6,11 +6,13 @@
 Amazon DynamoDB refuses two value bounds of two types, bounds out of order, and
 a BOOL or NULL bound with ``Invalid KeyConditionExpression: ``. It does so
 where the clause is written among the other faults of the expression: before
-the table lookup, the key schema, the one-condition-per-key check, an unused
-value and the shape rules of a key condition (OR, NOT, IN, other functions),
-after an undefined reference or a ``begins_with`` operand type written before
-the clause. Measured in us-east-1 on 2026-12-28, each request twice, on a table
-with pk (S) HASH and sk (N) RANGE and on a table that does not exist.
+the table lookup, the one-condition-per-key check, an unused value and the
+shape rules of a key condition (OR, NOT, IN, other functions), after an
+undefined value or a ``begins_with`` operand type written before the clause.
+Measured in us-east-1 on 2026-12-28, each request twice, on a table with pk (S)
+HASH and sk (N) RANGE. The parametrized rows also run on a table that does not
+exist; the ``#name`` and dotted operand rows and the in-order ranges run on the
+existing table only.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
@@ -132,7 +134,6 @@ ROWS = [
 def table(dynamodb_client):
     with scoped_table(
         dynamodb_client,
-        TableName="oracle-1512-wire",
         attribute_definitions=[
             {"AttributeName": "pk", "AttributeType": "S"},
             {"AttributeName": "sk", "AttributeType": "N"},
@@ -180,7 +181,9 @@ def test_name_reference_and_nested_operand_are_refused(dynamodb_client, table, e
             ExpressionAttributeValues={**KEY, **HL},
             **kwargs,
         )
-    assert exc.value.response["Error"]["Message"] == ORDER
+    error = exc.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == ORDER
 
 
 @pytest.mark.parametrize(
