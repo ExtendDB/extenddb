@@ -225,10 +225,13 @@ class TestTransactedUpdateStatementRuleWithVectors:
     """A vector fault of an earlier item holds back the sizing of a later Update."""
 
     def _warm_up(self, client, table):
-        # The service answers differently on the first call that names a vector
-        # table on a connection; one valid call makes the next ones reused.
-        client.transact_write_items(TransactItems=[
-            {"Put": {"TableName": table, "Item": {"pk": {"S": "warm"}}}}])
+        # The service gives the size refusal to the first transaction that carries a
+        # vector fault; every later one cancels. One lone fault makes the test's
+        # transaction a later one.
+        with pytest.raises(ClientError):
+            client.transact_write_items(TransactItems=[{"Put": {
+                "TableName": table,
+                "Item": {"pk": {"S": "warm"}, "emb": {"L": [{"N": "1"}, {"N": "2"}]}}}}])
 
     @pytest.mark.parametrize("earlier", [
         {"Put": {"Item": {"pk": {"S": "v2"}, "emb": {"L": [{"N": "1"}, {"N": "2"}]}}}},

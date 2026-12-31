@@ -398,7 +398,7 @@ impl PreparedOp {
 /// 2026-12-12 and 2026-12-13). An `Update` sized past the limit by its
 /// statement is a top-level refusal, ahead of that item's key attribute and
 /// path faults; an earlier index key fault or vector fault holds the sizing
-/// back, as it holds back the paths (a reused connection, 2026-12-30).
+/// back, as it holds back the paths (after an earlier vector fault, 2026-12-30).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
