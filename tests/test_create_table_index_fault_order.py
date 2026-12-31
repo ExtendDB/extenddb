@@ -12,8 +12,9 @@ LSI or an earlier GSI has, and its projection. An empty GSI key schema, a
 member constraint, comes before all of them. A PROVISIONED GSI without
 throughput comes after the LSIs and the GSIs listed before it.
 
-Every row was sent twice in us-east-1 on 2026-12-29 on a table name that does
-not exist, with the same answer both times. Each row is an on-demand table
+Every row was sent twice in us-east-1 on 2026-12-29 (the rows that pin the
+answers this change moved, on 2026-12-31) on a table name that does not
+exist, with the same answer both times. Each row is an on-demand table
 keyed on ``pk`` HASH and ``sk`` RANGE with ``pk``, ``sk``, ``g``, ``h`` and
 ``l`` defined as S, unless the row says otherwise. Every index projects
 KEYS_ONLY unless the row says otherwise.
@@ -102,9 +103,57 @@ def body(**members):
 
 
 FIVE_LSIS = [lsi(f"lsi{i}") for i in range(1, 6)]
+LSI_TWO_PK = ks(("pk", "HASH"), ("pk", "HASH"))
+VECTOR_DUP = {
+    "IndexName": "dup",
+    "VectorAttribute": {"AttributeName": "emb"},
+    "Dimensions": 4,
+    "DistanceFunction": "COSINE",
+    "Projection": KO,
+}
 
 # (label, request, the service's answer)
 ROWS = [
+    (
+        "table_without_range_before_lsi_repeated_name",
+        body(
+            KeySchema=ks(("pk", "HASH")),
+            AttributeDefinitions=ad("pk", "g", "l"),
+            LocalSecondaryIndexes=[lsi(keys=LSI_TWO_PK)],
+        ),
+        NO_RANGE,
+    ),
+    (
+        "lsi_projection_before_gsi_repeated_name",
+        body(
+            LocalSecondaryIndexes=[lsi(proj=INC)],
+            GlobalSecondaryIndexes=[gsi(keys=ks(("g", "HASH"), ("g", "HASH")))],
+        ),
+        INCLUDE,
+    ),
+    (
+        "gsi_projection_before_vector_index_shared_name",
+        body(GlobalSecondaryIndexes=[gsi("dup", proj=INC)], VectorIndexes=[VECTOR_DUP]),
+        INCLUDE,
+    ),
+    (
+        "lsi_projection_before_vector_index_shared_name",
+        body(LocalSecondaryIndexes=[lsi("dup", proj=INC)], VectorIndexes=[VECTOR_DUP]),
+        INCLUDE,
+    ),
+    (
+        "table_key_definitions_before_gsi_on_demand_throughput",
+        body(AttributeDefinitions=ad("sk", "g"), GlobalSecondaryIndexes=[gsi_pt()]),
+        undefined("sk, pk", "sk, g"),
+    ),
+    (
+        "table_key_definitions_before_gsi_on_demand_throughput_repeated_name",
+        body(
+            AttributeDefinitions=ad("sk", "g"),
+            GlobalSecondaryIndexes=[gsi_pt(keys=ks(("g", "HASH"), ("g", "HASH")))],
+        ),
+        undefined("sk, pk", "sk, g"),
+    ),
     (
         "lsi_projection_before_gsi_shape_provisioned",
         body(
@@ -465,6 +514,14 @@ EMPTY_KEY_SCHEMA_ROWS = [
 # service's text is `Number of LocalSecondaryIndexes exceeds per-table limit
 # of 5`; ExtendDB's count text differs (#1041).
 COUNT_ROWS = [
+    (
+        "before_last_lsi_repeated_name",
+        body(LocalSecondaryIndexes=FIVE_LSIS + [lsi("lsi6", LSI_TWO_PK)]),
+    ),
+    (
+        "before_gsi_on_demand_throughput",
+        body(LocalSecondaryIndexes=[lsi("lsi0")] + FIVE_LSIS, GlobalSecondaryIndexes=[gsi_pt()]),
+    ),
     (
         "before_gsi_shape",
         body(
