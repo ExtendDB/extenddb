@@ -17,6 +17,8 @@ Dual-target against Amazon DynamoDB and extenddb.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from raw_signed_request import client_post
@@ -257,6 +259,72 @@ def test_the_operator_and_the_ranges_are_counted_beside_an_unreadable_value(
     dynamodb_client, operation, base, extra, message
 ):
     status, answer = client_post(dynamodb_client, operation, {**base, **extra})
+    assert status == 400
+    assert answer["__type"].endswith("#ValidationException")
+    assert answer["message"] == message
+
+
+VALUES = (
+    "ExpressionAttributeValues contains invalid value: Supplied AttributeValue is "
+    "empty, must contain exactly one of the supported datatypes for key :z"
+)
+
+# The service truncates the decimal as written. Each number is sent as text,
+# since its nearest double is the next integer in magnitude. Measured in
+# us-east-1 on 2026-12-31, each body twice.
+TEXT_ROWS = [
+    (
+        "scan-segment-long-fraction",
+        "Scan",
+        SCAN,
+        '"Segment": -0.99999999999999999999, "TotalSegments": 2',
+        VALUES,
+    ),
+    (
+        "scan-segment-below-bound",
+        "Scan",
+        SCAN,
+        '"Segment": 999999.99999999999, "TotalSegments": 1000000',
+        VALUES,
+    ),
+    (
+        "scan-total-segments-below-bound",
+        "Scan",
+        SCAN,
+        '"Segment": 0, "TotalSegments": 1000000.99999999999',
+        VALUES,
+    ),
+    ("scan-limit-long-fraction", "Scan", SCAN, '"Limit": 0.99999999999999999999', _counted(LIMIT)),
+    (
+        "query-limit-negative-long-fraction",
+        "Query",
+        QUERY,
+        '"ConditionalOperator": "XOR", "Limit": -0.99999999999999999999',
+        _counted(OPERATOR, LIMIT),
+    ),
+    (
+        "query-limit-long-fraction-below-minus-one",
+        "Query",
+        QUERY,
+        '"ConditionalOperator": "XOR", "Limit": -1.99999999999999999999',
+        _counted(
+            OPERATOR,
+            "Value '-1' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "operation,base,members,message",
+    [pytest.param(op, base, extra, msg, id=name) for name, op, base, extra, msg in TEXT_ROWS],
+)
+def test_a_long_fraction_is_truncated_as_written(
+    dynamodb_client, operation, base, members, message
+):
+    body = json.dumps(base)[:-1] + ", " + members + "}"
+    status, answer = client_post(dynamodb_client, operation, body)
     assert status == 400
     assert answer["__type"].endswith("#ValidationException")
     assert answer["message"] == message
