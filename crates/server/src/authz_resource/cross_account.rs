@@ -49,9 +49,11 @@
 //! an empty region included, is "Access is denied" in an account that does
 //! not exist and gets the shape ValidationException in one that does
 //! (measured 2026-11-03 and 2026-11-05). ExtendDB runs its own shape checks at
-//! that point ([`answer`]). A table ARN in `TableName` with another partition,
-//! service or region, or naming an index or backup, gets the answers above,
-//! where the service answers a ValidationException (#794). A stream ARN with
+//! that point ([`answer`]). A control-plane `TableName` ARN with another
+//! partition, service or region gets that ValidationException in an account
+//! that exists ([`crate::arn_gate::check_known_account_table_arn`]); the item
+//! operations answer it before the account in every account
+//! ([`crate::table_name_gate`]). A stream ARN with
 //! an empty region in a tag operation's `ResourceArn`, in an account that
 //! exists, gets [`resource_policy_denial`], where the service's denial ends
 //! after the resource ARN, with no reason clause (measured 2026-11-05). A

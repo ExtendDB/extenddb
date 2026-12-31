@@ -161,7 +161,9 @@ pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
 pub use query::{handle_query, refuse_duplicate_key_condition};
-pub use request_limits::check_request_item_counts;
+pub use request_limits::{
+    batch_type_fault, check_request_item_counts, float_limit_is_only_fault, typed_read_fault,
+};
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
@@ -180,7 +182,7 @@ pub use streams::{
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
-pub use transact_write_members::check_transact_write_members;
+pub use transact_write_members::{check_transact_write_members, transact_type_fault};
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;

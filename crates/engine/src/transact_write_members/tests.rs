@@ -502,3 +502,31 @@ fn the_other_action_shapes() {
         format!("10 validation errors detected: {}", expected.join("; "))
     );
 }
+
+#[test]
+fn a_type_fault_is_found_without_any_other_fault() {
+    let fault = |op: &str, body: Value| transact_type_fault(op, &body).is_some();
+    let get = |m: Value| json!({"TransactItems": [{"Get": m}]});
+    for body in [
+        get(json!({"TableName": 5})),
+        get(json!({"TableName": "t", "Key": {"pk": {"S": 5}}})),
+        get(json!({"TableName": "t", "ProjectionExpression": 5})),
+        json!({"TransactItems": [], "ReturnConsumedCapacity": 5}),
+    ] {
+        assert!(fault("TransactGetItems", body.clone()), "{body}");
+    }
+    // The service ignores members a get does not read, and null.
+    for body in [
+        json!({"TransactItems": [], "ClientRequestToken": 5}),
+        get(json!({"TableName": "t", "Bogus": 5})),
+        get(json!({"TableName": null})),
+        json!({"TransactItems": [{"Put": {"TableName": 5}}]}),
+    ] {
+        assert!(!fault("TransactGetItems", body.clone()), "{body}");
+    }
+    let put = |item: Value| json!({"TransactItems": [{"Put": {"TableName": "t", "Item": item}}]});
+    assert!(fault("TransactWriteItems", put(json!({"pk": {"S": 5}}))));
+    assert!(fault("TransactWriteItems", put(json!({"pk": {"B": "!"}}))));
+    assert!(!fault("TransactWriteItems", put(json!({"pk": {"S": "a"}}))));
+    assert!(!fault("GetItem", json!({"TableName": 5})));
+}

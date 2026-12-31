@@ -177,11 +177,13 @@ pub(crate) fn check_table_name_chars(
     region: &str,
 ) -> Result<(), DynamoDbError> {
     match operation {
-        "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
-        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
+        "BatchGetItem" | "BatchWriteItem" => {
+            check_request_items_keys(operation, input, account_id, region)
+        }
+        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id, region),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            check_transact_items(input, &subs, true, account_id).or_else(|e| {
+            check_transact_items(input, &subs, true, account_id, region).or_else(|e| {
                 transact_member_bound(input, &subs)?;
                 Err(e)
             })
@@ -332,6 +334,20 @@ pub(crate) fn check_table_name_chars(
                 }
                 return extenddb_engine::check_read_index_name(input, operation == "Scan");
             }
+            // A `Limit` below 1 is answered ahead of every fault of a
+            // `TableName` ARN (measured 2026-12-28, #794); a `Segment` is not.
+            if operation != "SearchVectors"
+                && let Some(limit) = limit_below_one(operation, input, account_id)
+                && input
+                    .get("TableName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| {
+                        t.starts_with("arn:")
+                            && arn_gate::table_arn_fault(t, false, region).is_some()
+                    })
+            {
+                return Err(limit);
+            }
             check_name(
                 input.get("TableName"),
                 "tableName",
@@ -354,6 +370,40 @@ pub(crate) fn check_table_name_chars(
             region,
         ),
     }
+}
+
+/// The refusal of a `Limit` below 1. A JSON float is cut toward zero, clamped
+/// to 32 bits, and the text quotes the result, in `limit` (measured
+/// 2026-12-31 with 0.0, 0.5, -0.5, -1.5 and -2.0, each twice). The cut applies
+/// only in the caller's account and when the float is the only fault of the
+/// request. Another account gets `Access is denied`, and a later fault of the
+/// body is listed or answered first by the service.
+/// shortcut: a body with a second fault keeps the ARN clause, as before this
+/// cut; revisit with the service's full clause order.
+fn limit_below_one(operation: &str, input: &Value, account_id: &str) -> Option<DynamoDbError> {
+    let limit = input.get("Limit")?;
+    if limit.as_i64().is_some_and(|l| l < 1) {
+        return Some(DynamoDbError::ValidationException(
+            extenddb_engine::query_key_values::LIMIT_BELOW_ONE.to_owned(),
+        ));
+    }
+    let own_account = input
+        .get("TableName")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.split(':').nth(4) == Some(account_id));
+    if !limit.is_f64()
+        || !own_account
+        || !extenddb_engine::float_limit_is_only_fault(operation, input)
+    {
+        return None;
+    }
+    let cut = (limit.as_f64()?.trunc() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    (cut < 1).then(|| {
+        DynamoDbError::ValidationException(format!(
+            "1 validation error detected: Value '{cut}' at 'limit' failed to satisfy \
+             constraint: Member must have value greater than or equal to 1"
+        ))
+    })
 }
 
 /// A member the service reads as a string: one that is neither a string nor
@@ -451,9 +501,30 @@ fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
 /// [`bare_name_error`] for several members, in the order given. A name inside
 /// the pattern contributes its length clause alone.
 fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
+    let entries: Vec<_> = names.iter().map(|(n, l)| (*n, l.clone(), None)).collect();
+    members_error(&entries, utf16)
+}
+
+/// The clauses of `members` in order: a bare name gives its length clause
+/// and then its pattern clause, and a member with an ARN clause gives that
+/// clause alone.
+fn members_error(members: &[(&str, String, Option<&str>)], utf16: bool) -> DynamoDbError {
+    members_error_then(members, utf16, Vec::new())
+}
+
+/// [`members_error`] with the clauses `after` listed after the members'.
+fn members_error_then<'a>(
+    members: &[(&'a str, String, Option<&str>)],
+    utf16: bool,
+    after: Vec<(&'a str, &'static str, &'static str)>,
+) -> DynamoDbError {
     let pattern = pattern_clause();
     let mut faults: Vec<(&str, &str, &str)> = Vec::new();
-    for (name, location) in names {
+    for (name, location, arn_clause) in members {
+        if let Some(clause) = arn_clause {
+            faults.push((name, location, clause));
+            continue;
+        }
         let length = if utf16 {
             count_clause(name.encode_utf16().count(), NAME_BOUNDS)
         } else {
@@ -466,6 +537,7 @@ fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
             faults.push((name, location, &pattern));
         }
     }
+    faults.extend(after);
     DynamoDbError::ValidationException(validation_errors(&faults))
 }
 
@@ -494,6 +566,7 @@ fn check_request_items_keys(
     operation: &str,
     input: &Value,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
@@ -516,10 +589,10 @@ fn check_request_items_keys(
     }
     for key in map.keys() {
         if key.starts_with("arn:") {
-            if arn_gate::length_left_to_engine(key, account_id) {
+            if arn_gate::length_left_to_engine(key, account_id, region) {
                 continue;
             }
-            let refused = match arn_gate::table_arn_fault(key, false) {
+            let refused = match arn_gate::table_arn_fault(key, false, region) {
                 None => false,
                 // Only a table ARN that `arn::parse` reads goes on to the
                 // cross-account answer; a key of another resource type
@@ -554,27 +627,29 @@ fn check_request_items_keys(
 }
 
 /// A `TransactItems` member whose sub-operation names a table outside the
-/// pattern, or by an ARN that the ARN rules refuse. With `list_lengths`
-/// (`TransactWriteItems`) the message lists every action's name outside the
-/// pattern and every name of a bad length, as the service does (measured
-/// 2026-11-13 and 2026-11-14), up to the first ARN that the ARN rules refuse.
-/// The list ends at that ARN. The service also lists the ARN's fault and the
-/// later actions' faults (measured 2026-11-25), and this check leaves them
-/// out. Names of a bad length alone are left to the engine, which checks them
-/// after the request is read. With `list_lengths`, so is a table ARN in the
+/// pattern, or by an ARN that the ARN rules refuse. The message lists every
+/// action's name outside the pattern and every name of a bad length, as the
+/// service does (measured 2026-11-13 and 2026-11-14), and the clause of every
+/// ARN that the ARN rules refuse, in member order (measured 2026-11-25,
+/// 2026-12-24 and, for `TransactGetItems`, 2026-12-28). Names of a bad length
+/// alone are left to the engine, which checks them after the request is read.
+/// With `engine_lengths` (`TransactWriteItems`), so is a table ARN in the
 /// caller's account `account_id` whose table segment has a bad length and is
-/// inside the pattern (`arn_gate::length_left_to_engine`).
+/// inside the pattern (`arn_gate::length_left_to_engine`); beside another
+/// refused member it is listed with the others (measured 2026-12-28).
 fn check_transact_items(
     input: &Value,
     subs: &[&str],
-    list_lengths: bool,
+    engine_lengths: bool,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(items) = input.get("TransactItems").and_then(Value::as_array) else {
         return Ok(());
     };
-    let mut names: Vec<(&str, String)> = Vec::new();
+    let mut names: Vec<(&str, String, Option<&str>)> = Vec::new();
     let mut outside = false;
+    let mut arn_refused = false;
     for (i, item) in items.iter().enumerate() {
         for sub in subs {
             let Some(name) = item
@@ -589,29 +664,24 @@ fn check_transact_items(
             }
             let location = transact_name_location(i, sub);
             if name.starts_with("arn:") {
-                if list_lengths && arn_gate::length_left_to_engine(name, account_id) {
-                    continue;
-                }
-                if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
-                    return Err(if outside {
-                        bare_names_error(&names, false)
-                    } else {
-                        e
-                    });
+                if let Some(clause) = arn_gate::transact_member_arn_constraint(name, region) {
+                    arn_refused |= !(engine_lengths
+                        && arn_gate::length_left_to_engine(name, account_id, region));
+                    names.push((name, location, Some(clause)));
                 }
             } else if !in_pattern(name) {
-                if !list_lengths {
-                    return Err(bare_name_error(name, &location));
-                }
                 outside = true;
-                names.push((name, location));
-            } else if list_lengths && length_clause(name, NAME_BOUNDS).is_some() {
-                names.push((name, location));
+                names.push((name, location, None));
+            } else if length_clause(name, NAME_BOUNDS).is_some() {
+                names.push((name, location, None));
             }
         }
     }
-    if outside {
-        return Err(bare_names_error(&names, false));
+    if outside || arn_refused {
+        // The enum faults of the body follow the members' (measured
+        // 2026-12-29); `ReturnValuesOnConditionCheckFailure` is not listed.
+        let enums = request_items_quote::enum_faults(input, engine_lengths);
+        return Err(members_error_then(&names, false, enums));
     }
     Ok(())
 }
@@ -1751,6 +1821,182 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn enum_faults_follow_the_member_clauses_and_a_float_limit_is_cut() {
+        let west = "arn:aws:dynamodb:us-west-2:123456789012:table/ab";
+        let region = format!(
+            "Value '{west}' at 'transactItems.1.member.put.tableName' failed to satisfy \
+             constraint: Invalid AWS region"
+        );
+        let capacity = "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: \
+                        Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
+        let metrics = "Value 'NOPE' at 'returnItemCollectionMetrics' failed to satisfy \
+                       constraint: Member must satisfy enum value set: [SIZE, NONE]";
+        let put = json!({ "Put": { "TableName": west, "Item": {} } });
+        let get = json!({ "Get": { "TableName": west, "Key": {} } });
+        let body = |item: &Value, extra: Value| {
+            let mut b = json!({ "TransactItems": [item] });
+            b.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let both = body(
+            &put,
+            json!({ "ReturnConsumedCapacity": "NOPE", "ReturnItemCollectionMetrics": "NOPE" }),
+        );
+        assert_eq!(
+            message("TransactWriteItems", both),
+            Some(format!(
+                "3 validation errors detected: {region}; {capacity}; {metrics}"
+            ))
+        );
+        let get_region = region.replace("put", "get");
+        assert_eq!(
+            message(
+                "TransactGetItems",
+                body(&get, json!({ "ReturnConsumedCapacity": "NOPE" }))
+            ),
+            Some(format!(
+                "2 validation errors detected: {get_region}; {capacity}"
+            ))
+        );
+        let at = |v: i64| {
+            format!(
+                "1 validation error detected: Value '{v}' at 'limit' failed to satisfy \
+                 constraint: Member must have value greater than or equal to 1"
+            )
+        };
+        for (limit, cut) in [(0.0, 0), (0.5, 0), (-0.5, 0), (-1.5, -1), (-2.0, -2)] {
+            let got = message("Scan", json!({ "TableName": west, "Limit": limit }));
+            assert_eq!(got, Some(at(cut)), "{limit}");
+        }
+        for (limit, cut) in [(-2147483649.0, -2147483648), (-1e10, -2147483648)] {
+            let got = message("Scan", json!({ "TableName": west, "Limit": limit }));
+            assert_eq!(got, Some(at(cut)), "{limit}");
+        }
+        let one = message("Scan", json!({ "TableName": west, "Limit": 1.5 })).unwrap();
+        assert!(one.contains("Invalid AWS region"), "{one}");
+        // A second fault in the body, and another account, keep the ARN clause.
+        let other = "arn:aws:dynamodb:us-west-2:111122223333:table/ab";
+        for body in [
+            json!({ "TableName": west, "Limit": 0.5, "Segment": "x" }),
+            json!({ "TableName": west, "Limit": 0.5, "ConsistentRead": 5 }),
+            json!({ "TableName": west, "Limit": 0.5, "Select": "NOPE" }),
+            json!({ "TableName": other, "Limit": 0.5 }),
+        ] {
+            let got = message("Scan", body.clone()).unwrap();
+            assert!(got.contains("Invalid AWS region"), "{body}: {got}");
+        }
+    }
+
+    /// Measured 2026-12-28 (#794): a `Limit` below 1 is answered before every
+    /// `TableName` ARN fault, and every faulty member is listed in order.
+    #[test]
+    fn limit_and_transaction_members_beside_a_partition_or_region_fault() {
+        let west = |t: &str| format!("arn:aws:dynamodb:us-west-2:123456789012:table/{t}");
+        let cn = |t: &str| format!("arn:aws-cn:dynamodb:us-east-1:123456789012:table/{t}");
+        let own = |t: &str| format!("arn:aws:dynamodb:us-east-1:123456789012:table/{t}");
+        let limit = extenddb_engine::query_key_values::LIMIT_BELOW_ONE.to_owned();
+        for arn in [
+            west("t794"),
+            west("ab"),
+            cn("t794"),
+            cn("ab"),
+            "arn:aws:dynamodb::123456789012:table/t794".to_owned(),
+            "arn:aws-cn:dynamodb::123456789012:table/t794".to_owned(),
+            "arn::dynamodb:us-west-2:123456789012:table/t794".to_owned(),
+            "arn:aws:s3:us-west-2:123456789012:table/t794".to_owned(),
+            west("t794/index/i1"),
+            "arn:aws:dynamodb:us-west-2:123456789012:backup/t794".to_owned(),
+            own("a*b"),
+            own("t794/stream/x"),
+            "arn:aws:dynamodb:us-east-1:12345:table/t794".to_owned(),
+            "arn:bogus".to_owned(),
+        ] {
+            for op in ["Query", "Scan"] {
+                let m = message(op, json!({ "TableName": arn, "Limit": 0 }));
+                assert_eq!(m, Some(limit.clone()), "{op} {arn}");
+                assert_ne!(
+                    message(op, json!({ "TableName": arn, "Limit": 1 })),
+                    Some(limit.clone()),
+                    "{op} {arn}"
+                );
+            }
+        }
+        let len = "Member must have length greater than or equal to 3";
+        let at = |v: &str, l: usize, c: &str| {
+            format!(
+                "Value '{v}' at 'transactItems.{l}.member.put.tableName' failed to satisfy constraint: {c}"
+            )
+        };
+        let put = |t: &str| json!({ "Put": { "TableName": t, "Item": {} } });
+        let w = west("ab");
+        let c = cn("t794");
+        let rows = [
+            (
+                vec![put("ab"), put(&w)],
+                format!(
+                    "2 validation errors detected: {}; {}",
+                    at("ab", 1, len),
+                    at(&w, 2, "Invalid AWS region")
+                ),
+            ),
+            (
+                vec![put(&w), put("ab"), put(&c)],
+                format!(
+                    "3 validation errors detected: {}; {}; {}",
+                    at(&w, 1, "Invalid AWS region"),
+                    at("ab", 2, len),
+                    at(&c, 3, "Invalid AWS partition")
+                ),
+            ),
+        ];
+        for (items, want) in rows {
+            let m = message("TransactWriteItems", json!({ "TransactItems": items }));
+            assert_eq!(m, Some(want));
+        }
+        // An own account ARN of a bad length beside another refused member is
+        // listed in both operations; `TransactGetItems` lists every member.
+        let arn_len = "Table name of ARN must have length greater than or equal to 3";
+        let long = own(&"a".repeat(256));
+        let arn_max = "Table name of ARN must have length less than or equal to 255";
+        for (op, sub, member) in [
+            ("TransactWriteItems", "Put", "put"),
+            ("TransactGetItems", "Get", "get"),
+        ] {
+            let at = |v: &str, l: usize, c: &str| {
+                format!(
+                    "Value '{v}' at 'transactItems.{l}.member.{member}.tableName' failed to satisfy constraint: {c}"
+                )
+            };
+            let two = |a: String, b: String| format!("2 validation errors detected: {a}; {b}");
+            let item = |t: &str| json!({ sub: { "TableName": t, "Key": {}, "Item": {} } });
+            let rows = [
+                (
+                    vec![item(&own("ab")), item(&w)],
+                    two(at(&own("ab"), 1, arn_len), at(&w, 2, "Invalid AWS region")),
+                ),
+                (
+                    vec![item(&w), item(&long)],
+                    two(at(&w, 1, "Invalid AWS region"), at(&long, 2, arn_max)),
+                ),
+                (
+                    vec![item("ab"), item(&w)],
+                    two(at("ab", 1, len), at(&w, 2, "Invalid AWS region")),
+                ),
+                (
+                    vec![item(&w), item("ab")],
+                    two(at(&w, 1, "Invalid AWS region"), at("ab", 2, len)),
+                ),
+            ];
+            for (items, want) in rows {
+                let m = message(op, json!({ "TransactItems": items }));
+                assert_eq!(m, Some(want), "{op}");
+            }
+        }
     }
 
     /// Issue #1056 rows the gate answers (measured 2026-11-13, 2026-11-14 and

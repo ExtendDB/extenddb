@@ -209,12 +209,45 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
+    // A member of another JSON type is answered ahead of every table name or
+    // ARN fault and ahead of the counts. A batch is walked only for a refusal
+    // of the gate: otherwise the handler's own order of faults applies.
+    if let Some(fault) = extenddb_engine::transact_type_fault(operation, input) {
+        return Err(fault);
+    }
+    if operation == "TransactGetItems" {
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
+    }
     // TransactWriteItems lists its token, count and member-bound name faults
     // ahead of a name outside the pattern (see `transact_write_members`).
     if operation == "TransactWriteItems" {
         extenddb_engine::check_transact_write_members(input, &state.limits)?;
     }
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
+    if let Err(refusal) =
+        crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)
+    {
+        // A member of another JSON type beside a refused `TableName` ARN is
+        // answered by the typed read, as the service does.
+        let by_arn = extract_table_name(input).is_some_and(|t| t.starts_with("arn:"));
+        // `ListBackups` reads its own `Limit`, ahead of the ARN clauses.
+        if operation == "ListBackups"
+            && by_arn
+            && input
+                .get("Limit")
+                .is_some_and(|l| !l.is_null() && !l.is_number())
+        {
+            return Err(DynamoDbError::SerializationException(
+                "Start of structure or map found where not expected: Limit".to_owned(),
+            ));
+        }
+        return Err(extenddb_engine::batch_type_fault(operation, input)
+            .or_else(|| {
+                by_arn
+                    .then(|| extenddb_engine::typed_read_fault(operation, input))
+                    .flatten()
+            })
+            .unwrap_or(refusal));
+    }
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();

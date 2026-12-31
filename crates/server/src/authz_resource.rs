@@ -402,6 +402,14 @@ pub(crate) fn validate_operation_arns(
                 ));
             }
         }
+        // A control-plane `TableName` ARN of another account reaches this
+        // check only through `cross_account` for an account that exists;
+        // the table name gate refuses it in the caller's account first.
+        op if crate::arn_gate::CONTROL_PLANE.contains(&op) => {
+            if let Some(arn) = present("TableName").filter(|v| v.starts_with("arn:")) {
+                crate::arn_gate::check_known_account_table_arn(arn, region)?;
+            }
+        }
         _ => {}
     }
     Ok(())

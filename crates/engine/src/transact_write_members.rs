@@ -97,6 +97,20 @@ pub fn check_transact_write_members(
     ))
 }
 
+/// The `SerializationException` for a `TransactWriteItems` or
+/// `TransactGetItems` body that holds a member of another JSON type, ahead of
+/// every other check, or `None`. The service answers it ahead of the count,
+/// the token and every table name or ARN. Other operations give `None`.
+#[must_use]
+pub fn transact_type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    let text = match operation {
+        "TransactWriteItems" => shape::shape_fault(body),
+        "TransactGetItems" => shape::get_shape_fault(body),
+        _ => None,
+    };
+    text.map(DynamoDbError::SerializationException)
+}
+
 mod shape;
 
 #[cfg(test)]

@@ -41,7 +41,10 @@ enum Shape {
 #[derive(Clone, Copy)]
 enum Fields {
     Body,
+    GetBody,
     Action,
+    GetAction,
+    Get,
     Put,
     Update,
     KeyOp,
@@ -52,6 +55,7 @@ enum Fields {
 #[derive(Clone, Copy)]
 enum Element {
     Actions,
+    GetActions,
     Texts,
     Bytes,
     Attributes,
@@ -75,6 +79,12 @@ fn member(fields: Fields, name: &str) -> Option<Shape> {
             Fields::Body,
             "ClientRequestToken" | "ReturnConsumedCapacity" | "ReturnItemCollectionMetrics",
         ) => Text,
+        (Fields::GetBody, "TransactItems") => Shape::List(Element::GetActions),
+        (Fields::GetBody, "ReturnConsumedCapacity") => Text,
+        (Fields::GetAction, "Get") => Struct(Fields::Get),
+        (Fields::Get, "Key") => Values,
+        (Fields::Get, "TableName" | "ProjectionExpression") => Text,
+        (Fields::Get, "ExpressionAttributeNames") => Names,
         (Fields::Action, "Put") => Struct(Fields::Put),
         (Fields::Action, "Update") => Struct(Fields::Update),
         (Fields::Action, "Delete" | "ConditionCheck") => Struct(Fields::KeyOp),
@@ -100,7 +110,16 @@ fn member(fields: Fields, name: &str) -> Option<Shape> {
 /// The `SerializationException` text of the first member of `body` whose
 /// JSON type is not the one the service reads, or `None`.
 pub(super) fn shape_fault(body: &Value) -> Option<String> {
-    let mut stack = vec![(body, Shape::Struct(Fields::Body), Place::Member)];
+    walk(body, Fields::Body)
+}
+
+/// [`shape_fault`] for a `TransactGetItems` body.
+pub(super) fn get_shape_fault(body: &Value) -> Option<String> {
+    walk(body, Fields::GetBody)
+}
+
+fn walk(body: &Value, root: Fields) -> Option<String> {
+    let mut stack = vec![(body, Shape::Struct(root), Place::Member)];
     while let Some((value, shape, place)) = stack.pop() {
         if let Some(text) = fault(value, shape, place) {
             return Some(text);
@@ -128,6 +147,7 @@ pub(super) fn shape_fault(body: &Value) -> Option<String> {
             (Shape::List(element), Value::Array(values)) => {
                 let shape = match element {
                     Element::Actions => Shape::Struct(Fields::Action),
+                    Element::GetActions => Shape::Struct(Fields::GetAction),
                     Element::Texts => Shape::Text,
                     Element::Bytes => Shape::Bytes,
                     Element::Attributes => Shape::Struct(Fields::Attribute),
