@@ -70,7 +70,8 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
 pub(crate) fn readable_for_shape_check<'a>(body: &'a Value, members: &Members) -> Cow<'a, Value> {
     let in_values = unreadable_in_values(body);
-    let elsewhere = unreadable_elsewhere(body, members) && !constraint_fault_first(body, members);
+    let elsewhere =
+        unreadable_elsewhere(body, members) && !constraint_fault_first(body, members, false);
     if !in_values && !elsewhere {
         return Cow::Borrowed(body);
     }
@@ -162,7 +163,17 @@ fn refused_elsewhere(body: &Value, members: &Members) -> bool {
 /// twice: these answer their own text where a value the service cannot read
 /// and an unused map answer the usage text). Such a request keeps its older
 /// answer.
-fn constraint_fault_first(body: &Value, members: &Members) -> bool {
+///
+/// A table ARN counts only for a table name over 255 characters: one under 3
+/// goes on to the later checks, which answer `Table name of ARN must have
+/// length greater than or equal to 3` (measured 2026-12-31, each request
+/// twice, beside a null or `{"NULL": false}` start key or list value). With
+/// `refused`, for a value the deserializer refuses (see
+/// [`refused_elsewhere`]), the two operator enums do not count: beside a start
+/// key `{"NULL": false}`, a `ConditionalOperator` `XOR` or a
+/// `ComparisonOperator` `FOO` answers the usage text (measured 2026-12-31,
+/// each request twice).
+fn constraint_fault_first(body: &Value, members: &Members, refused: bool) -> bool {
     let bad_table = body.get("TableName").is_none_or(|name| {
         name.as_str().is_some_and(|name| {
             // A table ARN is bounded by its table name, not by its whole text.
@@ -170,10 +181,7 @@ fn constraint_fault_first(body: &Value, members: &Members) -> bool {
                 .and_then(|arn| arn.resource.strip_prefix("table/"))
                 .filter(|table| !table.contains('/'));
             match table {
-                Some(table) => {
-                    extenddb_core::validation::table_name_length::arn_length_clause(table, false)
-                        .is_some()
-                }
+                Some(table) => table.len() > 255,
                 None => !(3..=255).contains(&name.chars().count()),
             }
         })
@@ -182,10 +190,11 @@ fn constraint_fault_first(body: &Value, members: &Members) -> bool {
         .get("AttributesToGet")
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
-    let bad_conditional = body
-        .get("ConditionalOperator")
-        .and_then(Value::as_str)
-        .is_some_and(|operator| !matches!(operator, "AND" | "OR"));
+    let bad_conditional = !refused
+        && body
+            .get("ConditionalOperator")
+            .and_then(Value::as_str)
+            .is_some_and(|operator| !matches!(operator, "AND" | "OR"));
     let bad_comparison = members
         .conditions
         .iter()
@@ -194,9 +203,12 @@ fn constraint_fault_first(body: &Value, members: &Members) -> bool {
         .filter_map(Value::as_object)
         .any(|condition| match condition.get("ComparisonOperator") {
             None | Some(Value::Null) => true,
-            Some(operator) => operator.as_str().is_some_and(|operator| {
-                !crate::older_form::COMPARISON_OPERATORS.contains(&operator)
-            }),
+            Some(operator) => {
+                !refused
+                    && operator.as_str().is_some_and(|operator| {
+                        !crate::older_form::COMPARISON_OPERATORS.contains(&operator)
+                    })
+            }
         });
     bad_table || empty_list || bad_conditional || bad_comparison
 }
@@ -218,7 +230,7 @@ fn unreadable_in_values(body: &Value) -> bool {
 fn elsewhere_order(body: &Value, members: &Members) -> bool {
     unused_maps_fault(body, members).is_some()
         && unreadable_elsewhere(body, members)
-        && !constraint_fault_first(body, members)
+        && !constraint_fault_first(body, members, false)
 }
 
 /// Whether the request takes the order of [`unreadable_value_checks`]: a value
@@ -251,7 +263,7 @@ pub(crate) fn refused_value_usage_check(
     let values = body.get("ExpressionAttributeValues");
     if (!present(body, "ExpressionAttributeNames") && values.is_none_or(Value::is_null))
         || !refused_elsewhere(body, members)
-        || constraint_fault_first(body, members)
+        || constraint_fault_first(body, members, true)
     {
         return Ok(());
     }
@@ -489,7 +501,7 @@ pub(crate) fn unreadable_value_checks(
         && (values.values().any(unreadable)
             || unreadable_elsewhere(body, members)
             || refused_elsewhere(body, members))
-        && !constraint_fault_first(body, members)
+        && !constraint_fault_first(body, members, false)
     {
         return Err(fault);
     }

@@ -858,3 +858,73 @@ fn a_value_the_deserializer_refuses_in_a_start_key_answers_the_text_without_the_
         assert_eq!(check(&body).as_deref(), Some(usage), "{value}");
     }
 }
+
+#[test]
+fn a_refused_value_leaves_the_operator_enums_to_the_usage_text() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}` and `{":v": {"S": "p0"}}`: the operator enums answer
+    // the usage text, and the members before them their own text.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    let condition = |condition: Value| json!({"ScanFilter": {"a": condition}});
+    let rows = [
+        (json!({"ConditionalOperator": "XOR"}), usage),
+        (
+            condition(json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]})),
+            usage,
+        ),
+        (condition(json!({"AttributeValueList": [{"S": "p0"}]})), ""),
+        (json!({"AttributesToGet": []}), ""),
+        (json!({"TableName": "ab"}), ""),
+        (
+            json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/ab"}),
+            "Table name of ARN must have length greater than or equal to 3",
+        ),
+    ];
+    for (extra, text) in rows {
+        let mut body = json!({"TableName": "tbl", "ExclusiveStartKey": {"pk": {"NULL": false}},
+                              "ExpressionAttributeValues": {":v": {"S": "p0"}}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let got = check(&body);
+        // An empty text marks a member that a later check refuses with its
+        // own text, as the service does.
+        if text.is_empty() {
+            assert_eq!(got, None, "{body}");
+        } else {
+            let got = got.unwrap_or_default();
+            assert!(got.contains(text), "{body}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_short_table_name_in_an_arn_beside_a_null_value_answers_the_arn_text() {
+    // Measured 2026-12-31 (each request twice): a null in the start key or a
+    // `ScanFilter` list beside an unused map, with an ARN table name of 0 to 2
+    // characters, answers the ARN length text, not a shape fault.
+    let list =
+        |value: Value| json!({"a": {"ComparisonOperator": "EQ", "AttributeValueList": [value]}});
+    for table in ["", "a", "ab"] {
+        for (member, value) in [
+            ("ExclusiveStartKey", json!({"pk": null})),
+            ("ScanFilter", list(Value::Null)),
+            ("ScanFilter", list(json!({"S": null}))),
+        ] {
+            for (map, unused) in [
+                ("ExpressionAttributeValues", json!({":v": {"S": "p0"}})),
+                ("ExpressionAttributeNames", json!({"#a": "a"})),
+            ] {
+                let body = json!({
+                    "TableName": format!("arn:aws:dynamodb:us-east-1:111122223333:table/{table}"),
+                    member: value, map: unused});
+                let message = check(&body).unwrap();
+                assert!(
+                    message
+                        .ends_with("Table name of ARN must have length greater than or equal to 3"),
+                    "{body}: {message}"
+                );
+            }
+        }
+    }
+}

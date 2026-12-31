@@ -618,10 +618,59 @@ fn a_refused_value_in_the_values_is_named_ahead_of_the_usage_text() {
 }
 
 #[test]
+fn a_refused_value_leaves_the_operator_enums_to_the_usage_text() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}` and `{":v": {"S": "p0"}}`.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    let condition = |field: &str, condition: Value| json!({field: {"a": condition}});
+    let rows = [
+        (json!({"ConditionalOperator": "XOR"}), usage),
+        (
+            condition(
+                "QueryFilter",
+                json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]}),
+            ),
+            usage,
+        ),
+        (
+            condition(
+                "KeyConditions",
+                json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]}),
+            ),
+            usage,
+        ),
+        (
+            condition("QueryFilter", json!({"AttributeValueList": [{"S": "p0"}]})),
+            "",
+        ),
+        (json!({"AttributesToGet": []}), ""),
+        (json!({"TableName": "ab"}), ""),
+    ];
+    for (extra, text) in rows {
+        let mut body = json!({"TableName": "tbl",
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p0"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": {"S": "p0"}}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let got = message(validate_query_request_body(&body));
+        // An empty text marks a member that a later check refuses with its
+        // own text, as the service does.
+        if text.is_empty() {
+            assert_eq!(got, None, "{body}");
+        } else {
+            let got = got.unwrap_or_default();
+            assert!(got.contains(text), "{body}: {got}");
+        }
+    }
+}
+
+#[test]
 fn a_table_arn_is_bound_by_its_table_name_beside_a_refused_value() {
     // Measured 2026-12-31 (each request twice): a table ARN longer than 255
     // characters with a table name of 3 to 255 answers the usage text.
-    let arn = |table: &str| format!("arn:aws:dynamodb:us-east-1:664340099248:table/{table}");
+    let arn = |table: &str| format!("arn:aws:dynamodb:us-east-1:111122223333:table/{table}");
     let body = |name: String| {
         json!({"TableName": name,
             "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
@@ -642,7 +691,9 @@ fn a_table_arn_is_bound_by_its_table_name_beside_a_refused_value() {
 
 #[test]
 fn a_null_start_key_value_is_a_validation_fault_beside_a_limit_of_zero() {
-    // Measured 2026-12-24 and 2026-12-31 (each request twice): no unused map.
+    // Measured 2026-12-24 and 2026-12-31 (each request twice): with no unused
+    // map the service answers a ValidationException for the Limit, worded
+    // `Value '0' at 'limit'`. ExtendDB keeps the Limit text it gives on main.
     let body = json!({"TableName": "tbl", "Limit": 0,
         "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
         "ExclusiveStartKey": {"pk": null}});
