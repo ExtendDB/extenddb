@@ -266,3 +266,40 @@ def test_a_body_of_the_older_form_lists_an_enum_fault_first(dynamodb_client, ope
         assert doc["message"] == f"2 validation errors detected: {NULL_NAME[29:]}; {BOGUS}"
     else:
         assert doc["message"] == f"2 validation errors detected: {BOGUS}; {NULL_NAME[29:]}"
+
+
+# Members the service reads in the newer form (measured in us-east-1 on 31 Dec 2026,
+# each request twice): a null Value, and Exists or AttributeValueList in an
+# AttributeUpdates entry. The empty name gets the bare 'TableName' clause, and
+# UpdateItem gives the pattern clause alone beside a bad ReturnValues.
+NEWER_FORM_ENTRIES = [
+    ("PutItem", "Expected", {"Value": None}),
+    ("DeleteItem", "Expected", {"Value": None}),
+    ("UpdateItem", "AttributeUpdates", {"Value": None}),
+    ("UpdateItem", "AttributeUpdates", {"Exists": "true"}),
+    ("UpdateItem", "AttributeUpdates", {"AttributeValueList": [{"BOOL": "true"}]}),
+]
+PATTERN = ("Value 'a*b' at 'tableName' failed to satisfy constraint: Member must satisfy "
+           "regular expression pattern: [a-zA-Z0-9_.-]+")
+
+
+@pytest.mark.parametrize("operation,member,entry", NEWER_FORM_ENTRIES)
+def test_an_entry_the_service_reads_in_the_newer_form(dynamodb_client, operation, member, entry):
+    body = {"TableName": "", VALUES[operation]: KEY, member: {"a": entry}}
+    status, doc = client_post(dynamodb_client, operation, body)
+    assert status == 400, doc
+    assert doc["message"] == ("1 validation error detected: Value at 'TableName' failed to "
+                              "satisfy constraint: Member must have length greater than or equal to 1")
+    if operation != "UpdateItem":
+        return
+    body = {"TableName": "a*b", VALUES[operation]: KEY, member: {"a": entry}, "ReturnValues": "BOGUS"}
+    status, doc = client_post(dynamodb_client, operation, body)
+    assert status == 400, doc
+    assert doc["message"] == "1 validation error detected: " + PATTERN
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem", "DeleteItem"])
+def test_an_iam_denial_stays_ahead_of_the_older_form(denied_client, operation):
+    body = {"TableName": "ttt", VALUES[operation]: {"pk": {"S": "a"}, "b": {"BOOL": "true"}},
+            "ReturnValues": "BOGUS"}
+    assert kind(denied_client, operation, body) == "AccessDeniedException"

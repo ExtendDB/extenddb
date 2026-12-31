@@ -160,7 +160,8 @@ fn get_item_older_form(body: &Value, limits: &LimitsConfig) -> Result<(), Dynamo
 /// 2026-12-31, each request twice, in `Item` or `Key`, in
 /// `ExpressionAttributeValues` (`GetItem` does not read them), in the
 /// `Value` and `AttributeValueList` of an `Expected` entry and in the
-/// `Value` of an `AttributeUpdates` entry. A `B` text without its padding,
+/// `Value` of an `AttributeUpdates` entry. A null `Value`, and an `Exists` or
+/// `AttributeValueList` in an `AttributeUpdates` entry, read in the newer form. A `B` text without its padding,
 /// an enum value outside its set and `BOOL` false are read in the newer form.
 fn reads_in_older_form(operation: &str, body: &Value) -> bool {
     let map = |member: &str| {
@@ -183,18 +184,24 @@ fn reads_in_older_form(operation: &str, body: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(reads_as_boolean);
     }
+    let value_older = |entry: &Value| {
+        entry
+            .get("Value")
+            .is_some_and(|value| !value.is_null() && older_value(value))
+    };
     let updates = if operation == "UpdateItem" {
         "AttributeUpdates"
     } else {
         ""
     };
     map("ExpressionAttributeValues").any(older_value)
-        || map("Expected").chain(map(updates)).any(|entry| {
+        || map(updates).any(value_older)
+        || map("Expected").any(|entry| {
             entry
                 .get("Exists")
                 .and_then(Value::as_str)
                 .is_some_and(reads_as_boolean)
-                || entry.get("Value").is_some_and(older_value)
+                || value_older(entry)
                 || entry
                     .get("AttributeValueList")
                     .and_then(Value::as_array)

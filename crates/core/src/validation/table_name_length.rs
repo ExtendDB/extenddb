@@ -29,7 +29,9 @@
 //! `TransactItems.<n>.member.<Op>.TableName` with `n` counted from 0.
 //! `BatchWriteItem` gives the map-key sentence with the member's list. The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
-//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
+//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03), except
+//! in the older form of a body, where it is listed with the enum faults
+//! (measured 2026-12-31). These
 //! checks give it to a name that does not start with `arn:`. A deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
