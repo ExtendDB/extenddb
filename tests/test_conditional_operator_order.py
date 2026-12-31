@@ -65,6 +65,11 @@ def _two_with(entry) -> dict:
     return {"a": entry, "b": _eq("y")}
 
 
+def _contains(value: dict) -> dict:
+    return {"ComparisonOperator": "CONTAINS", "AttributeValueList": [value]}
+
+
+DUP_SET = _contains({"SS": ["a", "a"]})
 EQ_EMPTY = {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}
 TWO = _two_with(_eq("x"))
 XOR = ("value-set", _value_set("XOR"))
@@ -183,6 +188,39 @@ ROWS = [
         "QS",
         {"ConditionalOperator": "XOR", "Filter": _two_with({"ComparisonOperator": "EQ", "AttributeValueList": [{"SS": ["a", "a"]}]})},
         XOR,
+    ),
+    # A member of the wrong JSON type after a null entry or an empty value,
+    # with the operator written last (measured 2026-12-31).
+    ("null-entry-limit-string-xor-last", "QS", {"Filter": {"a": "null"}, "Limit": "x", "ConditionalOperator": "XOR"}, ("serialization", "")),
+    (
+        "two-null-entry-consistent-read-string-xor-last",
+        "QS",
+        {"Filter": {"a": "null", "b": _eq("y")}, "ConsistentRead": "x", "ConditionalOperator": "XOR"},
+        ("serialization", ""),
+    ),
+    (
+        "two-empty-value-consistent-read-string-xor-last",
+        "QS",
+        {"Filter": _two_with(EQ_EMPTY), "ConsistentRead": "x", "ConditionalOperator": "XOR"},
+        ("serialization", ""),
+    ),
+    # An empty or duplicate set comes after the operator's checks.
+    ("xor-one-duplicate-set", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": DUP_SET}}, ("exact", ONE_ENTRY)),
+    ("xor-one-empty-set", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": _contains({"SS": []})}}, ("exact", ONE_ENTRY)),
+    (
+        "xor-one-duplicate-set-unused-values",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": DUP_SET}, "ExpressionAttributeValues": {":v": {"S": "x"}}},
+        ("exact", UNUSED_VALUES),
+    ),
+    ("xor-one-duplicate-set-bad-select", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": DUP_SET}, "Select": "BOGUS"}, ("exact", ONE_ENTRY)),
+    ("xor-two-duplicate-set-bad-select", "QS", {"ConditionalOperator": "XOR", "Filter": _two_with(DUP_SET), "Select": "BOGUS"}, XOR),
+    # The size of the values comes first.
+    (
+        "and-two-bad-select-values-over-size",
+        "QS",
+        {"ConditionalOperator": "AND", "Filter": TWO, "Select": "BOGUS", "ExpressionAttributeValues": {":v": {"S": "z" * (2 * 1024 * 1024 + 16)}}},
+        ("exact", "ExpressionAttributeValues exceeds max size"),
     ),
 ]
 

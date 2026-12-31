@@ -22,6 +22,9 @@ const LIMIT: &str = "1 validation error detected: Value at 'Limit' failed to sat
                      constraint: Member must have value greater than or equal to 1";
 const UNUSED_VALUES: &str =
     "ExpressionAttributeValues can only be specified when using expressions";
+const VALUES_SIZE: &str = "ExpressionAttributeValues exceeds max size";
+/// The `Select` clause, as the service writes it beside another clause.
+const SELECT_CLAUSE: &str = "Value 'BOGUS' at 'select' failed to satisfy constraint: ";
 const UNUSED_NAMES: &str = "ExpressionAttributeNames can only be specified when using expressions";
 
 /// The prefix ExtendDB puts in front of the value set clause, which the
@@ -58,6 +61,11 @@ fn op(name: &str) -> Value {
 /// An `EQ` whose value is an AttributeValue with no type.
 fn eq_empty() -> Value {
     json!({"ComparisonOperator": "EQ", "AttributeValueList": [{}]})
+}
+
+/// A `CONTAINS` of `value`.
+fn contains(value: Value) -> Value {
+    json!({"ComparisonOperator": "CONTAINS", "AttributeValueList": [value]})
 }
 
 fn eq(value: &str) -> Value {
@@ -404,6 +412,78 @@ async fn usage_then_value_then_select() {
             json!({"ConditionalOperator": "XOR", "TableName": null}),
             Lists(value_clause("XOR")),
         ),
+        // Measured 2026-12-31: a member of the wrong JSON type after a null
+        // entry or an empty value, with the operator written last.
+        (
+            both,
+            None,
+            json!({"Filter": {"a": null}, "Limit": "x", "ConditionalOperator": "XOR"}),
+            Serialization,
+        ),
+        (
+            both,
+            None,
+            json!({"Filter": two_with(Value::Null), "ConsistentRead": "x", "ConditionalOperator": "XOR"}),
+            Serialization,
+        ),
+        (
+            both,
+            None,
+            json!({"Filter": two_with(eq_empty()), "ConsistentRead": "x", "ConditionalOperator": "XOR"}),
+            Serialization,
+        ),
+        // An empty or duplicate set comes after the operator's checks.
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": contains(json!({"SS": ["a", "a"]}))}}),
+            Text(ONE_ENTRY),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": contains(json!({"SS": []}))}}),
+            Text(ONE_ENTRY),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": contains(json!({"SS": ["a", "a"]}))}, "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            Text(UNUSED_VALUES),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": contains(json!({"SS": ["a", "a"]}))}, "Select": "BOGUS"}),
+            Text(ONE_ENTRY),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(contains(json!({"SS": ["a", "a"]}))), "Select": "BOGUS"}),
+            xor(),
+        ),
+        // A null entry or an empty value comes after the operator's value,
+        // which the service lists beside the `Select` clause.
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": null}}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq_empty()}, "Select": "BOGUS"}),
+            Lists(SELECT_CLAUSE.to_owned()),
+        ),
+        // The size of the values comes first.
+        (
+            both,
+            Some(2),
+            json!({"ConditionalOperator": "AND", "Select": "BOGUS", "ExpressionAttributeValues": {":v": {"S": "z".repeat(2 * 1024 * 1024 + 16)}}}),
+            Text(VALUES_SIZE),
+        ),
     ];
     for (operations, filter, members, answer) in &rows {
         for table in ["cotable", "cotable-missing"] {
@@ -465,11 +545,26 @@ fn scan_answers_the_operator_ahead_of_authorization_beside_an_invalid_select() {
             json!({"ConditionalOperator": "AND", "ExclusiveStartKey": {"pk": {}}}),
             SELECT.to_owned(),
         ),
+        (
+            Some(2),
+            json!({"ConditionalOperator": "AND", "ExpressionAttributeValues": {":v": {"S": "z".repeat(2 * 1024 * 1024 + 16)}}}),
+            VALUES_SIZE.to_owned(),
+        ),
+        (
+            None,
+            json!({"ConditionalOperator": "XOR", "ScanFilter": {"a": contains(json!({"SS": ["a", "a"]}))}}),
+            ONE_ENTRY.to_owned(),
+        ),
+        (
+            None,
+            json!({"ConditionalOperator": "XOR", "ScanFilter": {"a": eq_empty()}}),
+            SELECT.to_owned(),
+        ),
     ];
     for (filter, members, text) in rows {
         let mut body = request("Scan", "cotable", filter, &members);
         body["Select"] = json!("BOGUS");
-        match validate_scan_request_body(&body) {
+        match validate_scan_request_body(&body, &extenddb_core::limits::LimitsConfig::default()) {
             Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, text, "{body}"),
             other => panic!("{body}: got {other:?}"),
         }
@@ -480,5 +575,7 @@ fn scan_answers_the_operator_ahead_of_authorization_beside_an_invalid_select() {
         None,
         &json!({"ConditionalOperator": "XOR"}),
     );
-    assert!(validate_scan_request_body(&valid).is_ok());
+    assert!(
+        validate_scan_request_body(&valid, &extenddb_core::limits::LimitsConfig::default()).is_ok()
+    );
 }

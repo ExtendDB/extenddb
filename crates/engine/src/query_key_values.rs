@@ -225,11 +225,27 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
     body: &Value,
     check: DynamoDbError,
 ) -> DynamoDbError {
-    read_request(|| first_shape_fault::<T>(body)).unwrap_or(check)
+    read_request(|| first_shape_fault::<T>(body, false)).unwrap_or(check)
 }
 
-/// The first shape fault of `body`; see [`shape_fault_first`].
-fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
+/// [`shape_fault_first`], passing over a member whose read stops at a null or
+/// missing member (see [`null_or_missing`]), so a member of the wrong JSON
+/// type after it still answers first.
+pub(crate) fn wrong_type_fault_first<T: DeserializeOwned>(
+    body: &Value,
+    check: DynamoDbError,
+) -> DynamoDbError {
+    read_request(|| first_shape_fault::<T>(body, true)).unwrap_or(check)
+}
+
+/// Whether `text`, a read fault, is that of a null or missing member.
+pub(crate) fn null_or_missing(text: &str) -> bool {
+    text.contains("invalid type: null") || text.contains("missing field")
+}
+
+/// The first shape fault of `body`; see [`shape_fault_first`]. With
+/// `skip_null`, the fault of a null or missing member is passed over.
+fn first_shape_fault<T: DeserializeOwned>(body: &Value, skip_null: bool) -> Option<DynamoDbError> {
     let read = |name: &str, value: Value| {
         let mut one: Map<String, Value> = body
             .get("TableName")
@@ -237,7 +253,10 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
             .into_iter()
             .collect();
         one.insert(name.to_owned(), value);
-        shape_fault::<T>(Value::Object(one))
+        shape_fault::<T>(Value::Object(one)).filter(|fault| {
+            !(skip_null
+                && matches!(fault, DynamoDbError::SerializationException(text) if null_or_missing(text)))
+        })
     };
     body.as_object()
         .into_iter()
