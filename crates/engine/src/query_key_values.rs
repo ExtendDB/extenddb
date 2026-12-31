@@ -329,6 +329,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             body,
             values.unwrap_or(&Map::new()),
             validate_no_parameter_mix,
+            false,
         );
     }
 

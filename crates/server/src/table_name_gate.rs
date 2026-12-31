@@ -188,8 +188,20 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // An absent or null list comes ahead of a bad stream ARN
+                // (measured 2026-12-24).
+                // An ARN of another account keeps its earlier answer; the
+                // service denies access before it reads the list (#2817).
+                let foreign = cross_account::find(operation, input, account_id).is_some();
+                if !foreign && arn_gate::check_stream_arn(arn).is_err() {
+                    crate::request_tags::refuse_null_tag_list(operation, input)?;
+                }
                 arn_gate::check_tag_resource_arn(arn, || {
-                    crate::request_tags::validate_request_tags(operation, input)
+                    if foreign {
+                        crate::request_tags::validate_tag_contents(operation, input)
+                    } else {
+                        crate::request_tags::validate_request_tags(operation, input)
+                    }
                 })
             })
         }
@@ -1036,16 +1048,64 @@ mod tests {
             "Invalid Backup ARN"
         );
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            let tagged = json!({
+                "ResourceArn": ARN,
+                "Tags": [{"Key": "k", "Value": "v"}],
+                "TagKeys": ["k"],
+            });
             assert_eq!(
-                message(op, json!({ "ResourceArn": ARN })).unwrap(),
+                message(op, tagged).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
-            assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).unwrap(),
-                "Invalid StreamArn"
-            );
+            // With no tags, the empty list comes first (measured 2026-12-24).
+            if op != "ListTagsOfResource" {
+                assert!(
+                    message(op, json!({ "ResourceArn": ARN }))
+                        .unwrap()
+                        .starts_with("Atleast one Tag")
+                );
+            }
+            let tagged_stream = json!({
+                "ResourceArn": stream,
+                "Tags": [],
+                "TagKeys": [],
+            });
+            assert_eq!(message(op, tagged_stream).unwrap(), "Invalid StreamArn");
+            // An absent list comes ahead of the bad stream ARN (measured
+            // 2026-12-24).
+            let bare = message(op, json!({ "ResourceArn": stream })).unwrap();
+            if op == "ListTagsOfResource" {
+                assert_eq!(bare, "Invalid StreamArn");
+            } else {
+                assert!(bare.contains("Value null at 'tag"), "{op}: {bare}");
+            }
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+        }
+    }
+
+    /// Another account's ARN keeps the gate's earlier answer for every list
+    /// form (measured 2026-12-27: the service denies access first).
+    #[test]
+    fn a_tag_list_refusal_is_skipped_for_another_accounts_arn() {
+        let foreign = ARN.replace("123456789012", "111111111111");
+        let stream = format!("{foreign}/stream/2026-10-24T00:00:00.000");
+        for op in ["TagResource", "UntagResource"] {
+            let member = if op == "TagResource" {
+                "Tags"
+            } else {
+                "TagKeys"
+            };
+            for list in [None, Some(json!(null)), Some(json!([]))] {
+                let mut table = json!({ "ResourceArn": foreign });
+                let mut strm = json!({ "ResourceArn": stream });
+                if let Some(l) = list {
+                    table[member] = l.clone();
+                    strm[member] = l;
+                }
+                assert!(message(op, table).unwrap().starts_with("Invalid TableArn"));
+                assert_eq!(message(op, strm).unwrap(), "Invalid StreamArn");
+            }
         }
     }
 

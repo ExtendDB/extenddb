@@ -49,9 +49,6 @@ def _differs(reason: str):
     return pytest.mark.xfail(ON_EXTENDDB, reason=reason, raises=AssertionError, strict=True)
 
 
-# 720: a fractional Limit is a SerializationException on ExtendDB.
-FRACTIONAL_LIMIT = _differs("#720: a fractional Limit answers SerializationException")
-
 SERDE = "Start of structure or map found where not expected: "
 
 P = {"S": "p0"}
@@ -290,15 +287,13 @@ ROWS = [
         id="query_empty_value_then_string_limit",
     ),
     # Two validation faults in two members: one answer in both orders. The
-    # service reads a Limit of 0.0 as 0. ExtendDB answers it as a type fault
-    # (#720).
+    # service reads a Limit of 0.0 as 0.
     pytest.param(
         "Query",
         lambda t: _query(t, {"Limit": 0.0}, EAV_EMPTY),
         LIMIT_BELOW_ONE,
         None,
         id="query_float_limit_then_empty_value",
-        marks=FRACTIONAL_LIMIT,
     ),
     pytest.param(
         "Query",
@@ -306,7 +301,6 @@ ROWS = [
         LIMIT_BELOW_ONE,
         None,
         id="query_empty_value_then_float_limit",
-        marks=FRACTIONAL_LIMIT,
     ),
     # Two faults in one map. A value of the wrong JSON type is answered
     # first. Then come the keys in ExpressionAttributeValues, and the empty
