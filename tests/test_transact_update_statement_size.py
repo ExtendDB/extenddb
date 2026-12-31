@@ -34,19 +34,24 @@ OVERSIZED = "SET c = if_not_exists(c, :v)"
 @pytest.fixture(scope="module")
 def vector_table(dynamodb_client):
     """A table keyed on a string pk, with a 4 dimension vector index on emb."""
-    with scoped_table(
-        dynamodb_client,
-        attribute_definitions=[{"AttributeName": "pk", "AttributeType": "S"}],
-        BillingMode="PAY_PER_REQUEST",
-        VectorIndexes=[{
-            "IndexName": "vix",
-            "VectorAttribute": {"AttributeName": "emb"},
-            "Dimensions": 4,
-            "DistanceFunction": "COSINE",
-            "Projection": {"ProjectionType": "KEYS_ONLY"},
-        }],
-    ) as name:
-        yield name
+    try:
+        with scoped_table(
+            dynamodb_client,
+            attribute_definitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+            VectorIndexes=[{
+                "IndexName": "vix",
+                "VectorAttribute": {"AttributeName": "emb"},
+                "Dimensions": 4,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            }],
+        ) as name:
+            yield name
+    except ClientError as e:
+        if "not supported" not in e.response["Error"]["Message"]:
+            raise
+        pytest.skip("target backend does not support vector indexes")
 
 
 @pytest.fixture(scope="module")
@@ -217,25 +222,27 @@ class TestTransactedUpdateStatementRule:
 
 
 class TestTransactedUpdateStatementRuleWithVectors:
-    """A vector fault of an earlier Put holds back the paths of later items, not the sizing."""
+    """A vector fault of an earlier item holds back the sizing of a later Update."""
 
-    def _reasons(self, client, table, *items):
+    def _warm_up(self, client, table):
+        # The service answers differently on the first call that names a vector
+        # table on a connection; one valid call makes the next ones reused.
+        client.transact_write_items(TransactItems=[
+            {"Put": {"TableName": table, "Item": {"pk": {"S": "warm"}}}}])
+
+    @pytest.mark.parametrize("earlier", [
+        {"Put": {"Item": {"pk": {"S": "v2"}, "emb": {"L": [{"N": "1"}, {"N": "2"}]}}}},
+        {"Update": {"Key": {"pk": {"S": "v2"}}, "UpdateExpression": "SET emb = :e",
+                    "ExpressionAttributeValues": {":e": {"L": [{"N": "1"}, {"N": "2"}]}}}},
+    ], ids=["put", "update"])
+    def test_an_earlier_vector_fault(self, dynamodb_client, vector_table, earlier):
+        self._warm_up(dynamodb_client, vector_table)
+        items = [earlier, _txn_update({"S": "v1"}, OVERSIZED, MAX)]
         for item in items:
             for op in item.values():
-                op.setdefault("TableName", table)
+                op.setdefault("TableName", vector_table)
         with pytest.raises(ClientError) as exc_info:
-            client.transact_write_items(TransactItems=list(items))
-        return exc_info.value.response
-
-    @pytest.mark.parametrize("earlier,wording", [
-        ({"Put": {"Item": {"pk": {"S": "v2"}, "emb": {"L": [{"N": "1"}, {"N": "2"}]}}}}, True),
-        ({"Update": {"Key": {"pk": {"S": "v2"}}, "UpdateExpression": "SET emb = :e",
-                     "ExpressionAttributeValues": {":e": {"L": [{"N": "1"}, {"N": "2"}]}}}}, False),
-    ], ids=["put", "update"])
-    def test_an_earlier_vector_fault(self, dynamodb_client, vector_table, earlier, wording):
-        err = self._reasons(dynamodb_client, vector_table, earlier, _txn_update({"S": "v1"}, OVERSIZED, MAX))
-        if wording:
-            assert (err["Error"]["Code"], err["Error"]["Message"]) == ("ValidationException", UPDATE_WORDING)
-        else:
-            assert err["Error"]["Code"] == "TransactionCanceledException"
-            assert [r["Code"] for r in err["CancellationReasons"]] == ["ValidationError", "None"]
+            dynamodb_client.transact_write_items(TransactItems=items)
+        err = exc_info.value.response
+        assert err["Error"]["Code"] == "TransactionCanceledException"
+        assert [r["Code"] for r in err["CancellationReasons"]] == ["ValidationError", "None"]

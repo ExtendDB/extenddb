@@ -397,15 +397,14 @@ impl PreparedOp {
 /// these faults, so the pass checks no path of a later item (measured
 /// 2026-12-12 and 2026-12-13). An `Update` sized past the limit by its
 /// statement is a top-level refusal, ahead of that item's key attribute and
-/// path faults; an earlier index key fault, or an earlier `Update`'s vector
-/// fault, holds the sizing back, and an earlier `Put`'s vector fault does not.
+/// path faults; an earlier index key fault or vector fault holds the sizing
+/// back, as it holds back the paths (a reused connection, 2026-12-30).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
     strict_vector_bound: bool,
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
-    let mut check_size = true;
     for (index, op) in prepared.iter().enumerate() {
         let raw_index_key = op.supplies_bad_index_key();
         let raw_vector =
@@ -425,7 +424,7 @@ pub(crate) fn key_pass_failure(
         // earlier item's index key fault, and ahead of that item's key
         // attribute and path faults, and of every later item (measured
         // 2026-12-23).
-        if schema_reason.is_none() && check_size {
+        if schema_reason.is_none() && check_paths {
             op.validate_update_statement_size(limits)?;
         }
         if let Some(reason) = schema_reason
@@ -446,9 +445,6 @@ pub(crate) fn key_pass_failure(
         }
         op.validate_key_value_not_empty()?;
         check_paths &= !(bad_index_key || bad_vector);
-        // An earlier Put's vector fault holds back the path checks but not
-        // the sizing of a later Update.
-        check_size &= !(raw_index_key || (raw_vector && matches!(op, PreparedOp::Update { .. })));
     }
     Ok(None)
 }

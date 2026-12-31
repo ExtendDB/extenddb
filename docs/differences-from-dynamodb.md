@@ -298,7 +298,7 @@ item, as the service does.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
-| `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. For a standalone `UpdateItem`, Cassandra sizes the update on the finished item against a fixed 409,600 bytes and MongoDB applies no item-size limit. A transacted `Update` is refused by its statement on every backend, as the paragraph above says. |
+| `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. For a standalone `UpdateItem`, Cassandra sizes the update on the finished item against a fixed 409,600 bytes and MongoDB applies no item-size limit. A transacted `Update` is refused by its statement on every backend, as the paragraph above says. When the statement is under the limit and the finished item is over it, PostgreSQL and SQLite cancel with the update wording, Cassandra cancels with the put wording, and MongoDB runs the update and stores the item. |
 
 ## Capacity and Throttling
 
