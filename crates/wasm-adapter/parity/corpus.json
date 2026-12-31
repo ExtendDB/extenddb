@@ -5750,7 +5750,7 @@
       ]
     },
     {
-      "name": "table names: GetItem with a TableName outside the pattern and no Key answers the pattern first",
+      "name": "table names: GetItem with a TableName outside the pattern and no Key answers ValidationException with the pattern clause",
       "op": "GetItem",
       "body": {
         "TableName": "bad name!"
