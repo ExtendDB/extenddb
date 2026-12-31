@@ -84,6 +84,7 @@ def test_units_with_one_side_equal_are_accepted(dynamodb_client, table_factory, 
         ProvisionedThroughput={"ReadCapacityUnits": units[0], "WriteCapacityUnits": units[1]},
     )
     assert resp["TableDescription"]["TableStatus"] == "UPDATING"
+    wait_for_active(dynamodb_client, name)
 
 
 @pytest.mark.parametrize(
@@ -91,8 +92,11 @@ def test_units_with_one_side_equal_are_accepted(dynamodb_client, table_factory, 
     [
         ({"TableClass": "STANDARD_INFREQUENT_ACCESS"}, "TableClass"),
         ({"DeletionProtectionEnabled": True}, "DeletionProtection"),
+        ({"SSESpecification": {"Enabled": False}}, "Server-Side Encryption"),
+        ({"SSESpecification": {"Enabled": False}, "TableClass": "STANDARD"}, "Server-Side Encryption"),
+        ({"OnDemandThroughput": {"MaxReadRequestUnits": 10}, "DeletionProtectionEnabled": False}, "DeletionProtection"),
     ],
-    ids=["table-class", "deletion-protection"],
+    ids=["table-class", "deletion-protection", "sse", "sse-and-table-class", "on-demand-and-protection"],
 )
 def test_same_units_beside_a_table_setting_get_the_only_operation_refusal(
     dynamodb_client, table_factory, extra, sentence
@@ -110,4 +114,56 @@ def test_same_units_beside_a_table_setting_get_the_only_operation_refusal(
         assert err["Message"] == (
             "One or more parameter values were invalid: "
             f"{sentence} modification must be the only operation in the request"
+        )
+
+
+_STREAM = {"StreamSpecification": {"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"}}
+
+
+@pytest.mark.parametrize("units", [(5, 7), (6, 8)], ids=["equal", "changed"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"DeletionProtectionEnabled": True},
+        {"SSESpecification": {"Enabled": False}},
+        {"OnDemandThroughput": {"MaxReadRequestUnits": 10}},
+    ],
+    ids=["deletion-protection", "sse", "on-demand"],
+)
+def test_a_stream_change_beside_units_gets_the_stream_refusal(
+    dynamodb_client, table_factory, units, extra
+):
+    name = _provisioned(table_factory, 5, 7)
+    for _ in range(2):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_table(
+                TableName=name,
+                ProvisionedThroughput={"ReadCapacityUnits": units[0], "WriteCapacityUnits": units[1]},
+                **_STREAM,
+                **extra,
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            "One or more parameter values were invalid: "
+            "You cannot modify stream status while updating table IOPS"
+        )
+
+
+def test_on_demand_throughput_without_billing_mode_beside_units_is_refused(
+    dynamodb_client, table_factory
+):
+    name = _provisioned(table_factory, 5, 7)
+    for _ in range(2):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_table(
+                TableName=name,
+                ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 7},
+                OnDemandThroughput={"MaxReadRequestUnits": 10},
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            "One or more parameter values were invalid: OnDemandThroughput can only be "
+            "combined with BillingMode in an UpdateTable request"
         )
