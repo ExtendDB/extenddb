@@ -206,6 +206,7 @@ impl Engine {
                 &ctx.storage,
                 &ctx.account_id,
                 &ctx.limits,
+                &|_| Ok(()),
             )
             .await?;
             extenddb_engine::handle_checked_search_vectors(checked, &ctx).await?
