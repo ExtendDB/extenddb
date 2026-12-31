@@ -181,3 +181,70 @@ async fn a_switch_to_zero_applies_other_keys_inline() {
         .expect("queued");
     assert_eq!(queued, 2, "a write to the queued key must queue behind it");
 }
+
+async fn create_composite_table(engine: &SqliteEngine, name: &str) {
+    let input: CreateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": name,
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "N"},
+            {"AttributeName": "g", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "byg",
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    }))
+    .expect("input");
+    engine
+        .create_table_impl(ACCOUNT, input, false)
+        .await
+        .expect("create table");
+}
+
+#[tokio::test]
+async fn the_queued_row_check_compares_table_hash_key_and_range_key() {
+    let _serial = crate::workers::DRAIN_TEST_LOCK.lock().await;
+    let engine = engine_with_gsi().await;
+    create_composite_table(&engine, "c1").await;
+    create_composite_table(&engine, "c2").await;
+    let c1 = engine.table_key_info(ACCOUNT, "c1").await.expect("c1");
+    let c2 = engine.table_key_info(ACCOUNT, "c2").await.expect("c2");
+    let maps = ExpressionMaps::default();
+    let queued = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM gsi_pending")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("queued");
+        n
+    };
+    let put = |info: &extenddb_core::types::TableKeyInfo, json: &'static str| {
+        let (engine, maps) = (&engine, &maps);
+        let info = info.clone();
+        async move {
+            engine
+                .put_item(&info, item(json), false, None, maps, None)
+                .await
+                .expect("put");
+        }
+    };
+
+    set_delay(&engine, "6000").await;
+    put(&c1, r#"{"pk":{"S":"a"},"sk":{"N":"1"},"g":{"S":"old"}}"#).await;
+    assert_eq!(queued().await, 1);
+
+    set_delay(&engine, "0").await;
+    // Same key in another table, and same hash key with another range key, apply inline.
+    put(&c2, r#"{"pk":{"S":"a"},"sk":{"N":"1"},"g":{"S":"new"}}"#).await;
+    put(&c1, r#"{"pk":{"S":"a"},"sk":{"N":"2"},"g":{"S":"new"}}"#).await;
+    assert_eq!(queued().await, 1);
+    // The same key, sent as 1.0, queues behind the queued row.
+    put(&c1, r#"{"pk":{"S":"a"},"sk":{"N":"1.0"},"g":{"S":"new"}}"#).await;
+    assert_eq!(queued().await, 2);
+}

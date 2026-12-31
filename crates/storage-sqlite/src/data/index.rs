@@ -48,10 +48,11 @@ fn partition_for(base_pk_text: &str) -> i64 {
 /// image over the newer one. While the table has a queued row for the same base
 /// key, answer 1 so the write queues behind it (the monotonic `ready_at` clamp
 /// keeps the order). Rows for other keys and other tables do not matter.
-// shortcut: compares keys in Rust over the rows of one partition, so the cost is
-// the queue length of that partition, only while the delay is 0 and rows remain.
-// Revisit with a base-key column on `gsi_pending` if switches to 0 with a large
-// queue turn out to be common.
+// shortcut: SQLite's `instr` narrows the partition's queued rows to those whose
+// JSON holds the key's attribute text, and Rust confirms each one, so the cost is
+// a text scan of the partition's rows with no JSON parse for rows of other keys.
+// Revisit with a base-key column on `gsi_pending` if queues of tens of thousands
+// of rows at delay 0 turn out to be common.
 pub(crate) async fn delay_behind_queue(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     table_id: &str,
@@ -67,14 +68,31 @@ pub(crate) async fn delay_behind_queue(
         return Ok(system_delay);
     }
     let partition = partition_for(&composite_pk_to_text(item, base_key_schema)?);
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+    // `sql` is built from constant text only; the key text is bound. A queued row for
+    // this key holds each key attribute exactly as serialized here.
+    let mut sql = String::from(
         "SELECT old_item, new_item FROM gsi_pending WHERE table_id = ? AND worker_partition = ?",
-    )
-    .bind(table_id)
-    .bind(partition)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(crate::sqlite_util::map_sqlx_err)?;
+    );
+    let mut fragments = Vec::with_capacity(base_key_schema.len());
+    for ks in base_key_schema {
+        if let Some(value) = item.get(&ks.attribute_name) {
+            sql.push_str(" AND instr(COALESCE(new_item, old_item), ?) > 0");
+            fragments.push(format!(
+                "{}:{}",
+                serde_json::to_string(&ks.attribute_name)
+                    .map_err(|e| StorageError::Internal(e.to_string()))?,
+                serde_json::to_string(value).map_err(|e| StorageError::Internal(e.to_string()))?
+            ));
+        }
+    }
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(table_id).bind(partition);
+    for fragment in &fragments {
+        query = query.bind(fragment);
+    }
+    let rows: Vec<(Option<String>, Option<String>)> = query
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::sqlite_util::map_sqlx_err)?;
     for json in rows.iter().filter_map(|(o, n)| n.as_ref().or(o.as_ref())) {
         let queued: Item =
             serde_json::from_str(json).map_err(|e| StorageError::Internal(e.to_string()))?;
