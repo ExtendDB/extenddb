@@ -28,7 +28,10 @@ pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
 };
-pub use tag::{validate_folded_tag_prefix, validate_tag_keys, validate_tags, validate_tags_member};
+pub use tag::{
+    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_folded_tag_prefix,
+    validate_tag_keys, validate_tags, validate_tags_member,
+};
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,
     validate_vector_write_changed, validate_vector_write_strict, vector_components,
@@ -216,55 +219,9 @@ mod index_name_tests;
 mod index_key_arithmetic_tests;
 
 /// The length bounds of an attribute name in a `KeySchema` or
-/// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
-
-/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
-/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
-/// `DynamoDB` lists them: the key schema of each global secondary index, the
-/// table's key schema, the attribute definitions, then the key schema of
-/// each local secondary index. These members have no pattern. The length is
-/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
-/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
-/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
-///
-/// Only `CreateTable` calls this. A restore does not, so that the backup of
-/// a table that an earlier release created with a longer name still
-/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
-/// it either, although `DynamoDB` refuses such a name in both (#2271).
-///
-/// # Errors
-///
-/// `ValidationException` with one clause per name outside the bounds, up to
-/// 10 (`CLAUSE_LIMIT`).
-pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    fn push_keys<'a>(
-        members: &mut Vec<(&'a str, String)>,
-        prefix: &str,
-        schema: &'a [KeySchemaElement],
-    ) {
-        members.extend(schema.iter().enumerate().map(|(n, key)| {
-            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
-            (key.attribute_name.as_str(), path)
-        }));
-    }
-    let mut members = Vec::new();
-    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &gsi.key_schema);
-    }
-    push_keys(&mut members, "", &input.key_schema);
-    for (n, definition) in input.attribute_definitions.iter().enumerate() {
-        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
-        members.push((definition.attribute_name.as_str(), path));
-    }
-    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &lsi.key_schema);
-    }
-    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
-}
+/// `AttributeDefinitions` member, in characters. `CreateTable` checks them
+/// with its other member constraints, in the engine.
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 #[cfg(test)]
 mod key_attribute_name_length_tests;
@@ -286,14 +243,16 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except five, which
+/// It applies the rules of [`validate_create_table`] except six, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
 /// restore: the projection limit of a vector index (`CreateTable` and
 /// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
 /// it), the one that refuses a key schema naming an attribute twice
 /// (1.0.0's `CreateTable` accepted three such global secondary index rows
 /// and an `UpdateTable` index `Create` accepted them too; the table's own
-/// repeated-name rule is skipped as well), a name defined twice in
+/// repeated-name rule is skipped as well), the one that
+/// refuses an index key schema whose HASH and RANGE elements name one
+/// attribute (#1073), a name defined twice in
 /// `AttributeDefinitions`, a key schema with more keys than there are
 /// definitions, and the count of its vector indexes in the budget of
 /// projected attributes and in the count of global secondary indexes, which
@@ -412,7 +371,8 @@ fn validate_create_table_definition_with(
     // before its own shape checks. A GSI runs its billing checks first, then
     // the table's key definitions, then the rule. An LSI runs no billing
     // check: it runs the table's key definitions, then the rule. GSIs are
-    // checked before LSIs, as on main. A provisioned GSI with no throughput
+    // checked before LSIs, as on main, except that an LSI rule answers
+    // ahead of the GSI key schema faults (`validate_lsi_rule_before_gsis`). A provisioned GSI with no throughput
     // (`gsi_throughput`, measured 2026-12-09) answers before its own repeated
     // name, as it does before that index's other faults; the rule of an
     // earlier GSI or of an LSI still answers first. The other definition
@@ -423,9 +383,10 @@ fn validate_create_table_definition_with(
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_index_lists_not_empty(input, limits, !recorded)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    validate_gsi_key_schemas(input, !recorded)?;
-    validate_lsi_key_schemas(input, !recorded)?;
-    validate_gsi_provisioned_throughput(input)?;
+    validate_lsi_rule_before_gsis(input, limits, !recorded)?;
+    validate_gsi_key_schemas(input, limits, !recorded)?;
+    validate_lsi_key_schemas(input, limits, !recorded)?;
+    validate_gsi_provisioned_throughput(input, usize::MAX)?;
     validate_attribute_definitions(input, recorded)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -539,6 +500,8 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 #[cfg(test)]
 mod empty_index_list_tests;
 #[cfg(test)]
+mod hash_and_range_tests;
+#[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
@@ -554,7 +517,7 @@ fn validate_local_index_faults(
 ) -> Result<(), DynamoDbError> {
     validate_table_key_definitions(input)?;
     let recorded = !refuse_repeated_key_attribute;
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(input, limits, refuse_repeated_key_attribute)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
@@ -1431,7 +1394,7 @@ fn validate_key_schema(
     {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         return Err(DynamoDbError::ValidationException(
-            "Second KeySchemaElement is not a RANGE type".to_owned(),
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
         ));
     }
     Ok(())
@@ -1487,14 +1450,38 @@ fn validate_multipart_key_schema(
     Ok(())
 }
 
+/// An LSI whose HASH and RANGE elements name one attribute answers ahead of
+/// the GSI key schema faults measured on 2026-12-24 (2 of 2 each), so its
+/// LSI checks run before [`validate_gsi_key_schemas`]. An empty GSI key
+/// schema still answers this rule where the service answers its length
+/// constraint (#1109). When no LSI repeats a name, the LSI faults keep their
+/// place after the GSIs (#1493).
+fn validate_lsi_rule_before_gsis(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let repeats = input
+        .local_secondary_indexes
+        .iter()
+        .flatten()
+        .any(|lsi| validate_hash_and_range_differ(&lsi.key_schema).is_err());
+    if refuse_repeated_key_attribute && repeats {
+        validate_lsi_key_schemas(input, limits, true)?;
+    }
+    Ok(())
+}
+
 /// Validate GSI key schemas: 1–4 HASH elements followed by 0–4 RANGE elements.
 /// Multi-part keys are always allowed on GSIs.
 fn validate_gsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     validate_gsi_key_schema_list(
         input,
+        limits,
         input
             .global_secondary_indexes
             .as_deref()
@@ -1506,15 +1493,34 @@ fn validate_gsi_key_schemas(
 /// [`validate_gsi_key_schemas`] for the given indexes of `input`.
 fn validate_gsi_key_schema_list(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     gsis: &[crate::types::GsiInput],
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    for gsi in gsis {
+    for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
-            validate_gsi_provisioned_throughput(input)?;
+            validate_gsi_provisioned_throughput(input, usize::MAX)?;
             validate_table_key_definitions(input)?;
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the faults of the
+        // LSIs, the GSI billing checks, and the key definitions and
+        // projection of each earlier GSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
+        {
+            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            key_definitions::validate_unique_lsi_names(input)?;
+            validate_gsi_provisioned_throughput(input, position + 1)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                gsis[..position]
+                    .iter()
+                    .map(|g| (&g.key_schema, &g.projection)),
+            )?;
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            return Err(refusal);
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
@@ -1537,16 +1543,34 @@ fn validate_gsi_key_schema_list(
 /// LSIs do not support multi-part keys (same as real `DynamoDB`).
 fn validate_lsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
+    for (position, lsi) in lsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
             validate_table_key_definitions(input)?;
             validate_distinct_key_attributes(&lsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the LSI count, a
+        // table with no range key, and the key definitions and projection of
+        // each earlier LSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
+        {
+            validate_table_key_definitions(input)?;
+            validate_lsi_count(input, limits)?;
+            validate_lsi_requires_range_key(input)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                lsis[..position]
+                    .iter()
+                    .map(|l| (&l.key_schema, &l.projection)),
+            )?;
+            return Err(refusal);
         }
         match lsi.key_schema.as_slice() {
             [hash, range] => {
@@ -1697,13 +1721,16 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
 /// Real `DynamoDB` returns: "One or more parameter values were invalid:
 /// `ProvisionedThroughput` should not be specified for index: <name> when
 /// `BillingMode` is `PAY_PER_REQUEST`"
-fn validate_gsi_provisioned_throughput(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+fn validate_gsi_provisioned_throughput(
+    input: &CreateTableInput,
+    through: usize,
+) -> Result<(), DynamoDbError> {
     let billing = input.billing_mode.unwrap_or(BillingMode::Provisioned);
     if billing != BillingMode::PayPerRequest {
         return Ok(());
     }
     if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
+        for gsi in gsis.iter().take(through) {
             if gsi.provisioned_throughput.is_some() {
                 return Err(DynamoDbError::ValidationException(format!(
                     "One or more parameter values were invalid: \
@@ -3015,6 +3042,30 @@ pub fn validate_update_item_size(
     Ok(())
 }
 
+/// Size a transacted `Update` by its statement alone, before the transaction
+/// opens: the figure of [`update_statement_size`] against `max_bytes`, with the
+/// update wording. The service refuses the whole call with this top-level
+/// error, ahead of every condition (measured 2026-12-23). An update translated
+/// from a PartiQL `UPDATE` (`maps.finished_item_sizing`) has no statement
+/// figure and passes.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the update wording when the
+/// statement figure exceeds `max_bytes`.
+pub fn validate_update_statement_size(
+    actions: &[crate::expression::UpdateAction],
+    maps: &crate::expression::ExpressionMaps,
+    max_bytes: usize,
+) -> Result<(), DynamoDbError> {
+    if !maps.finished_item_sizing && update_statement_size(actions, maps)? > max_bytes {
+        return Err(DynamoDbError::ValidationException(
+            ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The bytes of the value placeholders in the operand of a `SET` or `ADD`
 /// clause, each at its item size, once for each use. A document path operand
 /// and the value read through it count nothing, and a function or an
@@ -3068,8 +3119,8 @@ fn update_statement_size(
 /// update wording. Measured against the service (us-east-1, 2026-10-19): a
 /// transacted Update accepts a finished item of exactly the limit and cancels
 /// one byte over with this wording. The service also holds a transacted Update
-/// to the statement figure of [`update_statement_size`], which ExtendDB does
-/// not check here (#937).
+/// to the statement figure of [`update_statement_size`], which the engine
+/// checks before the transaction opens with [`validate_update_statement_size`].
 ///
 /// # Errors
 ///
@@ -5702,7 +5753,10 @@ mod update_size_tests {
     //! These assert it at the function boundary so a developer can run them
     //! with `cargo test` and no server.
 
-    use super::{ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size};
+    use super::{
+        ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size,
+        validate_update_statement_size,
+    };
     use crate::expression::{ExpressionMaps, UpdateAction, parse_update, tokenize};
     use crate::types::{AttributeValue, Item};
 
@@ -5857,5 +5911,16 @@ mod update_size_tests {
         assert!(validate_update_item_size(&finished, &actions, &maps, 2).is_ok());
         let err = validate_update_item_size(&finished, &actions, &maps, 1).unwrap_err();
         assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+    }
+
+    #[test]
+    fn a_transacted_update_is_held_to_its_statement_before_the_transaction() {
+        let (actions, mut maps, _) = statement_over_a_small_item();
+        assert!(validate_update_statement_size(&actions, &maps, 11).is_ok());
+        let err = validate_update_statement_size(&actions, &maps, 10).unwrap_err();
+        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+        // A PartiQL UPDATE has no statement figure.
+        maps.finished_item_sizing = true;
+        assert!(validate_update_statement_size(&actions, &maps, 1).is_ok());
     }
 }
