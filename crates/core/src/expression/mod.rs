@@ -22,6 +22,7 @@ mod parser;
 mod parser_common;
 mod path_length;
 mod projection;
+mod redundant_parens;
 mod reserved_words;
 mod resolver;
 mod search_condition;
