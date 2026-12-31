@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::QueryInput;
+use extenddb_core::types::{QueryInput, saturated_int32};
 use serde_json::{Map, Value};
 
 use super::{
@@ -124,7 +124,8 @@ fn null_value() -> Value {
 }
 
 /// The members of `ConditionalOperator`, in the order the service lists them
-/// here (`[AND, OR]` when the clause comes alone).
+/// here, alone or beside other clauses (measured 2026-12-30, each request
+/// twice).
 const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 
 /// The checks for a request whose `ExpressionAttributeValues` holds a value
@@ -202,11 +203,8 @@ pub(crate) fn unreadable_value_checks(
     scan: bool,
 ) -> Result<(), DynamoDbError> {
     let range = |field: &str, api_name: &str, low: i64, high: i64| {
-        // The service reads a number as a 32-bit integer and saturates one outside it.
-        let value = body
-            .get(field)
-            .and_then(Value::as_i64)?
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        // The service drops a fraction and saturates a number outside 32 bits.
+        let value = i64::from(saturated_int32(body.get(field)?.as_number()?));
         let bound = if value < low {
             format!("greater than or equal to {low}")
         } else if value > high {

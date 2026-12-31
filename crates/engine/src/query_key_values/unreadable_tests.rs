@@ -450,9 +450,8 @@ fn a_limit_outside_32_bits_is_named_saturated_beside_a_value_the_service_cannot_
 
 #[test]
 fn the_legacy_parameters_beside_a_value_the_service_cannot_read_count_the_operator() {
-    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice (the
-    // parity round's L02): `KeyConditions` with an invalid operator and a
-    // `Limit` of 0.
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice:
+    // `KeyConditions` with an invalid operator and a `Limit` of 0.
     let body = json!({
         "TableName": "t",
         "KeyConditions": {"pk": {"AttributeValueList": [{"S": "x"}], "ComparisonOperator": "EQ"}},
@@ -589,4 +588,36 @@ fn a_type_descriptor_with_a_null_payload_counts_as_absent() {
         json!({"FilterExpression": "a = :v"}),
     );
     assert!(validate_query_request_body(&body).is_ok());
+}
+
+#[test]
+fn a_fraction_or_a_number_outside_64_bits_is_saturated_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-30 on DynamoDB in us-east-1, each request twice.
+    let limit = |value: &str| {
+        format!(
+            "2 validation errors detected: {OPERATOR_BAD}; Value '{value}' at 'limit' failed to \
+             satisfy constraint: Member must have value greater than or equal to 1"
+        )
+    };
+    for (raw, expected) in [
+        ("0.5", limit("0")),
+        ("0.9", limit("0")),
+        ("0.0", limit("0")),
+        ("-1.5", limit("-1")),
+        ("-1e30", limit("-2147483648")),
+        ("-9223372036854775809", limit("-2147483648")),
+        ("-10000000000000000000", limit("-2147483648")),
+        ("1e2", one_error(OPERATOR_BAD)),
+        ("9223372036854775808", one_error(OPERATOR_BAD)),
+    ] {
+        let body = body_with(
+            json!({":p": {"S": "x"}, ":z": {"X": "1"}}),
+            json!({"ConditionalOperator": "XOR", "Limit": serde_json::from_str::<Value>(raw).unwrap()}),
+        );
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{raw}"
+        );
+    }
 }

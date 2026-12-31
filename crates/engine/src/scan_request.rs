@@ -235,3 +235,6 @@ fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod counted_tests;

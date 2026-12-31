@@ -8,8 +8,9 @@ DynamoDB answers one counted ValidationException. It names an invalid Select,
 ReturnConsumedCapacity, ConditionalOperator (set `[OR, AND]`) and Limit, in that
 order, and on Scan a TotalSegments out of range after Select and ahead of
 ReturnConsumedCapacity, and a Segment out of range after the operator. A value
-outside 32 bits is named saturated. Measured in us-east-1 on 2026-12-24 on a table
-name that no table carries, each request twice.
+outside 32 bits is named saturated and a fraction is dropped. Measured in
+us-east-1 on 2026-12-24 and 2026-12-30 on a table name that no table carries,
+each request twice.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -187,6 +188,64 @@ ROWS = [
         {"ConditionalOperator": "XOR", "TotalSegments": 0, "Segment": -1},
         _counted(TOTAL, OPERATOR, SEGMENT),
     ),
+    # Measured 2026-12-30, each request twice: a fraction is dropped and a
+    # number outside 64 bits, or written with an exponent, is named saturated.
+    ("query-limit-fraction", "Query", QUERY, {"ConditionalOperator": "XOR", "Limit": 0.9},
+     _counted(OPERATOR, LIMIT)),
+    (
+        "query-limit-negative-fraction",
+        "Query",
+        QUERY,
+        {"ConditionalOperator": "XOR", "Limit": -1.5},
+        _counted(
+            OPERATOR,
+            "Value '-1' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+    ),
+    (
+        "query-limit-below-64-bits",
+        "Query",
+        QUERY,
+        {"ConditionalOperator": "XOR", "Limit": -(2**63) - 1},
+        _counted(
+            OPERATOR,
+            "Value '-2147483648' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+    ),
+    (
+        "query-limit-exponent",
+        "Query",
+        QUERY,
+        {"ConditionalOperator": "XOR", "Limit": -1e30},
+        _counted(
+            OPERATOR,
+            "Value '-2147483648' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+    ),
+    (
+        "scan-segment-above-64-bits",
+        "Scan",
+        SCAN,
+        {"Segment": 2**63, "TotalSegments": 2},
+        _counted(
+            "Value '2147483647' at 'segment' failed to satisfy constraint: "
+            "Member must have value less than or equal to 999999"
+        ),
+    ),
+    (
+        "scan-segment-exponent",
+        "Scan",
+        SCAN,
+        {"Segment": 1e19, "TotalSegments": 2},
+        _counted(
+            "Value '2147483647' at 'segment' failed to satisfy constraint: "
+            "Member must have value less than or equal to 999999"
+        ),
+    ),
+    ("scan-total-segments-fraction", "Scan", SCAN, {"TotalSegments": 0.5}, _counted(TOTAL)),
 ]
 
 
