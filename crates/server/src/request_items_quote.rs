@@ -57,6 +57,14 @@ pub(crate) fn refusal(
 ) -> DynamoDbError {
     let whole = quote(operation, items);
     let mut faults = vec![(whole.as_str(), "requestItems", constraint)];
+    faults.extend(enum_faults(input, operation == "BatchWriteItem"));
+    DynamoDbError::ValidationException(validation_errors(&faults))
+}
+
+/// The enum faults of `input`: `ReturnConsumedCapacity`, then with `metrics`
+/// `ReturnItemCollectionMetrics`, each when it is a string outside its values.
+pub(crate) fn enum_faults(input: &Value, metrics: bool) -> Vec<(&str, &'static str, &'static str)> {
+    let mut faults = Vec::new();
     let enums = [
         (
             "ReturnConsumedCapacity",
@@ -74,7 +82,7 @@ pub(crate) fn refusal(
         "Member must satisfy enum value set: [SIZE, NONE]",
     ];
     for (i, (member, location, values)) in enums.into_iter().enumerate() {
-        if i == 1 && operation != "BatchWriteItem" {
+        if i == 1 && !metrics {
             continue;
         }
         if let Some(text) = input.get(member).and_then(Value::as_str)
@@ -83,7 +91,7 @@ pub(crate) fn refusal(
             faults.push((text, location, clauses[i]));
         }
     }
-    DynamoDbError::ValidationException(validation_errors(&faults))
+    faults
 }
 
 /// The quoted value, written straight from the request's own values, so no

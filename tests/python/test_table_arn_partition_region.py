@@ -19,6 +19,7 @@ operation, ahead of every other segment.
 import json
 
 import pytest
+from botocore import xform_name
 from botocore.exceptions import ClientError
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
@@ -312,3 +313,87 @@ def test_another_account_is_answered_first_on_the_control_plane_only(raw_client,
         assert exc.value.response["Error"]["Message"] == "Access is denied"
         assert _message(lambda: raw_client.get_item(TableName=arn, Key=KEY)) == _at(
             arn, "tableName", constraint)
+
+
+def _raw(client, operation, body, **params):
+    """`operation` with `body` sent as written: botocore cannot serialize a
+    value of another JSON type, so the JSON is put in place before signing."""
+    payload = json.dumps(body).encode()
+
+    def swap(params, **_kwargs):
+        params["body"] = payload
+
+    event = f"before-call.dynamodb.{operation}"
+    client.meta.events.register(event, swap, unique_id="arn-raw-body")
+    try:
+        return getattr(client, xform_name(operation))(**params)
+    finally:
+        client.meta.events.unregister(event, unique_id="arn-raw-body")
+
+
+def _code(client, operation, body):
+    params = {"RequestItems": {}} if operation.startswith("Batch") else {}
+    with pytest.raises(ClientError) as exc:
+        _raw(client, operation, body, **params)
+    return exc.value.response["Error"]["Code"]
+
+
+def test_a_value_of_another_json_type_comes_before_the_arn_fault(raw_client, table):
+    o, a = table["other"], table["account"]
+    arn = f"arn:aws:dynamodb:{o}:{a}:table/T"
+    bad = {"pk": {"S": 5}}
+    for operation, body in [
+        ("Scan", {"TableName": arn, "Limit": "0"}),
+        ("Query", {"TableName": arn, "Limit": "0"}),
+        ("Scan", {"TableName": arn, "Segment": "x"}),
+        ("GetItem", {"TableName": arn, "Key": KEY, "ConsistentRead": 5}),
+        ("DeleteItem", {"TableName": arn, "Key": bad}),
+        ("UpdateTimeToLive", {"TableName": arn, "TimeToLiveSpecification": {"Enabled": 5, "AttributeName": "t"}}),
+        ("TransactGetItems", {"TransactItems": [{"Get": {"TableName": arn, "Key": bad}}]}),
+        ("TransactGetItems", {"TransactItems": [{"Get": {"TableName": arn, "Key": KEY}}], "ReturnConsumedCapacity": 5}),
+        ("BatchGetItem", {"RequestItems": {arn: {"Keys": [bad]}}}),
+        ("BatchWriteItem", {"RequestItems": {arn: [{"PutRequest": {"Item": bad}}]}}),
+    ]:
+        assert _code(raw_client, operation, body) == "SerializationException", (operation, body)
+
+
+def test_a_raw_binary_the_service_cannot_decode_comes_before_the_token(raw_client, table):
+    o, a = table["other"], table["account"]
+    put = {"Put": {"TableName": f"arn:aws:dynamodb:{o}:{a}:table/ab", "Item": {"pk": {"B": "!"}}}}
+    body = {"TransactItems": [put], "ClientRequestToken": "a" * 37}
+    assert _code(raw_client, "TransactWriteItems", body) == "SerializationException"
+
+
+def test_enum_faults_follow_the_member_clauses(raw_client, table):
+    o, a = table["other"], table["account"]
+    arn = f"arn:aws:dynamodb:{o}:{a}:table/ab"
+    region = "failed to satisfy constraint: Invalid AWS region"
+    capacity = (
+        "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
+    )
+    metrics = (
+        "Value 'NOPE' at 'returnItemCollectionMetrics' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [SIZE, NONE]"
+    )
+    message = _message(lambda: raw_client.transact_write_items(
+        TransactItems=[{"Put": {"TableName": arn, "Item": KEY}}],
+        ReturnConsumedCapacity="NOPE", ReturnItemCollectionMetrics="NOPE"))
+    assert message.startswith("3 validation errors detected: "), message
+    assert message.endswith(f"{region}; {capacity}; {metrics}"), message
+    message = _message(lambda: raw_client.transact_get_items(
+        TransactItems=[{"Get": {"TableName": arn, "Key": KEY}}],
+        ReturnConsumedCapacity="NOPE"))
+    assert message.startswith("2 validation errors detected: "), message
+    assert message.endswith(f"{region}; {capacity}"), message
+
+
+def test_a_float_limit_is_cut_before_the_arn_fault(raw_client, table):
+    o, a = table["other"], table["account"]
+    arn = f"arn:aws:dynamodb:{o}:{a}:table/T"
+    for limit, cut in [(0.0, 0), (0.5, 0), (-0.5, 0), (-1.5, -1)]:
+        with pytest.raises(ClientError) as exc:
+            _raw(raw_client, "Scan", {"TableName": arn, "Limit": limit})
+        assert exc.value.response["Error"]["Message"] == (
+            f"1 validation error detected: Value '{cut}' at 'limit' failed to satisfy "
+            "constraint: Member must have value greater than or equal to 1"), limit

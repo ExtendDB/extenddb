@@ -39,7 +39,9 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+pub use backup_requests::{
+    check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
+};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -79,7 +81,6 @@ mod list_tables;
 mod nested_enums;
 mod older_form;
 pub use older_form::check_older_form_members;
-pub use transact_write_helpers::validate_client_request_token;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -125,6 +126,7 @@ mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
+mod transact_write_members;
 mod ttl;
 mod update_item;
 mod update_table;
@@ -148,7 +150,7 @@ pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
 pub use query::{handle_query, refuse_duplicate_key_condition};
-pub use request_limits::{check_request_item_counts, transact_write_type_fault};
+pub use request_limits::{batch_type_fault, check_request_item_counts, typed_read_fault};
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
@@ -167,6 +169,7 @@ pub use streams::{
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
+pub use transact_write_members::{check_transact_write_members, transact_type_fault};
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;

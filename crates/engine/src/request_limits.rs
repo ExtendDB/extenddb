@@ -183,27 +183,30 @@ pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
     }
 }
 
-/// Check the item count of a transaction. `member` is `TransactGetItem` or
-/// `TransactWriteItem`. Over the limit, the message lists the member name once
-/// per item; the service lists each item's full serialization instead, so the
-/// count matches and the item text does not.
+/// The constraint a transaction of `count` items fails, if any.
+pub(crate) fn transact_count_constraint(count: usize) -> Option<&'static str> {
+    if count == 0 {
+        Some(AT_LEAST_ONE)
+    } else if count > MAX_TRANSACT_ITEMS {
+        Some("Member must have length less than or equal to 100")
+    } else {
+        None
+    }
+}
+
+/// Check the item count of a transaction. The service names `TransactItems`
+/// with no value for both bounds and both operations (measured 2026-12-24).
 ///
 /// # Errors
 ///
 /// `ValidationException` when `count` is 0 or above [`MAX_TRANSACT_ITEMS`].
-pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), DynamoDbError> {
-    if count == 0 {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
-        ));
+pub(crate) fn check_transact_count(count: usize) -> Result<(), DynamoDbError> {
+    match transact_count_constraint(count) {
+        Some(constraint) => Err(validation_refusal(vec![format!(
+            "Value at 'TransactItems' failed to satisfy constraint: {constraint}"
+        )])),
+        None => Ok(()),
     }
-    if count > MAX_TRANSACT_ITEMS {
-        let items = vec![member; count].join(", ");
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '[{items}]' at 'transactItems' failed to satisfy constraint: Member must have length less than or equal to 100"
-        )));
-    }
-    Ok(())
 }
 
 /// The request map of a `BatchWriteItem` as a validation message quotes it:
@@ -374,13 +377,8 @@ pub fn check_request_item_counts(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
-            let member = if operation == "TransactGetItems" {
-                "TransactGetItem"
-            } else {
-                "TransactWriteItem"
-            };
             if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
-                check_transact_count(items.len(), member)?;
+                check_transact_count(items.len())?;
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
@@ -610,66 +608,6 @@ static BATCH_WRITE: Member = Member::Struct(&[
     ("ReturnItemCollectionMetrics", Member::Text),
 ]);
 
-/// An attribute value as a `TransactWriteItems` body holds it. The service
-/// answers a `ClientRequestToken` of a bad length ahead of a `B` text or a `BS`
-/// member it does not decode, such as `!` (measured 2026-12-29).
-static TRANSACT_ATTRIBUTE_VALUE: Member = Member::Union(&[
-    ("S", Member::Text),
-    ("N", Member::Text),
-    ("B", Member::Text),
-    ("SS", Member::List(&Member::Text)),
-    ("NS", Member::List(&Member::Text)),
-    ("BS", Member::List(&Member::Text)),
-    ("M", Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
-    ("L", Member::List(&TRANSACT_ATTRIBUTE_VALUE)),
-    ("NULL", Member::Flag),
-    ("BOOL", Member::Flag),
-]);
-
-/// The members a `TransactWriteItems` operation reads besides its key or item.
-macro_rules! transact_write_member {
-    ($($key:literal => $value:expr),*) => {
-        Member::Struct(&[
-            $(($key, $value),)*
-            ("TableName", Member::Text),
-            ("ConditionExpression", Member::Text),
-            ("ExpressionAttributeNames", Member::Map(&Member::Text)),
-            ("ExpressionAttributeValues", Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
-            ("ReturnValuesOnConditionCheckFailure", Member::Text),
-        ])
-    };
-}
-
-static TRANSACT_WRITE: Member = Member::Struct(&[
-    (
-        "TransactItems",
-        Member::List(&Member::Struct(&[
-            (
-                "ConditionCheck",
-                transact_write_member!("Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
-            ),
-            (
-                "Put",
-                transact_write_member!("Item" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
-            ),
-            (
-                "Delete",
-                transact_write_member!("Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE)),
-            ),
-            (
-                "Update",
-                transact_write_member!(
-                    "Key" => Member::Map(&TRANSACT_ATTRIBUTE_VALUE),
-                    "UpdateExpression" => Member::Text
-                ),
-            ),
-        ])),
-    ),
-    ("ReturnConsumedCapacity", Member::Text),
-    ("ReturnItemCollectionMetrics", Member::Text),
-    ("ClientRequestToken", Member::Text),
-]);
-
 /// serde's error for the first value in `value` of another JSON type than
 /// `member`, or the refusal of [`decode_member`] for a `Binary` text, in the
 /// order the body holds its members. A null is an absent member, and a string
@@ -794,18 +732,53 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
         .then_some(DynamoDbError::SerializationException(String::new()))
 }
 
-/// The `SerializationException` for a `TransactWriteItems` body that holds a
-/// value of another JSON type than its member's, as [`other_type`] reads it.
-/// The service answers it ahead of a `ClientRequestToken` of a bad length and
-/// of every member's name or ARN, and answers the token first for every other
-/// fault, such as a
-/// value outside an enum, an unknown or null member, or an attribute value of
-/// no type or of two types, or a `B` text it does not decode (measured
-/// 2026-12-29).
+/// [`type_fault`] of a `BatchGetItem` or `BatchWriteItem` body, for the table
+/// name gate: the service answers it ahead of every table name or ARN.
+/// Other operations give `None`.
 #[must_use]
-pub fn transact_write_type_fault(body: &Value) -> Option<DynamoDbError> {
-    read_request(|| other_type(body, &TRANSACT_WRITE, &mut Seen::default()))
-        .map(crate::serialization_exception)
+pub fn batch_type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    matches!(operation, "BatchGetItem" | "BatchWriteItem")
+        .then(|| type_fault(operation, body))
+        .flatten()
+}
+
+/// The `SerializationException` of the typed read of `body` for `operation`,
+/// or `None`. The service gives it ahead of a `TableName` ARN fault, as it
+/// does ahead of every other member fault. Only the operations below are read,
+/// and only for a refusal the table name gate has already made, so the copy
+/// of the body that the read takes costs nothing on a request that passes.
+#[must_use]
+pub fn typed_read_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    use extenddb_core::types::DeleteItemInput;
+    use extenddb_core::types::{
+        CreateTableInput, DeleteTableInput, DescribeTableInput, DescribeTimeToLiveInput,
+        GetItemInput, PutItemInput, QueryInput, ScanInput, UpdateItemInput, UpdateTableInput,
+        UpdateTimeToLiveInput,
+    };
+    fn read<T: serde::de::DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
+        crate::read_body::<T>(body.clone())
+            .err()
+            .map(crate::deserialize_error)
+    }
+    let fault = match operation {
+        "GetItem" => read::<GetItemInput>(body),
+        "PutItem" => read::<PutItemInput>(body),
+        "UpdateItem" => read::<UpdateItemInput>(body),
+        "DeleteItem" => read::<DeleteItemInput>(body),
+        "Query" => read::<QueryInput>(body),
+        "Scan" => read::<ScanInput>(body),
+        "CreateTable" => read::<CreateTableInput>(body),
+        "DeleteTable" => read::<DeleteTableInput>(body),
+        "DescribeTable" => read::<DescribeTableInput>(body),
+        "UpdateTable" => read::<UpdateTableInput>(body),
+        "DescribeTimeToLive" => read::<DescribeTimeToLiveInput>(body),
+        "UpdateTimeToLive" => read::<UpdateTimeToLiveInput>(body),
+        _ => None,
+    };
+    // The service reads a JSON float where it expects an integer, cutting it.
+    fault.filter(
+        |f| matches!(f, DynamoDbError::SerializationException(m) if !m.contains("floating point")),
+    )
 }
 
 #[cfg(test)]
@@ -865,46 +838,6 @@ mod tests {
     }
 
     #[test]
-    fn transact_write_type_faults_are_values_of_another_json_type() {
-        let put =
-            |item: Value| json!({"TransactItems": [{"Put": {"TableName": "t", "Item": item}}]});
-        for body in [
-            json!({"TransactItems": "x"}),
-            json!({"TransactItems": {"a": 1}}),
-            json!({"TransactItems": ["x"]}),
-            json!({"TransactItems": [{"Put": {"TableName": 5, "Item": {}}}]}),
-            put(json!({"pk": {"S": 5}})),
-            json!({"TransactItems": [], "ReturnConsumedCapacity": 5}),
-        ] {
-            assert!(
-                matches!(
-                    transact_write_type_fault(&body),
-                    Some(DynamoDbError::SerializationException(_))
-                ),
-                "{body}"
-            );
-        }
-        for body in [
-            put(json!({"pk": {"S": "a"}})),
-            put(json!({"pk": {}})),
-            put(json!({"pk": {"S": "a", "N": "1"}})),
-            put(json!({"pk": {"X": 1}})),
-            put(json!({"pk": {"S": null}})),
-            put(json!({"pk": {"BOOL": "true"}})),
-            put(json!({"pk": {"NULL": false}})),
-            put(json!({"pk": {"NS": ["1", "1"]}})),
-            put(json!({"pk": {"SS": []}})),
-            put(json!({"pk": {"B": "!"}})),
-            put(json!({"pk": {"BS": ["!"]}})),
-            json!({"TransactItems": [{"Put": {"TableName": "t", "Bogus": 1}}]}),
-            json!({"TransactItems": [], "ReturnConsumedCapacity": "NOPE"}),
-            json!({"TransactItems": [], "ReturnItemCollectionMetrics": null}),
-        ] {
-            assert!(transact_write_type_fault(&body).is_none(), "{body}");
-        }
-    }
-
-    #[test]
     fn found_keeps_the_faults_that_a_refusal_lists() {
         // Of 13 faults the refusal lists and counts the first 10, as the
         // service does for 12 `Expected` entries with a bad operator
@@ -929,19 +862,17 @@ mod tests {
 
     #[test]
     fn transactions_outside_the_limits_fail() {
-        for (op, member) in [
-            ("TransactGetItems", "TransactGetItem"),
-            ("TransactWriteItems", "TransactWriteItem"),
-        ] {
+        // Measured 2026-12-24 on both operations.
+        for op in ["TransactGetItems", "TransactWriteItems"] {
             assert!(check(op, &transact(op, 1)).is_ok());
             assert!(check(op, &transact(op, 100)).is_ok());
-            let m = message(check(op, &transact(op, 101)));
-            assert!(m.starts_with(&format!("1 validation error detected: Value '[{member}, ")));
-            assert!(m.ends_with("Member must have length less than or equal to 100"));
-            assert_eq!(m.matches(member).count(), 101);
+            assert_eq!(
+                message(check(op, &transact(op, 101))),
+                "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: Member must have length less than or equal to 100"
+            );
             assert_eq!(
                 message(check(op, &transact(op, 0))),
-                "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
+                "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
             );
         }
     }

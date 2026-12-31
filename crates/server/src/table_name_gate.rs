@@ -201,6 +201,16 @@ pub(crate) fn check_table_name_chars(
             string_member(input, "BackupArn")?;
             with_str(input, "BackupArn", arn_gate::check_backup_arn)
         }
+        "CreateBackup" => {
+            extenddb_engine::check_create_backup_member_types(input)?;
+            check_name(
+                input.get("TableName"),
+                "tableName",
+                operation,
+                account_id,
+                region,
+            )
+        }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
             check_name(
@@ -314,10 +324,7 @@ pub(crate) fn check_table_name_chars(
             // A `Limit` below 1 is answered ahead of every fault of a
             // `TableName` ARN (measured 2026-12-28, #794); a `Segment` is not.
             if operation != "SearchVectors"
-                && input
-                    .get("Limit")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|l| l < 1)
+                && let Some(limit) = limit_below_one(input)
                 && input
                     .get("TableName")
                     .and_then(Value::as_str)
@@ -326,9 +333,7 @@ pub(crate) fn check_table_name_chars(
                             && arn_gate::table_arn_fault(t, false, region).is_some()
                     })
             {
-                return Err(DynamoDbError::ValidationException(
-                    extenddb_engine::query_key_values::LIMIT_BELOW_ONE.to_owned(),
-                ));
+                return Err(limit);
             }
             check_name(
                 input.get("TableName"),
@@ -352,6 +357,25 @@ pub(crate) fn check_table_name_chars(
             region,
         ),
     }
+}
+
+/// The refusal of a `Limit` below 1. A JSON float is cut toward zero and the
+/// text quotes the result, in `limit` (measured 2026-12-31 with 0.0, 0.5,
+/// -0.5, -1.5 and -2.0, each twice).
+fn limit_below_one(input: &Value) -> Option<DynamoDbError> {
+    let limit = input.get("Limit")?;
+    if limit.as_i64().is_some_and(|l| l < 1) {
+        return Some(DynamoDbError::ValidationException(
+            extenddb_engine::query_key_values::LIMIT_BELOW_ONE.to_owned(),
+        ));
+    }
+    let cut = limit.as_f64().filter(|_| limit.is_f64())?.trunc() as i64;
+    (cut < 1).then(|| {
+        DynamoDbError::ValidationException(format!(
+            "1 validation error detected: Value '{cut}' at 'limit' failed to satisfy \
+             constraint: Member must have value greater than or equal to 1"
+        ))
+    })
 }
 
 /// A member the service reads as a string: one that is neither a string nor
@@ -457,6 +481,15 @@ fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
 /// and then its pattern clause, and a member with an ARN clause gives that
 /// clause alone.
 fn members_error(members: &[(&str, String, Option<&str>)], utf16: bool) -> DynamoDbError {
+    members_error_then(members, utf16, Vec::new())
+}
+
+/// [`members_error`] with the clauses `after` listed after the members'.
+fn members_error_then<'a>(
+    members: &[(&'a str, String, Option<&str>)],
+    utf16: bool,
+    after: Vec<(&'a str, &'static str, &'static str)>,
+) -> DynamoDbError {
     let pattern = pattern_clause();
     let mut faults: Vec<(&str, &str, &str)> = Vec::new();
     for (name, location, arn_clause) in members {
@@ -476,6 +509,7 @@ fn members_error(members: &[(&str, String, Option<&str>)], utf16: bool) -> Dynam
             faults.push((name, location, &pattern));
         }
     }
+    faults.extend(after);
     DynamoDbError::ValidationException(validation_errors(&faults))
 }
 
@@ -603,7 +637,10 @@ fn check_transact_items(
         }
     }
     if outside || arn_refused {
-        return Err(members_error(&names, false));
+        // The enum faults of the body follow the members' (measured
+        // 2026-12-29); `ReturnValuesOnConditionCheckFailure` is not listed.
+        let enums = request_items_quote::enum_faults(input, engine_lengths);
+        return Err(members_error_then(&names, false, enums));
     }
     Ok(())
 }
@@ -1118,6 +1155,35 @@ mod tests {
                 refused.map(|m| format!("Start of structure or map found where not expected: {m}"));
             assert_eq!(answer, expected, "{op} {input}");
         }
+    }
+
+    /// Measured on DynamoDB on 25 Dec 2026: a `CreateBackup` `TableName` or
+    /// `BackupName` of another JSON type is answered ahead of a name outside
+    /// the pattern and of a table ARN of another account or region.
+    #[test]
+    fn a_create_backup_member_of_another_json_type_is_answered_first() {
+        let number = "NUMBER_VALUE cannot be converted to String";
+        for input in [
+            json!({ "TableName": "a!", "BackupName": 5 }),
+            json!({ "TableName": "", "BackupName": 5 }),
+            json!({ "TableName": format!("{ARN}x"), "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/abc", "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-west-9:123456789012:table/abc", "BackupName": 5 }),
+            json!({ "TableName": 5, "BackupName": "a!" }),
+        ] {
+            match chars("CreateBackup", &input) {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, number, "{input}"),
+                other => panic!("{input}: unexpected answer {other:?}"),
+            }
+        }
+        // A string pair is left to the name checks.
+        assert!(matches!(
+            chars(
+                "CreateBackup",
+                &json!({ "TableName": "a!", "BackupName": "bk" })
+            ),
+            Err(DynamoDbError::ValidationException(_))
+        ));
     }
 
     /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
@@ -1651,6 +1717,60 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn enum_faults_follow_the_member_clauses_and_a_float_limit_is_cut() {
+        let west = "arn:aws:dynamodb:us-west-2:123456789012:table/ab";
+        let region = format!(
+            "Value '{west}' at 'transactItems.1.member.put.tableName' failed to satisfy \
+             constraint: Invalid AWS region"
+        );
+        let capacity = "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: \
+                        Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
+        let metrics = "Value 'NOPE' at 'returnItemCollectionMetrics' failed to satisfy \
+                       constraint: Member must satisfy enum value set: [SIZE, NONE]";
+        let put = json!({ "Put": { "TableName": west, "Item": {} } });
+        let get = json!({ "Get": { "TableName": west, "Key": {} } });
+        let body = |item: &Value, extra: Value| {
+            let mut b = json!({ "TransactItems": [item] });
+            b.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let both = body(
+            &put,
+            json!({ "ReturnConsumedCapacity": "NOPE", "ReturnItemCollectionMetrics": "NOPE" }),
+        );
+        assert_eq!(
+            message("TransactWriteItems", both),
+            Some(format!(
+                "3 validation errors detected: {region}; {capacity}; {metrics}"
+            ))
+        );
+        let get_region = region.replace("put", "get");
+        assert_eq!(
+            message(
+                "TransactGetItems",
+                body(&get, json!({ "ReturnConsumedCapacity": "NOPE" }))
+            ),
+            Some(format!(
+                "2 validation errors detected: {get_region}; {capacity}"
+            ))
+        );
+        let at = |v: i64| {
+            format!(
+                "1 validation error detected: Value '{v}' at 'limit' failed to satisfy \
+                 constraint: Member must have value greater than or equal to 1"
+            )
+        };
+        for (limit, cut) in [(0.0, 0), (0.5, 0), (-0.5, 0), (-1.5, -1), (-2.0, -2)] {
+            let got = message("Scan", json!({ "TableName": west, "Limit": limit }));
+            assert_eq!(got, Some(at(cut)), "{limit}");
+        }
+        let one = message("Scan", json!({ "TableName": west, "Limit": 1.5 })).unwrap();
+        assert!(one.contains("Invalid AWS region"), "{one}");
     }
 
     /// Measured 2026-12-28 (#794): a `Limit` below 1 is answered before every

@@ -39,11 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures. Batch requests carry no
-/// top-level `TableName`, so this returns `None` for them. TransactGetItems
-/// and TransactWriteItems ignore a stray top-level `TableName` of any type
-/// (#1535), so this returns it for them when it is a string; callers must not
-/// treat it as the table the request acts on. The authorization resource is
+/// operations embed table names in nested structures. They and the PartiQL
+/// operations take no top-level `TableName` and ignore a stray one (#1535,
+/// #1688), and this still returns it when it is a string. Callers must not
+/// treat it as the table the request acts on unless [`acts_on_table_name`]
+/// holds. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -69,6 +69,11 @@ pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
 /// metrics must not take one from the request either: a `BatchWriteItem` with
 /// an extra `TableName` would otherwise record its metrics under a table it
 /// never touched.
+///
+/// Through [`acts_on_table_name`] the list also decides the throttle: the
+/// table a request is checked against and charged to, and the table whose
+/// buckets `CreateTable`, `UpdateTable`, `DescribeTable` and `DeleteTable`
+/// register, update or remove. An edit made for the metrics changes those too.
 const TABLE_NAME_OPERATIONS: &[&str] = &[
     "CreateBackup",
     "CreateTable",
@@ -88,6 +93,12 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
     "UpdateTimeToLive",
 ];
 
+/// Whether `operation` acts on the table its top-level `TableName` names
+/// ([`TABLE_NAME_OPERATIONS`]). For any other operation the member is stray.
+pub(crate) fn acts_on_table_name(operation: &str) -> bool {
+    TABLE_NAME_OPERATIONS.contains(&operation)
+}
+
 /// The table name a request's metrics are recorded under, or `None` when the
 /// request names no valid table.
 ///
@@ -105,7 +116,7 @@ pub(crate) fn metric_table_name(
     input: &Value,
     limits: &extenddb_core::limits::LimitsConfig,
 ) -> Option<String> {
-    if !TABLE_NAME_OPERATIONS.contains(&operation) {
+    if !acts_on_table_name(operation) {
         return None;
     }
     let sent = input.get("TableName")?.as_str()?;
@@ -198,23 +209,32 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
-    // The service answers a transaction's member count, then a
-    // `ClientRequestToken` of a bad length, ahead of every member's name or
-    // ARN (measured 2026-12-28).
-    // A write body with a value of another JSON type gets its
-    // SerializationException after the count and ahead of the token.
-    if matches!(operation, "TransactGetItems" | "TransactWriteItems") {
+    // A member of another JSON type is answered ahead of every table name or
+    // ARN fault and ahead of the counts.
+    if let Some(fault) = extenddb_engine::transact_type_fault(operation, input)
+        .or_else(|| extenddb_engine::batch_type_fault(operation, input))
+    {
+        return Err(fault);
+    }
+    if operation == "TransactGetItems" {
         extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
     }
+    // TransactWriteItems lists its token, count and member-bound name faults
+    // ahead of a name outside the pattern (see `transact_write_members`).
     if operation == "TransactWriteItems" {
-        if let Some(fault) = extenddb_engine::transact_write_type_fault(input) {
-            return Err(fault);
-        }
-        if let Some(token) = input.get("ClientRequestToken").and_then(Value::as_str) {
-            extenddb_engine::validate_client_request_token(token)?;
-        }
+        extenddb_engine::check_transact_write_members(input, &state.limits)?;
     }
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
+    if let Err(refusal) =
+        crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)
+    {
+        // A member of another JSON type beside a refused `TableName` ARN is
+        // answered by the typed read, as the service does.
+        let by_arn = extract_table_name(input).is_some_and(|t| t.starts_with("arn:"));
+        return Err(by_arn
+            .then(|| extenddb_engine::typed_read_fault(operation, input))
+            .flatten()
+            .unwrap_or(refusal));
+    }
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();
