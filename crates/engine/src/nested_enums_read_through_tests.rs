@@ -707,3 +707,35 @@ async fn a_null_tag_is_refused_among_the_tag_checks() {
         }
     }
 }
+
+/// A later `Tags` entry of the wrong JSON type answers with the
+/// `SerializationException` ahead of the tag checks of the entries before it,
+/// on a missing table ARN (measured 2026-12-31, each twice).
+#[tokio::test]
+async fn tag_resource_answers_a_wrong_type_entry_ahead_of_the_tag_checks() {
+    let ctx = context(None).await;
+    let missing = "arn:aws:dynamodb:us-east-1:000000000000:table/missing";
+    let unexpected = "Unexpected value type in payload";
+    for (tags, expected) in [
+        (json!([null, {"Key": 5, "Value": "v"}]), NUMBER),
+        (json!([null, {"Key": "k", "Value": 5}]), NUMBER),
+        (json!([null, "x"]), unexpected),
+        (json!([null, true]), unexpected),
+        (json!([{"Key": "k"}, {"Key": 5, "Value": "v"}]), NUMBER),
+        (json!([{"Key": "k"}, {"Key": "j", "Value": 5}]), NUMBER),
+        (json!([{"Key": "k"}, "x"]), unexpected),
+        (json!([{"Value": 5}]), NUMBER),
+        (json!([{"Key": "a", "Value": "1"}, {"Value": 5}]), NUMBER),
+        (json!([{"Value": {}}]), OBJECT),
+    ] {
+        let shown = tags.to_string();
+        let body = json!({"ResourceArn": missing, "Tags": tags});
+        match dispatch("TagResource", body, &ctx, "")
+            .await
+            .map(|r| r.body)
+        {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, expected, "{shown}"),
+            other => panic!("TagResource answered {other:?} to {shown}"),
+        }
+    }
+}

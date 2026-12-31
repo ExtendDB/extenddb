@@ -6,6 +6,7 @@
 //! Handles the complete `DynamoDB` expression grammar including identifiers,
 //! `#name` references, `:value` placeholders, operators, and keywords.
 
+use super::redundant_parens::parens_ahead;
 use crate::error::DynamoDbError;
 
 /// Token produced by the tokenizer.
@@ -136,6 +137,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty name reference '#'",
                     ));
@@ -153,6 +155,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty value placeholder ':'",
                     ));
@@ -182,6 +185,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, None)?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(validation_err(&format!(
                     "Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -297,6 +301,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \"#\", near: \"#\""
                     )));
@@ -314,6 +319,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \":\", near: \":\""
                     )));
@@ -342,6 +348,7 @@ pub fn tokenize_for(
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, Some(kind))?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(DynamoDbError::ValidationException(format!(
                     "Invalid {kind}: Syntax error; token: \"{ch}\", near: \"{near}\""

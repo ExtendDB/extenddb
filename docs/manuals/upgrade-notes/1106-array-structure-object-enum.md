@@ -4,7 +4,7 @@
 
 When such a member is in the body, the first member of the wrong JSON type in body order answers, with the service's text for it. This includes members that ExtendDB does not otherwise read, for example `"GlobalTableSettingsReplicationMode": 5`, which gets `NUMBER_VALUE cannot be converted to String`.
 
-A null entry in the `Tags` of `CreateTable` or `TagResource` gets `ValidationException` `Tag cannot be null`, in its place among the tag checks.
+A null entry in the `Tags` of `CreateTable` or `TagResource` gets `ValidationException` `Tag cannot be null`, in its place among the tag checks. A tag with no `Key` gets `The Tag Key provided is invalid, Key: null`, and a tag with a `Key` but no `Value` gets `The Tag Value provided is invalid, Value: null`, each in request order. A `TagResource` body whose `Tags` holds a null entry or a tag with no `Key` or `Value` now gets `ValidationException` where it got `SerializationException`, unless an entry has a member of the wrong JSON type, which still gets `SerializationException`.
 
 Before this change, ExtendDB read the array as the structure's members in their declaration order and the object as its one key. For most of these forms it then created the table, changed it or stored the tag. For the others it refused the request with a different message.
 

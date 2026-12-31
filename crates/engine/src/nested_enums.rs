@@ -490,6 +490,12 @@ pub(crate) fn create_table_type_fault(body: &Value) -> Option<DynamoDbError> {
     find_faults(body, &[TABLE, CREATE_TABLE]).first()
 }
 
+/// The `SerializationException` of the first member of the wrong JSON type in
+/// a `TagResource` body, whether or not the typed read checks it.
+pub(crate) fn tag_resource_type_fault(body: &Value) -> Option<DynamoDbError> {
+    find_faults(body, &[TAG_RESOURCE]).first()
+}
+
 /// The [`Faults`] of `body` against `model`.
 fn find_faults(body: &Value, model: &[&[(&str, Shape)]]) -> Faults {
     let mut faults = Faults::default();

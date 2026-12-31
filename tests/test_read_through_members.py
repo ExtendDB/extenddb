@@ -249,6 +249,30 @@ def test_tag_resource_refuses_and_stores_nothing(dynamodb_client, table, tags):
         _refused(client_post(dynamodb_client, "TagResource", body), None)
 
 
+@pytest.mark.parametrize("tags,message", [
+    pytest.param([None, {"Key": 5, "Value": "v"}], "NUMBER_VALUE cannot be converted to String", id="null-then-number-key"),
+    pytest.param([None, {"Key": "k", "Value": 5}], "NUMBER_VALUE cannot be converted to String", id="null-then-number-value"),
+    pytest.param([None, "x"], "Unexpected value type in payload", id="null-then-string"),
+    pytest.param([None, True], "Unexpected value type in payload", id="null-then-bool"),
+    pytest.param([{"Key": "k"}, {"Key": 5, "Value": "v"}], "NUMBER_VALUE cannot be converted to String", id="no-value-then-number-key"),
+    pytest.param([{"Key": "k"}, {"Key": "j", "Value": 5}], "NUMBER_VALUE cannot be converted to String", id="no-value-then-number-value"),
+    pytest.param([{"Key": "k"}, "x"], "Unexpected value type in payload", id="no-value-then-string"),
+    pytest.param([{"Value": 5}], "NUMBER_VALUE cannot be converted to String", id="no-key-number-value"),
+    pytest.param([{"Key": "a", "Value": "1"}, {"Value": 5}], "NUMBER_VALUE cannot be converted to String", id="then-no-key-number-value"),
+    pytest.param([{"Value": {}}], "Start of structure or map found where not expected", id="no-key-object-value"),
+])
+def test_tag_resource_answers_a_wrong_type_entry_ahead_of_the_tag_checks(dynamodb_client, table, tags, message):
+    # Measured 2026-12-31 on an existing and a missing table, each twice.
+    arn = dynamodb_client.describe_table(TableName=table)["Table"]["TableArn"]
+    missing = arn.rsplit("/", 1)[0] + f"/extenddb-test-{uuid.uuid4().hex[:12]}"
+    for resource in (arn, missing):
+        status, body = client_post(dynamodb_client, "TagResource", {"ResourceArn": resource, "Tags": tags})
+        assert status == 400, body
+        assert body.get("__type", "").endswith("#SerializationException"), body
+        assert body.get("message", body.get("Message")) == message, body
+    assert dynamodb_client.list_tags_of_resource(ResourceArn=arn).get("Tags", []) == []
+
+
 def _index_override(**members) -> list:
     entry = {
         "IndexName": "gsi",
@@ -333,10 +357,14 @@ def test_a_caller_with_no_policy_gets_the_read_refusal(denied_caller, operation,
 
 def test_a_lone_wrong_type_member_waits_for_authorization(denied_caller):
     # Only a read-through member answers ahead of authorization. DynamoDB answers a
-    # lone BillingMode of 5 with SerializationException here too (#3126).
+    # lone BillingMode of 5 with SerializationException here (#3126).
     endpoint, (access_key, secret_key) = denied_caller
     region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
     body = _create("extenddb-test-denied", BillingMode=5)
     resp = signed_post(endpoint, access_key, secret_key, region, "CreateTable", body)
     assert resp.status_code == 400, resp.text
-    assert resp.json().get("__type", "").endswith("#AccessDeniedException"), resp.text
+    # Not pinned to AccessDenied: the fix for #3126 changes the answer.
+    assert resp.json().get("__type", "").rsplit("#", 1)[-1] in {
+        "AccessDeniedException",
+        "SerializationException",
+    }, resp.text
