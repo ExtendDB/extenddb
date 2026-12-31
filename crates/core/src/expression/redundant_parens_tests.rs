@@ -179,6 +179,7 @@ fn a_syntax_error_after_the_group_is_not_redundant_parentheses() {
         "((a.b)) AND $",
         "(((a)) AND $",
         "((a)) attribute_exists(b) $",
+        "a BETWEEN (:v AND ((c))) $",
         "(((size(a))) NOT $",
         "(((size(a))) , $",
     ];
