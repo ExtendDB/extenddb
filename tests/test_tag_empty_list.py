@@ -160,13 +160,14 @@ def test_an_earlier_arn_check_comes_first(
 
 
 # Another account's ARN with a bad table segment or label: the service denies
-# access for every list form (measured 2026-12-27, each request twice). The
-# gate's earlier answers stand here until the account check comes first
-# (#2817), so ExtendDB keeps `Invalid TableArn` and `Invalid StreamArn`, never
-# the empty-list or null-list text.
+# access for every list form (measured 2026-12-27, each request twice). On a
+# table ARN ExtendDB denies access too. On a stream ARN the gate's earlier
+# answer stands until the account check comes first (#2817, #2866), so
+# ExtendDB keeps `Invalid StreamArn`, never the empty-list or null-list text.
+# `None` marks a row where ExtendDB gives the service's answer.
 FOREIGN_BAD_ARNS = [
     ("table", lambda t: with_field(t["arn"], 4, t["other_account"]).replace(t["name"], "a!b"),
-     "Invalid TableArn"),
+     None),
     ("stream-segment",
      lambda t: with_field(t["arn"], 4, t["other_account"]).replace(t["name"], "a!b") + f"/stream/{LABEL}",
      "Invalid StreamArn"),
@@ -186,7 +187,7 @@ def test_another_accounts_bad_arn_never_gets_the_empty_list_text(
 ):
     status, kind, message = answer(dynamodb_client, operation, body(operation, arn(table), form))
     assert status == 400
-    if _is_real_dynamodb():
+    if _is_real_dynamodb() or extenddb is None:
         assert (kind, message) == ("AccessDeniedException", "Access is denied")
     else:
         assert kind == "ValidationException"

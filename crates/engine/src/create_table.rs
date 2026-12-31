@@ -78,6 +78,41 @@ pub async fn handle_create_table(
         }
         parsed => parsed,
     };
+    // A tag without `Key` or `Value` stops the read before a member of the
+    // wrong JSON type written after it, which the service answers first
+    // (measured 2026-12-24). A read without `Tags` finds that member.
+    if parsed.is_err() && validate_tags_member(&body).is_err() {
+        // `Tags` is taken out of the body for the reads and put back, which
+        // avoids a second copy of a large request.
+        let tags = body
+            .as_object_mut()
+            .and_then(|members| members.remove("Tags"));
+        let rest_read = CreateTableInput::deserialize(&body).map_err(input_error);
+        // Members the typed input holds untyped or leaves out, and enum members
+        // the read cannot type, pass that read; the model walk finds them.
+        let walk = crate::nested_enums::EnumFaults::create_table_wrong_type(&body);
+        if let (Some(tags), Some(members)) = (tags, body.as_object_mut()) {
+            members.insert("Tags".to_owned(), tags);
+        }
+        if let Err(DynamoDbError::SerializationException(msg)) = rest_read
+            && is_type_fault(&msg)
+        {
+            return Err(DynamoDbError::SerializationException(msg));
+        }
+        if let Some(fault) = walk {
+            return Err(fault);
+        }
+        // That read passes an `SSESpecification` `Enabled` that is neither a
+        // boolean nor a string (#1547), which the service refuses as a type
+        // fault; the first read's error answers it, as without this check.
+        if body
+            .pointer("/SSESpecification/Enabled")
+            .is_some_and(|enabled| !enabled.is_boolean() && !enabled.is_null())
+            && let Err(e) = &parsed
+        {
+            return Err(e.clone());
+        }
+    }
 
     // A missing TableName answers ahead of the tags and of every member
     // constraint fault (measured 2026-11-23 and 2026-12-24). A null one is
@@ -481,68 +516,7 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
 }
 
 #[cfg(test)]
-mod input_error_tests {
-    use serde::Deserialize;
-    use serde_json::{Value, json};
-
-    use extenddb_core::error::DynamoDbError;
-    use extenddb_core::types::CreateTableInput;
-
-    use super::{input_error, is_type_fault};
-
-    fn error_of(body: &Value) -> DynamoDbError {
-        input_error(CreateTableInput::deserialize(body).expect_err("the body must not parse"))
-    }
-
-    fn with(member: &str, value: Value) -> Value {
-        let mut body = json!({
-            "TableName": "t",
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-        });
-        body[member] = value;
-        body
-    }
-
-    /// A member of the wrong JSON type, at the top level or nested, is the one
-    /// failure reported before the TableName and Tags checks. A null member, a
-    /// missing member and an enum value outside its set wait behind them.
-    #[test]
-    fn only_a_member_of_the_wrong_type_is_a_type_fault() {
-        for (body, fault) in [
-            (with("Tags", json!("x")), true),
-            (with("KeySchema", json!("x")), true),
-            (
-                with(
-                    "KeySchema",
-                    json!([{"AttributeName": 5, "KeyType": "HASH"}]),
-                ),
-                true,
-            ),
-            (with("KeySchema", Value::Null), false),
-            (with("BillingMode", json!("FOO")), false),
-            (json!({"TableName": "t", "AttributeDefinitions": []}), false),
-        ] {
-            match error_of(&body) {
-                DynamoDbError::SerializationException(msg) => {
-                    assert_eq!(is_type_fault(&msg), fault, "{body}: {msg}");
-                }
-                other => panic!("{body}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_missing_table_name_has_the_service_sentence() {
-        match error_of(&json!({"KeySchema": [], "AttributeDefinitions": []})) {
-            DynamoDbError::ValidationException(msg) => assert_eq!(
-                msg,
-                "The parameter 'TableName' is required but was not present in the request"
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-}
+mod input_error_tests;
 
 #[cfg(test)]
 mod sse_enabled_tests {

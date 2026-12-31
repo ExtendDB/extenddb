@@ -188,6 +188,16 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // On the caller's own stream ARN the service answers a tag it
+                // cannot read after the IAM decision, ahead of the stream
+                // checks, so the engine answers it (measured 2026-12-31).
+                // Other accounts and malformed ARNs get their own answers first.
+                if operation == "TagResource"
+                    && arn_gate::is_stream_of(arn, account_id)
+                    && extenddb_core::validation::tag::validate_stream_tags_member(input).is_err()
+                {
+                    return Ok(());
+                }
                 // An absent or null list comes ahead of a bad stream ARN
                 // (measured 2026-12-24).
                 // An ARN of another account keeps its earlier answer; the
@@ -196,7 +206,7 @@ pub(crate) fn check_table_name_chars(
                 if !foreign && arn_gate::check_stream_arn(arn).is_err() {
                     crate::request_tags::refuse_null_tag_list(operation, input)?;
                 }
-                arn_gate::check_tag_resource_arn(arn, || {
+                arn_gate::check_tag_resource_arn(arn, account_id, || {
                     if foreign {
                         crate::request_tags::validate_tag_contents(operation, input)
                     } else {
@@ -1112,8 +1122,31 @@ mod tests {
         }
     }
 
-    /// Another account's ARN keeps the gate's earlier answer for every list
-    /// form (measured 2026-12-27: the service denies access first).
+    #[test]
+    fn a_tag_with_an_absent_member_on_the_callers_own_stream_is_left_to_the_engine() {
+        let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/stream/2026\u{0}";
+        let other = own.replace("123456789012", "210987654321");
+        let tags = json!([{ "Key": "k" }]);
+        // The IAM decision comes first, so the gate lets it through.
+        assert_eq!(
+            message("TagResource", json!({ "ResourceArn": own, "Tags": tags })),
+            None
+        );
+        // A tag it can read keeps the stream ARN check.
+        let full = json!([{ "Key": "k", "Value": "v" }]);
+        let own_full = message("TagResource", json!({ "ResourceArn": own, "Tags": full }));
+        assert_eq!(own_full.as_deref(), Some("Invalid StreamArn"));
+        for arn in [
+            other.as_str(),
+            "arn:aws:dynamodb:us-east-1::table/t/stream/x",
+        ] {
+            let m = message("TagResource", json!({ "ResourceArn": arn, "Tags": tags }));
+            assert!(m.is_none_or(|m| !m.contains("tags.1.member")), "{arn}");
+        }
+    }
+
+    /// Another account's ARN gets no list refusal for any list form
+    /// (measured 2026-12-27: the service denies access first).
     #[test]
     fn a_tag_list_refusal_is_skipped_for_another_accounts_arn() {
         let foreign = ARN.replace("123456789012", "111111111111");
@@ -1131,7 +1164,8 @@ mod tests {
                     table[member] = l.clone();
                     strm[member] = l;
                 }
-                assert!(message(op, table).unwrap().starts_with("Invalid TableArn"));
+                // A table ARN is left to the cross-account refusal.
+                assert_eq!(message(op, table), None);
                 assert_eq!(message(op, strm).unwrap(), "Invalid StreamArn");
             }
         }

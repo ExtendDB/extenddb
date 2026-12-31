@@ -28,6 +28,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 from test_tag_validation import (
     LONG_S_MESSAGE,
     assert_create_table_refused,
@@ -162,6 +163,32 @@ def test_arn_checks_against_an_invalid_key(
         "untag_resource": lambda: client.untag_resource(ResourceArn=arn, TagKeys=["k!"]),
     }
     assert_error(calls[op], *arn_answer(kind, arn))
+
+
+# An absent or null tag member is answered where an invalid key is. On any
+# stream ARN the service lists a tag's null Key or Value as a null member
+# instead (#2809), so those rows are left out; a null TagKeys entry keeps the
+# invalid key's place there too.
+ABSENT_MEMBERS = [
+    ("no-key", "TagResource", {"Tags": [{"Value": "v"}]}, key_message("null")),
+    ("null-value", "TagResource", {"Tags": [{"Key": "k", "Value": None}]}, value_message("null")),
+    ("null-untag-key", "UntagResource", {"TagKeys": [None]}, key_message("null")),
+]
+ABSENT_MEMBER_CELLS = [
+    pytest.param(op, members, message, build, kind, id=f"{label}-{member}")
+    for member, op, members, message in ABSENT_MEMBERS
+    for label, build, kind in ARN_BEFORE_OR_AFTER_TAGS
+    if op == "UntagResource" or not label.startswith("stream-")
+]
+
+
+@pytest.mark.parametrize("op,members,tag_message,build,kind", ABSENT_MEMBER_CELLS)
+def test_arn_checks_against_an_absent_member(dynamodb_client, tag_table, op, members, tag_message, build, kind):
+    arn = build(tag_table)
+    status, answer = client_post(dynamodb_client, op, {"ResourceArn": arn, **members})
+    got = (answer.get("__type", "").split("#")[-1], answer.get("message", answer.get("Message")))
+    expected = ("ValidationException", tag_message) if kind == "tag" else arn_answer(kind, arn)
+    assert (status, *got) == (400, *expected)
 
 
 @pytest.mark.parametrize(

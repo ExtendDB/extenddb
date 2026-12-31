@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::validation::{
-    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_tag_keys,
+    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_tag_keys_member,
     validate_tags_member,
 };
 use serde_json::Value;
@@ -42,8 +42,9 @@ use serde_json::Value;
 /// (`["k", "v"]`), and the engine stores both, so both populate the keys. A
 /// `Tags` value that does not parse as `Vec<Tag>` (an entry without a `Key` or
 /// a `Value`, a non-string member, a wrong-length array) populates neither key:
-/// the engine answers it with a `SerializationException` before it writes
-/// anything.
+/// the request is refused before anything is written, an entry without a `Key`
+/// or a `Value` with a `ValidationException` and the others with a
+/// `SerializationException`.
 pub(crate) fn tag_condition_keys(
     operation: &str,
     input: &Value,
@@ -102,13 +103,9 @@ pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<()
 ///
 /// `ValidationException` for the first key or value outside the grammar.
 pub(crate) fn validate_tag_contents(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
-    use serde::Deserialize;
     match operation {
         "TagResource" => validate_tags_member(input),
-        "UntagResource" => match input.get("TagKeys").map(Vec::<String>::deserialize) {
-            Some(Ok(keys)) => validate_tag_keys(&keys),
-            _ => Ok(()),
-        },
+        "UntagResource" => validate_tag_keys_member(input),
         _ => Ok(()),
     }
 }

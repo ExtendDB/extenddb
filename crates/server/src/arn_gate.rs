@@ -368,6 +368,12 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+/// Whether `arn` is a stream ARN of the account `account_id`.
+pub(crate) fn is_stream_of(arn: &str, account_id: &str) -> bool {
+    matches!(parse(arn), Some(res)
+        if matches!(res.sub, Some(SubResource::Stream(_))) && res.account == account_id)
+}
+
 /// A tag operation's `ResourceArn`: a table ARN with a bad table segment is
 /// `Invalid TableArn: Invalid ResourceArn provided as input <arn>` (measured
 /// for `TagResource`; `UntagResource` and `ListTagsOfResource` the same), a
@@ -378,11 +384,14 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
 /// 2026-11-20 for `TagResource` and `UntagResource`).
 pub(crate) fn check_tag_resource_arn(
     arn: &str,
+    account_id: &str,
     check_tags: impl FnOnce() -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     check_stream_arn(arn)?;
     match parse(arn) {
-        Some(res) if res.sub.is_none() && !in_pattern(&res.table) => {
+        // A table in another account is denied by the cross-account refusal,
+        // which the service gives ahead of the tags and the table segment.
+        Some(res) if res.sub.is_none() && !in_pattern(&res.table) && res.account == account_id => {
             check_tags()?;
             Err(validation(format!(
                 "Invalid TableArn: Invalid ResourceArn provided as input {arn}"
@@ -1135,25 +1144,27 @@ mod tests {
             );
         }
         assert_eq!(
-            message(check_tag_resource_arn(&bad, || Ok(()))).unwrap(),
+            message(check_tag_resource_arn(&bad, ACCT, || Ok(()))).unwrap(),
             format!("Invalid TableArn: Invalid ResourceArn provided as input {bad}")
         );
         assert_eq!(
-            message(check_tag_resource_arn(&stream, || Ok(()))).unwrap(),
+            message(check_tag_resource_arn(&stream, ACCT, || Ok(()))).unwrap(),
             "Invalid StreamArn"
         );
-        assert!(check_tag_resource_arn(&format!("{bad}/index/i"), || Ok(())).is_ok());
+        assert!(check_tag_resource_arn(&format!("{bad}/index/i"), ACCT, || Ok(())).is_ok());
         // The request's tags are reported before a bad table segment, and a
         // bad stream ARN before the tags. A good ARN leaves them to the engine.
         let tags = || Err(validation("bad tag".to_owned()));
         assert_eq!(
-            message(check_tag_resource_arn(&bad, tags)).unwrap(),
+            message(check_tag_resource_arn(&bad, ACCT, tags)).unwrap(),
             "bad tag"
         );
         assert_eq!(
-            message(check_tag_resource_arn(&stream, tags)).unwrap(),
+            message(check_tag_resource_arn(&stream, ACCT, tags)).unwrap(),
             "Invalid StreamArn"
         );
-        assert!(check_tag_resource_arn(&table("ok"), tags).is_ok());
+        assert!(check_tag_resource_arn(&table("ok"), ACCT, tags).is_ok());
+        // Another account's ARN is left to the cross-account refusal.
+        assert!(check_tag_resource_arn(&bad, "210987654321", tags).is_ok());
     }
 }

@@ -30,7 +30,8 @@ pub use restorable_item::{
 };
 pub use tag::{
     empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_folded_tag_prefix,
-    validate_tag_keys, validate_tags, validate_tags_member,
+    validate_stream_tags_member, validate_tag_keys, validate_tag_keys_member, validate_tags,
+    validate_tags_member,
 };
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,

@@ -288,6 +288,12 @@ impl EnumFaults {
         wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
     }
 
+    /// The `SerializationException` of a member of a `CreateTable` body that
+    /// has the wrong JSON type, as [`wrong_type`] finds it.
+    pub(crate) fn create_table_wrong_type(body: &Value) -> Option<DynamoDbError> {
+        wrong_type(body, &[TABLE, CREATE_TABLE])
+    }
+
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
         if self.0.is_empty() {
             return Ok(());

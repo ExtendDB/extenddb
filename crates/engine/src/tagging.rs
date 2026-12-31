@@ -9,8 +9,10 @@ use extenddb_core::types::{
     UntagResourceInput,
 };
 use extenddb_core::validation::{
-    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_keys, validate_tags,
+    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_stream_tags_member,
+    validate_tag_keys, validate_tag_keys_member, validate_tags, validate_tags_member,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -196,6 +198,24 @@ fn validate_arn_shape_and_account<'a>(
     region: &str,
     null_list: Option<DynamoDbError>,
 ) -> Result<extenddb_core::arn::ArnFields<'a>, DynamoDbError> {
+    let fields = arn_shape_and_account(arn, account_id)?;
+    if tag_subresource_is_stream(fields.resource) {
+        if let Some(err) = null_list {
+            return Err(err);
+        }
+        if let Some(err) = deployment_scope_error(&fields, arn, region) {
+            return Err(err);
+        }
+    }
+    Ok(fields)
+}
+
+/// [`validate_arn_shape_and_account`] without the partition, service and
+/// region checks of a stream ARN.
+fn arn_shape_and_account<'a>(
+    arn: &'a str,
+    account_id: &str,
+) -> Result<extenddb_core::arn::ArnFields<'a>, DynamoDbError> {
     if !arn.starts_with("arn:") {
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: ARNs must start with 'arn:': {arn}"
@@ -249,15 +269,6 @@ fn validate_arn_shape_and_account<'a>(
         ));
     }
 
-    if tag_subresource_is_stream(resource) {
-        if let Some(err) = null_list {
-            return Err(err);
-        }
-        if let Some(err) = deployment_scope_error(&fields, arn, region) {
-            return Err(err);
-        }
-    }
-
     Ok(fields)
 }
 
@@ -303,6 +314,43 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
     }
 }
 
+/// The answer to a `TagResource` or `UntagResource` body that does not read as
+/// its typed input. The service refuses an absent or null tag key or value as
+/// an invalid one, after the ARN checks that come before the tag checks
+/// (measured 2026-12-24), so `tags_check` answers it here. On a stream ARN of
+/// the caller's account `stream_check` answers it, ahead of the partition,
+/// service and region checks of that ARN (measured 2026-12-31). An empty ARN
+/// gets the shape check's `ARNs must start with 'arn:'` sentence, which the
+/// service gives (#1825 tracks the other path's text). Any other failure, a
+/// member of the wrong JSON type included, keeps the read's error.
+fn unread_tags_refusal(
+    body: &Value,
+    tags_check: fn(&Value) -> Result<(), DynamoDbError>,
+    stream_check: fn(&Value) -> Result<(), DynamoDbError>,
+    ctx: &OperationContext,
+    e: serde_json::Error,
+) -> DynamoDbError {
+    let Some(arn) = body.get("ResourceArn").and_then(Value::as_str) else {
+        return crate::deserialize_error(e);
+    };
+    let (stream, refusal) = (stream_check(body).err(), tags_check(body).err());
+    if stream.is_none() && refusal.is_none() {
+        return crate::deserialize_error(e);
+    }
+    let fields = match arn_shape_and_account(arn, &ctx.account_id) {
+        Ok(fields) => fields,
+        Err(shape) => return shape,
+    };
+    stream
+        .or_else(|| {
+            tag_subresource_is_stream(fields.resource)
+                .then(|| deployment_scope_error(&fields, arn, &ctx.region))
+                .flatten()
+        })
+        .or(refusal)
+        .unwrap_or_else(|| crate::deserialize_error(e))
+}
+
 /// Handle `TagResource` — add or overwrite tags on a resource.
 ///
 /// # Errors
@@ -318,7 +366,18 @@ pub async fn handle_tag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input = match TagResourceInput::deserialize(&body) {
+        Ok(input) => input,
+        Err(e) => {
+            return Err(unread_tags_refusal(
+                &body,
+                validate_tags_member,
+                validate_stream_tags_member,
+                ctx,
+                e,
+            ));
+        }
+    };
 
     if input.resource_arn.is_empty() {
         return Err(DynamoDbError::ValidationException(
@@ -398,8 +457,18 @@ pub async fn handle_untag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    let input: UntagResourceInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input = match UntagResourceInput::deserialize(&body) {
+        Ok(input) => input,
+        Err(e) => {
+            return Err(unread_tags_refusal(
+                &body,
+                validate_tag_keys_member,
+                |_| Ok(()),
+                ctx,
+                e,
+            ));
+        }
+    };
 
     if input.resource_arn.is_empty() {
         return Err(DynamoDbError::ValidationException(
