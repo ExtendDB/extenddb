@@ -301,9 +301,8 @@ def test_an_execute_transaction_cancelled_by_nesting_keeps_its_token(
 def test_an_update_sized_past_the_limit_by_its_statement_keeps_no_token(
     dynamodb_client, table
 ):
-    # The service refuses this call as a whole. The answer is a top-level
-    # ValidationException there and a cancellation here (#937); either way the
-    # token stays free.
+    # The service refuses this call as a whole with a top-level
+    # ValidationException, so the token stays free.
     pk = _seed(dynamodb_client, table)
     token = f"tok-{uuid.uuid4().hex}"
     items = _put(table, uuid.uuid4().hex) + _update(

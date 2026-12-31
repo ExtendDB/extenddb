@@ -278,17 +278,18 @@ impl PreparedOp {
         }
     }
 
-    /// Whether this is an `Update` whose statement alone exceeds the item size
-    /// limit. The service refuses such a call as a whole, so the write that
-    /// ExtendDB cancels for it keeps no token.
-    pub(crate) fn statement_exceeds_item_size(&self, limits: &LimitsConfig) -> bool {
+    /// The top-level refusal of an `Update` whose statement alone exceeds the
+    /// item size limit; any other operation passes.
+    fn validate_update_statement_size(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
         match self {
             Self::Update { actions, maps, .. } => {
-                !maps.finished_item_sizing
-                    && extenddb_core::validation::update_statement_size(actions, maps)
-                        .is_ok_and(|bytes| bytes > limits.max_item_size_bytes)
+                extenddb_core::validation::validate_update_statement_size(
+                    actions,
+                    maps,
+                    limits.max_item_size_bytes,
+                )
             }
-            _ => false,
+            _ => Ok(()),
         }
     }
 
@@ -394,7 +395,10 @@ impl PreparedOp {
 /// item, comes before the paths of every later item, and an `Update`'s before
 /// its own paths. A `Put` reports its own paths first. A later pass reports
 /// these faults, so the pass checks no path of a later item (measured
-/// 2026-12-12 and 2026-12-13).
+/// 2026-12-12 and 2026-12-13). An `Update` sized past the limit by its
+/// statement is a top-level refusal, ahead of that item's key attribute and
+/// path faults; an earlier index key fault or vector fault holds the sizing
+/// back, as it holds back the paths (after an earlier vector fault, 2026-12-30).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
@@ -402,9 +406,11 @@ pub(crate) fn key_pass_failure(
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
-        let bad_index_key = check_paths && op.supplies_bad_index_key();
-        let bad_vector = check_paths
-            && crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
+        let raw_index_key = op.supplies_bad_index_key();
+        let raw_vector =
+            crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
+        let bad_index_key = check_paths && raw_index_key;
+        let bad_vector = check_paths && raw_vector;
         let path_reason = || {
             let own_fault_first =
                 (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
@@ -412,8 +418,16 @@ pub(crate) fn key_pass_failure(
                 .then(|| op.key_path_reason())
                 .flatten()
         };
-        if let Some(reason) = op
-            .key_schema_reason(limits)
+        let schema_reason = op.key_schema_reason(limits);
+        // An Update sized past the limit by its statement is a top-level
+        // refusal. It comes after the same item's key schema fault and an
+        // earlier item's index key fault, and ahead of that item's key
+        // attribute and path faults, and of every later item (measured
+        // 2026-12-23).
+        if schema_reason.is_none() && check_paths {
+            op.validate_update_statement_size(limits)?;
+        }
+        if let Some(reason) = schema_reason
             .or_else(|| op.key_update_reason())
             .or_else(path_reason)
         {
@@ -894,5 +908,49 @@ mod tests {
         assert_ne!(size, total);
         assert_ne!(both, total);
         assert_ne!(both, size);
+    }
+
+    /// An `Update` on `u1` whose statement is `SET c = :v`, 1 + `size` bytes.
+    fn statement_update(size: usize, finished_item_sizing: bool) -> PreparedOp {
+        let values = HashMap::from([(":v".to_owned(), AttributeValue::S("x".repeat(size)))]);
+        let mut maps = crate::expression_helpers::build_expression_maps(None, Some(&values));
+        maps.finished_item_sizing = finished_item_sizing;
+        let tokens = extenddb_core::expression::tokenize("SET c = :v").unwrap();
+        PreparedOp::Update {
+            key_info: crate::batch_write_item::scripted::table("t"),
+            key: extenddb_core::types::Item::from([(
+                "pk".to_owned(),
+                AttributeValue::S("u1".to_owned()),
+            )]),
+            actions: extenddb_core::expression::parse_update(&tokens).unwrap(),
+            condition: None,
+            maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }
+    }
+
+    /// The key pass holds an `Update` statement to the configured item size
+    /// limit, and a PartiQL member is not held to it.
+    #[test]
+    fn the_key_pass_sizes_an_update_statement_at_the_configured_limit() {
+        let limits = LimitsConfig {
+            max_item_size_bytes: 10,
+            ..LimitsConfig::default()
+        };
+        assert!(matches!(
+            key_pass_failure(&[statement_update(9, false)], &limits, true),
+            Ok(None)
+        ));
+        match key_pass_failure(&[statement_update(10, false)], &limits, true) {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, extenddb_core::validation::ITEM_SIZE_TO_UPDATE_EXCEEDED);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            key_pass_failure(&[statement_update(10, true)], &limits, false),
+            Ok(None)
+        ));
     }
 }
