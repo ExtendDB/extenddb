@@ -207,6 +207,7 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("write");
@@ -217,6 +218,7 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
             TABLE,
             &set,
             &table_id,
+            Some(None),
             Some(None),
             Some((None, None)),
             Some(None),
@@ -234,6 +236,7 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
             TABLE,
             &set,
             &table_id,
+            None,
             None,
             None,
             None,

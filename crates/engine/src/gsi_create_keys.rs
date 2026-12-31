@@ -43,7 +43,7 @@
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{AttributeDefinition, CreateGsiAction};
+use extenddb_core::types::{AttributeDefinition, CreateGsiAction, KeySchemaElement, KeyType};
 
 /// The most elements a created index's key schema may have (four HASH and
 /// four RANGE).
@@ -103,7 +103,7 @@ pub(crate) fn refuse_empty_key_schema(create: &CreateGsiAction) -> Result<(), Dy
 /// 2026-10-25, 2026-10-26 and 2026-11-25): absent names the index; then come
 /// the four rules of core's `key_definitions.rs`, in its order: the
 /// definition count, the HASH and RANGE names, a name defined twice, then a
-/// key with no definition.
+/// key with no definition. The key types come last ([`validate_key_types`]).
 ///
 /// # Errors
 ///
@@ -145,17 +145,73 @@ pub(crate) fn validate_create_key_schema(
     extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
     extenddb_core::validation::validate_hash_and_range_differ(&create.key_schema)?;
     let names = defined.names()?;
-    if create
+    if !create
         .key_schema
         .iter()
         .all(|ks| names.contains(ks.attribute_name.as_str()))
     {
-        return Ok(());
+        return Err(extenddb_core::validation::keys_not_defined(
+            &create.key_schema,
+            definitions,
+        ));
     }
-    Err(extenddb_core::validation::keys_not_defined(
-        &create.key_schema,
-        definitions,
-    ))
+    validate_key_types(&create.key_schema)
+}
+
+/// The most HASH, and the most RANGE, elements a created index's key schema
+/// may have.
+const MAX_KEYS_PER_TYPE: usize = 4;
+
+/// Refuse a key schema whose key types are out of order or over their count,
+/// after every rule of [`validate_create_key_schema`] above has passed.
+///
+/// Measured on DynamoDB in us-east-1 on 2026-12-28, twice per request, on a
+/// table name that does not exist: the service walks the elements in order
+/// and answers the first fault it meets. A first element that is not HASH
+/// answers the first sentence. A HASH after a RANGE answers the precede
+/// sentence, a fifth HASH and a fifth RANGE their count sentences. So
+/// `[h1 H, r1 R, h2 H, h3 H, h4 H, h5 H]` answers the precede sentence, and
+/// `[h1 H, r1..r5 R, h2 H]` the RANGE count sentence.
+///
+/// # Errors
+///
+/// `ValidationException` with the sentence for the first fault.
+fn validate_key_types(key_schema: &[KeySchemaElement]) -> Result<(), DynamoDbError> {
+    const INVALID: &str = "One or more parameter values were invalid: ";
+    if key_schema
+        .first()
+        .is_some_and(|ks| ks.key_type != KeyType::Hash)
+    {
+        return Err(DynamoDbError::ValidationException(
+            "Invalid KeySchema: The first KeySchemaElement is not a HASH key type".to_owned(),
+        ));
+    }
+    let (mut hashes, mut ranges) = (0, 0);
+    for ks in key_schema {
+        let fault = match ks.key_type {
+            KeyType::Hash if ranges > 0 => {
+                "All HASH key attributes must precede RANGE key attributes in the KeySchema"
+            }
+            KeyType::Hash => {
+                hashes += 1;
+                if hashes <= MAX_KEYS_PER_TYPE {
+                    continue;
+                }
+                "The KeySchema exceeds the maximum allowed number of HASH key attributes"
+            }
+            KeyType::Range => {
+                ranges += 1;
+                if ranges <= MAX_KEYS_PER_TYPE {
+                    continue;
+                }
+                "The KeySchema exceeds the maximum allowed number of RANGE key attributes"
+            }
+        };
+        return Err(DynamoDbError::ValidationException(format!(
+            "{INVALID}{fault}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

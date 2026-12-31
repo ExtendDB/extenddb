@@ -494,6 +494,10 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND a = 1", None),
         ("pk = 'a' AND NOT (sk = 'x' AND a = 1)", path("sk")),
         ("pk = 'a' AND NOT (a = 1 OR pk = 'b')", path("pk")),
+        // A NOT over one condition with a key attribute, or a path into one,
+        // after another attribute, as without it.
+        ("pk = 'a' AND NOT a = sk", path("sk")),
+        ("pk = 'a' AND NOT a = sk.x", path("sk")),
         // Under a NOT over an AND or an OR, a path into a key attribute
         // gets the filter refusal.
         ("pk = 'a' AND NOT (a = 1 AND sk.x = 1)", path("sk")),
@@ -682,6 +686,19 @@ fn a_path_into_a_key_is_refused_anywhere_in_the_where() {
         ("pk = 'a' AND NOT (sk.q = 1 AND n = 1)", None),
         ("pk = 'a' AND sk = 'x'", None),
         ("x = 1 OR sk = a", None),
+        // After another attribute that a comparison, BETWEEN, IN,
+        // begins_with or contains tests, it gets a later refusal; tested
+        // itself, or after a value, it is refused here.
+        ("note = sk.x", None),
+        ("note BETWEEN sk.x AND 'z'", None),
+        ("note IN [sk.x]", None),
+        ("begins_with(note, sk.x)", None),
+        ("contains(note, sk.x)", None),
+        ("sk.x = note", scalar("sk")),
+        ("'x' = sk.x", scalar("sk")),
+        // Under a NOT, as without it.
+        ("NOT note = sk.x", None),
+        ("pk = 'a' AND NOT note IN [sk.x]", None),
     ] {
         assert_eq!(refusal(condition), want, "{condition}");
     }
