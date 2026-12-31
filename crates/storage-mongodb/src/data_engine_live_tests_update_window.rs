@@ -4,8 +4,9 @@
 //! Live MongoDB run of the UPDATING window checks every backend runs
 //! (`extenddb_storage::update_window_conformance`): of capacity changes sent
 //! at the same moment one applies, and a ProvisionedThroughput equal to the
-//! stored units is refused and opens no window. Also the end of the table's warm throughput record after a
-//! capacity change, which this backend writes after the table document.
+//! stored units is refused and opens no window. Also the end of the table's
+//! warm throughput record after a capacity change, which this backend writes
+//! after the table document.
 
 use bson::{Document, doc};
 use extenddb_core::types::{CreateTableInput, UpdateTableInput};

@@ -127,8 +127,9 @@ _STREAM = {"StreamSpecification": {"StreamEnabled": True, "StreamViewType": "NEW
         {"DeletionProtectionEnabled": True},
         {"SSESpecification": {"Enabled": False}},
         {"OnDemandThroughput": {"MaxReadRequestUnits": 10}},
+        {"TableClass": "STANDARD_INFREQUENT_ACCESS"},
     ],
-    ids=["deletion-protection", "sse", "on-demand"],
+    ids=["deletion-protection", "sse", "on-demand", "table-class"],
 )
 def test_a_stream_change_beside_units_gets_the_stream_refusal(
     dynamodb_client, table_factory, units, extra
@@ -167,3 +168,56 @@ def test_on_demand_throughput_without_billing_mode_beside_units_is_refused(
             "One or more parameter values were invalid: OnDemandThroughput can only be "
             "combined with BillingMode in an UpdateTable request"
         )
+
+
+_GIX = {
+    "IndexName": "gix",
+    "KeySchema": [{"AttributeName": "hk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"},
+    "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+}
+_DEFINITIONS = [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "hk")]
+
+
+@pytest.mark.parametrize("units", [(5, 7), (6, 8)], ids=["equal", "changed"])
+@pytest.mark.parametrize(
+    "action, extra",
+    [
+        ("create", {"SSESpecification": {"Enabled": False}}),
+        ("create", {"TableClass": "STANDARD_INFREQUENT_ACCESS"}),
+        ("create", {"DeletionProtectionEnabled": True}),
+        ("create", {"OnDemandThroughput": {"MaxReadRequestUnits": 10}}),
+        ("delete", {"DeletionProtectionEnabled": True}),
+    ],
+    ids=["create-sse", "create-table-class", "create-protection", "create-on-demand", "delete-protection"],
+)
+def test_an_index_change_beside_units_gets_the_index_refusal(
+    dynamodb_client, table_factory, units, action, extra
+):
+    if action == "delete":
+        name = table_factory(
+            BillingMode="PROVISIONED",
+            ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 7},
+            AttributeDefinitions=_DEFINITIONS,
+            GlobalSecondaryIndexes=[_GIX],
+        )
+        index = {"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gix"}}]}
+    else:
+        name = _provisioned(table_factory, 5, 7)
+        index = {"AttributeDefinitions": _DEFINITIONS, "GlobalSecondaryIndexUpdates": [{"Create": _GIX}]}
+    for _ in range(2):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_table(
+                TableName=name,
+                ProvisionedThroughput={"ReadCapacityUnits": units[0], "WriteCapacityUnits": units[1]},
+                **index,
+                **extra,
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            "One or more parameter values were invalid: "
+            "You cannot create or delete index while updating table IOPS"
+        )
+    desc = dynamodb_client.describe_table(TableName=name)["Table"]
+    assert desc["TableStatus"] == "ACTIVE"
