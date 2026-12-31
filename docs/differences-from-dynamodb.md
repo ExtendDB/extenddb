@@ -359,6 +359,12 @@ by default; with it off the three operations return `UnknownOperationException`.
 | `ConsistentRead=true` on an index SELECT | A GSI or vector index is refused with "Strongly consistent read is not supported on Global Secondary Indexes", ahead of the vector refusal | Same ordering. |
 | A statement nested deeper than the parser's caps | The answer depends on the connection. It read 2001 to 2700 parenthesized groups round a name and round a condition, and 2500 round a path, a SET value, an INSERT value and an IN member, and failed with a 500 `InternalFailure` from 2800 round a name and a condition, and from 3000 round the other forms (measured 2026-11-28). Over 20 new connections, 5 read every depth up to 2500, and 15 answered `InternalFailure` from 1000 or 1500 (measured 2026-12-08). One connection read 2001 to 2800 groups round a name and round a condition, and 2500 and 3000 round a path, a SET value, an INSERT value and an IN member, each twice (measured 2026-12-13). No depth got a 400. It reads 700 and 1000 levels of `size` calls in parentheses and 1355 nested `size` calls (1354 on 2026-12-13, the most that fit with that table name), and refuses them for the operand type of `size` (measured 2026-11-28 and 2026-12-13) | Refuses a statement with more than 2000 nested groups, or more than 500 operands nested in one another, with `ValidationException` "Statement wasn't well formed, can't be processed: expression nesting depth exceeded", on every request. #1425 tracks the nested calls |
 
+## Boolean texts
+
+| Area | DynamoDB | ExtendDB |
+|------|----------|------|
+| A `BOOL` or `NULL` payload, an `Expected` entry's `Exists` or a `GetItem` `ConsistentRead` written as a string such as `"yes"`, beside a valid `TableName` | Reads `true`, `t`, `yes`, `y`, `1`, `false`, `f`, `no`, `n` and `0` in any case as a boolean and serves the request: `{"BOOL": "yes"}` in `PutItem` is stored as `true` (measured 2026-12-31, us-east-1, each request twice) | `SerializationException` (#1424, #1845). Beside a refused `TableName` these texts are read as booleans, so the name is answered first, as on DynamoDB |
+
 ## Operations Not Implemented
 
 The following operations return `UnknownOperationException`:
