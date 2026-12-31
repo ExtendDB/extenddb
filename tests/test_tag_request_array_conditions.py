@@ -3,9 +3,10 @@
 
 """A tag sent as a two-element array reaches the tag condition keys.
 
-`TagResource` and `CreateTable` read each tag as an object
-(`{"Key": "k", "Value": "v"}`) or as a two-element array (`["k", "v"]`) and
-store both. No SDK sends the array form, so these tests sign the request body
+`TagResource` reads each tag as an object (`{"Key": "k", "Value": "v"}`) or as
+a two-element array (`["k", "v"]`) and stores both. `CreateTable` refuses the
+array form with a `SerializationException` and creates no table, as DynamoDB
+does (#1106). No SDK sends the array form, so these tests sign the request body
 themselves and post it unchanged (`raw_signed_request.signed_post`). A Deny on
 `aws:TagKeys` or `aws:RequestTag/<key>` has to refuse a request in the array form
 as it refuses the object form, and a refused request stores nothing.
@@ -217,16 +218,19 @@ class TestArrayTagConditions:
             self._drop_table(name)
 
     @pytest.mark.parametrize("condition,tags,stored", ALLOWED)
-    def test_create_table_allows_an_array_tag_the_deny_does_not_name(
+    def test_create_table_refuses_an_array_tag_the_deny_does_not_name(
         self, condition, tags, stored
     ):
+        # DynamoDB answers SerializationException with no message (measured
+        # 2026-12-31 in us-east-1, each body twice).
         creds = self._restricted(_deny(condition, actions="dynamodb:CreateTable"))
         name = f"ct-{uuid.uuid4().hex[:8]}"
         try:
             status, code = self._post(creds, "CreateTable", _create_table_body(name, tags))
-            assert status == 200, code
-            wait_for_active(self.admin_client, name)
-            assert self._stored_tags(self._table_arn(name)) == stored
+            assert (status, code) == (400, "SerializationException")
+            with pytest.raises(ClientError) as exc:
+                self.admin_client.describe_table(TableName=name)
+            assert _error_code(exc.value) == "ResourceNotFoundException"
         finally:
             self._drop_table(name)
 

@@ -269,22 +269,14 @@ impl EnumFaults {
         faults.member_types(body, UPDATE_TABLE)
     }
 
-    /// The `SerializationException` of an `UpdateTable` member of the wrong
-    /// JSON type, whatever else the body holds.
-    pub(crate) fn update_table_type_fault(body: &Value) -> Option<DynamoDbError> {
-        wrong_type(body, &[TABLE, UPDATE_TABLE])
-    }
-
-    /// The record, or, when it replaced a value or the body holds a
-    /// [`table_class_fault`], the `SerializationException` of a member of the
-    /// wrong JSON type (see [`wrong_type`]), which the service answers first
-    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
-    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
-    /// not hold.
+    /// The record, or the `SerializationException` of a member of the wrong
+    /// JSON type (see [`wrong_type`]), which the service answers first. The
+    /// typed read takes some members as any JSON value and does not read
+    /// others, so the check runs on every body (#1660), and beside a
+    /// [`table_class_fault`] or a replaced value it also comes first
+    /// (measured 2026-12-18 and 2026-12-19). `members` are the members of the
+    /// body that [`TABLE`] does not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() && table_class_fault(body).is_none() {
-            return Ok(self);
-        }
         wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
     }
 
@@ -386,39 +378,65 @@ impl EnumFaults {
 /// The `SerializationException` for the first member, at any depth, that the
 /// service refuses while it reads the body: a member of the model written
 /// with a JSON type other than its own (see [`Shape`]). `model` holds the
-/// members of the structure that `value` is. A null member is absent. The
-/// service gives no message for a JSON array in place of a structure,
-/// `Unexpected field type` for a string in place of a list or a structure,
-/// `Start of structure or map found where not expected` for an object in
-/// place of an enum or a boolean, `STRING_VALUE cannot be converted to Long`
-/// for a string in place of a number, and `Unexpected token received from
-/// parser` for a string in place of a boolean that it does not read as one
-/// (measured 2026-11-17, 2026-11-18, 2026-12-02, 2026-12-07, 2026-12-14 and
-/// 2026-12-19). For such a string the text here is the service's. Otherwise
-/// it names the member.
+/// members of the structure that `value` is. A null member is absent, and a
+/// null element of a list is read past (measured 2026-12-29).
 fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError> {
     value.as_object()?.iter().find_map(|(name, member)| {
         let (_, shape) = model.iter().copied().flatten().find(|(n, _)| n == name)?;
-        match (shape, member) {
-            (_, Value::Null)
-            | (&Enum | &Text, Value::String(_))
-            | (&Number, Value::Number(_))
-            | (&Flag, Value::Bool(_)) => None,
-            (&Flag, Value::String(text)) => crate::query_key_values::boolean_text(text).err(),
-            (&Texts, Value::Array(list)) if list.iter().all(|v| v.is_string() || v.is_null()) => {
-                None
-            }
-            (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            // The service skips a null element (measured 2026-12-24).
-            (&List(inner), Value::Array(list))
-                if list.iter().all(|e| e.is_object() || e.is_null()) =>
-            {
-                list.iter()
-                    .find_map(|element| wrong_type(element, &[inner]))
-            }
-            _ => Some(crate::serialization_exception(name.clone())),
-        }
+        type_fault(shape, member, "Unexpected field type")
     })
+}
+
+/// The service's answer to `value` read as `shape`, or `None` when it reads.
+/// `scalar` is the text for a string, number or boolean in place of a
+/// structure or a list: `Unexpected field type` for a member and
+/// `Unexpected value type in payload` for a list element. An object in
+/// place of anything else gets `Start of structure or map found where not
+/// expected`, and an array no message. A string, number or boolean in place
+/// of a string, boolean or number gets `<TYPE>_VALUE cannot be converted to
+/// String`, `Boolean` or `Long`, and a string the service does not read as a
+/// boolean `Unexpected token received from parser`. Each pair measured twice
+/// in us-east-1 on 2026-12-31 (see #1660).
+fn type_fault(shape: &Shape, value: &Value, scalar: &str) -> Option<DynamoDbError> {
+    let converted = |target: &str| {
+        let kind = match value {
+            Value::Number(n) if n.is_f64() => "DECIMAL",
+            Value::Number(_) => "NUMBER",
+            Value::Bool(true) => "TRUE",
+            Value::Bool(false) => "FALSE",
+            _ => "STRING",
+        };
+        format!("{kind}_VALUE cannot be converted to {target}")
+    };
+    let text = match (shape, value) {
+        (_, Value::Null)
+        | (&Enum | &Text, Value::String(_))
+        | (&Number, Value::Number(_))
+        | (&Flag, Value::Bool(_)) => return None,
+        (&Flag, Value::String(text)) => return crate::query_key_values::boolean_text(text).err(),
+        (&Structure(inner), Value::Object(_)) => return wrong_type(value, &[inner]),
+        (&List(inner), Value::Array(list)) => {
+            return list.iter().find_map(|element| {
+                type_fault(
+                    &Structure(inner),
+                    element,
+                    "Unexpected value type in payload",
+                )
+            });
+        }
+        (&Texts, Value::Array(list)) => {
+            return list
+                .iter()
+                .find_map(|element| type_fault(&Text, element, scalar));
+        }
+        (_, Value::Object(_)) => "Start of structure or map found where not expected".to_owned(),
+        (_, Value::Array(_)) => String::new(),
+        (&Enum | &Text, _) => converted("String"),
+        (&Flag, _) => converted("Boolean"),
+        (&Number, _) => converted("Long"),
+        (&Structure(_) | &List(_) | &Texts, _) => scalar.to_owned(),
+    };
+    Some(DynamoDbError::SerializationException(text))
 }
 
 // The row test takes its context from `partiql::test_context`, so it runs
@@ -426,3 +444,7 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
 #[cfg(all(test, feature = "partiql"))]
 #[path = "nested_enums_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "nested_enums_type_text_tests.rs"]
+mod type_text_tests;

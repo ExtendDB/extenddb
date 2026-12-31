@@ -42,31 +42,17 @@ pub async fn handle_update_table(
     // The server gate has checked an ARN and a name outside the pattern.
     match body.get("TableName") {
         None | Some(Value::Null) => {
-            return Err(
-                crate::nested_enums::EnumFaults::update_table_type_fault(&body).unwrap_or_else(
-                    || {
-                        DynamoDbError::ValidationException(
-                            "1 validation error detected: Value null at 'tableName' failed to \
-                             satisfy constraint: Member must not be null"
-                                .to_owned(),
-                        )
-                    },
-                ),
-            );
+            return Err(DynamoDbError::ValidationException(
+                "1 validation error detected: Value null at 'tableName' failed to satisfy \
+                 constraint: Member must not be null"
+                    .to_owned(),
+            ));
         }
         Some(Value::String(name)) if name.is_empty() => {
-            return Err(
-                crate::nested_enums::EnumFaults::update_table_type_fault(&body)
-                    .unwrap_or_else(crate::create_table::empty_table_name),
-            );
+            return Err(crate::create_table::empty_table_name());
         }
         Some(Value::String(name)) if !name.starts_with("arn:") => {
-            if let Err(fault) = extenddb_core::validation::validate_table_name(name, &ctx.limits) {
-                return Err(
-                    crate::nested_enums::EnumFaults::update_table_type_fault(&body)
-                        .unwrap_or(fault),
-                );
-            }
+            extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
         }
         _ => {}
     }

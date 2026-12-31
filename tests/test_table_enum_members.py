@@ -17,10 +17,11 @@ AttributeName. Each request went out twice with the same answer.
 - A member of the wrong JSON type answers ``SerializationException`` first,
   and so does a structure written as a JSON array or an enum written as an
   object.
-  Its text there, such as "Unexpected field type", is not the text ExtendDB
-  sends, so these rows check the exception only. For a string that the
-  service does not read as a boolean, ExtendDB sends the service's text,
-  "Unexpected token received from parser", and those rows check it.
+  Most rows check the exception only. The rows measured on 31 Dec 2026
+  check the service's text too, and so do the rows of a string that the
+  service does not read as a boolean, "Unexpected token received from
+  parser". On its own, such a member also answers first: a CreateTable
+  body that holds no other fault creates no table.
 - A TableClass outside its set, a lowercase one included, gets the
   service's own sentence. A member of the wrong JSON type, wherever it sits
   in the body, and a table name of a bad length or a bad character answer
@@ -63,6 +64,8 @@ SSE_TYPE = "sSESpecification.sSEType"
 TABLE_CLASS = ("Invalid table-class parameter provided. Please try again with a valid "
                "table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].")
 ONE = "1 validation error detected: "
+NUMBER_TEXT = "NUMBER_VALUE cannot be converted to String"
+MAP_TEXT = "Start of structure or map found where not expected"
 
 
 def _clause(value: str, path: str, constraint: str) -> str:
@@ -671,6 +674,29 @@ ROWS += [
     ("ut-billing-table-class-defs", "UpdateTable",
      {"BillingMode": "BOGUS", "TableClass": "BOGUS", "AttributeDefinitions": "x"},
      SERIALIZATION),
+    # A member of the wrong JSON type on its own (measured 31 Dec 2026, each
+    # twice). An empty text is an answer with no message.
+    ("ct-resource-policy-number", "CreateTable", {**PLAIN, "ResourcePolicy": 5},
+     (SERIALIZATION, NUMBER_TEXT)),
+    ("ct-resource-policy-array", "CreateTable", {**PLAIN, "ResourcePolicy": ["x"]},
+     (SERIALIZATION, None)),
+    ("ct-global-table-source-arn-object", "CreateTable",
+     {**PLAIN, "GlobalTableSourceArn": {"a": 1}}, (SERIALIZATION, MAP_TEXT)),
+    ("ct-sse-array", "CreateTable", {**PLAIN, "SSESpecification": [1]}, (SERIALIZATION, None)),
+    ("ct-sse-key-object", "CreateTable",
+     {**PLAIN, "SSESpecification": {"Enabled": True, "SSEType": "KMS",
+                                    "KMSMasterKeyId": {"a": 1}}},
+     (SERIALIZATION, MAP_TEXT)),
+    ("ut-replica-updates-string", "UpdateTable", {"ReplicaUpdates": "x"},
+     (SERIALIZATION, "Unexpected field type")),
+    ("ut-witness-updates-object", "UpdateTable", {"GlobalTableWitnessUpdates": {"a": 1}},
+     (SERIALIZATION, MAP_TEXT)),
+    ("ut-consistency-number", "UpdateTable", {"MultiRegionConsistency": 5},
+     (SERIALIZATION, NUMBER_TEXT)),
+    ("ut-sse-string", "UpdateTable", {"SSESpecification": "x"},
+     (SERIALIZATION, "Unexpected field type")),
+    ("ut-replica-region-number", "UpdateTable",
+     {"ReplicaUpdates": [{"Create": {"RegionName": 5}}]}, (SERIALIZATION, NUMBER_TEXT)),
 ]
 
 

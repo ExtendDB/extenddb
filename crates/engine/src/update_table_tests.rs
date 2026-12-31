@@ -598,8 +598,8 @@ fn a_deleting_table_has_its_own_sentence() {
 
 /// Measured 2026-10-24: a `StreamSpecification` object without `StreamEnabled`
 /// gets the null-member sentence. A member that is not an object (a string, a
-/// number, an array) is not that case: it is left to deserialisation, which
-/// refuses it as a `SerializationException`, as before the member check.
+/// number, a boolean, an array) is a member of the wrong JSON type, which the
+/// service refuses with a `SerializationException` (measured 2026-12-31).
 #[test]
 fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
     use crate::nested_enums::EnumFaults;
@@ -615,23 +615,18 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
             other => panic!("{other:?}"),
         }
     }
-    for spec in [
-        serde_json::json!("x"),
-        serde_json::json!(1),
-        serde_json::json!([]),
-        serde_json::json!(true),
+    for (spec, text) in [
+        (serde_json::json!("x"), "Unexpected field type"),
+        (serde_json::json!(1), "Unexpected field type"),
+        (serde_json::json!(true), "Unexpected field type"),
+        (serde_json::json!([]), ""),
     ] {
-        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        EnumFaults::update_table(&mut body)
-            .and_then(|faults| faults.check())
-            .expect("not the member check's case");
-        let err = serde_json::from_value::<UpdateTableInput>(body)
-            .map_err(crate::deserialize_error)
-            .expect_err("a non-object specification does not deserialise");
-        assert!(
-            matches!(err, DynamoDbError::SerializationException(_)),
-            "{err:?}"
-        );
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec.clone()});
+        match EnumFaults::update_table(&mut body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, text),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("{spec} was read"),
+        }
     }
     let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
     EnumFaults::update_table(&mut body)
