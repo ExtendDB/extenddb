@@ -216,7 +216,8 @@ fn over_member_bound(name: &str, max: usize) -> bool {
 /// upper bound too, as the service lists one beside an empty name (measured
 /// 2026-12-24). Alone, such an ARN is left to the code after these checks
 /// (#2768).
-fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static str> {
+#[must_use]
+pub fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static str> {
     if name.is_empty() {
         Some(MEMBER_TOO_SHORT)
     } else if over_member_bound(name, max) || (arns && name.chars().count() > MEMBER_MAX.max(max)) {
@@ -297,22 +298,9 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
 /// `ValidationException` for a name outside the member's bounds or one that
 /// [`validate_table_name`] refuses.
 pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
-    match member_clause(name, limits.max_table_name_length) {
+    match member_bound_clause(name, limits.max_table_name_length, false) {
         Some(constraint) => Err(member_error([("TableName".to_owned(), constraint)])),
         None => validate_table_name(name, limits),
-    }
-}
-
-/// The clause of the `TableName` member's bounds that `name` fails, with `max`
-/// the deployment's maximum, or `None`. A table ARN passes.
-#[must_use]
-pub fn member_clause(name: &str, max: usize) -> Option<&'static str> {
-    if name.is_empty() {
-        Some(MEMBER_TOO_SHORT)
-    } else if over_member_bound(name, max) {
-        Some(MEMBER_TOO_LONG)
-    } else {
-        None
     }
 }
 

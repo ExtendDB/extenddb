@@ -12,8 +12,8 @@ use extenddb_core::types::{
     decode_padded_base64, reads_unpadded,
 };
 use extenddb_core::validation::table_name_length::{
-    MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause, member_clause,
-    table_name_bounds, validate_item_table_name,
+    MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause,
+    member_bound_clause, table_name_bounds, validate_item_table_name,
 };
 use extenddb_core::validation::validate_table_name_chars;
 use serde_json::{Map, Value};
@@ -192,7 +192,9 @@ fn empty_projection_refusal(body: &Value, limits: &LimitsConfig) -> DynamoDbErro
     let mut clauses = vec![format!(
         "Value at 'AttributesToGet' failed to satisfy constraint: {MEMBER_TOO_SHORT}"
     )];
-    if let Some(bound) = name.and_then(|name| member_clause(name, limits.max_table_name_length)) {
+    if let Some(bound) =
+        name.and_then(|name| member_bound_clause(name, limits.max_table_name_length, false))
+    {
         clauses.push(format!(
             "Value at 'TableName' failed to satisfy constraint: {bound}"
         ));

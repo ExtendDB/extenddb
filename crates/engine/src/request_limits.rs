@@ -52,7 +52,7 @@ use extenddb_core::types::{
     EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
     decode_padded_base64, is_base64_refusal, read_request,
 };
-use extenddb_core::validation::table_name_length::{MAP_KEYS_MEMBER, member_clause};
+use extenddb_core::validation::table_name_length::{MAP_KEYS_MEMBER, member_bound_clause};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::de::IgnoredAny;
@@ -102,15 +102,16 @@ pub(crate) fn batch_get_members<'a>(
     body: &'a Value,
     limits: &LimitsConfig,
 ) -> Vec<BoundedTable<'a>> {
-    let mut members: Vec<BoundedTable<'a>> = body
-        .get("RequestItems")
-        .and_then(Value::as_object)
+    let items = body.get("RequestItems").and_then(Value::as_object);
+    // Beside an empty name, a table ARN over the member's bound is listed too.
+    let arns = items.is_some_and(|items| items.contains_key(""));
+    let mut members: Vec<BoundedTable<'a>> = items
         .into_iter()
         .flatten()
         .filter_map(|(table, entry)| {
             let member = BoundedTable {
                 table,
-                name_bound: member_clause(table, limits.max_table_name_length),
+                name_bound: member_bound_clause(table, limits.max_table_name_length, arns),
                 empty_attributes_to_get: entry
                     .get("AttributesToGet")
                     .and_then(Value::as_array)
