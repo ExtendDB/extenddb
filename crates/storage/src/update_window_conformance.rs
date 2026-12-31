@@ -23,12 +23,22 @@
 //! request. Every `DescribeTable` read in a tight loop across the end of the
 //! window carries that instant while the table reads `UPDATING` and one
 //! later instant, the same every time, once it reads `ACTIVE` (#1206).
+//!
+//! With `control_plane_delay_seconds` at 0, the on-demand ceilings
+//! (`UpdateTableInput::on_demand_after`):
+//!
+//! - Of two one-member `OnDemandThroughput` changes sent at the same moment,
+//!   each keeps its member, [`ON_DEMAND_PAIRS`] times in a row.
+//! - A -1 is stored as absent.
+//! - A `PROVISIONED` table that holds ceilings holds none once it switches to
+//!   `PAY_PER_REQUEST`.
 
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
 
 use extenddb_core::types::{
-    CreateTableInput, DescribeTableInput, TableDescription, TableStatus, UpdateTableInput,
+    CreateTableInput, DescribeTableInput, OnDemandThroughput, TableDescription, TableStatus,
+    UpdateTableInput,
 };
 
 use crate::TableEngine;
@@ -36,6 +46,10 @@ use crate::error::StorageError;
 
 /// The capacity changes sent at the same moment.
 pub const CONCURRENT: i64 = 8;
+
+/// The pairs of one-member `OnDemandThroughput` changes sent at the same
+/// moment.
+pub const ON_DEMAND_PAIRS: i64 = 25;
 
 /// Writes `control_plane_delay_seconds` in the backend's settings.
 pub type SetDelay<'a> = &'a (dyn Fn(&'static str) -> BoxFuture<'static, ()> + Sync);
@@ -146,6 +160,7 @@ pub async fn run(
     );
     set_delay("0").await;
     the_instant_follows_the_status(engine, account_id, prefix, set_delay).await;
+    on_demand_ceilings(engine, account_id, prefix).await;
 }
 
 /// `LastIncreaseDateTime` and `TableStatus` of one `DescribeTable` never
@@ -175,9 +190,35 @@ async fn the_instant_follows_the_status(
         .provisioned_throughput
         .last_increase_date_time
         .expect("the instant of the request");
+    // A class change accepted inside the window opens a later one; the
+    // service refuses it (#1091), and ExtendDB must not report the raise's
+    // window end while the table still reads UPDATING.
+    let inside = update(
+        engine,
+        account_id,
+        &table,
+        &json!({"TableClass": "STANDARD_INFREQUENT_ACCESS"}),
+    )
+    .await
+    .expect("a class change inside the window");
+    assert_eq!(
+        inside.table_status,
+        TableStatus::Updating,
+        "the class change"
+    );
+    assert_eq!(
+        inside.provisioned_throughput.last_increase_date_time,
+        Some(stamp),
+        "the class change"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let (mut updating, mut active, mut settled) = (0, 0, None);
     // Eight readers at once, so a read can land on either side of the edge.
     while active < 40 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{updating} UPDATING, {active} ACTIVE after 60 s"
+        );
         let answers = join_all((0..8).map(|_| describe(engine, account_id, &table))).await;
         for desc in answers {
             let at = desc.provisioned_throughput.last_increase_date_time;
@@ -209,6 +250,76 @@ async fn the_instant_follows_the_status(
         "ACTIVE: {settled:?}, request {stamp}"
     );
     set_delay("0").await;
+}
+
+/// The on-demand checks of the module doc, on tables named `<prefix>o` and
+/// `<prefix>c`.
+async fn on_demand_ceilings(engine: &dyn TableEngine, account_id: &str, prefix: &str) {
+    let table = format!("{prefix}o");
+    create(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .await;
+    for i in 0..ON_DEMAND_PAIRS {
+        let members = [
+            json!({"OnDemandThroughput": {"MaxReadRequestUnits": 10 + i}}),
+            json!({"OnDemandThroughput": {"MaxWriteRequestUnits": 100 + i}}),
+        ];
+        for answer in join_all(
+            members
+                .iter()
+                .map(|m| update(engine, account_id, &table, m)),
+        )
+        .await
+        {
+            answer.unwrap_or_else(|e| panic!("pair {i}: {e:?}"));
+        }
+        let stored = ceilings(engine, account_id, &table).await;
+        assert_eq!(stored, (Some(10 + i), Some(100 + i)), "pair {i}");
+    }
+    let minus_one = json!({"OnDemandThroughput": {"MaxReadRequestUnits": -1}});
+    update(engine, account_id, &table, &minus_one)
+        .await
+        .expect("a -1");
+    let stored = ceilings(engine, account_id, &table).await;
+    assert_eq!(stored, (None, Some(99 + ON_DEMAND_PAIRS)), "after a -1");
+
+    let switched = format!("{prefix}c");
+    create(
+        engine,
+        account_id,
+        &switched,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+        "OnDemandThroughput": {"MaxReadRequestUnits": 10, "MaxWriteRequestUnits": 10}}),
+    )
+    .await;
+    update(
+        engine,
+        account_id,
+        &switched,
+        &json!({"BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .await
+    .expect("a switch to PAY_PER_REQUEST");
+    let stored = ceilings(engine, account_id, &switched).await;
+    assert_eq!(stored, (None, None), "after the switch to PAY_PER_REQUEST");
+}
+
+/// The table's stored ceilings, read and write.
+async fn ceilings(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    table: &str,
+) -> (Option<i64>, Option<i64>) {
+    let odt = describe(engine, account_id, table)
+        .await
+        .on_demand_throughput
+        .unwrap_or(OnDemandThroughput::UNSET);
+    (odt.max_read_request_units, odt.max_write_request_units)
 }
 
 /// `{"TableName": table}` with `members` added.

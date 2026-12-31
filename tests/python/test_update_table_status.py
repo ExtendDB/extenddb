@@ -335,8 +335,8 @@ def test_last_increase_date_time_is_later_once_active(increases, row):
     """Measured on 2026-12-24 and 2026-12-25: once the table is ACTIVE again,
     DescribeTable reports an instant after the one the UpdateTable response
     carried, and every answer that says UPDATING carries the instant of the
-    request. On ExtendDB a window can end before the response is built, and
-    its end can equal the request instant, so ACTIVE is held to not before."""
+    request. An UpdateTable that answered UPDATING is followed by an ACTIVE
+    instant after its own."""
     for step in increases[row]["steps"]:
         update, describe, settled = step["answers"]
         first = update["ProvisionedThroughput"]["LastIncreaseDateTime"]
@@ -344,4 +344,5 @@ def test_last_increase_date_time_is_later_once_active(increases, row):
             if answer["TableStatus"] == "UPDATING":
                 assert answer["ProvisionedThroughput"]["LastIncreaseDateTime"] == first
         assert settled["TableStatus"] == "ACTIVE"
-        assert settled["ProvisionedThroughput"]["LastIncreaseDateTime"] >= first
+        if update["TableStatus"] == "UPDATING":
+            assert settled["ProvisionedThroughput"]["LastIncreaseDateTime"] > first

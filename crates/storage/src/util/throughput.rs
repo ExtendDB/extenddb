@@ -45,10 +45,6 @@ pub struct TableThroughputRecord {
     pub settled_at: Option<f64>,
 }
 
-/// Two window ends this close are one window: the backends store the end in
-/// microseconds (PostgreSQL), milliseconds (Cassandra, MongoDB) or text.
-const SAME_INSTANT: f64 = 0.002;
-
 impl TableThroughputRecord {
     /// The record an UpdateTable that sets `requested` writes over `stored`.
     /// `was_provisioned` is the table's billing mode before the request, and
@@ -65,7 +61,7 @@ impl TableThroughputRecord {
     /// the request while the table is `UPDATING` and a later instant once it
     /// is `ACTIVE`. The service's instant lies 0.37 s to 2.84 s after the
     /// request and marks the turn to `ACTIVE` (36 raises in us-east-1 on
-    /// 2026-12-25); the end of the window is the closest instant ExtendDB
+    /// 2026-12-24 and 2026-12-25); the end of the window is the closest instant ExtendDB
     /// has. A request that raises neither unit keeps the stored
     /// instant and the end of its window: after a raise, the service answers
     /// a request that lowers the units with the instant `DescribeTable`
@@ -121,9 +117,7 @@ impl TableThroughputRecord {
                 .last_increase_date_time
                 .filter(|_| self.reported_until.is_none_or(|until| now < until))
                 .map(|at| match self.settled_at {
-                    Some(settled)
-                        if !window.is_some_and(|w| (w - settled).abs() < SAME_INSTANT) =>
-                    {
+                    Some(settled) if window.is_none() => {
                         (settled.max(at) * 1000.0).round() / 1000.0
                     }
                     _ => at,
@@ -232,7 +226,7 @@ mod tests {
     }
 
     /// The instant follows the reported status: the request instant while
-    /// the table is `UPDATING` in the raise's window, the window end
+    /// the table is `UPDATING` in any window, the window end
     /// otherwise, whatever the clock reads. The window end is not rounded
     /// when stored, so a status and an instant read at the same edge agree.
     #[test]
@@ -252,8 +246,12 @@ mod tests {
             Some((until * 1000.0).round() / 1000.0)
         );
         assert_eq!(reported(now, None), reported(until + 5.0, None));
-        let other_window = Some(until + 3.0);
-        assert_eq!(reported(until + 3.0, other_window), reported(now, None));
+        // A later window (a stream or class change inside the raise's window)
+        // reports the request instant for as long as the table is UPDATING.
+        let later = Some(until + 3.0);
+        assert_eq!(reported(now, later), Some(stamp));
+        assert_eq!(reported(until - 0.5, later), Some(stamp));
+        assert_eq!(reported(until + 1.0, later), Some(stamp));
         assert!(reported(now, None) > Some(stamp));
     }
 

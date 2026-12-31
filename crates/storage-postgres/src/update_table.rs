@@ -185,12 +185,13 @@ impl PostgresEngine {
             Option<bool>,
             f64,
             Option<String>,
+            Option<serde_json::Value>,
             bool,
         )> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates, {RESTORE_TARGET} \
-             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE"
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates, on_demand_throughput, \
+             {RESTORE_TARGET} FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE"
         )))
         .bind(account_id)
         .bind(&input.table_name)
@@ -209,6 +210,7 @@ impl PostgresEngine {
             in_window,
             now,
             stored_class_updates,
+            stored_on_demand,
             restore_target,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         refuse_unless_active(&status, restore_target, &input.table_name)?;
@@ -245,12 +247,10 @@ impl PostgresEngine {
                 // with deleting the last vector index, which the service refuses
                 // even though the net state would carry none.
                 //
-                // Only those two shapes are measured. Which of the two fires for a
-                // switch combined with a vector index CREATE is unmapped, and that
-                // shape is refused earlier here anyway, so it cannot reach this
-                // choice. If the trigger turns out to be the delete specifically
-                // rather than the presence of updates, this condition is where that
-                // changes.
+                // `handle_update_table` answers a switch beside a vector index
+                // Create or Delete with the second text before the table is read
+                // (measured 2026-12-15), so only a direct call of this store
+                // reaches this choice with VectorIndexUpdates.
                 let message = if input
                     .vector_index_updates
                     .as_ref()
@@ -494,10 +494,13 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
-        // Apply on-demand throughput change.
-        if let Some(odt) = &input.on_demand_throughput {
+        // Apply on-demand throughput change, merged over the ceilings read
+        // under the row lock, as the description parses them.
+        let stored_on_demand = stored_on_demand.and_then(|v| serde_json::from_value(v).ok());
+        if let Some(odt) = input.on_demand_after(stored.pay_per_request, stored_on_demand.as_ref())
+        {
             let odt_json =
-                serde_json::to_value(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                serde_json::to_value(&odt).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query(
                 "UPDATE tables SET on_demand_throughput = $1 \
                  WHERE account_id = $2 AND table_name = $3",
