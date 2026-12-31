@@ -332,6 +332,28 @@ ROWS = [
         START_KEY, id="query_key_condition_start_key_text"),
     pytest.param("Scan", lambda t: _scan(t, ExclusiveStartKey=BAD_KEY),
                  START_KEY, id="scan_start_key_without_maps"),
+    # Measured 2026-12-31, each body twice: a refused value in the values is
+    # named ahead of the usage text, on Query as on Scan.
+    *[
+        pytest.param(op, lambda t, b=b, v=value: b(
+            t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeValues={":v": v}),
+            (400, "ValidationException", "One or more parameter values were invalid: " + text),
+            id=f"{op.lower()}_start_key_null_false_values_{name}")
+        for op, b in (("Scan", _scan), ("Query", _query))
+        for name, value, text in (
+            ("null_false", {"NULL": False}, "Null attribute value types must have the value of true"),
+            ("empty_bs", {"BS": []}, "Binary sets should not be empty"),
+            ("list_null_false", {"L": [{"NULL": False}]},
+             "Null attribute value types must have the value of true"),
+        )
+    ],
+    # A null start key value beside a bad enum answers the enum, as on Scan.
+    *[
+        pytest.param(op, lambda t, b=b: b(
+            t, ExclusiveStartKey={"pk": None}, ReturnConsumedCapacity="NOPE"),
+            RCC_ENUM, id=f"{op.lower()}_null_start_key_bad_return_consumed_capacity")
+        for op, b in (("Scan", _scan), ("Query", _query))
+    ],
 ]
 
 

@@ -188,7 +188,7 @@ fn validate_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
 /// either value between two identical requests (measured 2026-11-19), and
 /// this check comes after the numbers. A value of the wrong JSON type is left
 /// to the shape fault check.
-fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
     match sorted_entries(values).into_iter().find_map(|(_, value)| {
         match AttributeValue::deserialize(value).map_err(crate::deserialize_error) {
             Err(fault @ DynamoDbError::ValidationException(_)) => Some(fault),

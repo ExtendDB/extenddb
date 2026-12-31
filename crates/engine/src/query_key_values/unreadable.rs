@@ -70,7 +70,7 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
 pub(crate) fn readable_for_shape_check<'a>(body: &'a Value, members: &Members) -> Cow<'a, Value> {
     let in_values = unreadable_in_values(body);
-    let elsewhere = elsewhere_order(body, members);
+    let elsewhere = unreadable_elsewhere(body, members) && !constraint_fault_first(body, members);
     if !in_values && !elsewhere {
         return Cow::Borrowed(body);
     }
@@ -164,8 +164,19 @@ fn refused_elsewhere(body: &Value, members: &Members) -> bool {
 /// answer.
 fn constraint_fault_first(body: &Value, members: &Members) -> bool {
     let bad_table = body.get("TableName").is_none_or(|name| {
-        name.as_str()
-            .is_some_and(|name| !(3..=255).contains(&name.chars().count()))
+        name.as_str().is_some_and(|name| {
+            // A table ARN is bounded by its table name, not by its whole text.
+            let table = extenddb_core::arn::fields(name)
+                .and_then(|arn| arn.resource.strip_prefix("table/"))
+                .filter(|table| !table.contains('/'));
+            match table {
+                Some(table) => {
+                    extenddb_core::validation::table_name_length::arn_length_clause(table, false)
+                        .is_some()
+                }
+                None => !(3..=255).contains(&name.chars().count()),
+            }
+        })
     });
     let empty_list = body
         .get("AttributesToGet")
@@ -245,6 +256,11 @@ pub(crate) fn refused_value_usage_check(
         return Ok(());
     }
     if let Some(fault) = unused_maps_fault(body, members) {
+        // A value in the values that the deserializer refuses is named ahead of
+        // the usage text, as on `Scan` (measured 2026-12-31, each request twice).
+        if let Some(values) = values.and_then(Value::as_object) {
+            crate::scan_request::validate_sets(values)?;
+        }
         return Err(fault);
     }
     // An empty values map no expression reads answers its own text ahead of

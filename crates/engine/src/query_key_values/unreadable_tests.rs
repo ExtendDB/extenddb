@@ -591,3 +591,63 @@ fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer()
         );
     }
 }
+
+#[test]
+fn a_refused_value_in_the_values_is_named_ahead_of_the_usage_text() {
+    // Measured 2026-12-31 (each request twice): beside a refused start key and
+    // no expression, the value's own text comes first.
+    for (value, text) in [
+        (
+            json!({"NULL": false}),
+            "Null attribute value types must have the value of true",
+        ),
+        (json!({"BS": []}), "Binary sets should not be empty"),
+        (
+            json!({"L": [{"NULL": false}]}),
+            "Null attribute value types must have the value of true",
+        ),
+        (json!({"NS": ["1", "1"]}), "contains duplicates."),
+    ] {
+        let body = json!({"TableName": "tbl",
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": value}});
+        let message = message(validate_query_request_body(&body)).unwrap();
+        assert!(message.contains(text), "{body}: {message}");
+    }
+}
+
+#[test]
+fn a_table_arn_is_bound_by_its_table_name_beside_a_refused_value() {
+    // Measured 2026-12-31 (each request twice): a table ARN longer than 255
+    // characters with a table name of 3 to 255 answers the usage text.
+    let arn = |table: &str| format!("arn:aws:dynamodb:us-east-1:664340099248:table/{table}");
+    let body = |name: String| {
+        json!({"TableName": name,
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": {"S": "x"}}})
+    };
+    let usage = message(validate_query_request_body(&body(arn(&"o".repeat(240))))).unwrap();
+    assert!(
+        usage.starts_with("ExpressionAttributeValues can only be specified"),
+        "{usage}"
+    );
+    let long = message(validate_query_request_body(&body(arn(&"o".repeat(256))))).unwrap();
+    assert!(
+        !long.starts_with("ExpressionAttributeValues can only"),
+        "{long}"
+    );
+}
+
+#[test]
+fn a_null_start_key_value_is_a_validation_fault_beside_a_limit_of_zero() {
+    // Measured 2026-12-24 and 2026-12-31 (each request twice): no unused map.
+    let body = json!({"TableName": "tbl", "Limit": 0,
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExclusiveStartKey": {"pk": null}});
+    assert_eq!(
+        message(validate_query_request_body(&body)).as_deref(),
+        Some(super::LIMIT_BELOW_ONE)
+    );
+}
