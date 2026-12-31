@@ -12,7 +12,7 @@ use super::ast::PathElement;
 use super::kind::ExpressionKind;
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use super::semantics::check_path_refs;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::syntax_error;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 use crate::types::{AttributeValue, Item};
@@ -63,41 +63,17 @@ pub fn parse_projection_from(
 }
 
 /// Parse one projected path. Input that ends where a path is required (`#v,`)
-/// and a comma, operator or keyword there (`#v, , #v`) answer the service's
-/// syntax error (measured 2026-10-25: token ",", near ", , #v"; token "<EOF>",
-/// near ","). Input that ends inside a path (`#v.`, `#v[`, `#v[1`) and an
-/// operator or keyword after a dot (`#v.=`) answer it too (measured
-/// 2026-11-19: `#v.` answers token "<EOF>", near "."; `#v.=` answers token
-/// "=", near ".="). Any other token keeps the previous text.
+/// and any token there that does not start a path (`#v, , #v`) answer the
+/// service's syntax error (measured 2026-10-25: token ",", near ", , #v";
+/// token "<EOF>", near ","), and so does any fault inside a path (measured
+/// 2026-12-24: `l[-1]` answers token "-", near "[-1"; `a..b` token ".", near
+/// "..b"). See [`super::parser_common::parse_path`].
 fn parse_projection_path(
     tokens: &[Token],
     source: &str,
     pos: &mut usize,
 ) -> Result<Vec<PathElement>, DynamoDbError> {
-    match tokens.get(*pos) {
-        None | Some(Token::Comma) => Err(syntax_error(
-            ExpressionKind::Projection,
-            source,
-            tokens,
-            *pos,
-        )),
-        Some(token) if is_operator_or_keyword(token) => Err(syntax_error(
-            ExpressionKind::Projection,
-            source,
-            tokens,
-            *pos,
-        )),
-        Some(_) => super::parser_common::parse_path(tokens, pos).map_err(|err| {
-            let after_dot = *pos > 0 && tokens[*pos - 1] == Token::Dot;
-            match tokens.get(*pos) {
-                None => syntax_error(ExpressionKind::Projection, source, tokens, *pos),
-                Some(token) if after_dot && is_operator_or_keyword(token) => {
-                    syntax_error(ExpressionKind::Projection, source, tokens, *pos)
-                }
-                Some(_) => err,
-            }
-        }),
-    }
+    super::parser_common::parse_path(ExpressionKind::Projection, tokens, source, pos)
 }
 
 /// A node in the projection trie.

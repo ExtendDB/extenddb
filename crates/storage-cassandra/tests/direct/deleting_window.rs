@@ -211,6 +211,7 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
                 bound.then_some((None, None)),
                 bound.then_some(None),
                 read_value,
+                read_value,
             )
             .await
             .expect_err("a write to a DELETING row");
@@ -228,6 +229,7 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
             TABLE,
             &set,
             &table_id,
+            None,
             None,
             None,
             None,
