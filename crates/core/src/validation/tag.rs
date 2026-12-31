@@ -138,11 +138,12 @@ pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
 
 /// Refuse a request that leaves a resource with more than 50 distinct tag
 /// keys: the keys in `stored` plus the keys in `new`. The service checks this
-/// after the key and value grammar and the `aws:` prefix, and ahead of the
-/// table lookup, the `U+017F` prefix fold and CreateTable's other checks
-/// (measured 2026-12-24). The service counts the request's keys ahead of
-/// authorization and the stored keys after it. A repeated key and a table name
-/// fault in the ARN are answered before the count (see [`validate_tags`]).
+/// after the key and value grammar, the `aws:` prefix and a repeated key, and
+/// ahead of the table lookup, the `U+017F` prefix fold and CreateTable's other
+/// checks (measured 2026-12-24 and 2026-12-31). CreateTable's `TableName`
+/// faults (missing, too short, too long, outside the pattern) come before it.
+/// A table name fault in a TagResource ARN comes after it. The service counts
+/// the request's keys ahead of authorization and the stored keys after it.
 ///
 /// shortcut: for an ARN with a valid table name the engine runs the request
 /// count after authorization, like the key checks; revisit with #2801. The

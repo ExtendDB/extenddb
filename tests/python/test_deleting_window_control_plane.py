@@ -236,7 +236,9 @@ class TestDeletingWindowControlPlane:
     def test_tag_count_comes_before_being_deleted(self, dynamodb_client, is_extenddb):
         """A TagResource that would leave a DELETING table with more than 50 tags gets the
         count error; a key the table holds gets the DELETING sentence (measured 2026-12-24,
-        two tables)."""
+        two tables). Off PostgreSQL the engine test
+        ``a_deleting_table_counts_new_keys_and_refuses_held_ones`` carries this row for
+        SQLite; MongoDB and Cassandra have no row for it."""
         name = unique_name("del-window")
         held = [{"Key": f"k{i:02d}", "Value": "v"} for i in range(50)]
         lock = _open_window(dynamodb_client, is_extenddb, name, tags=held)

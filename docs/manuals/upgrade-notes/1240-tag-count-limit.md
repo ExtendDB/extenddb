@@ -4,4 +4,4 @@
 
 **Who is affected.** Clients and tests that tag a resource with more than 50 keys. A resource that holds more than 50 tags from an earlier version keeps them, and `ListTagsOfResource` and tag based authorization still read all of them. Every later `TagResource` on it is refused, a value change of a held key included, until `UntagResource` brings it to 50 or fewer. No catalog migration or configuration change is required.
 
-**Several servers on one database.** One server process counts and writes the tags of a table under one lock. Servers that share one PostgreSQL or MongoDB database do not share that lock, so concurrent `TagResource` calls sent to different servers can leave more than 50 tags. The table then recovers as described above.
+**Several servers on one database.** One server process counts and writes the tags of a table under a lock on that table. Servers that share one PostgreSQL, MongoDB or Cassandra database do not share that lock, so concurrent `TagResource` calls sent to different servers can leave more than 50 tags. The table then recovers as described above.

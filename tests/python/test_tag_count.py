@@ -7,8 +7,10 @@ Measured against the service on 2026-11-20, 2026-12-10 and 2026-12-24
 (us-east-1, every row sent twice with the same answer). A resource carries at
 most 50 distinct tag keys. TagResource counts the stored keys and the new keys
 (a key the table holds changes its value and counts once). The count comes
-after the key and value grammar and the `aws:` prefix check, and ahead of the
-table lookup and of CreateTable's other checks. Keys count case sensitively.
+after the key and value grammar, the `aws:` prefix check and a repeated key,
+and ahead of the table lookup and of CreateTable's other checks except its
+TableName faults (missing, length, pattern), which come first. Keys count case
+sensitively.
 """
 
 import time
