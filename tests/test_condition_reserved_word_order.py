@@ -42,6 +42,7 @@ BOOL_ORDER = (
     "operator or function: <, operand type: BOOL"
 )
 INDEX = "List index is not within the allowable range; index: [2147483648]"
+DEEP = "NOT " * 150
 PARENS = "(" * 100 + "a = :w" + ")" * 100
 ROWS = [
     ("#u = :w AND name = :w", UNDEFINED_NAME),
@@ -68,11 +69,19 @@ ROWS = [
     ("a[0].name = :w", RESERVED),
     ("a.name.#u = :w", RESERVED),
     ("a.#u.name = :w", UNDEFINED_NAME),
+    ("(name) = :w", RESERVED),
+    ("a = (name)", RESERVED),
+    ("(a) = :w AND name = :w", RESERVED),
+    ("contains((name), :w)", RESERVED),
+    ("a BETWEEN (name) AND :w", RESERVED),
+    (f"name = :w AND {DEEP}foo(a) = :w", RESERVED),
+    (f"{DEEP}foo(name) = :w", RESERVED),
+    (f"{DEEP}foo(a) = :w AND name = :w", "Invalid function name; function: foo"),
     ("name = :w AND", 'Syntax error; token: "<EOF>", near: "AND"'),
     (f"name = :w AND {PARENS}", "The expression has redundant parentheses;"),
     (f"{PARENS} AND name = :w", "The expression has redundant parentheses;"),
 ]
-IDS = [row[0][:40] for row in ROWS]
+IDS = [f"{i}-{row[0][:30]}" for i, row in enumerate(ROWS)]
 KEY = {"pk": {"S": "k1"}}
 
 
