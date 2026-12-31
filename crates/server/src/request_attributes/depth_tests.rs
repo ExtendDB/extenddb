@@ -66,7 +66,11 @@ fn names(list: &[&str]) -> Option<Vec<String>> {
 
 #[test]
 fn an_update_expression_past_the_depth_limit_gives_no_names() {
-    let at_limit = format!("SET qty = {}:v{}", "(qty + ".repeat(150), ")".repeat(150));
+    let at_limit = format!(
+        "SET qty = {}:v{}",
+        "list_append(qty, ".repeat(150),
+        ")".repeat(150)
+    );
     let input = json!({"TableName": "t", "Key": {"pk": {"S": "a"}}, "UpdateExpression": at_limit});
     assert_eq!(on_small_stack(input), names(&["pk", "qty"]));
 
