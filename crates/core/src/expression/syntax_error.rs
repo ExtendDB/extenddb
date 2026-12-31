@@ -148,6 +148,8 @@ fn body(source: &str, tokens: &[Token], pos: usize) -> String {
 /// `near: "  = #v"`). At end of input the window is the last token and the
 /// rest of the source, trailing whitespace kept (measured 2026-11-19:
 /// `SET #v = :v,   ` answers `near: ",   "`).
+/// A faulty last token ends the window at the end of the source in the same
+/// way (measured 2026-12-30: `a b   ` answers `near: "a b   "`).
 fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
     if tokens.is_empty() {
         return String::new();
