@@ -1171,10 +1171,9 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
 /// are objects; a null entry is left to the later checks. An index override
 /// of another kind gets the text that names it, whatever its entries hold,
 /// and another member gets the text of the overrides' parse. The parse reads
-/// two members of another kind with no error (#1106): a
-/// `ProvisionedThroughputOverride` list of two integers, and a
-/// `BillingModeOverride` object whose one key is `PROVISIONED` or
-/// `PAY_PER_REQUEST` and whose value is null. Reads no storage.
+/// a structure written as a JSON array and an enum written as a JSON object
+/// with no error; [`crate::check_read_through_members`] refuses them before
+/// this check runs (#1106). Reads no storage.
 pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
     let wrong_kinds: serde_json::Map<String, Value> = body
         .as_object()
@@ -1360,6 +1359,7 @@ where
     // 1. The overrides, parsed and shape-checked: no storage I/O, so a
     // malformed request is refused before a missing backup can take
     // precedence over the request's own error.
+    crate::check_read_through_members("RestoreTableFromBackup", body)?;
     let overrides = parse_restore_table_overrides(body)?;
     validate_override_shape(&overrides)?;
     let index_overrides = overrides::IndexOverrides::parse(body)?;

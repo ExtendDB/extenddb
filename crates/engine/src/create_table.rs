@@ -72,6 +72,20 @@ pub async fn handle_create_table(
     // behind the checks below, where the deserialization ran before. Tags go
     // through the same rows TagResource writes, so the same grammar applies.
     // Restore and import build their own CreateTableInput further in.
+    // A null tag fails the typed read, where the service reads on: it answers
+    // the null among the tag checks below, after a later member of the wrong
+    // JSON type and a missing TableName (measured 2026-12-30).
+    let tags_checked = validate_tags_member(&body);
+    if tags_checked.is_err() {
+        // A member of the wrong JSON type that the typed read skips answers
+        // ahead of the tag, in either order (measured 2026-12-30).
+        if let Some(fault) = crate::nested_enums::create_table_type_fault(&body) {
+            return Err(fault);
+        }
+        if let Some(Value::Array(tags)) = body.get_mut("Tags") {
+            tags.retain(|tag| !tag.is_null());
+        }
+    }
     let parsed = match CreateTableInput::deserialize(&body).map_err(input_error) {
         Err(DynamoDbError::SerializationException(msg)) if is_type_fault(&msg) => {
             return Err(DynamoDbError::SerializationException(msg));
@@ -90,7 +104,7 @@ pub async fn handle_create_table(
             return Err(empty_table_name());
         }
         validate_table_name(name, &ctx.limits)?;
-        validate_tags_member(&body)?;
+        tags_checked?;
         // The service answers a TableClass outside its set after the table
         // name and the tags, and ahead of the member constraint faults
         // (measured 2026-11-18, 2026-12-14 and 2026-12-18).

@@ -15,12 +15,13 @@
 //!
 //! The typed read takes a structure written as a JSON array and an enum
 //! written as a JSON object, which the service refuses while it reads the
-//! body (#1106). It takes any JSON value for some members of the model, and
-//! it does not read others. With a value replaced, a member of the wrong JSON
-//! type would then no longer stop the read, so [`EnumFaults`] refuses it as
-//! the service does. The typed read also stops at a missing member or an
-//! enum value outside its set, where the service reads on and refuses a
-//! member of the wrong JSON type after it (measured 2026-12-19).
+//! body (#1106), so [`EnumFaults`] refuses them first. The typed read also
+//! takes any JSON value for some members of the model, and it does not read
+//! others. With a value replaced, a member of the wrong JSON type would then
+//! no longer stop the read, so [`EnumFaults`] refuses it as the service
+//! does. The typed read also stops at a missing member or an enum value
+//! outside its set, where the service reads on and refuses a member of the
+//! wrong JSON type after it (measured 2026-12-19).
 
 use serde_json::Value;
 
@@ -53,7 +54,7 @@ pub(crate) fn table_class_fault(body: &Value) -> Option<DynamoDbError> {
     })
 }
 
-/// How the service reads a member that [`wrong_type`] checks, with the
+/// How the service reads a member that [`wrong_types`] checks, with the
 /// members it checks inside it. The service skips a member that the model
 /// of its structure does not have, with all that the member holds (measured
 /// 2026-12-07), so a name is checked only where the model has it.
@@ -104,6 +105,20 @@ const ON_DEMAND_OVERRIDE: Shape = Structure(&[("MaxReadRequestUnits", Number)]);
 const PROVISIONED_OVERRIDE: Shape = Structure(&[("ReadCapacityUnits", Number)]);
 
 const KEY_SCHEMA: Shape = List(&[("AttributeName", Text), ("KeyType", Enum)]);
+
+const SSE: Shape = Structure(&[
+    ("Enabled", Flag),
+    ("KMSMasterKeyId", Text),
+    ("SSEType", Enum),
+]);
+
+const LSI: Shape = List(&[
+    ("IndexName", Text),
+    ("KeySchema", KEY_SCHEMA),
+    ("Projection", PROJECTION),
+]);
+
+const TAGS: Shape = List(&[("Key", Text), ("Value", Text)]);
 
 const PROJECTION: Shape = Structure(&[("NonKeyAttributes", Texts), ("ProjectionType", Enum)]);
 
@@ -163,14 +178,7 @@ const TABLE: &[(&str, Shape)] = &[
     ("GlobalTableSettingsReplicationMode", Enum),
     ("OnDemandThroughput", ON_DEMAND),
     ("ProvisionedThroughput", PROVISIONED),
-    (
-        "SSESpecification",
-        Structure(&[
-            ("Enabled", Flag),
-            ("KMSMasterKeyId", Text),
-            ("SSEType", Enum),
-        ]),
-    ),
+    ("SSESpecification", SSE),
     (
         "StreamSpecification",
         Structure(&[("StreamEnabled", Flag), ("StreamViewType", Enum)]),
@@ -186,16 +194,9 @@ const CREATE_TABLE: &[(&str, Shape)] = &[
     ("GlobalSecondaryIndexes", List(INDEX)),
     ("GlobalTableSourceArn", Text),
     ("KeySchema", KEY_SCHEMA),
-    (
-        "LocalSecondaryIndexes",
-        List(&[
-            ("IndexName", Text),
-            ("KeySchema", KEY_SCHEMA),
-            ("Projection", PROJECTION),
-        ]),
-    ),
+    ("LocalSecondaryIndexes", LSI),
     ("ResourcePolicy", Text),
-    ("Tags", List(&[("Key", Text), ("Value", Text)])),
+    ("Tags", TAGS),
     ("VectorIndexes", List(VECTOR_INDEX)),
 ];
 
@@ -272,20 +273,22 @@ impl EnumFaults {
     /// The `SerializationException` of an `UpdateTable` member of the wrong
     /// JSON type, whatever else the body holds.
     pub(crate) fn update_table_type_fault(body: &Value) -> Option<DynamoDbError> {
-        wrong_type(body, &[TABLE, UPDATE_TABLE])
+        find_faults(body, &[TABLE, UPDATE_TABLE]).first()
     }
 
-    /// The record, or, when it replaced a value or the body holds a
-    /// [`table_class_fault`], the `SerializationException` of a member of the
-    /// wrong JSON type (see [`wrong_type`]), which the service answers first
+    /// The record, or, when it replaced a value, the body holds a
+    /// [`table_class_fault`] or a member the typed read lets through, the
+    /// `SerializationException` of the first member of the wrong JSON type
+    /// (see [`wrong_types`]), which the service answers first
     /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
     /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
     /// not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() && table_class_fault(body).is_none() {
+        let faults = find_faults(body, &[TABLE, members]);
+        if self.0.is_empty() && table_class_fault(body).is_none() && !faults.read_through {
             return Ok(self);
         }
-        wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
+        faults.first().map_or(Ok(self), Err)
     }
 
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
@@ -383,42 +386,169 @@ impl EnumFaults {
     }
 }
 
-/// The `SerializationException` for the first member, at any depth, that the
-/// service refuses while it reads the body: a member of the model written
-/// with a JSON type other than its own (see [`Shape`]). `model` holds the
-/// members of the structure that `value` is. A null member is absent. The
-/// service gives no message for a JSON array in place of a structure,
-/// `Unexpected field type` for a string in place of a list or a structure,
-/// `Start of structure or map found where not expected` for an object in
-/// place of an enum or a boolean, `STRING_VALUE cannot be converted to Long`
-/// for a string in place of a number, and `Unexpected token received from
-/// parser` for a string in place of a boolean that it does not read as one
-/// (measured 2026-11-17, 2026-11-18, 2026-12-02, 2026-12-07, 2026-12-14 and
-/// 2026-12-19). For such a string the text here is the service's. Otherwise
-/// it names the member.
-fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError> {
-    value.as_object()?.iter().find_map(|(name, member)| {
-        let (_, shape) = model.iter().copied().flatten().find(|(n, _)| n == name)?;
+/// The members of the wrong JSON type in a body: the service's text for the
+/// first, in body order, and whether any of them is one the typed read lets
+/// through: a JSON array in place of a structure or of a list element, which
+/// it reads as the members in their declaration order, and a JSON object in
+/// place of an enum or a boolean, which it reads as the one key (#1106). The
+/// typed read refuses every other member of the wrong JSON type itself, and
+/// it does not read some members at all.
+#[derive(Default)]
+struct Faults {
+    first: Option<String>,
+    read_through: bool,
+}
+
+impl Faults {
+    /// Record one fault. True once nothing more can change the record.
+    fn add(&mut self, read_through: bool, text: impl FnOnce() -> String) -> bool {
+        self.first.get_or_insert_with(text);
+        self.read_through |= read_through;
+        self.read_through
+    }
+
+    fn first(self) -> Option<DynamoDbError> {
+        self.first.map(DynamoDbError::SerializationException)
+    }
+}
+
+/// Record each member, at any depth, that the service refuses while it reads
+/// the body: a member of the model written with a JSON type other than its
+/// own (see [`Shape`]). `model` holds the members of the structure that
+/// `value` is. A null member is absent, and a null list entry is passed. True
+/// once `faults` is complete. The service answers the first such member in
+/// body order with these texts (measured 2026-11-17 to 2026-12-30): no
+/// message for a JSON array in place of anything but a list, an object the
+/// structure message in place of anything but a structure, `Unexpected field
+/// type` for a scalar in place of a list or a structure, `Unexpected value
+/// type in payload` for a scalar list entry in place of a structure, and the
+/// scalar's kind for a scalar of the wrong kind (see [`scalar_text`]).
+fn wrong_types(value: &Value, model: &[&[(&str, Shape)]], faults: &mut Faults) -> bool {
+    let Some(members) = value.as_object() else {
+        return false;
+    };
+    members.iter().any(|(name, member)| {
+        let Some((_, shape)) = model.iter().copied().flatten().find(|(n, _)| n == name) else {
+            return false;
+        };
         match (shape, member) {
             (_, Value::Null)
             | (&Enum | &Text, Value::String(_))
             | (&Number, Value::Number(_))
-            | (&Flag, Value::Bool(_)) => None,
-            (&Flag, Value::String(text)) => crate::query_key_values::boolean_text(text).err(),
-            (&Texts, Value::Array(list)) if list.iter().all(|v| v.is_string() || v.is_null()) => {
-                None
+            | (&Flag, Value::Bool(_)) => false,
+            (&Flag, Value::String(text)) if crate::query_key_values::reads_as_boolean(text) => {
+                false
             }
-            (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
-            // The service skips a null element (measured 2026-12-24).
-            (&List(inner), Value::Array(list))
-                if list.iter().all(|e| e.is_object() || e.is_null()) =>
-            {
-                list.iter()
-                    .find_map(|element| wrong_type(element, &[inner]))
+            (&Flag, Value::String(_)) => {
+                faults.add(false, || "Unexpected token received from parser".to_owned())
             }
-            _ => Some(crate::serialization_exception(name.clone())),
+            (&Structure(inner), Value::Object(_)) => wrong_types(member, &[inner], faults),
+            (&Texts, Value::Array(list)) => list
+                .iter()
+                .filter(|entry| !entry.is_string() && !entry.is_null())
+                .any(|entry| faults.add(false, || scalar_text(entry, "String"))),
+            // The entries in order, as the service reads them.
+            (&List(inner), Value::Array(list)) => list.iter().any(|entry| match entry {
+                Value::Null => false,
+                Value::Object(_) => wrong_types(entry, &[inner], faults),
+                Value::Array(_) => faults.add(true, String::new),
+                _ => faults.add(false, || "Unexpected value type in payload".to_owned()),
+            }),
+            (&Structure(_), Value::Array(_)) => faults.add(true, String::new),
+            (&Enum | &Flag, Value::Object(_)) => faults.add(true, || OBJECT_IN_PLACE.to_owned()),
+            (&List(_) | &Texts, Value::Object(_)) => {
+                faults.add(false, || OBJECT_IN_PLACE.to_owned())
+            }
+            (&Structure(_) | &List(_) | &Texts, _) => {
+                faults.add(false, || "Unexpected field type".to_owned())
+            }
+            (&Enum | &Text, _) => faults.add(false, || scalar_text(member, "String")),
+            (&Flag, _) => faults.add(false, || scalar_text(member, "Boolean")),
+            (&Number, _) => faults.add(false, || scalar_text(member, "Long")),
         }
     })
+}
+
+/// The service's text for a JSON `value` in place of a scalar of type
+/// `target` (`String`, `Long` or `Boolean`).
+fn scalar_text(value: &Value, target: &str) -> String {
+    let kind = match value {
+        Value::Array(_) | Value::Null => return String::new(),
+        Value::Object(_) => return OBJECT_IN_PLACE.to_owned(),
+        Value::String(_) => "STRING",
+        Value::Number(n) if n.is_f64() => "DECIMAL",
+        Value::Number(_) => "NUMBER",
+        Value::Bool(true) => "TRUE",
+        Value::Bool(false) => "FALSE",
+    };
+    format!("{kind}_VALUE cannot be converted to {target}")
+}
+
+/// The `SerializationException` of the first member of the wrong JSON type in
+/// a `CreateTable` body, whether or not the typed read checks it.
+pub(crate) fn create_table_type_fault(body: &Value) -> Option<DynamoDbError> {
+    find_faults(body, &[TABLE, CREATE_TABLE]).first()
+}
+
+/// The `SerializationException` of the first member of the wrong JSON type in
+/// a `TagResource` body, whether or not the typed read checks it.
+pub(crate) fn tag_resource_type_fault(body: &Value) -> Option<DynamoDbError> {
+    find_faults(body, &[TAG_RESOURCE]).first()
+}
+
+/// The [`Faults`] of `body` against `model`.
+fn find_faults(body: &Value, model: &[&[(&str, Shape)]]) -> Faults {
+    let mut faults = Faults::default();
+    wrong_types(body, model, &mut faults);
+    faults
+}
+
+/// The service's text for a JSON object in place of an enum or a boolean.
+const OBJECT_IN_PLACE: &str = "Start of structure or map found where not expected";
+
+/// The overrides of a `RestoreTableFromBackup` body.
+const RESTORE: &[(&str, Shape)] = &[
+    ("BackupArn", Text),
+    ("BillingModeOverride", Enum),
+    ("GlobalSecondaryIndexOverride", List(INDEX)),
+    ("LocalSecondaryIndexOverride", LSI),
+    ("OnDemandThroughputOverride", ON_DEMAND),
+    ("ProvisionedThroughputOverride", PROVISIONED),
+    ("SSESpecificationOverride", SSE),
+    ("TargetTableName", Text),
+    ("VectorIndexOverride", List(VECTOR_INDEX)),
+];
+
+/// The members of a `TagResource` body.
+const TAG_RESOURCE: &[(&str, Shape)] = &[("ResourceArn", Text), ("Tags", TAGS)];
+
+/// The `SerializationException` the service answers while it reads a
+/// `CreateTable`, `UpdateTable`, `TagResource` or `RestoreTableFromBackup`
+/// body with a member that the typed read lets through (see
+/// [`Faults`]). The service answers it ahead of authorization, the
+/// table name, the ARN and the table lookup (measured 2026-12-24 with a
+/// caller denied the action), so the HTTP server calls this before it
+/// authorizes the request, and each handler calls it before its typed read.
+/// When any member in the body is one of these, the first member of the
+/// wrong JSON type in body order answers, whether or not the typed read
+/// checks it: a member the typed read does not read would otherwise hide the
+/// fault after it. Reads no storage.
+// Public for the HTTP server's `serve_request`, not for other users of the
+// crate.
+#[doc(hidden)]
+pub fn check_read_through_members(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+    let model: &[&[(&str, Shape)]] = match operation {
+        "CreateTable" => &[TABLE, CREATE_TABLE],
+        "UpdateTable" => &[TABLE, UPDATE_TABLE],
+        "TagResource" => &[TAG_RESOURCE],
+        "RestoreTableFromBackup" => &[RESTORE],
+        _ => return Ok(()),
+    };
+    let faults = find_faults(body, model);
+    if !faults.read_through {
+        return Ok(());
+    }
+    faults.first().map_or(Ok(()), Err)
 }
 
 // The row test takes its context from `partiql::test_context`, so it runs
@@ -426,3 +556,7 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
 #[cfg(all(test, feature = "partiql"))]
 #[path = "nested_enums_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "nested_enums_read_through_tests.rs"]
+mod read_through_tests;

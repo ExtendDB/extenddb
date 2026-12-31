@@ -1,14 +1,16 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""A tag sent as a two-element array reaches the tag condition keys.
+"""A tag sent as a two-element array is refused ahead of authorization.
 
-`TagResource` and `CreateTable` read each tag as an object
-(`{"Key": "k", "Value": "v"}`) or as a two-element array (`["k", "v"]`) and
-store both. No SDK sends the array form, so these tests sign the request body
-themselves and post it unchanged (`raw_signed_request.signed_post`). A Deny on
-`aws:TagKeys` or `aws:RequestTag/<key>` has to refuse a request in the array form
-as it refuses the object form, and a refused request stores nothing.
+DynamoDB refuses a tag written as a two-element array (`["k", "v"]`) in
+`TagResource` and `CreateTable` with `SerializationException` while it reads
+the body, ahead of the IAM decision: a caller denied the action gets it too
+(measured in us-east-1 on 2026-12-24, #1106). No SDK sends the array form, so
+these tests sign the request body themselves and post it unchanged
+(`raw_signed_request.signed_post`). Whether or not a Deny on `aws:TagKeys` or
+`aws:RequestTag/<key>` names the tag, the request is refused and stores
+nothing.
 
 A `Tags` value the engine cannot parse populates neither key. The engine refuses
 the body before it writes anything. The last tests in each group assert that the
@@ -49,8 +51,8 @@ from test_tag_request_conditions import (
 TAG_KEYS_DENY = {"ForAnyValue:StringEquals": {"aws:TagKeys": "secret"}}
 REQUEST_TAG_DENY = {"StringEquals": {"aws:RequestTag/env": "prod"}}
 
-# (condition, Tags) pairs the Deny has to refuse.
-REFUSED = [
+# (condition, Tags) pairs whose Deny names the tag.
+NAMED = [
     pytest.param(TAG_KEYS_DENY, [["secret", "x"]], id="tag-keys-array"),
     pytest.param(
         TAG_KEYS_DENY,
@@ -65,11 +67,13 @@ REFUSED = [
     pytest.param(REQUEST_TAG_DENY, [["env", "prod"]], id="request-tag-array"),
 ]
 
-# (condition, Tags, stored tags) the same Deny has to allow.
-ALLOWED = [
-    pytest.param(TAG_KEYS_DENY, [["colour", "red"]], {"colour": "red"}, id="tag-keys-other-key"),
-    pytest.param(REQUEST_TAG_DENY, [["env", "dev"]], {"env": "dev"}, id="request-tag-other-value"),
+# (condition, Tags) pairs whose Deny does not name the tag.
+NOT_NAMED = [
+    pytest.param(TAG_KEYS_DENY, [["colour", "red"]], id="tag-keys-other-key"),
+    pytest.param(REQUEST_TAG_DENY, [["env", "dev"]], id="request-tag-other-value"),
 ]
+
+ARRAY = NAMED + NOT_NAMED
 
 # `Tags` values the engine refuses.
 MALFORMED = [
@@ -178,21 +182,12 @@ class TestArrayTagConditions:
 
     # -- TagResource ------------------------------------------------------
 
-    @pytest.mark.parametrize("condition,tags", REFUSED)
+    @pytest.mark.parametrize("condition,tags", ARRAY)
     def test_tag_resource_refuses_the_array_form(self, condition, tags):
         creds = self._restricted(_deny(condition))
         status, code = self._post(creds, "TagResource", {"ResourceArn": self.arn, "Tags": tags})
-        assert (status, code) == (400, "AccessDeniedException")
+        assert (status, code) == (400, "SerializationException")
         assert self._stored_tags() == {}, "a refused TagResource stores nothing"
-
-    @pytest.mark.parametrize("condition,tags,stored", ALLOWED)
-    def test_tag_resource_allows_an_array_tag_the_deny_does_not_name(
-        self, condition, tags, stored
-    ):
-        creds = self._restricted(_deny(condition))
-        status, code = self._post(creds, "TagResource", {"ResourceArn": self.arn, "Tags": tags})
-        assert status == 200, code
-        assert self._stored_tags() == stored
 
     @pytest.mark.parametrize("tags", MALFORMED)
     def test_tag_resource_refuses_a_malformed_entry_and_stores_nothing(self, tags):
@@ -203,30 +198,16 @@ class TestArrayTagConditions:
 
     # -- CreateTable ------------------------------------------------------
 
-    @pytest.mark.parametrize("condition,tags", REFUSED)
+    @pytest.mark.parametrize("condition,tags", ARRAY)
     def test_create_table_refuses_the_array_form(self, condition, tags):
         creds = self._restricted(_deny(condition, actions="dynamodb:CreateTable"))
         name = f"ct-{uuid.uuid4().hex[:8]}"
         try:
             status, code = self._post(creds, "CreateTable", _create_table_body(name, tags))
-            assert (status, code) == (400, "AccessDeniedException")
+            assert (status, code) == (400, "SerializationException")
             with pytest.raises(ClientError) as exc:
                 self.admin_client.describe_table(TableName=name)
             assert _error_code(exc.value) == "ResourceNotFoundException"
-        finally:
-            self._drop_table(name)
-
-    @pytest.mark.parametrize("condition,tags,stored", ALLOWED)
-    def test_create_table_allows_an_array_tag_the_deny_does_not_name(
-        self, condition, tags, stored
-    ):
-        creds = self._restricted(_deny(condition, actions="dynamodb:CreateTable"))
-        name = f"ct-{uuid.uuid4().hex[:8]}"
-        try:
-            status, code = self._post(creds, "CreateTable", _create_table_body(name, tags))
-            assert status == 200, code
-            wait_for_active(self.admin_client, name)
-            assert self._stored_tags(self._table_arn(name)) == stored
         finally:
             self._drop_table(name)
 

@@ -9,7 +9,8 @@ use extenddb_core::types::{
     UntagResourceInput,
 };
 use extenddb_core::validation::{
-    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_keys, validate_tags,
+    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_keys,
+    validate_tags_member,
 };
 use serde_json::Value;
 
@@ -315,9 +316,26 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 /// tag, or a tag key or value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    crate::check_read_through_members("TagResource", &body)?;
+    // The tags in request order, a null entry included, which the typed read
+    // would refuse, and an entry without a Key or Value. The service answers them after the ARN shape and account
+    // and ahead of the table lookup (measured 2026-12-30).
+    let tags_checked = validate_tags_member(&body);
+    if tags_checked.is_err() {
+        // A member of the wrong JSON type answers ahead of the tag, in either
+        // order (measured 2026-12-31).
+        if let Some(fault) = crate::nested_enums::tag_resource_type_fault(&body) {
+            return Err(fault);
+        }
+        if let Some(Value::Array(tags)) = body.get_mut("Tags") {
+            tags.retain(|tag| {
+                <extenddb_core::types::Tag as serde::Deserialize>::deserialize(tag).is_ok()
+            });
+        }
+    }
     let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     if input.resource_arn.is_empty() {
@@ -333,11 +351,11 @@ pub async fn handle_tag_resource(
         &ctx.region,
         null_list,
     )?;
+    tags_checked?;
     let tags = input.tags.unwrap_or_default();
     if tags.is_empty() {
         return Err(empty_tag_list(false));
     }
-    validate_tags(&tags)?;
     // The service refuses a key that folds to `aws:` ahead of a DELETING
     // table's ResourceInUseException (measured 2026-12-08, three runs), and an
     // absent table ahead of the key. The refusal of a DELETING table is the
