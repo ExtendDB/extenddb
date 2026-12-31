@@ -272,8 +272,9 @@ class TestValueContentFaultBeforeKey:
     Measured 2026-12-24 (us-east-1), PutItem, UpdateItem and Query, and
     2026-12-30 DeleteItem and TransactWriteItems, each body sent twice, in both
     member orders. Any value with no datatype, several, an unknown datatype or
-    a null, at any depth, puts the key fault first. So does a request whose
-    values reach JSON level 128.
+    a null, at any depth, puts the key fault first. So does a request with an
+    attribute value at JSON level 128 or deeper, measured 2026-12-31 also in
+    another action of TransactWriteItems.
     """
 
     @pytest.mark.parametrize("operation", list(VALUE_OPERATIONS))
@@ -342,6 +343,62 @@ class TestValueContentFaultBeforeKey:
             value = {"M": {"k": value}}
         values = {"b": {"S": "p"}, ":c": value}
         message = _values_message(dynamodb_client, hash_table, operation, values)
+        if past_the_limit:
+            assert message == KEY_FAULT
+        else:
+            assert "Null attribute value types must have the value of true" in message
+
+    @pytest.mark.parametrize(
+        "operation", [name for name in VALUE_OPERATIONS if " " not in name]
+    )
+    @pytest.mark.parametrize("past_the_limit", [False, True])
+    def test_set_array_counts_as_a_level(
+        self, dynamodb_client, hash_table, operation, past_the_limit
+    ):
+        # Measured 2026-12-31 (us-east-1), each body twice: a duplicate `SS`
+        # in 61 maps is 126 levels and gets the duplicates text, and in 62
+        # maps it is 128 levels and gets the key text.
+        value = {"SS": ["a", "a"]}
+        for _ in range(61 + past_the_limit):
+            value = {"M": {"k": value}}
+        values = {"b": {"S": "p"}, ":c": value}
+        message = _values_message(dynamodb_client, hash_table, operation, values)
+        if past_the_limit:
+            assert message == KEY_FAULT
+        else:
+            assert "contains duplicates" in message
+
+    @pytest.mark.parametrize("second", ["Put", "Delete", "ConditionCheck"])
+    @pytest.mark.parametrize("past_the_limit", [False, True])
+    def test_deep_member_of_another_action_puts_key_first(
+        self, dynamodb_client, hash_table, second, past_the_limit
+    ):
+        # Measured 2026-12-31 (us-east-1), each body twice: a member of a
+        # second action 61 maps deep (128 levels) puts the key fault of the
+        # first action ahead of its `NULL` of false, and 60 maps do not.
+        deep = {"S": "x"}
+        for _ in range(60 + past_the_limit):
+            deep = {"M": {"a": deep}}
+        members = {
+            "Put": {"Item": {"pk": {"S": "j"}, "d": deep}},
+            "Delete": {"Key": {"pk": deep}},
+            "ConditionCheck": {
+                "Key": {"pk": {"S": "j"}},
+                "ConditionExpression": "a <> :z",
+                "ExpressionAttributeValues": {":z": deep},
+            },
+        }[second]
+        update = VALUE_OPERATIONS["TransactWriteItems Update"](
+            hash_table, {"b": {"S": "p"}, ":c": {"NULL": False}}
+        )
+        body = {
+            "TransactItems": update["TransactItems"]
+            + [{second: {"TableName": hash_table, **members}}]
+        }
+        status, answer = client_post(dynamodb_client, "TransactWriteItems", body)
+        assert status == 400, answer
+        assert answer["__type"].endswith("#ValidationException"), answer
+        message = answer.get("message", answer.get("Message"))
         if past_the_limit:
             assert message == KEY_FAULT
         else:

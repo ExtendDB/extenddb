@@ -9,10 +9,11 @@
 //! non-empty map and the JSON type of each value come first. Then
 //! `ExpressionAttributeValues` reads its values ahead of its keys
 //! (`<prefix>[A-Za-z0-9_]+`, <=255 bytes incl. prefix) when each value has a
-//! clean shape and the map lies above the JSON depth limit, and checks its
-//! keys first otherwise. `ExpressionAttributeNames` checks its names ahead of
+//! clean shape and the request's attribute values lie above JSON level 128
+//! (see [`read_with_value_levels`]), and checks its keys first otherwise. `ExpressionAttributeNames` checks its names ahead of
 //! its keys.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use serde::de::{self, Deserialize, Deserializer};
@@ -28,8 +29,95 @@ const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
 
 /// The JSON level from which the service checks the keys of
 /// `ExpressionAttributeValues` ahead of the content of its values: the level
-/// of the deepest byte of the map, counted from the request body.
+/// of the deepest attribute value that the service reads in the request,
+/// counted from the request body.
 const KEYS_FIRST_LEVELS: usize = 128;
+
+thread_local! {
+    /// Set by [`read_with_value_levels`] while one request is read.
+    static VALUE_LEVELS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Run `read`, the deserialization of one request, with `levels`, the
+/// [`value_levels`] of its body. From level 128 each
+/// `ExpressionAttributeValues` map in the request checks its keys first.
+pub fn read_with_value_levels<T>(levels: usize, read: impl FnOnce() -> T) -> T {
+    let _restore = Restore(VALUE_LEVELS.replace(levels));
+    read()
+}
+
+/// The levels that [`read_with_value_levels`] replaced, put back when `read`
+/// returns or unwinds.
+struct Restore(usize);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        VALUE_LEVELS.set(self.0);
+    }
+}
+
+/// The JSON levels of the deepest attribute value in `body` that the service
+/// reads: `Item`, `Key`, `ExclusiveStartKey`, `Expected`, `AttributeUpdates`
+/// and `ExpressionAttributeValues`, at the top level and in each action of
+/// `TransactItems`. Measured 2026-12-31, us-east-1, each body twice: in
+/// `TransactWriteItems`, a `Put` `Item`, a `Delete` `Key` or a
+/// `ConditionCheck` value 61 maps deep (128 levels) in another action puts
+/// the key fault of an `Update` first, and one 60 maps deep does not. A member
+/// the service does not read changes nothing (measured 2026-12-30). Zero when
+/// every key of each such `ExpressionAttributeValues` is well formed, as the
+/// order then changes no answer, so most bodies are not walked.
+/// shortcut: an `Item` or `Key` in an operation without that member counts
+/// too, and `KeyConditions` and `QueryFilter` do not; revisit when measured.
+#[must_use]
+pub fn value_levels(body: &Value) -> usize {
+    const READ: [&str; 6] = [
+        "Item",
+        "Key",
+        "ExclusiveStartKey",
+        "Expected",
+        "AttributeUpdates",
+        "ExpressionAttributeValues",
+    ];
+    let malformed = |holder: &Map<String, Value>| {
+        holder
+            .get("ExpressionAttributeValues")
+            .and_then(Value::as_object)
+            .is_some_and(|values| {
+                values
+                    .keys()
+                    .any(|key| validate_placeholder_key(key, ':', "").is_err())
+            })
+    };
+    if !value_holders(body).any(|(_, holder)| malformed(holder)) {
+        return 0;
+    }
+    value_holders(body)
+        .flat_map(|(above, holder)| {
+            READ.iter()
+                .filter_map(|member| holder.get(*member))
+                .map(move |member| above + json_levels(member))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The parts of a request that hold the members [`value_levels`] counts, each
+/// with the JSON levels above its members: the body, and each action of each
+/// `TransactItems` entry.
+fn value_holders(body: &Value) -> impl Iterator<Item = (usize, &Map<String, Value>)> {
+    let actions = body
+        .get("TransactItems")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(Map::values)
+        .filter_map(Value::as_object);
+    body.as_object()
+        .map(|top| (1, top))
+        .into_iter()
+        .chain(actions.map(|action| (4, action)))
+}
 
 /// A placeholder identifier (the text after the `#` / `:`) is one or more of
 /// `[A-Za-z0-9_]`.
@@ -121,7 +209,6 @@ where
     if raw.is_empty() {
         return Err(de::Error::custom(format!("{field_name} must not be empty")));
     }
-    let map_levels = 1 + raw.values().map(json_levels).max().unwrap_or(0);
     let wrong_type = |value: &Value| match kind {
         MapKind::Names => !value.is_string() && !value.is_null(),
         MapKind::Values => !value.is_null() && check_types(value, decode_padded_base64).is_err(),
@@ -139,12 +226,24 @@ where
     // so its content fault (a duplicate set member, an empty set, `NULL`
     // false) is refused ahead of a malformed key. A structure fault in any
     // value, at any depth, puts the key check first (measured 2026-12-24). So
-    // does a request whose values reach JSON level 128 (measured 2026-12-30:
-    // the levels of the whole body, not of the map alone, but an unread member
-    // nested that deep changes nothing).
+    // does a request whose attribute values reach JSON level 128: the levels
+    // above this map and its own, or those of [`read_with_value_levels`]
+    // (measured 2026-12-30 and 2026-12-31). With every key well formed the
+    // order changes no answer, so the levels are not counted.
+    let shallow = || {
+        let map_levels = 1 + members
+            .iter()
+            .map(|(_, v)| json_levels(v))
+            .max()
+            .unwrap_or(0);
+        (levels_above + map_levels).max(VALUE_LEVELS.get()) < KEYS_FIRST_LEVELS
+    };
     let read_first = kind == MapKind::Values
-        && levels_above + map_levels < KEYS_FIRST_LEVELS
-        && members.iter().all(|(_, v)| is_clean_shape(v));
+        && members.iter().all(|(_, v)| is_clean_shape(v))
+        && (members
+            .iter()
+            .all(|(key, _)| validate_placeholder_key(key, prefix, field_name).is_ok())
+            || shallow());
     if read_first {
         let mut read = Vec::with_capacity(members.len());
         for (key, value) in members {
@@ -934,6 +1033,83 @@ mod tests {
         assert!(answer(63, false).contains("invalid key"));
         assert!(answer(60, true).contains("Null attribute value types"));
         assert!(answer(61, true).contains("invalid key"));
+    }
+
+    #[test]
+    fn values_levels_count_set_and_list_arrays() {
+        // Measured 2026-12-31 (us-east-1), each body twice: a duplicate `SS`
+        // in 61 maps beside `b` (126 levels) gets the duplicates text, and in
+        // 62 maps (128 levels) the key text. A `NULL` of false in 62 `L`
+        // (127 levels) gets the value text and in 63 (129 levels) the key text.
+        let answer = |value: serde_json::Value| {
+            let body = serde_json::json!({"values": {"b": {"S": "p"}, ":c": value}});
+            serde_json::from_value::<TestValues>(body)
+                .unwrap_err()
+                .to_string()
+        };
+        let maps = |n: usize| {
+            (0..n).fold(
+                serde_json::json!({"SS": ["a", "a"]}),
+                |v, _| serde_json::json!({"M": {"k": v}}),
+            )
+        };
+        let lists = |n: usize| {
+            (0..n).fold(
+                serde_json::json!({"NULL": false}),
+                |v, _| serde_json::json!({"L": [v]}),
+            )
+        };
+        assert!(answer(maps(61)).contains("contains duplicates"));
+        assert!(answer(maps(62)).contains("invalid key"));
+        assert!(answer(lists(62)).contains("Null attribute value types"));
+        assert!(answer(lists(63)).contains("invalid key"));
+    }
+
+    #[test]
+    fn values_key_comes_first_from_level_128_anywhere_in_the_request() {
+        // Measured 2026-12-31 (us-east-1), each body twice: an `Update` with
+        // `NULL` false beside `b`, and a second action with a member 61 maps
+        // deep (128 levels), gets the key text; at 60 maps the `NULL` text.
+        // A member the service does not read changes nothing.
+        let deep = |n: usize| {
+            (0..n).fold(
+                serde_json::json!({"S": "x"}),
+                |v, _| serde_json::json!({"M": {"a": v}}),
+            )
+        };
+        let update = serde_json::json!({"Update": {
+            "TableName": "t", "Key": {"pk": {"S": "k"}}, "UpdateExpression": "SET a = :c",
+            "ExpressionAttributeValues": {"b": {"S": "p"}, ":c": {"NULL": false}}}});
+        let answer = |second: serde_json::Value| {
+            let body = serde_json::json!({"TransactItems": [update, second]});
+            let levels = value_levels(&body);
+            read_with_value_levels(levels, || {
+                serde_json::from_value::<crate::types::TransactWriteItemsInput>(body)
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        for n in [60, 61] {
+            let seconds = [
+                serde_json::json!({"Put": {"TableName": "t", "Item": {"pk": {"S": "j"}, "d": deep(n)}}}),
+                serde_json::json!({"Delete": {"TableName": "t", "Key": {"pk": deep(n)}}}),
+                serde_json::json!({"ConditionCheck": {"TableName": "t", "Key": {"pk": {"S": "j"}},
+                    "ConditionExpression": "a <> :z", "ExpressionAttributeValues": {":z": deep(n)}}}),
+            ];
+            for second in seconds {
+                let text = answer(second);
+                if n == 61 {
+                    assert!(text.contains("invalid key"), "{text}");
+                } else {
+                    assert!(text.contains("Null attribute value types"), "{text}");
+                }
+            }
+        }
+        let unread = serde_json::json!({"Delete": {"TableName": "t", "Key": {"pk": {"S": "j"}}, "Zz": deep(64)}});
+        assert!(answer(unread).contains("Null attribute value types"));
+        let well_formed = serde_json::json!({"TransactItems": [{"Put": {"Item": {"d": deep(70)},
+            "ExpressionAttributeValues": {":c": {"S": "p"}}}}]});
+        assert_eq!(value_levels(&well_formed), 0);
     }
 
     #[test]
