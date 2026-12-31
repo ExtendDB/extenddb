@@ -197,6 +197,58 @@ async fn live_versions(session: &CassandraSession) -> Vec<NodeVersion> {
     versions
 }
 
+/// Whether every live node still lists `table` in `keyspace`. Each node is
+/// asked on its own connection, since a drop reaches the nodes one after
+/// another and a node that no longer lists the table is the one that answers
+/// "Unknown CF". A node that cannot be reached or does not answer counts as
+/// listing it, so the caller keeps its own error.
+pub(crate) async fn table_listed_on_every_node(
+    session: &CassandraSession,
+    keyspace: &str,
+    table: &str,
+) -> bool {
+    let query = format!(
+        "SELECT table_name FROM system_schema.tables WHERE keyspace_name = '{}' AND table_name = '{}'",
+        keyspace.replace('\'', "''"),
+        table.replace('\'', "''")
+    );
+    let mut answers = Vec::new();
+    on_session!(session, session => {
+        for node in session.cluster_metadata().nodes().values() {
+            if node.state() == NodeState::Down {
+                continue;
+            }
+            let read = async {
+                let connection = node.persistent_connection().await.ok()?;
+                let envelope = Envelope::new_req_query(
+                    query.clone(),
+                    Consistency::One,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Flags::empty(),
+                    Version::V4,
+                );
+                let answer = connection.write_envelope(&envelope, false).await.ok()?;
+                Some(!answer.response_body().ok()?.into_rows()?.is_empty())
+            };
+            answers.push(tokio::time::timeout(REQUEST_TIMEOUT, read).await.ok().flatten());
+        }
+    });
+    listed_on_every_node(&answers)
+}
+
+/// Whether no node answered that it does not list the table: `Some(listed)`
+/// per node that answered, `None` per node that did not.
+fn listed_on_every_node(answers: &[Option<bool>]) -> bool {
+    !answers.contains(&Some(false))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -216,6 +268,20 @@ mod tests {
             node: node.to_owned(),
             version: None,
         }
+    }
+
+    /// A node that drops the table first is the one that fails statements
+    /// on it, so one such node is enough. A node that does not answer is not
+    /// taken as one, so an unrelated fault keeps its own error.
+    #[test]
+    fn a_table_is_gone_once_one_node_answers_that_it_is() {
+        use super::listed_on_every_node;
+        assert!(listed_on_every_node(&[]));
+        assert!(listed_on_every_node(&[Some(true), Some(true)]));
+        assert!(listed_on_every_node(&[None, Some(true)]));
+        assert!(listed_on_every_node(&[None]));
+        assert!(!listed_on_every_node(&[Some(true), Some(false)]));
+        assert!(!listed_on_every_node(&[None, Some(false)]));
     }
 
     #[test]
