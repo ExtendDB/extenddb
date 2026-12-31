@@ -36,32 +36,48 @@ pub async fn handle_update_table(
     // and a KeyType or AttributeType outside its set, which the typed read
     // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
-    if let Some(fault) = crate::nested_enums::table_class_fault(&body)
-        && let Some(name) = body.get("TableName").and_then(Value::as_str)
-    {
-        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+    // A missing, null or empty name, or a bare name of a bad length, answers
+    // alone, after a member of the wrong JSON type and ahead of the
+    // TableClass and of the member constraint faults (measured 2026-12-24).
+    // The server gate has checked an ARN and a name outside the pattern.
+    match body.get("TableName") {
+        None | Some(Value::Null) => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body).unwrap_or_else(
+                    || {
+                        DynamoDbError::ValidationException(
+                            "1 validation error detected: Value null at 'tableName' failed to \
+                             satisfy constraint: Member must not be null"
+                                .to_owned(),
+                        )
+                    },
+                ),
+            );
+        }
+        Some(Value::String(name)) if name.is_empty() => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                    .unwrap_or_else(crate::create_table::empty_table_name),
+            );
+        }
+        Some(Value::String(name)) if !name.starts_with("arn:") => {
+            if let Err(fault) = extenddb_core::validation::validate_table_name(name, &ctx.limits) {
+                return Err(
+                    crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                        .unwrap_or(fault),
+                );
+            }
+        }
+        _ => {}
+    }
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
         return Err(fault);
     }
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "BillingMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("billingMode"),
-            },
-            crate::EnumField {
-                json_name: "TableThroughputMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("tableThroughputMode"),
-            },
-        ],
-    )?;
-
-    crate::require_stream_enabled_member(&body)?;
+    // Then every member constraint fault in one message (see
+    // `crate::table_constraints`).
+    enum_faults.check()?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
-    enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     if input.table_name.is_empty() {
@@ -221,13 +237,19 @@ pub async fn handle_update_table(
     // the order of the stream state refusals against the index, WarmThroughput
     // and DeletionProtection sentences (measured against the IOPS sentence and
     // a bare index Update only); and OnDemandThroughput beside a stream change,
-    // which stays accepted.
+    // which stays accepted here although the service refuses it (#2719).
+    // For a table that does not exist the same sentences answer ahead of the
+    // missing table, except that a BillingMode without ProvisionedThroughput
+    // is no companion (measured 2026-12-24). There DeletionProtection answers
+    // ahead of an index WarmThroughput, and beside a BillingMode an index
+    // sentence can answer first (`missing_table_index_sentence`, measured
+    // 2026-12-30).
     if input.stream_specification.is_some() && input.table_class.is_some() {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
-    let companion = stream_change_companion(&input);
+    let companion = stream_change_companion(&input, true);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
     let index_limit = extenddb_core::validation::online_index_limit(&input);
@@ -299,7 +321,19 @@ pub async fn handle_update_table(
                 },
             )
             .await
-            .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
+            .map_err(|e| {
+                // For a table that does not exist, the service answers the
+                // companion sentence ahead of the missing table (measured
+                // 2026-12-24, twice per row), except for a billing mode
+                // change without ProvisionedThroughput.
+                if matches!(e, extenddb_storage::error::StorageError::TableNotFound(_))
+                    && let Some(sentence) = missing_table_index_sentence(&input)
+                        .or_else(|| stream_change_companion(&input, false).map(str::to_owned))
+                {
+                    return DynamoDbError::ValidationException(sentence);
+                }
+                update_table_err_to_dynamo(e, &input.table_name)
+            })?;
         // The stream state refusals (`Table already has an enabled stream`,
         // `Table has no stream to disable`) come before the companion sentence
         // (measured for the IOPS one, 2026-10-24) and before a bare index
@@ -530,13 +564,20 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// present the IOPS sentence is answered (measured); the order of the
 /// `WarmThroughput` and deletion-protection sentences against the others is
 /// not measured.
-fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
+///
+/// With `table_exists` false, a `BillingMode` without `ProvisionedThroughput`
+/// is not a companion: the service answers `ResourceNotFoundException` for it
+/// (measured 2026-12-24). And `DeletionProtectionEnabled` answers ahead of an
+/// index `WarmThroughput` (measured 2026-12-30). On an existing table any
+/// `BillingMode` counts, which differs from the service for a mode the table
+/// already has and for a real mode switch (#2722).
+fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
         WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION,
     };
     input.stream_specification.as_ref()?;
-    if input.billing_mode.is_some() || input.provisioned_throughput.is_some() {
+    if input.provisioned_throughput.is_some() || (table_exists && input.billing_mode.is_some()) {
         return Some(
             "One or more parameter values were invalid: You cannot modify stream status while updating table IOPS",
         );
@@ -557,13 +598,46 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     // An index Update's, since a Create answered above; a table-level
     // WarmThroughput beside a stream change is refused earlier, by
     // `validate_warm_throughput_is_only_operation`.
+    let protection = input.deletion_protection_enabled.is_some();
+    if !table_exists && protection {
+        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    }
     if crate::warm_throughput::touches_warm_throughput(input) {
         return Some(WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION);
     }
-    if input.deletion_protection_enabled.is_some() {
-        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    protection.then_some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION)
+}
+
+/// For a table that does not exist, the index sentences the service answers
+/// ahead of `stream_change_companion` when a stream change comes with a
+/// `BillingMode` (measured 2026-12-30, twice per row). Under PAY_PER_REQUEST
+/// the first index `Update` that carries `WarmThroughput` gets its
+/// only-operation sentence. Under PROVISIONED with `ProvisionedThroughput`
+/// the first index `Create` or `Update` without `ProvisionedThroughput` gets
+/// the not-specified sentence. The service answers the same without a stream
+/// change and on a table that exists, where ExtendDB does not (#2720, #3052).
+fn missing_table_index_sentence(input: &UpdateTableInput) -> Option<String> {
+    input.stream_specification.as_ref()?;
+    let mut actions = input.global_secondary_index_updates.iter().flatten();
+    match input.billing_mode {
+        Some(BillingMode::PayPerRequest) => actions
+            .filter_map(|u| u.update.as_ref())
+            .find(|a| a.warm_throughput.is_some())
+            .map(|a| crate::gsi_updates::index_warm_throughput_only_operation(&a.index_name)),
+        Some(BillingMode::Provisioned) if input.provisioned_throughput.is_some() => actions
+            .find_map(|u| match (&u.create, &u.update) {
+                (Some(c), _) if c.provisioned_throughput.is_none() => Some(&c.index_name),
+                (_, Some(a)) if a.provisioned_throughput.is_none() => Some(&a.index_name),
+                _ => None,
+            })
+            .map(|name| {
+                format!(
+                    "One or more parameter values were invalid: ProvisionedThroughput is not \
+                     specified for index: {name}"
+                )
+            }),
+        _ => None,
     }
-    None
 }
 
 /// The refusals that the service answers ahead of the provisioned-capacity

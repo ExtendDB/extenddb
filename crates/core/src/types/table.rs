@@ -923,6 +923,11 @@ impl TableDescription {
             // answer after a raise (measured in us-east-1 on 2026-11-19).
             // DescribeTable while DELETING is not measured and answers alike.
             self.provisioned_throughput.last_increase_date_time = None;
+            // After a decrease, DeleteTable's answer and DescribeTable while
+            // DELETING have no `LastDecreaseDateTime` and count none
+            // (measured in us-east-1 on 2026-11-19 and 2026-12-31).
+            self.provisioned_throughput.last_decrease_date_time = None;
+            self.provisioned_throughput.number_of_decreases_today = 0;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
@@ -980,9 +985,10 @@ impl TableDescription {
 
     /// Report units 0 and 0 for a PAY_PER_REQUEST table and its GSIs. The
     /// service does so from the UpdateTable answer that switches the table to
-    /// PAY_PER_REQUEST on, and keeps the change times of the units (measured
-    /// in us-east-1 on 2026-12-28). Backends keep the stored units through the
-    /// switch. The DELETING entry of an UpdateTable GSI `Delete` is added
+    /// PAY_PER_REQUEST on, and keeps the `LastIncreaseDateTime` of an earlier
+    /// raise (measured in us-east-1 on 2026-12-28). Backends keep the stored
+    /// units through the switch. The service also stamps
+    /// `LastDecreaseDateTime` for the switch, which ExtendDB does not (#1197). The DELETING entry of an UpdateTable GSI `Delete` is added
     /// after this runs and follows the same rule (`list_deleting_indexes`).
     fn zero_on_demand_units(&mut self) {
         if !self

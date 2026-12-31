@@ -262,6 +262,64 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
     }
 }
 
+/// While `CreateTable` creates a table, the service answers `UpdateTimeToLive`
+/// as for a missing table for the first 1.4 to 2.9 s, an enable and a disable
+/// alike. After that it answers an enable `Table <name> is being created` and
+/// a disable `TimeToLive is already disabled`. `DescribeTimeToLive` gets its
+/// CREATING sentence throughout (measured 2026-12-24 and 2026-12-30, twice
+/// each).
+#[tokio::test]
+async fn update_time_to_live_on_a_creating_table_answers_by_its_age() {
+    let (ctx, settings) = context().await;
+    set_delay(&settings, "3600").await;
+    let mut body = request("tbl", &on_demand());
+    body["KeySchema"] = json!([{"AttributeName": KEY, "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([{"AttributeName": KEY, "AttributeType": "S"}]);
+    call(&ctx, "CreateTable", body).await.expect("CreateTable");
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
+    let ttl = |enabled: bool| {
+        call(
+            &ctx,
+            "UpdateTimeToLive",
+            json!({"TableName": "tbl",
+                "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
+        )
+    };
+
+    for enabled in [true, false] {
+        let err = ttl(enabled).await.expect_err("refused while CREATING");
+        assert!(
+            matches!(&err, DynamoDbError::ResourceNotFoundException(_)),
+            "new, Enabled {enabled}: {err:?}"
+        );
+    }
+    // CreationDateTime is in whole seconds on SQLite.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let err = ttl(true).await.expect_err("enable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ResourceInUseException(m)
+            if m == "Attempt to change a resource which is still in use: Table tbl is being created"),
+        "old, enable: {err:?}"
+    );
+    let err = ttl(false)
+        .await
+        .expect_err("disable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m == "TimeToLive is already disabled"),
+        "old, disable: {err:?}"
+    );
+    let err = call(&ctx, "DescribeTimeToLive", json!({"TableName": "tbl"}))
+        .await
+        .expect_err("refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m.contains("while table is in CREATING state")),
+        "{err:?}"
+    );
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
+}
+
 /// Of capacity changes sent at the same moment, one applies and the others
 /// get the IOPS sentence: the backend decides in the write that opens the
 /// window, not from a status the engine read before it.
@@ -442,9 +500,8 @@ fn reported_units(desc: &Value) -> Vec<(Value, Value)> {
 /// The index a GSI `Delete` lists as DELETING, and DeleteTable, report 0 and
 /// 0 too; DeleteTable lists no GSI. Measured in us-east-1 on 2026-12-28, two
 /// tables per sequence: PROVISIONED 5/7 raised to 9/11, switched to
-/// PAY_PER_REQUEST and back to 3/4; 7/2 with a GSI at 1/9, switched; 5/7
-/// with a GSI at 3/4, switched, then the GSI deleted; 4/5 switched, then
-/// deleted.
+/// PAY_PER_REQUEST and back to 3/4; 7/2 with a GSI at 1/9, switched, the GSI
+/// deleted, then the table deleted.
 #[tokio::test]
 async fn an_on_demand_table_reports_zero_units_and_keeps_the_raise() {
     let (ctx, settings) = context().await;
