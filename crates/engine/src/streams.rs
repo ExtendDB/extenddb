@@ -783,17 +783,15 @@ pub async fn handle_get_records(
     }
 
     // A closed shard whose last record this read has returned gets no next
-    // iterator, as the service answers (measured 2026-12-24). The service
-    // also keeps the member on a page that stops at a time window inside the
-    // shard; this read has no windows, so it drops the member on the page
-    // that reaches the end.
+    // iterator at `Limit` 100 or more (`closed_shard::MIN_LIMIT`).
     let at_end = exhausted
-        && closed_shard::has_no_more(
+        && closed_shard::ends_shard(
             ctx.storage.as_ref(),
             &ctx.account_id,
             stream_arn,
             &it.shard_id,
             last_seq.as_deref().or(after_sequence.as_deref()),
+            limit,
         )
         .await;
 

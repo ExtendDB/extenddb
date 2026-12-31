@@ -5,6 +5,29 @@
 
 use extenddb_storage::StreamEngine;
 
+/// The smallest `Limit` at which a page that reaches the end of a closed shard
+/// leaves `NextShardIterator` out. The service keeps it on empty and short
+/// pages at a smaller `Limit`, by no rule of `Limit` alone (measured
+/// 2026-12-24 to 2026-12-26: `Limit` 100, 200, 999, 1000 and absent agree on
+/// every shape; 50 and 60 do not).
+const MIN_LIMIT: i64 = 100;
+
+/// Whether a page that read to the end of its batches ends the shard: the
+/// backend's closed shards stop growing, `limit` is at least `MIN_LIMIT`, and
+/// the shard is closed with no record after `after`.
+pub(super) async fn ends_shard(
+    storage: &dyn StreamEngine,
+    account_id: &str,
+    stream_arn: &str,
+    shard_id: &str,
+    after: Option<&str>,
+    limit: i64,
+) -> bool {
+    limit >= MIN_LIMIT
+        && storage.closed_shard_stops_growing()
+        && has_no_more(storage, account_id, stream_arn, shard_id, after).await
+}
+
 /// Whether the shard is closed and holds no record after `after`.
 ///
 /// A closed shard whose read came up short is read once more: a record

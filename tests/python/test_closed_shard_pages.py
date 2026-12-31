@@ -1,23 +1,30 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""GetRecords pages of a closed shard read with a small Limit.
+"""GetRecords pages of a closed shard.
 
 Measured on Amazon DynamoDB Streams on 2026-12-24 (us-east-1, two samples,
 table with a KEYS_ONLY stream and 12 items, stream disabled): a page that
 holds Limit records carries NextShardIterator, a TRIM_HORIZON read with Limit
-1000 returns every record of the shard in one page with no NextShardIterator,
-and an iterator past the shard's last record gets an empty page with no
-NextShardIterator. The service also keeps the member on a short page inside
-the shard (it reads in time windows); ExtendDB drops it on the page that
-reaches the end, so no test pins a short page with records. The Limit chains
-below are ExtendDB tests: the service ends a small Limit chain on an empty page
-after several empty pages.
+100 or 1000 returns every record of the shard in one page with no
+NextShardIterator, and an iterator past the shard's last record gets an empty
+page with no NextShardIterator at those Limits. At a smaller Limit the service
+also keeps the member on empty pages and on short pages with records, by no
+rule of Limit alone, so no test pins those pages. MongoDB and Cassandra keep
+the member on every page of a closed shard, so the file skips there.
 """
 
 from __future__ import annotations
 
+import os
 import time
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() in ("mongodb", "cassandra"),
+    reason="MongoDB and Cassandra keep NextShardIterator on a closed shard",
+)
 
 
 def _chain(streams, arn: str, shard: str, limit: int) -> list[dict]:
@@ -65,8 +72,23 @@ def _close(dynamodb_client, streams, name: str, arn: str) -> dict:
     return desc
 
 
+def _small_pages(streams, arn: str, shard: str, limit: int, held: int) -> list[dict]:
+    """The first ceil(held / limit) pages of a read at a Limit below 100."""
+    it = streams.get_shard_iterator(
+        StreamArn=arn, ShardId=shard, ShardIteratorType="TRIM_HORIZON"
+    )["ShardIterator"]
+    pages = []
+    for _ in range(-(-held // limit)):
+        page = streams.get_records(ShardIterator=it, Limit=limit)
+        pages.append(page)
+        if len(page["Records"]) == limit:
+            assert "NextShardIterator" in page, (shard, limit, page)
+        it = page.get("NextShardIterator")
+    return pages
+
+
 def _check_closed_stream(streams, arn: str, desc: dict, total: int, limits) -> int:
-    """Read every shard at Limit 1000 and at each of `limits`; the biggest shard."""
+    """Read every shard at Limit 1000 and 100, and at each of `limits` below 100."""
     seen = 0
     biggest = 0
     for shard in desc["Shards"]:
@@ -75,19 +97,17 @@ def _check_closed_stream(streams, arn: str, desc: dict, total: int, limits) -> i
         assert len(every) == 1 and "NextShardIterator" not in every[0], (sid, every)
         held = len(every[0]["Records"])
         biggest = max(biggest, held)
+        hundred = _chain(streams, arn, sid, 100)
+        assert len(hundred) == 1 and len(hundred[0]["Records"]) == held, (sid, hundred)
         for limit in limits:
-            pages = _chain(streams, arn, sid, limit)
+            pages = _small_pages(streams, arn, sid, limit, held)
             assert sum(len(p["Records"]) for p in pages) == held, (sid, limit, pages)
-            assert bool(pages[-1]["Records"]) == (held % limit != 0), (sid, limit)
-            for p in pages[:-1]:
-                if len(p["Records"]) == limit:
-                    assert "NextShardIterator" in p, (sid, limit, p)
         seen += held
     assert seen == total
     return biggest
 
 
-def test_a_full_page_keeps_its_iterator_and_the_chain_ends_empty(
+def test_a_small_limit_keeps_its_iterator_and_a_large_limit_ends_the_shard(
     table_factory, dynamodb_client, raw_streams_client
 ):
     name, arn = _stream_table(table_factory, dynamodb_client, 6)
