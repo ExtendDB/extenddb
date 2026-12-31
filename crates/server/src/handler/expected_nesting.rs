@@ -4,14 +4,18 @@
 //! `DeleteItem` whose members that the operation reads are 128 JSON levels
 //! deep or more ([`older_form`]): its member checks
 //! (`extenddb_engine::check_older_form_members`), its parameter checks
-//! (`extenddb_engine::check_older_form_expressions`), and the nesting text,
-//! the empty attribute name text and the texts of an `AttributeValueList`
-//! beside a `Value` or with no `ComparisonOperator`, without
-//! `1 validation error detected: `.
+//! (`extenddb_engine::check_older_form_expressions`), the nesting text, the
+//! empty attribute name text and the field texts of an `Expected` entry,
+//! without `1 validation error detected: `, and the order of its entries
+//! ([`older_form_expected`]).
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::params::NESTING_MESSAGE;
-use extenddb_engine::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
+use extenddb_core::types::ExpectedAttributeValue;
+use extenddb_engine::{
+    EXISTS_AND_OPERATOR, LIST_WITHOUT_OPERATOR, NO_VALUE_WITH_EXISTS_NULL,
+    NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE,
+};
 use serde_json::Value;
 
 use crate::request_parse::nesting_depth;
@@ -28,6 +32,22 @@ pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
     depth >= 128
         && matches!(operation, "PutItem" | "UpdateItem" | "DeleteItem")
         && read_levels(operation, input) >= 128
+}
+
+/// The entries of the `Expected` map of a request in the [`older_form`]
+/// (`older`), in the order of the request (`preserve_order`), for
+/// `extenddb_engine::older_form_expected_fault`. `None` for any other request,
+/// or when the map does not read as one.
+pub(super) fn older_form_expected(
+    older: bool,
+    input: &Value,
+) -> Option<Vec<(String, ExpectedAttributeValue)>> {
+    older
+        .then(|| input.get("Expected")?.as_object())
+        .flatten()?
+        .iter()
+        .map(|(name, entry)| Some((name.clone(), serde_json::from_value(entry.clone()).ok()?)))
+        .collect()
 }
 
 /// The JSON levels of `input` counted over the members that the operation
@@ -77,12 +97,13 @@ fn read_levels(operation: &str, input: &Value) -> usize {
 }
 
 /// `err` without `1 validation error detected: ` when it is the nesting text,
-/// the empty attribute name text, or the text of an `AttributeValueList`
-/// beside a `Value` or with no
-/// `ComparisonOperator`, and unchanged otherwise. The service sends both
-/// `AttributeValueList` texts alone for a list of 62 nested maps, 129 levels,
-/// also beside `Exists` or a `ComparisonOperator`, and with the prefix for one
-/// of 61 maps, 127 levels (measured 2026-12-16, us-east-1).
+/// the empty attribute name text, or a field text of an `Expected` entry, and
+/// unchanged otherwise. The service sends both `AttributeValueList` texts
+/// alone for a list of 62 nested maps, 129 levels, also beside `Exists` or a
+/// `ComparisonOperator`, and with the prefix for one of 61 maps, 127 levels
+/// (measured 2026-12-16, us-east-1). It sends the `Exists` and empty entry
+/// texts alone beside a `Value` of 62 maps, in the entry or in a later one
+/// (measured 2026-12-24).
 pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
     // A `DeleteItem` key `{"": <63 maps>}` answers this text alone (measured
     // 2026-12-18, us-east-1, each request twice).
@@ -99,10 +120,18 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
                 .filter(|text| {
                     *text == NESTING_MESSAGE
                         || *text == EMPTY_NAME
-                        || text.starts_with(NAME_SIZE)
-                        || text.starts_with(NUMBER)
-                        || text.starts_with(VALUE_AND_LIST)
-                        || text.starts_with(LIST_WITHOUT_OPERATOR)
+                        || [
+                            NAME_SIZE,
+                            NUMBER,
+                            VALUE_AND_LIST,
+                            LIST_WITHOUT_OPERATOR,
+                            EXISTS_AND_OPERATOR,
+                            VALUE_WITH_EXISTS_FALSE,
+                            NO_VALUE_WITH_EXISTS_TRUE,
+                            NO_VALUE_WITH_EXISTS_NULL,
+                        ]
+                        .iter()
+                        .any(|start| text.starts_with(start))
                 })
                 .map(str::to_owned);
             DynamoDbError::ValidationException(bare.unwrap_or(message))
@@ -241,6 +270,10 @@ mod tests {
             "The parameter cannot be converted to a numeric value: abc",
             "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
             "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: a",
+            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together for Attribute: a",
+            "One or more parameter values were invalid: Value cannot be used when Exists is false for Attribute: a",
+            "One or more parameter values were invalid: Value must be provided when Exists is true for Attribute: a",
+            "One or more parameter values were invalid: Value must be provided when Exists is null for Attribute: a",
         ] {
             let wrapped = format!("1 validation error detected: {bare}");
             assert_eq!(

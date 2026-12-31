@@ -13,7 +13,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, older_form};
+use self::expected_nesting::{bare_nesting_text, older_form, older_form_expected};
 use crate::AppState;
 use crate::request_helpers::{
     acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -519,6 +519,7 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
+    crate::int32_text::truncate_int32_members(operation, body, &mut input);
     crate::request_figures::mark_capacity_figures(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
@@ -815,6 +816,8 @@ async fn serve_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
+    let older_expected = older_form_expected(older, &input);
+
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
     // the engine answers that one with the error alone and keeps its events
@@ -865,6 +868,10 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if let Some(expected) = &older_expected {
+        dispatch_result = dispatch_result
+            .map_err(|err| extenddb_engine::older_form_expected_fault(expected, err));
     }
     // In the older form the nesting text goes without the prefix. The
     // parameter checks above answer every body in that form that carries
