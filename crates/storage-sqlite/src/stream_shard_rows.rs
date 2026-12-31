@@ -43,4 +43,40 @@ impl SqliteEngine {
             Err(StorageError::Internal(format!("no shard {sibling}")))
         }
     }
+
+    /// Rename the shard `old` to `new`, to give a stream the long shard ids
+    /// that releases before v0.1.14 wrote.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when `old` is not a shard or the update fails.
+    #[doc(hidden)]
+    pub async fn rename_shard_for_tests(&self, old: &str, new: &str) -> Result<(), StorageError> {
+        let updated = sqlx::query("UPDATE stream_shards SET shard_id = ? WHERE shard_id = ?")
+            .bind(new)
+            .bind(old)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if updated.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::Internal(format!("no shard {old}")))
+        }
+    }
+
+    /// Rename the `stream_shards` table away, so that every read of a shard
+    /// fails as a storage fault.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the rename fails.
+    #[doc(hidden)]
+    pub async fn break_shards_for_tests(&self) -> Result<(), StorageError> {
+        sqlx::query("ALTER TABLE stream_shards RENAME TO stream_shards_gone")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(())
+    }
 }

@@ -89,7 +89,8 @@ fn table_name_of(resource: &str) -> &str {
 enum WhileDeleting {
     /// `ListTagsOfResource`: the table is listed until it is gone.
     Serve,
-    /// `TagResource` and `UntagResource`: refused as a table still in use.
+    /// `TagResource` and `UntagResource`: refused as a table still in use, unless
+    /// the handler then finds the call changes no tag and serves it.
     Refuse,
 }
 
@@ -159,7 +160,7 @@ async fn refuse_while_deleting(
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
-/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`) |
+/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`), unless the write changes no tag: the handlers read the tags and serve it (#1457, measured on 2026-11-20 and 2026-12-24) |
 /// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
 /// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
 ///
@@ -308,7 +309,8 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
+/// deleted and the request changes a tag. A request that changes no tag is
+/// served on such a table.
 /// Returns `ValidationException` if the resource ARN is empty, `Tags` holds no
 /// tag, or a tag key or value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -351,7 +353,19 @@ pub async fn handle_tag_resource(
     };
     validate_folded_tag_prefix(&tags)?;
     if let Some(refusal) = deleting {
-        return Err(refusal);
+        // The service serves a tag write that changes no tag on a DELETING table.
+        let held = ctx
+            .storage
+            .list_tags(&input.resource_arn)
+            .await
+            .map_err(sanitize_storage_error)?;
+        let changes = tags
+            .iter()
+            .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
+        if changes {
+            return Err(refusal);
+        }
+        return Ok(Value::Object(serde_json::Map::new()));
     }
 
     ctx.storage
@@ -375,7 +389,8 @@ pub async fn handle_tag_resource(
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
+/// deleted and the request removes a tag. A request that removes no tag is
+/// served on such a table.
 /// Returns `ValidationException` if the resource ARN is empty, `TagKeys` holds
 /// no key, or a tag key is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -404,7 +419,26 @@ pub async fn handle_untag_resource(
         return Err(empty_tag_list(true));
     }
     validate_tag_keys(&tag_keys)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
+    match validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse)
+        .await
+    {
+        Ok(()) => {}
+        // The DELETING refusal is the only ResourceInUseException this check
+        // returns; a new in-use refusal there needs its own arm.
+        Err(refusal @ DynamoDbError::ResourceInUseException(_)) => {
+            // The service serves an untag that removes no tag on a DELETING table.
+            let held = ctx
+                .storage
+                .list_tags(&input.resource_arn)
+                .await
+                .map_err(sanitize_storage_error)?;
+            if tag_keys.iter().any(|k| held.iter().any(|h| &h.key == k)) {
+                return Err(refusal);
+            }
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
+        Err(other) => return Err(other),
+    }
 
     ctx.storage
         .untag_resource(&input.resource_arn, &tag_keys)
@@ -626,3 +660,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tagging_deleting_tests.rs"]
+mod deleting_tests;
