@@ -456,8 +456,10 @@ mod failing_store;
 /// carries the table when the batch names one table, and no table when it
 /// names two (measured 2026-12-05 on BatchGetItem). A batch that answers
 /// another error keeps the dimensions it had: a `BatchWriteItem` with one
-/// throttled and one conflicted request answers 503, counts in
-/// `SystemErrors` with no table and records no throttle point. Each row: the
+/// throttled and one transient request answers 503, counts in
+/// `SystemErrors` with no table and records no throttle point. One throttled
+/// and one conflicted request answer the throttle error, as on the service
+/// (measured 2026-12-30). Each row: the
 /// operation, the reason the backend's throttle names, the request, the
 /// status, and the (sum, data points) expected for each metric,
 /// `ThrottledRequests` and `SystemErrors` both for every table and for
@@ -531,6 +533,13 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             "BatchWriteItem",
             table,
             json!({"RequestItems": {"TTT": puts(&["k2", "c1"])}}),
+            400,
+            [z, (1.0, 1), (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"TTT": puts(&["k2", "t1"])}}),
             503,
             [z, z, z, z, z, (1.0, 1), z],
         ),
@@ -542,6 +551,10 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             .failing_storage(
                 "c1",
                 extenddb_storage::error::StorageError::TransactionConflict("held".to_owned()),
+            )
+            .failing_storage(
+                "t1",
+                extenddb_storage::error::StorageError::Transient("lost".to_owned()),
             );
         let (state, account_id) = build_state_with(Some(Arc::new(store)), stub_auth, None).await;
         let (got, body) = call(&state, operation, request).await;
