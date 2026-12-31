@@ -610,3 +610,29 @@ async fn select_faults_come_before_the_table_and_index_lookups() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_table_name_check_reads_the_configured_length_limits() {
+    // A deployment's limits decide which names the check refuses; the texts
+    // stay the service's.
+    let mut ctx = context(&[("pk", KeyType::Hash)], &[("pk", ScalarAttributeType::S)]).await;
+    ctx.limits = Arc::new(LimitsConfig {
+        min_table_name_length: 1,
+        max_table_name_length: 5,
+        ..LimitsConfig::default()
+    });
+    let body = |name: &str| {
+        json!({
+            "TableName": name,
+            "KeyConditionExpression": "pk = :x",
+            "ExpressionAttributeValues": {":x": {"S": "a"}},
+            "Select": "COUNT",
+            "ProjectionExpression": "a",
+        })
+    };
+    assert_eq!(refusal(&ctx, body("ab")).await, SELECT_PROJECTION);
+    assert_eq!(
+        refusal(&ctx, body("abcdef")).await,
+        "1 validation error detected: Value 'abcdef' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255"
+    );
+}
