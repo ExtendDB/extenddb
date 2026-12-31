@@ -287,17 +287,6 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value, skip_null: bool) -> Opti
                     )
                 })
             }
-            // Each entry on its own, so a null entry does not hide a wrong
-            // JSON type in a later one.
-            (
-                "QueryFilter" | "ScanFilter" | "KeyConditions" | "ExclusiveStartKey",
-                Value::Object(entries),
-            ) if skip_null => entries.iter().find_map(|(key, entry)| {
-                read(
-                    name,
-                    Value::Object(Map::from_iter([(key.clone(), entry.clone())])),
-                )
-            }),
             _ => read(name, value.clone()),
         })
 }
