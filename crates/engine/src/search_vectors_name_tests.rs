@@ -83,6 +83,14 @@ async fn a_bare_table_name_gets_one_clause_ahead_of_the_later_checks() {
         (e200, PATTERN),
         // 600 characters in 1200 bytes: inside the member bound, over 255.
         ("\u{e9}".repeat(600), long),
+        // Both bounds count code points, not UTF-16 units: 128 U+1F600 is 256
+        // units, 2 U+1F600 is 4, and 513 U+1F600 is 1026 (measured on
+        // DynamoDB on 2026-12-31, twice each).
+        ("\u{1F600}".repeat(128), PATTERN),
+        ("\u{1F600}".repeat(2), short),
+        ("\u{1F600}".repeat(513), long),
+        // The member bound is 1024 inclusive.
+        ("a".repeat(1024), long),
         // Only a lower-case `arn:` starts the ARN rules.
         (
             "ARN:aws:dynamodb:us-east-1:111122223333:table/ab".to_owned(),
@@ -215,8 +223,43 @@ async fn names_inside_the_bounds_reach_the_table_lookup() {
     }
 }
 
+/// The bare name bounds are the deployment's `[limits]`, so a table that
+/// CreateTable accepted under raised limits reaches the table lookup. A
+/// maximum above 1024 raises the member bound to it.
+#[tokio::test]
+async fn raised_limits_widen_the_bare_name_bounds() {
+    let dir = TempDir::new().unwrap();
+    let mut ctx = catalog_context(&dir).await;
+    ctx.limits = std::sync::Arc::new(extenddb_core::limits::LimitsConfig {
+        min_table_name_length: 2,
+        max_table_name_length: 1100,
+        ..extenddb_core::limits::LimitsConfig::default()
+    });
+    for name in ["ab".to_owned(), "a".repeat(260), "a".repeat(1100)] {
+        let fault = json!({"TableName": name});
+        match crate::handle_search_vectors(body(&fault), &ctx).await {
+            Err(DynamoDbError::ResourceNotFoundException(_)) => {}
+            Err(other) => panic!("{name}: {other:?}"),
+            Ok(_) => panic!("{name}: the request was answered"),
+        }
+    }
+    let fault = json!({"TableName": "a"});
+    assert_eq!(
+        message(&ctx, &fault).await,
+        table_clause("a", "Member must have length greater than or equal to 3")
+    );
+    let fault = json!({"TableName": "a".repeat(1101)});
+    assert_eq!(
+        message(&ctx, &fault).await,
+        "1 validation error detected: Value at 'TableName' failed to satisfy constraint: \
+         Member must have length less than or equal to 1024"
+    );
+}
+
 /// A backend without vector search refuses the request only after the member
 /// bounds and the name checks, which the service makes for every request.
+/// Its storage double comes from the backup tests.
+#[cfg(feature = "backup")]
 #[tokio::test]
 async fn the_request_checks_answer_ahead_of_a_backend_without_vector_search() {
     let storage: std::sync::Arc<dyn extenddb_storage::StorageEngine> =

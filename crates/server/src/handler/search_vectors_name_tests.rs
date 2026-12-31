@@ -67,17 +67,21 @@ async fn a_table_arn_gets_one_clause_ahead_of_the_later_checks() {
 #[tokio::test]
 async fn names_that_pass_reach_the_table_lookup() {
     let (state, account) = build_state().await;
-    for table in [
-        "missing".to_owned(),
-        format!("arn:aws:dynamodb:us-east-1:{account}:table/missing"),
+    // The messages name the row, not the request, which holds the account.
+    for (row, table) in [
+        ("bare", "missing".to_owned()),
+        (
+            "arn",
+            format!("arn:aws:dynamodb:us-east-1:{account}:table/missing"),
+        ),
     ] {
         let (status, body) = call(&state, "SearchVectors", search(&table, &json!({}))).await;
-        assert_eq!(status, 400, "{table}: {body}");
+        assert_eq!(status, 400, "{row}");
         assert!(
             body["__type"]
                 .as_str()
                 .is_some_and(|t| t.ends_with("ResourceNotFoundException")),
-            "{table}: {body}"
+            "{row}"
         );
     }
     let (_, body) = call(&state, "SearchVectors", search("ab", &json!({}))).await;

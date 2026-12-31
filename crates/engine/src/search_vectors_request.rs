@@ -91,8 +91,8 @@ pub(super) async fn check(
     // request against a missing table reports the validation error rather than
     // ResourceNotFound. The request checks answer ahead of the backend's
     // vector search refusal.
-    check_member_bounds(&input)?;
-    check_names(&input, table_arn)?;
+    check_member_bounds(&input, limits)?;
+    check_names(&input, limits, table_arn)?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -146,8 +146,12 @@ pub(super) async fn check(
 /// The member bounds: the `IndexName` length, the `SearchVector` length, the
 /// `TableName` length of 1 to 1024 and a `TopK` below 1. The service lists
 /// every one that fails in one message, in that order (measured on
-/// 2026-12-25 in us-east-1, each request twice).
-fn check_member_bounds(input: &SearchVectorsInput) -> Result<(), DynamoDbError> {
+/// 2026-12-25 in us-east-1, each request twice). A deployment whose maximum
+/// table name length is above 1024 raises the `TableName` bound to it.
+fn check_member_bounds(
+    input: &SearchVectorsInput,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
     use extenddb_core::validation::table_name_length::{
         MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT,
     };
@@ -158,7 +162,7 @@ fn check_member_bounds(input: &SearchVectorsInput) -> Result<(), DynamoDbError> 
     clauses.extend(search_vector_length_clause(&input.search_vector));
     // Code points: 513 U+1F600 (1026 UTF-16 units) passes it on DynamoDB.
     let table_length = input.table_name.chars().count();
-    if table_length == 0 || table_length > MEMBER_MAX {
+    if table_length == 0 || table_length > MEMBER_MAX.max(limits.max_table_name_length) {
         let bound = if table_length == 0 {
             MEMBER_TOO_SHORT
         } else {
@@ -184,16 +188,20 @@ fn check_member_bounds(input: &SearchVectorsInput) -> Result<(), DynamoDbError> 
 }
 
 /// The name checks, after the member bounds and before every other check: a
-/// bare table name of fewer than 3 or more than 255 characters gets that
-/// length clause, a name outside the pattern the pattern clause, a table ARN
+/// bare table name outside the deployment's `[limits]` bounds, 3 to 255
+/// characters by default, gets the service's length clause for 3 or 255, a
+/// name outside the pattern the pattern clause, a table ARN
 /// the ARN rules of `table_arn`, and then an `IndexName` outside the pattern
 /// the pattern clause. Each answer is one clause with no count in front
 /// (measured on 2026-12-25 in us-east-1, each request twice).
 fn check_names(
     input: &SearchVectorsInput,
+    limits: &LimitsConfig,
     table_arn: &(dyn Fn(&str) -> Result<(), DynamoDbError> + Sync),
 ) -> Result<(), DynamoDbError> {
-    use extenddb_core::validation::table_name_length::{PATTERN_CLAUSE, TOO_LONG, TOO_SHORT};
+    use extenddb_core::validation::table_name_length::{
+        PATTERN_CLAUSE, length_clause, table_name_bounds,
+    };
     let name = input.table_name.as_str();
     let one = |value: &str, location: &str, clause: &str| {
         DynamoDbError::ValidationException(format!(
@@ -202,13 +210,10 @@ fn check_names(
     };
     if name.starts_with("arn:") {
         table_arn(name)?;
-    } else {
-        match name.chars().count() {
-            ..3 => return Err(one(name, "tableName", TOO_SHORT)),
-            256.. => return Err(one(name, "tableName", TOO_LONG)),
-            _ if !in_pattern(name) => return Err(one(name, "tableName", PATTERN_CLAUSE)),
-            _ => {}
-        }
+    } else if let Some(clause) = length_clause(name, table_name_bounds(limits)) {
+        return Err(one(name, "tableName", clause));
+    } else if !in_pattern(name) {
+        return Err(one(name, "tableName", PATTERN_CLAUSE));
     }
     if !in_pattern(&input.index_name) {
         return Err(one(&input.index_name, "indexName", PATTERN_CLAUSE));
