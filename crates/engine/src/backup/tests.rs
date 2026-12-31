@@ -5702,6 +5702,30 @@ async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
     ));
 }
 
+/// A backup of a table whose GSI and LSI each name one attribute as HASH and
+/// RANGE (#1073: an earlier release created such a table) restores on both
+/// paths, because `validate_recorded_table` skips the rule. CreateTable
+/// refuses the same input.
+#[tokio::test]
+async fn a_backup_whose_indexes_name_one_attribute_as_hash_and_range_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema =
+        vec![key("g", KeyType::Hash), key("g", KeyType::Range)];
+    definition.local_secondary_indexes[0].key_schema =
+        vec![key("pk", KeyType::Hash), key("pk", KeyType::Range)];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("g")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m.ends_with("Both the Hash Key and the Range Key element in the KeySchema have the same name")
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the

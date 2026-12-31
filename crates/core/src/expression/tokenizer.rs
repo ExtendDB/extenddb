@@ -173,9 +173,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 // List index numbers are parsed as identifiers for bracket access
                 push_token(
                     &mut tokens,
@@ -336,9 +334,7 @@ pub fn tokenize_for(
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 push_token(
                     &mut tokens,
                     Token::Ident(input[start..i].to_owned()),
@@ -466,9 +462,24 @@ fn next_token_end(input: &str, from: usize) -> Option<usize> {
         b'(' | b')' | b'[' | b']' | b',' | b'.' | b'+' | b'-' | b'=' | b'<' | b'>' => i + 1,
         b'#' | b':' => run(i + 1, is_ident_char),
         c if is_ident_start(c) => run(i, is_ident_char),
-        c if c.is_ascii_digit() => run(i, |b| b.is_ascii_digit()),
+        c if c.is_ascii_digit() => number_end(bytes, i),
         _ => i + input[i..].chars().next().map_or(1, char::len_utf8),
     })
+}
+
+/// The end of the number token that starts at `start`, a digit. Amazon
+/// `DynamoDB` reads `0` as a number of its own and any other number as a run
+/// of digits, so `01` is the tokens `0` and `1` (measured 2026-12-24: `a = 01`
+/// answers token "0", near "= 01"; `a = 10` answers token "10").
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    if bytes[start] == b'0' {
+        return start + 1;
+    }
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
 }
 
 fn keyword_or_ident(word: &str) -> Token {
