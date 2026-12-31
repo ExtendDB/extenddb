@@ -6,11 +6,12 @@
 TagResource, UntagResource and ListTagsOfResource refuse an ``arn:`` string
 with fewer than five colon-separated fields with ValidationException. The text
 names the first fault read left to right: no second colon, an empty partition,
-no third colon, an empty service, no fourth colon, no fifth colon. An empty partition or service is refused with five fields too. The check
-runs before the tags, the account and the IAM decision, but after the JSON
-types of the operation's members are read. Every expected
-response in this file was measured against DynamoDB in us-east-1 on
-2026-12-24, each request twice.
+no third colon, an empty service, no fourth colon, no fifth colon. An empty
+partition or service is refused with five fields too, before the table segment
+and stream label. The check runs before the tags, the account and the IAM
+decision, but after the JSON types of the operation's members are read. Every
+expected response in this file was measured against DynamoDB in us-east-1 on
+2026-12-24, 2026-12-30 or 2026-12-31, each request twice.
 
 REQ-TEST-001
 """
@@ -63,6 +64,10 @@ ROWS = [
     ("arn::::1:table/t", PARTITION),
     ("arn:aws:::1:table/t", VENDOR),
     ("arn::dynamodb:us-east-1:" + ACCT + ":table/t", PARTITION),
+    ("arn:aws:::1:table/a:b", VENDOR),
+    ("arn::::1:table/t!x", PARTITION),
+    ("arn:aws::us-east-1:" + ACCT + ":table/a b", VENDOR),
+    ("arn:aws:::1:table/t/stream/2026-12-31T00:00:00.000\u0000", VENDOR),
 ]
 
 CALLS = {

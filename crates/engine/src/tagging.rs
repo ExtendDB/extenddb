@@ -199,11 +199,14 @@ fn validate_arn_shape_and_account<'a>(
         )));
     }
 
-    // Fewer than five fields: the service names the first missing colon or
-    // empty field (the `arn:` prefix is checked above, so there is a text).
-    let Some(fields) = extenddb_core::arn::fields(arn) else {
-        let message = extenddb_core::arn::short_arn_fault(arn).unwrap_or_default();
-        return Err(DynamoDbError::ValidationException(message));
+    // Fewer than five fields, or an empty partition or service: the service
+    // names the first missing colon or empty field (`fields` is None only
+    // with fewer than five, which `short_arn_fault` always names).
+    let fault = extenddb_core::arn::short_arn_fault(arn);
+    let (Some(fields), None) = (extenddb_core::arn::fields(arn), &fault) else {
+        return Err(DynamoDbError::ValidationException(
+            fault.unwrap_or_default(),
+        ));
     };
     let resource = fields.resource;
 
@@ -530,6 +533,11 @@ mod tests {
             (
                 "arn:aws:dynamodb:us-east-1:444455556666",
                 "Fifth colon (namespace/relative-id delimiter) not found",
+            ),
+            ("arn::::1:table/t", "Partition must be non-empty"),
+            (
+                "arn:aws::us-east-1:444455556666:table/t",
+                "Vendor must be non-empty",
             ),
         ] {
             match validate_arn_shape_and_account(arn, "444455556666", "us-east-1") {
