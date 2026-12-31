@@ -110,7 +110,9 @@ async fn the_last_attempt_meets(tag: &str, sort_key: bool, gap: Gap) {
     let (result, ()) = tokio::join!(
         engine.put_item(key_info, item, false, None, &maps, None),
         async {
-            pause.reached().await;
+            tokio::time::timeout(std::time::Duration::from_secs(60), pause.reached())
+                .await
+                .expect("the put reached its last write");
             match gap {
                 Gap::Put => {
                     engine

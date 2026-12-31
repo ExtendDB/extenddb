@@ -81,8 +81,7 @@ impl CassandraEngine {
                 {
                     if message == LOST_RACE {
                         return Err(StorageError::Transient(format!(
-                            "{LOST_RACE} in {} attempts",
-                            TTL_CLAIM_MAX_RETRIES + 1
+                            "{LOST_RACE} on its last attempt"
                         )));
                     }
                     return Err(StorageError::TransactionConflict(message));
