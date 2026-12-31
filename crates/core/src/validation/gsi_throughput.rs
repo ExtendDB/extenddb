@@ -112,6 +112,7 @@ pub(super) fn validate_gsi_throughput_specified(
     for gsi in &gsis[..position] {
         validate_gsi_key_schema_list(
             input,
+            limits,
             std::slice::from_ref(gsi),
             refuse_repeated_key_attribute,
         )?;
