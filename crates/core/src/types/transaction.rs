@@ -135,7 +135,7 @@ pub struct TransactConditionCheck {
     #[serde(
         rename = "ExpressionAttributeValues",
         default,
-        deserialize_with = "crate::serde_helpers::deserialize_expression_values"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_expression_values"
     )]
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     /// Controls whether the existing item is returned in the cancellation reason.
@@ -167,7 +167,7 @@ pub struct TransactPut {
     #[serde(
         rename = "ExpressionAttributeValues",
         default,
-        deserialize_with = "crate::serde_helpers::deserialize_expression_values"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_expression_values"
     )]
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     /// Controls whether the existing item is returned in the cancellation reason.
@@ -199,7 +199,7 @@ pub struct TransactDelete {
     #[serde(
         rename = "ExpressionAttributeValues",
         default,
-        deserialize_with = "crate::serde_helpers::deserialize_expression_values"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_expression_values"
     )]
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     /// Controls whether the existing item is returned in the cancellation reason.
@@ -234,7 +234,7 @@ pub struct TransactUpdate {
     #[serde(
         rename = "ExpressionAttributeValues",
         default,
-        deserialize_with = "crate::serde_helpers::deserialize_expression_values"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_expression_values"
     )]
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     /// Controls whether the existing item is returned in the cancellation reason.

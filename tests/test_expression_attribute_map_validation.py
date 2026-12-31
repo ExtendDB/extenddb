@@ -217,46 +217,63 @@ class TestExpressionAttributeValuesEntries:
         assert resp["Count"] == 0
 
 
-
 KEY_FAULT = 'ExpressionAttributeValues contains invalid key: Syntax error; key: "b"'
 
-# (operation, request members that hold the expression and its values).
+# (operation, builder of the request body from a table name and the values).
 # Query still answers the value fault for a structure fault beside a malformed
 # key, where DynamoDB answers the key fault (#1169, #1432, #1102, #2785), so the
 # key-first tests use the write operations.
+def _transact(action, members):
+    return lambda table, values: {
+        "TransactItems": [
+            {action: {"TableName": table, **members, "ExpressionAttributeValues": values}}
+        ]
+    }
+
+
+def _single(members):
+    return lambda table, values: {
+        "TableName": table,
+        **members,
+        "ExpressionAttributeValues": values,
+    }
+
+
+_KEY = {"Key": {"pk": {"S": "k"}}}
+_ITEM = {"Item": {"pk": {"S": "k"}}}
+_CONDITION = {"ConditionExpression": "pk = :c"}
+_UPDATE = {"UpdateExpression": "SET x = :c"}
+
 VALUE_OPERATIONS = {
-    "PutItem": lambda values: {
-        "Item": {"pk": {"S": "k"}},
-        "ConditionExpression": "pk = :c",
-        "ExpressionAttributeValues": values,
-    },
-    "UpdateItem": lambda values: {
-        "Key": {"pk": {"S": "k"}},
-        "UpdateExpression": "SET x = :c",
-        "ExpressionAttributeValues": values,
-    },
-    "Query": lambda values: {
-        "KeyConditionExpression": "pk = :c",
-        "ExpressionAttributeValues": values,
-    },
+    "PutItem": _single({**_ITEM, **_CONDITION}),
+    "UpdateItem": _single({**_KEY, **_UPDATE}),
+    "DeleteItem": _single({**_KEY, **_CONDITION}),
+    "Query": _single({"KeyConditionExpression": "pk = :c"}),
+    "TransactWriteItems Put": _transact("Put", {**_ITEM, **_CONDITION}),
+    "TransactWriteItems Update": _transact("Update", {**_KEY, **_UPDATE}),
+    "TransactWriteItems Delete": _transact("Delete", {**_KEY, **_CONDITION}),
+    "TransactWriteItems ConditionCheck": _transact("ConditionCheck", {**_KEY, **_CONDITION}),
 }
 
-WRITE_OPERATIONS = ["PutItem", "UpdateItem"]
+WRITE_OPERATIONS = [name for name in VALUE_OPERATIONS if name != "Query"]
 
 
 def _values_message(dynamodb_client, hash_table, operation, values):
-    body = {"TableName": hash_table, **VALUE_OPERATIONS[operation](values)}
-    status, answer = client_post(dynamodb_client, operation, body)
+    body = VALUE_OPERATIONS[operation](hash_table, values)
+    status, answer = client_post(dynamodb_client, operation.split()[0], body)
     assert status == 400, answer
+    assert answer["__type"].endswith("#ValidationException"), answer
     return answer.get("message", answer.get("Message"))
 
 
 class TestValueContentFaultBeforeKey:
     """A content fault in a value is refused ahead of a malformed key.
 
-    Measured 2026-12-24 (us-east-1), PutItem, UpdateItem and Query, each body
-    sent twice, in both member orders. Any value with no datatype, several,
-    an unknown datatype or a null, at any depth, puts the key fault first.
+    Measured 2026-12-24 (us-east-1), PutItem, UpdateItem and Query, and
+    2026-12-30 DeleteItem and TransactWriteItems, each body sent twice, in both
+    member orders. Any value with no datatype, several, an unknown datatype or
+    a null, at any depth, puts the key fault first. So does a request whose
+    values reach JSON level 128.
     """
 
     @pytest.mark.parametrize("operation", list(VALUE_OPERATIONS))
@@ -309,3 +326,23 @@ class TestValueContentFaultBeforeKey:
     ):
         values = {"b": {"S": "p"}, ":c": {"SS": ["a", "a"]}, ":d": second}
         assert _values_message(dynamodb_client, hash_table, operation, values) == KEY_FAULT
+
+    @pytest.mark.parametrize("operation", list(VALUE_OPERATIONS))
+    @pytest.mark.parametrize("past_the_limit", [False, True])
+    def test_key_fault_first_from_json_level_128(
+        self, dynamodb_client, hash_table, operation, past_the_limit
+    ):
+        # Measured 2026-12-30 (us-east-1), each body twice: `:c` is a NULL of
+        # false inside maps. A top-level member has its values at level 2 and
+        # a TransactWriteItems action at level 5, so the key fault comes first
+        # from 63 maps there and from 61 maps in an action.
+        maps = (61 if operation.startswith("TransactWriteItems") else 63) - (not past_the_limit)
+        value = {"NULL": False}
+        for _ in range(maps):
+            value = {"M": {"k": value}}
+        values = {"b": {"S": "p"}, ":c": value}
+        message = _values_message(dynamodb_client, hash_table, operation, values)
+        if past_the_limit:
+            assert message == KEY_FAULT
+        else:
+            assert "Null attribute value types must have the value of true" in message
