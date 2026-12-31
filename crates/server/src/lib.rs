@@ -48,6 +48,7 @@ mod request_parse_equivalence_tests;
 mod request_parse_memory_tests;
 mod request_syntax;
 mod request_tags;
+mod request_utf8;
 mod response;
 mod run_to_completion;
 mod serve;
