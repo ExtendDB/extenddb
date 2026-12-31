@@ -18,6 +18,7 @@
 use std::ops::Range;
 
 use super::kind::ExpressionKind;
+use super::parser::{ConditionFault, parse_condition_classified};
 use super::tokenizer::{self, Token};
 use crate::error::DynamoDbError;
 
@@ -108,6 +109,42 @@ fn token_spans(source: &str, tokens: &[Token]) -> Option<Vec<Range<usize>>> {
         i = end;
     }
     Some(spans)
+}
+
+/// The byte offset in `source` where the token at `pos` starts, or `None`
+/// when the tokens do not line up with the source.
+fn token_start(source: &str, tokens: &[Token], pos: usize) -> Option<usize> {
+    token_spans(source, tokens)?.get(pos).map(|span| span.start)
+}
+
+/// The service's syntax error written at or after the call at `start` that
+/// [`ConditionFault::CallAtDepth`] refused, if there is one. The service has
+/// no depth limit and reports it first (measured 2026-12-31: `NOT` x150
+/// `foo(a) = :w AND name = :w AND` answers token "<EOF>", near "AND").
+///
+/// The parse that refused the call met no syntax error before it, and a
+/// `NOT` there only wraps the condition after it, so the tokens are parsed
+/// again without the `NOT`s before the call and one level deeper.
+#[must_use]
+pub fn syntax_error_after_call(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    max_depth: usize,
+) -> Option<DynamoDbError> {
+    let offset = token_start(source, tokens, start)?;
+    let mut rest: Vec<Token> = tokens[..start]
+        .iter()
+        .filter(|token| **token != Token::Not)
+        .cloned()
+        .collect();
+    let mut text: String = rest.iter().map(|token| token_text(token) + " ").collect();
+    text.push_str(&source[offset..]);
+    rest.extend_from_slice(&tokens[start..]);
+    match parse_condition_classified(&rest, &text, max_depth.saturating_add(1)) {
+        Err(ConditionFault::Syntax(err)) => Some(err),
+        _ => None,
+    }
 }
 
 /// Build the service's syntax error for the token at `pos` (or `<EOF>` when

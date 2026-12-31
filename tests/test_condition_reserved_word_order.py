@@ -6,12 +6,14 @@
 Amazon DynamoDB reads a ConditionExpression or FilterExpression in written
 order and reports the first fault it meets: an undefined #name, an undefined
 :value, an operand of the wrong type, an unknown function, or a bare reserved
-word used as an attribute name. A syntax error that ExtendDB words as the
-service does comes before all of them; for a shape the ExtendDB parser words
-its own way, the reserved word is still reported first. Each
-row was sent to DynamoDB twice in us-east-1 on 2026-12-25, as PutItem,
-UpdateItem, DeleteItem, Scan, Query and TransactWriteItems, and every send of a
-row got the same answer on every operation.
+word used as an attribute name. A syntax error comes before all of them,
+wherever it is written, and past the depth limit too. For a parenthesized
+operand, which the service reads and the ExtendDB parser refuses (#1507), the
+reserved word is still reported first. Each row was sent to DynamoDB twice in
+us-east-1 on 2026-12-25 or, for the syntax error rows after `name = :w AND`
+and the rows that end after a deep call, on 2026-12-31, as PutItem,
+UpdateItem, DeleteItem, Scan, Query and TransactWriteItems, and every send of
+a row got the same answer on every operation.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -43,6 +45,8 @@ BOOL_ORDER = (
 )
 INDEX = "List index is not within the allowable range; index: [2147483648]"
 DEEP = "NOT " * 150
+EOF_AND = 'Syntax error; token: "<EOF>", near: "AND"'
+EMPTY_CALL = 'Syntax error; token: ")", near: "()"'
 PARENS = "(" * 100 + "a = :w" + ")" * 100
 ROWS = [
     ("#u = :w AND name = :w", UNDEFINED_NAME),
@@ -77,7 +81,14 @@ ROWS = [
     (f"name = :w AND {DEEP}foo(a) = :w", RESERVED),
     (f"{DEEP}foo(name) = :w", RESERVED),
     (f"{DEEP}foo(a) = :w AND name = :w", "Invalid function name; function: foo"),
-    ("name = :w AND", 'Syntax error; token: "<EOF>", near: "AND"'),
+    ("name = :w AND", EOF_AND),
+    ("name = :w AND foo()", EMPTY_CALL),
+    ("attribute_exists(name) AND attribute_exists()", EMPTY_CALL),
+    ("name = :w AND l[01] = :w", 'Syntax error; token: "1", near: "01]"'),
+    ("a = :w AND name[00] = :w", 'Syntax error; token: "0", near: "00]"'),
+    (f"{DEEP}foo(a) = :w AND name = :w AND", EOF_AND),
+    (f"name = :w AND {DEEP}foo(a) = :w AND", EOF_AND),
+    (f"{DEEP}foo(a) = :w AND (name = :w", 'Syntax error; token: "<EOF>", near: ":w"'),
     (f"name = :w AND {PARENS}", "The expression has redundant parentheses;"),
     (f"{PARENS} AND name = :w", "The expression has redundant parentheses;"),
 ]

@@ -48,9 +48,15 @@ pub enum ConditionFault {
     /// crosses it, and a parenthesised operand.
     Other(DynamoDbError),
     /// A call that crosses the depth limit and is refused by its name.
-    /// `end` is the token index after the call's closing parenthesis, so a
-    /// caller can check the words written up to there first.
-    CallAtDepth { err: DynamoDbError, end: usize },
+    /// `start` is the token index of the call's name and `end` the index
+    /// after its closing parenthesis, so a caller can check a syntax error
+    /// after it (see [`syntax_error_after_call`]) and the words written up to
+    /// there first.
+    CallAtDepth {
+        err: DynamoDbError,
+        start: usize,
+        end: usize,
+    },
 }
 
 impl From<ConditionFault> for DynamoDbError {
@@ -414,7 +420,11 @@ fn parse_operand(
                     check_condition_call_name(name, true, ExpressionKind::Condition).map_err(
                         |err| {
                             let end = call_end(tokens, *pos + 1);
-                            ConditionFault::CallAtDepth { err, end }
+                            ConditionFault::CallAtDepth {
+                                err,
+                                start: *pos,
+                                end,
+                            }
                         },
                     )?;
                     return Err(validation_err(
