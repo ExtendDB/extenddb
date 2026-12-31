@@ -124,8 +124,10 @@ pub(crate) async fn handle_compared_transact_write_items(
     //      Delete, only with a ConditionExpression) and of its key or item, a
     //      Put's item nesting, the nesting of the item's
     //      ExpressionAttributeValues (with the same exception), expression
-    //      grammar, the semantic walk, unused names and values, then for a
-    //      Put the item size (top-level ValidationException),
+    //      grammar, the semantic walk, the operator count of each condition,
+    //      the UpdateExpression, unused names and values, the size of the
+    //      condition with its names and values, then for a Put the item size
+    //      (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the
@@ -692,11 +694,18 @@ fn parse_write_expressions(
         )?),
         None => None,
     };
-    // Then the size of the condition with its names and values. A member's
-    // operator count is missing (#1045). The service counts the operators
-    // first, so until the count lands this check answers a member that the
-    // service refuses for its operator count (measured 2026-12-15).
-    if let Some(expr) = condition_expression {
+    // Then the operator count, as on PutItem: after the semantic pass, so an
+    // undefined value anywhere in a condition over the cap answers the value,
+    // and ahead of the UpdateExpression, the unused names and values, the
+    // condition size and every table lookup (measured 2026-12-24, each
+    // request twice). Then the size of the condition with its names and
+    // values (measured 2026-12-15).
+    if let (Some(cond), Some(expr)) = (&condition, condition_expression) {
+        extenddb_core::expression::validate_operator_count(
+            cond,
+            ExpressionKind::Condition,
+            limits.max_expression_operators,
+        )?;
         extenddb_core::expression::check_resolved_expression_size(
             expr,
             &maps,
