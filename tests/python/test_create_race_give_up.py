@@ -81,25 +81,28 @@ def losing_table(dynamodb_client, is_extenddb):
         ],
         BillingMode="PAY_PER_REQUEST",
     )
-    wait_for_active(dynamodb_client, name)
-    table_id = dynamodb_client.describe_table(TableName=name)["Table"]["TableId"]
-    function = f"lose_{table_id.replace('-', '_')}"
-    conn = psycopg2.connect(f"{PG_ADMIN}/{_data_db()}")
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute(
-            f"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-            "IF position('lose' in NEW.pk) > 0 THEN RETURN NULL; END IF; RETURN NEW; END $$; "
-            f'CREATE TRIGGER {function} BEFORE INSERT ON "_ddb_{table_id}" '
-            f"FOR EACH ROW EXECUTE FUNCTION {function}()"
-        )
+    conn = None
+    function = None
     try:
+        wait_for_active(dynamodb_client, name)
+        table_id = dynamodb_client.describe_table(TableName=name)["Table"]["TableId"]
+        conn = psycopg2.connect(f"{PG_ADMIN}/{_data_db()}")
+        conn.autocommit = True
+        function = f"lose_{table_id.replace('-', '_')}"
+        with conn.cursor() as cur:
+            cur.execute(
+                f"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "IF position('lose' in NEW.pk) > 0 THEN RETURN NULL; END IF; RETURN NEW; END $$; "
+                f'CREATE TRIGGER {function} BEFORE INSERT ON "_ddb_{table_id}" '
+                f"FOR EACH ROW EXECUTE FUNCTION {function}()"
+            )
         yield name
     finally:
         dynamodb_client.delete_table(TableName=name)
-        with conn.cursor() as cur:
-            cur.execute(f"DROP FUNCTION IF EXISTS {function}() CASCADE")
-        conn.close()
+        if conn is not None:
+            with conn.cursor() as cur:
+                cur.execute(f"DROP FUNCTION IF EXISTS {function}() CASCADE")
+            conn.close()
 
 
 def _code(exc: ClientError) -> tuple[int, str]:

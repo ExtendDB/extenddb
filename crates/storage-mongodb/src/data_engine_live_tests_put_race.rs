@@ -8,7 +8,8 @@
 //! transaction path a put that loses the race to another put gets a write
 //! conflict instead, and the duplicate-key arm meets only a document that
 //! holds the `_id` without matching the key filter, which is the document
-//! these tests insert.
+//! these tests insert. A put that gives up answers `Transient` only when no
+//! such document holds the `_id` any more (`create_race_give_up`).
 //!
 //! The tests read the replica set URI from `EXTENDDB_TEST_MONGODB_URI` and are
 //! `#[ignore]`d, like the tests in the parent module.
@@ -18,10 +19,11 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
 
-use super::super::TRANSIENT_RETRY_ATTEMPTS;
+use super::super::create_race::create_race_give_up;
 use super::{finish, item_key, s, scratch_engine, table, with};
 use crate::MongoEngine;
-use crate::data::{data_collection_name, document_to_item, item_to_document};
+use crate::data::stored::StoredDoc;
+use crate::data::{data_collection_name, document_to_item, item_to_document, pk_filter};
 
 /// Key info for a table with a string hash key `pk`. The GSI cache is set so
 /// that an unconditional put takes the sessionless path (`has_gsi` false) or
@@ -53,15 +55,16 @@ fn document_id(item: &Item, key_info: &TableKeyInfo) -> Bson {
 }
 
 /// An unconditional `PutItem` whose insert keeps colliding on `_id` retries for
-/// the whole retry budget, then gives up with the create race error, on the
-/// sessionless path and on the transaction path.
+/// the whole retry budget, then gives up with `Internal` naming the document
+/// that holds the `_id`, on the sessionless path and on the transaction path.
 ///
 /// A document that holds the item's `_id` under a different `pk` makes every
 /// attempt collide: the put's filter on `pk` finds no item, and its insert
-/// raises the duplicate-key error. The obstructing document stays as it was.
+/// raises the duplicate-key error. No retry clears that, so it is not a lost
+/// create race. The obstructing document stays as it was.
 #[tokio::test]
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
-async fn live_unconditional_put_retries_a_lost_create_race_and_then_gives_up() {
+async fn live_unconditional_put_that_meets_another_key_on_its_id_gives_up_internal() {
     let engine = scratch_engine().await;
     let maps = ExpressionMaps::default();
     for (table_id, has_gsi) in [("sessionless-put", false), ("transaction-put", true)] {
@@ -79,13 +82,16 @@ async fn live_unconditional_put_retries_a_lost_create_race_and_then_gives_up() {
             .put_item_impl(&key_info, item, true, None, &maps, None)
             .await;
 
-        let want = format!("could not create the item after {TRANSIENT_RETRY_ATTEMPTS} attempts");
+        let want = format!(
+            "PutItem could not create the item: the document with _id {id} holds the key fields \
+             {{ \"pk\": \"another-key\" }}"
+        );
         match res {
-            Err(StorageError::Transient(msg)) => assert!(
+            Err(StorageError::Internal(msg)) => assert!(
                 msg.contains(&want),
-                "{table_id}: want the create race error, got: {msg}"
+                "{table_id}: want the error naming the document, got: {msg}"
             ),
-            other => panic!("{table_id}: want the create race error, got: {other:?}"),
+            other => panic!("{table_id}: want the error naming the document, got: {other:?}"),
         }
         assert_eq!(
             coll.count_documents(doc! {}).await.expect("count"),
@@ -185,6 +191,60 @@ async fn live_unconditional_put_that_lost_a_create_race_succeeds_on_a_later_atte
                 "{table_id}: stored item"
             );
         }
+    }
+    finish(engine).await;
+}
+
+/// The error a write gives up with after every attempt met a duplicate key on
+/// `_id`, by what holds the `_id` when it gives up: nothing, or the item under
+/// its own key, means each attempt lost the create race to a writer that
+/// created the item (and a delete that removed it), so the error is
+/// `Transient`; a document under another key is `Internal` and named.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_create_race_give_up_answers_transient_only_for_a_lost_race() {
+    let engine = scratch_engine().await;
+    let key_info = hash_table(&engine, "give-up", false);
+    let item = item_with_w("new");
+    let id = document_id(&item, &key_info);
+    let key_filter = pk_filter(&item, &key_info.key_schema, &key_info.attribute_definitions)
+        .expect("key filter");
+    let coll = engine
+        .data_db
+        .collection::<StoredDoc>(&data_collection_name("give-up"));
+    let raw = coll.clone_with_type::<Document>();
+    let give_up = || create_race_give_up(&coll, &id, &key_filter, "PutItem", 7);
+    let lost_race = "PutItem could not create the item after 7 attempts: each insert lost the \
+                     create race to a concurrent writer";
+
+    match give_up().await {
+        StorageError::Transient(msg) => assert_eq!(msg, lost_race, "no document holds the _id"),
+        other => panic!("no document holds the _id: want Transient, got {other:?}"),
+    }
+
+    raw.insert_one(stored_document(&item_with_w("winner"), &key_info))
+        .await
+        .expect("insert the winner's item");
+    match give_up().await {
+        StorageError::Transient(msg) => assert_eq!(msg, lost_race, "the item holds the _id"),
+        other => panic!("the item holds the _id: want Transient, got {other:?}"),
+    }
+
+    raw.replace_one(
+        doc! { "_id": id.clone() },
+        doc! { "_id": id.clone(), "pk": "another-key", "item_data": {} },
+    )
+    .await
+    .expect("replace with a document under another key");
+    match give_up().await {
+        StorageError::Internal(msg) => assert_eq!(
+            msg,
+            format!(
+                "PutItem could not create the item: the document with _id {id} holds the key \
+                 fields {{ \"pk\": \"another-key\" }}, not the item's key fields {key_filter}"
+            )
+        ),
+        other => panic!("another key holds the _id: want Internal, got {other:?}"),
     }
     finish(engine).await;
 }

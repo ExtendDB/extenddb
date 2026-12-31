@@ -544,7 +544,15 @@ impl MongoEngine {
                     Err(e) => return Err(StorageError::Internal(e.to_string())),
                 }
             }
-            return Err(create_race_exhausted(TRANSIENT_RETRY_ATTEMPTS));
+            let id = new_doc.get("_id").cloned().unwrap_or(bson::Bson::Null);
+            return Err(create_race::create_race_give_up(
+                &coll,
+                &id,
+                &key_filter,
+                "PutItem",
+                TRANSIENT_RETRY_ATTEMPTS,
+            )
+            .await);
         }
 
         let mut session = self
@@ -665,9 +673,10 @@ impl MongoEngine {
                     // item's `_id` without matching the key filter. It runs
                     // the transaction again with the backoff of a write
                     // conflict and counts the attempt against
-                    // `TRANSIENT_RETRY_ATTEMPTS`, and the put gives up with
-                    // the create race error once that many attempts have met
-                    // such a document.
+                    // `TRANSIENT_RETRY_ATTEMPTS`. Once that many attempts
+                    // have met such a document, the put gives up with the
+                    // error `create_race_give_up` picks: `Internal`, naming
+                    // the document, while it still holds the `_id`.
                     let old_doc = match coll
                         .find_one_and_replace(key_filter.clone(), StoredDoc(new_doc))
                         .with_options(opts)
@@ -725,11 +734,25 @@ impl MongoEngine {
                         // A duplicate key on `_id` counts against the create
                         // race budget: a put that has met a document holding
                         // the item's `_id` this many times is not waiting out
-                        // contention on an item, so it gives up here with the
-                        // create race error rather than spending the
-                        // contention budget.
+                        // contention on an item, so it gives up here rather
+                        // than spending the contention budget.
                         if lost_create_races >= TRANSIENT_RETRY_ATTEMPTS {
-                            return Err(create_race_exhausted(lost_create_races));
+                            let id = item_to_document(
+                                &item,
+                                &key_info.key_schema,
+                                &key_info.attribute_definitions,
+                            )?
+                            .get("_id")
+                            .cloned()
+                            .unwrap_or(bson::Bson::Null);
+                            return Err(create_race::create_race_give_up(
+                                &coll,
+                                &id,
+                                &key_filter,
+                                "PutItem",
+                                lost_create_races,
+                            )
+                            .await);
                         }
                     }
                     backoff_sleep(attempt).await;
@@ -4171,23 +4194,6 @@ pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
         )
 }
 
-/// The error when every attempt of an unconditional `PutItem` lost the create
-/// race: on the sessionless path, each attempt found no item, and its insert
-/// hit an item another writer created, which was deleted again before the
-/// next attempt read it; on the transaction path, `TRANSIENT_RETRY_ATTEMPTS`
-/// attempts met a document that holds the item's `_id` without matching the
-/// key filter.
-/// `attempt` is the number of attempts made. No attempt wrote, so the error is
-/// `Transient` (HTTP 503, which the SDKs retry, and a BatchWriteItem request
-/// left in `UnprocessedItems`), with the message the `PostgreSQL` backend
-/// returns when its own retries of this race run out.
-fn create_race_exhausted(attempt: u32) -> StorageError {
-    StorageError::Transient(format!(
-        "PutItem could not create the item after {attempt} attempts: each insert lost the \
-         create race to a concurrent writer"
-    ))
-}
-
 /// Whether the contention retry loop of a request that entered it at
 /// `started` must stop before running attempt number `attempt`, given the
 /// `deadline` the engine carries.
@@ -4662,6 +4668,9 @@ mod restore_backfill;
 
 #[path = "data_engine_update_create.rs"]
 mod update_create;
+
+#[path = "data_engine_create_race.rs"]
+mod create_race;
 
 #[cfg(test)]
 #[path = "data_engine_live_tests.rs"]
