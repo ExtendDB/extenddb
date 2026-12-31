@@ -428,10 +428,9 @@ pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Val
     {
         return;
     }
-    // A body that does not parse as sent is read with its numbers rewritten
-    // and each dropped `.` kept as `.0`, so the text still names a decimal.
-    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?));
-    let Some(texts) = texts else { return };
+    let Some(texts) = member_texts_as_read(body) else {
+        return;
+    };
     for &name in checked {
         if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
             && let Value::Number(n) = member
@@ -446,6 +445,15 @@ pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Val
             }
         }
     }
+}
+
+/// The text of each member of the object `body`. A body that does not parse
+/// as sent is read with its numbers rewritten and each dropped `.` kept as
+/// `.0`, so the text still names a decimal.
+pub(crate) fn member_texts_as_read(
+    body: &[u8],
+) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+    member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?))
 }
 
 /// The text of each member of the object `body`, without reading the members.

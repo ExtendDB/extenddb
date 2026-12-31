@@ -39,13 +39,13 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
+mod serialization_fault;
 pub use backup_requests::{
     check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
 };
+pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
-mod serialization_fault;
-pub use serialization_fault::is_serialization_fault;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
@@ -57,7 +57,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
-pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
+pub use expected::{
+    EXISTS_AND_OPERATOR, LIST_WITHOUT_OPERATOR, NO_VALUE_WITH_EXISTS_NULL,
+    NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE, older_form_expected_fault,
+};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
