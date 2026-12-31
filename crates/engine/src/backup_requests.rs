@@ -536,6 +536,9 @@ pub(crate) use table_name::create_backup_table_name;
 // `pitr::table_name_member` and `pitr::check_restore_table_name`.
 pub(crate) mod pitr;
 
+mod member_types;
+pub use member_types::check_create_backup_member_types;
+
 pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
