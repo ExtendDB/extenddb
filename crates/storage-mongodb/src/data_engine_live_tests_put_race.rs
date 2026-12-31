@@ -248,3 +248,35 @@ async fn live_create_race_give_up_answers_transient_only_for_a_lost_race() {
     }
     finish(engine).await;
 }
+
+/// On a table with a sort key, a document that holds the item's `_id` under
+/// the item's partition key and another sort key is `Internal`, because the
+/// holder check compares every key field.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_create_race_give_up_compares_the_sort_key() {
+    let engine = scratch_engine().await;
+    let key_info = table(&engine, "give-up-range", true);
+    let item = with(item_key(true), "w", s("new"));
+    let id = document_id(&item, &key_info);
+    let key_filter = pk_filter(&item, &key_info.key_schema, &key_info.attribute_definitions)
+        .expect("key filter");
+    let pk = key_filter.get("pk").cloned().expect("filter has pk");
+    let coll = engine
+        .data_db
+        .collection::<StoredDoc>(&data_collection_name("give-up-range"));
+    coll.clone_with_type::<Document>()
+        .insert_one(
+            doc! { "_id": id.clone(), "pk": pk, "sk_s": "another-sort-key", "item_data": {} },
+        )
+        .await
+        .expect("insert a document under another sort key");
+    match create_race_give_up(&coll, &id, &key_filter, "PutItem", 7).await {
+        StorageError::Internal(msg) => assert!(
+            msg.contains("\"sk_s\": \"another-sort-key\""),
+            "the message names the holder's sort key: {msg}"
+        ),
+        other => panic!("another sort key holds the _id: want Internal, got {other:?}"),
+    }
+    finish(engine).await;
+}

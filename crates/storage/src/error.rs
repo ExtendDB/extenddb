@@ -110,7 +110,8 @@ pub enum StorageError {
     /// gives up on the create race, which writes nothing: PutItem on MongoDB
     /// and PostgreSQL, UpdateItem on PostgreSQL, and UpdateItem on MongoDB on
     /// its path without a transaction. That path needs no `ConditionExpression`,
-    /// no `ReturnValues` that needs the old image, no stream, a fresh "no GSI"
+    /// no `ReturnValues` that needs the old image, no `ReturnConsumedCapacity`
+    /// other than `NONE`, no stream, a fresh "no GSI"
     /// in the GSI cache (recorded only by a write that ran in a transaction),
     /// plain key attribute names and an update that builds as a native
     /// document (`update_item_impl` in the MongoDB backend); the transaction
