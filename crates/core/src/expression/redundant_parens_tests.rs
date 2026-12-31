@@ -166,6 +166,7 @@ fn a_syntax_error_after_the_group_is_not_redundant_parentheses() {
         "a = :v AND ((b)) OR $",
         "((a.b)) AND $",
         "(((a)) AND $",
+        "((a)) attribute_exists(b) $",
     ];
     let update = [
         "SET a = (((:v)) , b = :w $",
