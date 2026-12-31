@@ -416,8 +416,14 @@ pub(crate) async fn sync_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<(), StorageError> {
-    let system_default_delay =
-        delay_behind_queue(tx, base_key_schema, old_item, new_item, system_default_delay).await?;
+    let system_default_delay = delay_behind_queue(
+        tx,
+        base_key_schema,
+        old_item,
+        new_item,
+        system_default_delay,
+    )
+    .await?;
     let base_sks = all_sort_key_info(base_key_schema, attr_defs);
     for idx in indexes {
         if idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0 {

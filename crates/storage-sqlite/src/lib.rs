@@ -176,8 +176,6 @@ mod data;
 #[cfg(test)]
 mod delete_during_ttl_build_tests;
 
-#[cfg(test)]
-mod index_queue_order_tests;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
@@ -187,6 +185,8 @@ mod describe_pause;
 mod describe_status_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod dev_bootstrap_tests;
+#[cfg(test)]
+mod index_queue_order_tests;
 // wasm32 calls only `prepare`, which sets no mode there; the module compiles
 // its other items off wasm32.
 mod file_mode;

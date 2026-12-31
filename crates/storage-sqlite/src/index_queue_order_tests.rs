@@ -77,12 +77,26 @@ async fn a_switch_to_zero_queues_behind_rows_already_queued_for_the_key() {
     set_delay(&engine, "0").await;
     // Key a: overwritten without `g`, so the index must hold no row for it.
     engine
-        .put_item(&key_info, item(r#"{"pk":{"S":"a"}}"#), false, None, &maps, None)
+        .put_item(
+            &key_info,
+            item(r#"{"pk":{"S":"a"}}"#),
+            false,
+            None,
+            &maps,
+            None,
+        )
         .await
         .expect("put at zero");
     // Key b: deleted, so the index must hold no row for it.
     engine
-        .delete_item(&key_info, &item(r#"{"pk":{"S":"b"}}"#), false, None, &maps, None)
+        .delete_item(
+            &key_info,
+            &item(r#"{"pk":{"S":"b"}}"#),
+            false,
+            None,
+            &maps,
+            None,
+        )
         .await
         .expect("delete at zero");
 
