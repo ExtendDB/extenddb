@@ -14,6 +14,7 @@ and the count. DeleteTable's answer carries neither (measured on 19 Nov 2026).
 
 from __future__ import annotations
 
+import os
 import time
 
 import pytest
@@ -53,6 +54,14 @@ def decreases(dynamodb_client):
             wait_for_active(ddb, name, timeout=300)
             settled = ddb.describe_table(TableName=name)["Table"]
             steps[step] = {"sent": sent, "response": response, "settled": settled}
+        for step, members in [
+            ("to_on_demand", {"BillingMode": "PAY_PER_REQUEST"}),
+            ("back", {"BillingMode": "PROVISIONED", **_units(10, 3)}),
+        ]:
+            response = ddb.update_table(TableName=name, **members)["TableDescription"]
+            wait_for_active(ddb, name, timeout=300)
+            settled = ddb.describe_table(TableName=name)["Table"]
+            steps[step] = {"response": response, "settled": settled}
         steps["deleted"] = ddb.delete_table(TableName=name)["TableDescription"]
         wait_for_deleted(ddb, name)
         yield steps
@@ -77,12 +86,17 @@ def _stamp(throughput: dict, member: str):
         ("lower_write_raise_read", 3, "lower_read"),
     ],
 )
-def test_a_decrease_is_stamped_at_once_and_counted_once_active(decreases, step, count, previous):
+def test_a_decrease_is_stamped_at_once_and_counted_once_active(
+    decreases, is_extenddb, step, count, previous
+):
     sent = decreases[step]["sent"]
     response = decreases[step]["response"]["ProvisionedThroughput"]
     settled = decreases[step]["settled"]["ProvisionedThroughput"]
-    assert decreases[step]["response"]["TableStatus"] == "UPDATING"
-    assert response["NumberOfDecreasesToday"] == count - 1
+    status = decreases[step]["response"]["TableStatus"]
+    if not is_extenddb:
+        assert status == "UPDATING"
+    # ExtendDB's window can end before the answer is sent, and then the count is already in it.
+    assert response["NumberOfDecreasesToday"] == (count - 1 if status == "UPDATING" else count)
     assert settled["NumberOfDecreasesToday"] == count
     for throughput in (response, settled):
         assert sent - CLOCK_SLACK_SECONDS <= _stamp(throughput, "LastDecreaseDateTime") <= time.time()
@@ -108,3 +122,15 @@ def test_delete_table_answers_no_decrease(decreases):
     throughput = decreases["deleted"]["ProvisionedThroughput"]
     assert "LastDecreaseDateTime" not in throughput
     assert throughput["NumberOfDecreasesToday"] == 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "") == "mongodb",
+    reason="a switch to PAY_PER_REQUEST clears the decrease members on MongoDB (#1198)",
+)
+def test_a_switch_to_on_demand_and_back_keeps_the_decrease_and_the_count(decreases):
+    before = decreases["raise_both"]["settled"]["ProvisionedThroughput"]
+    for step in ("to_on_demand", "back"):
+        throughput = decreases[step]["settled"]["ProvisionedThroughput"]
+        assert throughput["LastDecreaseDateTime"] == before["LastDecreaseDateTime"], step
+        assert throughput["NumberOfDecreasesToday"] == 3, step

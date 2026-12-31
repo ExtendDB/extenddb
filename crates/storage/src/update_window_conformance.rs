@@ -27,6 +27,19 @@
 //! - A -1 is stored as absent.
 //! - A `PROVISIONED` table that holds ceilings holds none once it switches to
 //!   `PAY_PER_REQUEST`.
+//!
+//! Decreases (`LastDecreaseDateTime` and `NumberOfDecreasesToday`), on a table
+//! named `<prefix>n`:
+//!
+//! - With a delay of 0, each request that lowers a unit stamps the instant and
+//!   counts once, a request that lowers one unit and raises the other stamps
+//!   both instants, and a raise keeps the instant and the count.
+//! - Of two decreases sent at the same moment with a delay of 0, each one
+//!   that answers success counts, and the other gets the same
+//!   `ResourceInUseException` text, [`DECREASE_PAIRS`] times in a row. No count
+//!   is lost.
+//! - With a delay of 3600, the latest decrease is stamped and not counted
+//!   until its window ends.
 
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
@@ -46,10 +59,14 @@ pub const CONCURRENT: i64 = 8;
 /// moment.
 pub const ON_DEMAND_PAIRS: i64 = 25;
 
+/// The pairs of decreases sent at the same moment with a delay of 0.
+pub const DECREASE_PAIRS: i64 = 12;
+
 /// Writes `control_plane_delay_seconds` in the backend's settings.
 pub type SetDelay<'a> = &'a (dyn Fn(&'static str) -> BoxFuture<'static, ()> + Sync);
 
-/// Run the check on tables named `<prefix>p` and `<prefix>d` of `account_id`.
+/// Run the check on tables named `<prefix>p`, `<prefix>d`, `<prefix>n`,
+/// `<prefix>o` and `<prefix>c` of `account_id`.
 pub async fn run(
     engine: &dyn TableEngine,
     account_id: &str,
@@ -153,7 +170,7 @@ pub async fn run(
         TableStatus::Active,
         "DeletionProtectionEnabled"
     );
-    decreases(engine, account_id, &format!("{prefix}c"), set_delay).await;
+    decreases(engine, account_id, &format!("{prefix}n"), set_delay).await;
     set_delay("0").await;
     on_demand_ceilings(engine, account_id, prefix).await;
 }
@@ -282,6 +299,43 @@ async fn decreases(
         (3, last)
     );
 
+    // With no window, of two requests that each lower a unit and are sent at
+    // the same moment each one that answers success counts, and the other is
+    // refused as a change in a window. No count is lost. Each request lowers a
+    // unit whichever runs first. A midnight UTC inside a trial restarts the
+    // count and fails it; shortcut: not guarded, a trial lasts milliseconds.
+    let iops = format!(
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: {table}"
+    );
+    for trial in 0..DECREASE_PAIRS {
+        let before = counts(&describe(engine, account_id, table).await).0;
+        let answers = join_all(
+            [units(9, 3), units(10, 2)]
+                .map(|members| async move { update(engine, account_id, table, &members).await }),
+        )
+        .await;
+        let mut applied = 0;
+        for answer in &answers {
+            match answer {
+                Ok(_) => applied += 1,
+                Err(StorageError::IndexesInUse(m)) if *m == iops => {}
+                Err(e) => panic!("trial {trial}: {e:?}"),
+            }
+        }
+        assert!(applied >= 1, "trial {trial}: {answers:?}");
+        assert_eq!(
+            counts(&describe(engine, account_id, table).await).0,
+            before + applied,
+            "trial {trial}: concurrent decreases with no window: {answers:?}"
+        );
+        update(engine, account_id, table, &units(10, 3))
+            .await
+            .expect("a raise between trials");
+    }
+    let (counted, stamp) = counts(&describe(engine, account_id, table).await);
+    last = stamp;
+
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     set_delay("3600").await;
     let lowered = update(engine, account_id, table, &units(2, 2))
@@ -289,10 +343,10 @@ async fn decreases(
         .expect("a decrease sent with a window of 3600 s");
     assert_eq!(lowered.table_status, TableStatus::Updating);
     let (count, stamp) = counts(&lowered);
-    assert_eq!((count, stamp > last), (3, true), "the response");
+    assert_eq!((count, stamp > last), (counted, true), "the response");
     assert_eq!(
         counts(&describe(engine, account_id, table).await).0,
-        3,
+        counted,
         "inside the window"
     );
 }

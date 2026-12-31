@@ -96,12 +96,29 @@ impl TableThroughputRecord {
         requested: &ProvisionedThroughput,
         updating_until: Option<f64>,
     ) -> Self {
+        Self::for_update_at(
+            stored,
+            was_provisioned,
+            requested,
+            updating_until,
+            epoch_seconds_now(),
+        )
+    }
+
+    /// [`Self::for_update`] for a request sent at `now`, epoch seconds.
+    #[must_use]
+    pub fn for_update_at(
+        stored: Option<Self>,
+        was_provisioned: bool,
+        requested: &ProvisionedThroughput,
+        updating_until: Option<f64>,
+        now: f64,
+    ) -> Self {
         let before = stored.filter(|_| was_provisioned).unwrap_or_default();
         // The decrease members outlive a switch to and from `PAY_PER_REQUEST`.
         let decreased = stored.unwrap_or_default();
         let raises = requested.read_capacity_units > before.read_capacity_units
             || requested.write_capacity_units > before.write_capacity_units;
-        let now = epoch_seconds_now();
         let stamp = Some((now * 1000.0).round() / 1000.0);
         let lowers = requested.read_capacity_units < before.read_capacity_units
             || requested.write_capacity_units < before.write_capacity_units;
@@ -244,37 +261,40 @@ mod tests {
         }
     }
 
+    /// Noon UTC on day 20 000. Each test passes its own request instants, so
+    /// no run depends on the time of day.
+    const NOON: f64 = 20_000.0 * 86_400.0 + 43_200.0;
+    const DAY: i64 = 20_000;
+
+    fn update(stored: TableThroughputRecord, to: (i64, i64), now: f64) -> TableThroughputRecord {
+        TableThroughputRecord::for_update_at(Some(stored), true, &units(to.0, to.1), None, now)
+    }
+
+    fn created(read: i64, write: i64) -> TableThroughputRecord {
+        TableThroughputRecord {
+            read_capacity_units: read,
+            write_capacity_units: write,
+            ..TableThroughputRecord::default()
+        }
+    }
+
     /// Three decreases on one day count 1, 2 and 3 once each window ends. A
     /// mixed request counts once, a raise keeps the count and the instant, and
     /// a new UTC day starts the count again.
     #[test]
     fn decreases_are_stamped_and_counted_per_day() {
-        let created = TableThroughputRecord {
-            read_capacity_units: 5,
-            write_capacity_units: 7,
-            ..TableThroughputRecord::default()
-        };
-        let first = TableThroughputRecord::for_update(Some(created), true, &units(4, 6), None);
+        let first = update(created(5, 7), (4, 6), NOON);
         assert_eq!(first.decreases_today, 1);
-        assert!(first.last_decrease_date_time.is_some());
-        assert_eq!(
-            first
-                .description(epoch_seconds_now() + 1.0)
-                .number_of_decreases_today,
-            1
-        );
+        assert_eq!(first.last_decrease_date_time, Some(NOON));
+        assert_eq!(first.description(NOON + 1.0).number_of_decreases_today, 1);
         assert_eq!(first.last_increase_date_time, None);
-        let second = TableThroughputRecord::for_update(Some(first), true, &units(3, 6), None);
-        let mixed = TableThroughputRecord::for_update(Some(second), true, &units(9, 2), None);
+        let second = update(first, (3, 6), NOON + 10.0);
+        let mixed = update(second, (9, 2), NOON + 20.0);
         assert_eq!(mixed.decreases_today, 3);
-        assert!(mixed.last_increase_date_time.is_some());
-        assert_eq!(mixed.last_decrease_date_time, mixed.last_increase_date_time);
-        let raised = TableThroughputRecord::for_update(Some(mixed), true, &units(10, 3), None);
-        let now = epoch_seconds_now() + 1.0;
-        assert_eq!(
-            raised.last_decrease_date_time,
-            mixed.last_decrease_date_time
-        );
+        assert_eq!(mixed.last_increase_date_time, Some(NOON + 20.0));
+        let raised = update(mixed, (10, 3), NOON + 30.0);
+        assert_eq!(raised.last_decrease_date_time, Some(NOON + 20.0));
+        let now = NOON + 31.0;
         assert_eq!(raised.description(now).number_of_decreases_today, 3);
         assert_eq!(
             raised.description(now + 86_400.0).number_of_decreases_today,
@@ -286,25 +306,33 @@ mod tests {
         );
     }
 
+    /// A request that lowers one unit and raises the other reads the clock
+    /// once, so the decrease and increase instants are the same number.
+    #[test]
+    fn a_mixed_request_stamps_both_instants_with_one_reading() {
+        let mixed = update(created(5, 7), (9, 2), NOON + 0.0004);
+        assert_eq!(mixed.last_decrease_date_time, Some(NOON));
+        assert_eq!(mixed.last_increase_date_time, Some(NOON));
+    }
+
     /// While the window a decrease opened lasts, the count leaves it out.
     #[test]
     fn a_decrease_is_counted_when_its_window_ends() {
-        let now = epoch_seconds_now();
-        let prior = TableThroughputRecord::for_update(
-            Some(TableThroughputRecord {
-                read_capacity_units: 5,
-                write_capacity_units: 7,
-                ..TableThroughputRecord::default()
-            }),
+        let prior = update(created(5, 7), (4, 6), NOON);
+        let next = TableThroughputRecord::for_update_at(
+            Some(prior),
             true,
-            &units(4, 6),
-            None,
+            &units(3, 6),
+            Some(NOON + 70.0),
+            NOON + 10.0,
         );
-        let next =
-            TableThroughputRecord::for_update(Some(prior), true, &units(3, 6), Some(now + 60.0));
-        assert_eq!(next.description(now).number_of_decreases_today, 1);
-        assert_eq!(next.description(now + 61.0).number_of_decreases_today, 2);
-        assert!(next.description(now).last_decrease_date_time.is_some());
+        assert_eq!(next.description(NOON + 10.0).number_of_decreases_today, 1);
+        assert_eq!(next.description(NOON + 71.0).number_of_decreases_today, 2);
+        assert!(
+            next.description(NOON + 10.0)
+                .last_decrease_date_time
+                .is_some()
+        );
     }
 
     /// A switch from `PAY_PER_REQUEST` is a raise, never a decrease, also
@@ -313,17 +341,16 @@ mod tests {
     #[test]
     fn a_switch_from_on_demand_is_no_decrease_and_keeps_the_count() {
         let stored = TableThroughputRecord {
-            read_capacity_units: 10,
-            write_capacity_units: 10,
             last_decrease_date_time: Some(1.0),
             decreases_today: 2,
-            decreases_day: utc_day(epoch_seconds_now()),
-            ..TableThroughputRecord::default()
+            decreases_day: DAY,
+            ..created(10, 10)
         };
-        let record = TableThroughputRecord::for_update(Some(stored), false, &units(4, 6), None);
+        let record =
+            TableThroughputRecord::for_update_at(Some(stored), false, &units(4, 6), None, NOON);
         assert_eq!(record.last_decrease_date_time, Some(1.0));
         assert_eq!(record.decreases_today, 2);
-        let next = TableThroughputRecord::for_update(Some(record), true, &units(3, 6), None);
+        let next = update(record, (3, 6), NOON + 5.0);
         assert_eq!(next.decreases_today, 3);
     }
 
@@ -331,34 +358,32 @@ mod tests {
     /// the same day adds to it. The day is 86 400 s long and ends at 00:00 UTC.
     #[test]
     fn a_decrease_on_a_new_day_starts_the_count_again() {
-        let today = utc_day(epoch_seconds_now());
         let stored = |day: i64| TableThroughputRecord {
-            read_capacity_units: 9,
-            write_capacity_units: 9,
             last_decrease_date_time: Some(1.0),
             decreases_today: 3,
             decreases_day: day,
-            ..TableThroughputRecord::default()
+            ..created(9, 9)
         };
-        let same = TableThroughputRecord::for_update(Some(stored(today)), true, &units(8, 9), None);
+        let same = update(stored(DAY), (8, 9), NOON);
         assert_eq!(same.decreases_today, 4);
-        let next =
-            TableThroughputRecord::for_update(Some(stored(today - 1)), true, &units(8, 9), None);
-        assert_eq!((next.decreases_today, next.decreases_day), (1, today));
-        assert_ne!(next.last_decrease_date_time, Some(1.0));
+        let next = update(stored(DAY - 1), (8, 9), NOON);
+        assert_eq!((next.decreases_today, next.decreases_day), (1, DAY));
+        assert_eq!(next.last_decrease_date_time, Some(NOON));
+        let midnight = DAY as f64 * 86_400.0;
+        let before = update(stored(DAY - 1), (8, 9), midnight - 0.5);
+        assert_eq!(before.decreases_today, 4);
+        let after = update(stored(DAY - 1), (8, 9), midnight);
+        assert_eq!(after.decreases_today, 1);
     }
 
     #[test]
     fn the_count_is_reported_for_one_utc_day() {
-        let day = 20_000;
-        let start = f64::from(day) * 86_400.0;
+        let start = DAY as f64 * 86_400.0;
         let record = TableThroughputRecord {
-            read_capacity_units: 3,
-            write_capacity_units: 3,
             last_decrease_date_time: Some(start + 10.0),
             decreases_today: 2,
-            decreases_day: i64::from(day),
-            ..TableThroughputRecord::default()
+            decreases_day: DAY,
+            ..created(3, 3)
         };
         assert_eq!(record.description(start).number_of_decreases_today, 2);
         assert_eq!(
@@ -380,16 +405,12 @@ mod tests {
     #[test]
     fn a_later_decrease_replaces_the_instant() {
         let stored = TableThroughputRecord {
-            read_capacity_units: 5,
-            write_capacity_units: 7,
             last_decrease_date_time: Some(1.0),
             decreases_today: 1,
-            decreases_day: utc_day(epoch_seconds_now()),
-            ..TableThroughputRecord::default()
+            decreases_day: DAY,
+            ..created(5, 7)
         };
-        let next = TableThroughputRecord::for_update(Some(stored), true, &units(4, 7), None);
-        assert!(next.last_decrease_date_time > Some(1.0));
-        let mixed = TableThroughputRecord::for_update(Some(stored), true, &units(9, 2), None);
-        assert_eq!(mixed.last_decrease_date_time, mixed.last_increase_date_time);
+        let next = update(stored, (4, 7), NOON);
+        assert_eq!(next.last_decrease_date_time, Some(NOON));
     }
 }
