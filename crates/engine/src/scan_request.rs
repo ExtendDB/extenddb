@@ -56,8 +56,9 @@ use serde_json::{Map, Value};
 
 use crate::query_key_values::{
     LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SCAN, SELECT, non_empty, present,
-    readable_for_shape_check, shape_fault_first, sorted_entries, takes_unreadable_order,
-    unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
+    readable_for_shape_check, refused_value_usage_check, shape_fault_first, sorted_entries,
+    takes_unreadable_order, unreadable_value_checks, validate_expression_attribute_value_numbers,
+    validate_names,
 };
 
 /// The `Scan` checks that run on the raw request body, in the order the
@@ -119,6 +120,7 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_expression_attribute_value_numbers(values)?;
         validate_sets(values)?;
     }
+    refused_value_usage_check(body, &SCAN)?;
 
     // An empty FilterExpression is reported ahead of `Select`, after the
     // values size check of `handle_scan`; see `defer_select_to_empty_filter`.

@@ -505,7 +505,8 @@ fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_u
 
 #[test]
 fn a_query_does_not_read_the_values_of_a_scan_filter() {
-    // Measured 2026-12-24 (each request twice): the answer has no suffix.
+    // Measured 2026-12-24 (each request twice): the service answers the
+    // usage text with no suffix, which these checks leave to the handler.
     let body = json!({"TableName": "tbl",
         "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
         "ExpressionAttributeValues": {":v": {"S": "x"}},
@@ -525,4 +526,68 @@ fn a_query_checks_the_parameter_mix_ahead_of_the_unused_maps() {
             .unwrap()
             .starts_with("Can not use both expression and non-expression")
     );
+}
+
+#[test]
+fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
+    // Measured 2026-12-24 and 2026-12-31 (each request twice): these members
+    // answer their own text where a value the service cannot read beside an
+    // unused map answers the usage text. Each request keeps the answer it had.
+    let empty_value = "ExpressionAttributeValues contains invalid value: Supplied AttributeValue \
+                       is empty, must contain exactly one of the supported datatypes for key :v";
+    let key_conditions =
+        json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    let members = [
+        ("ConditionalOperator", json!("XOR")),
+        ("AttributesToGet", json!([])),
+        (
+            "QueryFilter",
+            json!({"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}),
+        ),
+        ("QueryFilter", json!({"a": {"AttributeValueList": [{}]}})),
+        ("TableName", json!("ab")),
+        ("TableName", json!("t".repeat(256))),
+        ("TableName", Value::Null),
+    ];
+    let with = |mut body: Value, member: &str, value: &Value| {
+        let map = body.as_object_mut().unwrap();
+        if value.is_null() {
+            map.remove(member);
+        } else {
+            map.insert(member.to_owned(), value.clone());
+        }
+        body
+    };
+    for (member, value) in members {
+        let body = with(
+            json!({"TableName": "tbl", "KeyConditions": key_conditions,
+                   "ExpressionAttributeValues": {":v": {"S": "x"}},
+                   "ExclusiveStartKey": {"pk": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(message(validate_query_request_body(&body)), None, "{body}");
+        // A missing TableName with a fault found here is a shape fault, as on
+        // main.
+        if member == "TableName" && value.is_null() {
+            continue;
+        }
+        let body = with(body, "Limit", &json!(0));
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(super::LIMIT_BELOW_ONE),
+            "{body}"
+        );
+        let body = with(
+            json!({"TableName": "tbl", "KeyConditions": key_conditions,
+                   "ExpressionAttributeValues": {":v": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(empty_value),
+            "{body}"
+        );
+    }
 }

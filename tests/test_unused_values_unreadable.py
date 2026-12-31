@@ -71,6 +71,26 @@ SELECT_ENUM = (
     "Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, "
     "ALL_PROJECTED_ATTRIBUTES]",
 )
+RCC_ENUM = (
+    400,
+    "ValidationException",
+    "1 validation error detected: Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy "
+    "constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+)
+LIMIT = (
+    400,
+    "ValidationException",
+    "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1",
+)
+EMPTY_VALUES = (400, "ValidationException", "ExpressionAttributeValues must not be empty")
+EMPTY_NAMES = (400, "ValidationException", "ExpressionAttributeNames must not be empty")
+NAME_KEY = (
+    400,
+    "ValidationException",
+    'ExpressionAttributeNames contains invalid key: Syntax error; key: "a"',
+)
+NULL_FALSE = {"pk": {"NULL": False}}
 MIX = (
     400,
     "ValidationException",
@@ -195,6 +215,45 @@ ROWS = [
             BARE_USAGE, id=f"scan_filter_{name}")
         for name, v in (("null_false", {"NULL": False}), ("empty_set", {"NS": []}))
     ],
+    # Beside such a value, the operation keeps its usual order: an empty map,
+    # an invalid names key, a Limit of 0 and an invalid ReturnConsumedCapacity
+    # answer their own texts, and the usage text comes ahead of Select.
+    # Measured 2026-12-31, each body twice.
+    pytest.param("Scan", lambda t: _scan(
+        t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeValues={}),
+        EMPTY_VALUES, id="scan_start_key_null_false_empty_values"),
+    pytest.param("Scan", lambda t: _scan(
+        t, ScanFilter={"a": {"ComparisonOperator": "EQ",
+                             "AttributeValueList": [{"SS": ["a", "a"]}]}},
+        ExpressionAttributeValues={}),
+        EMPTY_VALUES, id="scan_filter_duplicate_set_empty_values"),
+    *[
+        pytest.param(op, lambda t, b=b: b(
+            t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeNames={}),
+            EMPTY_NAMES, id=f"{op.lower()}_start_key_null_false_empty_names")
+        for op, b in (("Scan", _scan), ("Query", _query))
+    ],
+    pytest.param("Scan", lambda t: _scan(
+        t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeNames={"a": "b"},
+        ExpressionAttributeValues={":v": P}),
+        NAME_KEY, id="scan_start_key_null_false_name_key"),
+    pytest.param("Scan", lambda t: _scan(
+        t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeNames={"#a": "a"}),
+        NAMES_USAGE, id="scan_start_key_null_false_names"),
+    *[
+        pytest.param(op, lambda t, b=b: b(
+            t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeValues={":v": P}, Limit=0),
+            LIMIT, id=f"{op.lower()}_start_key_null_false_limit")
+        for op, b in (("Scan", _scan), ("Query", _query))
+    ],
+    pytest.param("Scan", lambda t: _scan(
+        t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeValues={":v": P},
+        Select="NOPE", ReturnConsumedCapacity="NOPE"),
+        RCC_ENUM, id="scan_start_key_null_false_capacity_enum"),
+    pytest.param("Scan", lambda t: _scan(
+        t, ExclusiveStartKey=NULL_FALSE, ExpressionAttributeValues={":v": P},
+        Select="NOPE"),
+        BARE_USAGE, id="scan_start_key_null_false_ahead_of_select"),
     # ProjectionExpression reads names, and a missing table or index is
     # reported after the maps.
     pytest.param("Scan", lambda t: _scan(

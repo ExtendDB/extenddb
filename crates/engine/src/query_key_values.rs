@@ -46,7 +46,8 @@ pub(crate) mod unreadable;
 use condition_values::validate_condition_value_numbers;
 use unreadable::has_null_name;
 pub(crate) use unreadable::{
-    QUERY, SCAN, readable_for_shape_check, takes_unreadable_order, unreadable_value_checks,
+    QUERY, SCAN, readable_for_shape_check, refused_value_usage_check, takes_unreadable_order,
+    unreadable_value_checks,
 };
 
 /// The service's text for a key condition value of the wrong type.
@@ -358,6 +359,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
+    refused_value_usage_check(body, &QUERY)?;
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
 

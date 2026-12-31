@@ -12,6 +12,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
+use crate::query_key_values::LIMIT_BELOW_ONE;
 
 const NUMERIC_BOB: &str = "The parameter cannot be converted to a numeric value: bob";
 const LIMIT_RANGE: &str = "Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
@@ -717,31 +718,125 @@ fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_u
     );
 }
 
+/// Members the service checks ahead of the unused maps (measured 2026-12-24
+/// and 2026-12-31, each request twice: these answer their own text where a
+/// value it cannot read beside an unused map answers the usage text). Each
+/// request keeps the answer it had.
+fn members_checked_first() -> Vec<(&'static str, Value)> {
+    let missing_operator = json!({"a": {"AttributeValueList": [{}]}});
+    vec![
+        ("ConditionalOperator", json!("XOR")),
+        ("AttributesToGet", json!([])),
+        (
+            "ScanFilter",
+            json!({"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}),
+        ),
+        ("ScanFilter", missing_operator),
+        ("TableName", json!("ab")),
+        ("TableName", json!("t".repeat(256))),
+        ("TableName", Value::Null),
+    ]
+}
+
+/// `body` with `member` set to `value`, or removed for a null.
+fn with_member(mut body: Value, member: &str, value: &Value) -> Value {
+    let map = body.as_object_mut().unwrap();
+    if value.is_null() {
+        map.remove(member);
+    } else {
+        map.insert(member.to_owned(), value.clone());
+    }
+    body
+}
+
 #[test]
 fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
-    // Measured 2026-12-24 (each request twice): the service answers these
-    // members' own text where a value it cannot read beside an unused map
-    // answers the usage text. The request keeps the order it had.
+    let empty_value = "ExpressionAttributeValues contains invalid value: Supplied AttributeValue \
+                       is empty, must contain exactly one of the supported datatypes for key :v";
+    for (member, value) in members_checked_first() {
+        // A bad start key: the checks pass and the handler answers the key.
+        let body = with_member(
+            json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                   "ExclusiveStartKey": {"pk": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(check(&body), None, "{body}");
+        // A missing TableName with a fault found here is a shape fault, as on
+        // main.
+        if member == "TableName" && value.is_null() {
+            continue;
+        }
+        // With a Limit of 0, the usual Limit text.
+        let body = with_member(body, "Limit", &json!(0));
+        assert_eq!(check(&body).as_deref(), Some(LIMIT_BELOW_ONE), "{body}");
+        // A value in ExpressionAttributeValues: the text of the value.
+        let body = with_member(
+            json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(check(&body).as_deref(), Some(empty_value), "{body}");
+    }
+}
+
+#[test]
+fn a_filter_with_no_operator_beside_a_value_it_cannot_read_is_not_a_shape_fault() {
+    let body = json!({"TableName": "tbl", "Limit": 0,
+                      "ScanFilter": {"a": {"AttributeValueList": [{}]}}});
+    assert_eq!(check(&body).as_deref(), Some(LIMIT_BELOW_ONE));
+}
+
+#[test]
+fn a_value_the_deserializer_refuses_keeps_the_usual_order() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}`.
+    let key = json!({"pk": {"NULL": false}});
     let usage = "ExpressionAttributeValues can only be specified when using expressions";
-    for extra in [
-        json!({"ConditionalOperator": "XOR"}),
-        json!({"AttributesToGet": []}),
-        json!({"ScanFilter": {"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}}),
-        json!({"TableName": "ab"}),
-    ] {
-        let mut body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
-                              "ExclusiveStartKey": {"pk": {}}});
+    let base = |extra: Value| {
+        let mut body = json!({"TableName": "tbl", "ExclusiveStartKey": key});
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let text = check(&body).unwrap_or_default();
-        assert!(!text.contains(usage), "{body}: {text}");
+        body
+    };
+    let rows = [
+        (
+            json!({"ExpressionAttributeValues": {}}),
+            Some("ExpressionAttributeValues must not be empty"),
+        ),
+        (
+            json!({"ExpressionAttributeNames": {}}),
+            Some("ExpressionAttributeNames must not be empty"),
+        ),
+        (
+            json!({"ExpressionAttributeNames": {"a": "b"}, "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            Some("ExpressionAttributeNames contains invalid key: Syntax error; key: \"a\""),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Limit": 0}),
+            Some(LIMIT_BELOW_ONE),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Select": "NOPE",
+                   "ReturnConsumedCapacity": "NOPE"}),
+            Some(RCC_ENUM),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Select": "NOPE"}),
+            Some(usage),
+        ),
+    ];
+    for (extra, expected) in rows {
+        let body = base(extra);
+        assert_eq!(check(&body).as_deref(), expected, "{body}");
     }
 }
 
 #[test]
 fn a_scan_does_not_read_the_values_of_a_query_filter_or_key_conditions() {
-    // Measured 2026-12-24 (each request twice): the answer has no suffix.
+    // Measured 2026-12-24 (each request twice): the service answers the
+    // usage text with no suffix, which these checks leave to the handler.
     for member in ["QueryFilter", "KeyConditions"] {
         let body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
                           member: {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
