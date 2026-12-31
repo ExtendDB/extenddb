@@ -6,7 +6,7 @@
 use super::*;
 use crate::partiql::ast::{Operand, WhereExpr};
 use crate::partiql::parse;
-use crate::partiql::parser::parse_with_full_caps;
+use crate::partiql::parser::{IN_OPERANDS, parse_with_full_caps};
 use crate::types::AttributeValue;
 
 const WF: &str = "Statement wasn't well formed, can't be processed: ";
@@ -375,6 +375,17 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
         fill(&format!("UPDATE \"t\" SET {head}"), open, inner, close, KEY)
     };
     vec![
+        (
+            "queries after IN",
+            fill(
+                "SELECT * FROM \"t\" WHERE ",
+                "a IN (SELECT a FROM \"t\" WHERE ",
+                "a = 1   ",
+                ")",
+                "",
+            ),
+            Err(IN_OPERANDS.to_owned()),
+        ),
         (
             "brackets",
             keyed("m[", "k[", "k", "]", "] = 1"),
@@ -916,7 +927,7 @@ fn deepest_that_parse() -> Vec<String> {
 fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
     use crate::partiql::operand_types::check_ordering_operands;
     use crate::partiql::plan::{
-        KeyNames, WhereAnalysis, condition_key_path, keyed_condition, path_tested_against_values,
+        KeyNames, WhereAnalysis, keyed_condition, path_tested_against_values, where_path_roots,
     };
     use crate::partiql::values::{check_condition_values, check_written_values};
     // The checks the server runs on a parsed statement and the plan walk its
@@ -968,7 +979,7 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
                     let _ = analysis.path_into_key_refusal(keys);
                     let _ = keyed_condition(condition, keys);
                     let _ = path_tested_against_values(condition, keys);
-                    let _ = condition_key_path(&[condition], keys);
+                    let _ = where_path_roots([condition]);
                 }
             }
         })
