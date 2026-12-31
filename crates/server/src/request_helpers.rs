@@ -214,7 +214,13 @@ pub(crate) async fn authorize_request(
     if operation == "TransactWriteItems" {
         extenddb_engine::check_transact_write_members(input, &state.limits)?;
     }
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
+    crate::table_name_gate::check_table_name_chars(
+        operation,
+        input,
+        account_id,
+        &state.region,
+        extenddb_core::validation::table_name_length::table_name_bounds(&state.limits),
+    )?;
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();

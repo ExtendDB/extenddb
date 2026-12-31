@@ -586,6 +586,7 @@ async fn serve_request(
             &input,
             &account_id,
             &state.region,
+            extenddb_core::validation::table_name_length::table_name_bounds(&state.limits),
         )
         .is_ok()
             || extenddb_engine::search_vectors_lacks_required_member(&input))

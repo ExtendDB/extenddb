@@ -30,8 +30,8 @@ from helpers import (
 NUL = "\u0000"
 BAD = f"t367{NUL}name"
 KEY = {"pk": {"S": "a"}}
-ITEM_SHORT = "Member must have length greater than or equal to 3"
-ITEM_LONG = "Member must have length less than or equal to 255"
+SHORT = "Member must have length greater than or equal to 3"
+LONG = "Member must have length less than or equal to 255"
 
 
 @pytest.fixture()
@@ -293,11 +293,11 @@ class TestSeveralConstraintsAtOnce:
     @pytest.mark.parametrize(
         ("name", "length_clause"),
         [
-            pytest.param("\U0001f600a", ITEM_SHORT, id="emoji-a"),
-            pytest.param("a!", ITEM_SHORT, id="a-bang"),
-            pytest.param("\u00e9\u00e9", ITEM_SHORT, id="2-e-acute"),
-            pytest.param("a" * 255 + "\U0001f600", ITEM_LONG, id="255-a-emoji"),
-            pytest.param("\u00e9" * 256, ITEM_LONG, id="256-e-acute"),
+            pytest.param("\U0001f600a", SHORT, id="emoji-a"),
+            pytest.param("a!", SHORT, id="a-bang"),
+            pytest.param("\u00e9\u00e9", SHORT, id="2-e-acute"),
+            pytest.param("a" * 255 + "\U0001f600", LONG, id="255-a-emoji"),
+            pytest.param("\u00e9" * 256, LONG, id="256-e-acute"),
             pytest.param("\U0001f600" * 128, None, id="128-emoji"),
         ],
     )
@@ -317,8 +317,6 @@ class TestSeveralConstraintsAtOnce:
             assert_validation(exc.value, f"1 validation error detected: {length}")
 
 
-SHORT = "Member must have length greater than or equal to 3"
-LONG = "Member must have length less than or equal to 255"
 EMOJI = "\U0001F600"
 VECTOR_UNSUPPORTED = "Vector indexes are not supported by this storage backend"
 

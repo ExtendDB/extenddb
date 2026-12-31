@@ -1,0 +1,95 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""The answer of the item operations to a bad table name, by request shape.
+
+A name outside the pattern and of a bad length gets the length clause alone
+(the pattern clause first on UpdateItem) only when the `Key` or `Item` is an
+object and every AttributeValue in the request has exactly one known,
+non-null type descriptor. A malformed one brings back both clauses, length
+first. Over 1024 characters the one clause answer names the member's bound.
+Measured on DynamoDB in us-east-1 on 2026-12-24 and 2026-12-31 (#1129).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from raw_signed_request import client_post
+
+SHORT = "Member must have length greater than or equal to 3"
+LONG = "Member must have length less than or equal to 255"
+PATTERN = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+K = {"pk": {"S": "a"}}
+Z = {"Z": "a"}
+COND = {"x": {"ComparisonOperator": "EQ", "AttributeValueList": [Z]}}
+
+
+def clause(name: str, constraint: str) -> str:
+    return f"Value '{name}' at 'tableName' failed to satisfy constraint: {constraint}"
+
+
+def both(name: str, length: str) -> str:
+    return f"2 validation errors detected: {clause(name, length)}; {clause(name, PATTERN)}"
+
+
+def answer(client, operation: str, body: dict) -> str:
+    status, out = client_post(client, operation, body)
+    assert status == 400, out
+    assert out["__type"].endswith("ValidationException"), out
+    return out["message"]
+
+
+@pytest.mark.parametrize(
+    ("operation", "body"),
+    [
+        pytest.param("GetItem", {"Key": {"pk": Z}}, id="get-unknown-descriptor"),
+        pytest.param("GetItem", {"Key": {"pk": {}}}, id="get-empty-value"),
+        pytest.param("GetItem", {"Key": {"pk": None}}, id="get-null-value"),
+        pytest.param("PutItem", {"Item": {"pk": {"S": None}}}, id="put-null-payload"),
+        pytest.param("DeleteItem", {"Key": {"pk": {"S": "a", "N": "1"}}}, id="delete-two"),
+        pytest.param("UpdateItem", {"Key": {"pk": {"L": [Z]}}}, id="update-nested-list"),
+        pytest.param("GetItem", {"Key": {"pk": {"M": {"x": Z}}}}, id="get-nested-map"),
+        pytest.param("GetItem", {"Key": {"pk": {"SS": [None]}}}, id="get-null-set-element"),
+        pytest.param("Scan", {"ExpressionAttributeValues": {":v": Z}}, id="scan-values"),
+        pytest.param("Query", {"ExclusiveStartKey": {"pk": Z}}, id="query-start-key"),
+        pytest.param("Query", {"KeyConditions": COND}, id="query-key-conditions"),
+        pytest.param("Scan", {"ScanFilter": COND}, id="scan-filter"),
+        pytest.param("PutItem", {"Item": K, "Expected": {"x": {"Value": Z}}}, id="put-expected"),
+        pytest.param(
+            "UpdateItem", {"Key": K, "AttributeUpdates": {"x": {"Value": Z}}}, id="update-updates"
+        ),
+    ],
+)
+def test_a_malformed_attribute_value_keeps_both_clauses(dynamodb_client, operation, body):
+    assert answer(dynamodb_client, operation, {"TableName": "a!", **body}) == both("a!", SHORT)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"N": "x"}, {"S": ""}, {"NULL": False}, {"SS": []}],
+    ids=["bad-number", "empty-string", "null-false", "empty-set"],
+)
+def test_a_bad_payload_keeps_the_length_clause_alone(dynamodb_client, value):
+    body = {"TableName": "a!", "Key": {"pk": value}}
+    assert answer(dynamodb_client, "GetItem", body) == f"1 validation error detected: {clause('a!', SHORT)}"
+
+
+@pytest.mark.parametrize(
+    ("operation", "member"),
+    [("GetItem", "Key"), ("PutItem", "Item"), ("DeleteItem", "Key"), ("UpdateItem", "Key"),
+     ("Query", None), ("Scan", None)],
+)
+def test_over_1024_characters_the_member_bound(dynamodb_client, operation, member):
+    body = {"TableName": "a" * 1024 + "!", **({member: K} if member else {})}
+    assert answer(dynamodb_client, operation, body) == (
+        "1 validation error detected: Value at 'TableName' failed to satisfy constraint: "
+        "Member must have length less than or equal to 1024"
+    )
+    body["TableName"] = "a" * 1023 + "!"
+    expected = clause(body["TableName"], LONG)
+    if operation == "UpdateItem":
+        expected = f"2 validation errors detected: {clause(body['TableName'], PATTERN)}; {expected}"
+    else:
+        expected = f"1 validation error detected: {expected}"
+    assert answer(dynamodb_client, operation, body) == expected

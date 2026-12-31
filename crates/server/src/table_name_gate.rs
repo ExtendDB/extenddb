@@ -25,9 +25,12 @@
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
-//!   GetItem, PutItem and DeleteItem with their `Key` or `Item`, and Query
-//!   and Scan, give the length clause alone instead, and UpdateItem with
-//!   its `Key` lists the pattern clause first (measured 2026-12-24).
+//!   GetItem, PutItem and DeleteItem with their `Key` or `Item` as an
+//!   object, and Query and Scan, give the length clause alone instead, and
+//!   UpdateItem with its `Key` lists the pattern clause first, when every
+//!   AttributeValue in the request is well formed; over 1024 characters
+//!   they give the member's bound (measured 2026-12-24 and 2026-12-31, see
+//!   `item_answer`).
 //!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
@@ -126,9 +129,11 @@
 //! member's own sentence (derived), as a bare name outside the pattern does.
 //! `ListStreams` refuses every value outside the pattern, as measured.
 
-use extenddb_core::error::{DynamoDbError, validation_error, validation_errors};
+use extenddb_core::error::{
+    DynamoDbError, validation_error, validation_errors, validation_errors_detected,
+};
 use extenddb_core::validation::table_name_length::{
-    MAP_KEYS_NAME, count_clause, length_clause, transact_name_location,
+    MAP_KEYS_NAME, MEMBER_MAX, MEMBER_TOO_LONG, count_clause, length_clause, transact_name_location,
 };
 use serde_json::Value;
 
@@ -140,9 +145,10 @@ use crate::request_items_quote;
 const LIST_STREAMS_NAME: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
 
-/// The service's table name bounds. The gate lists a length clause only
-/// beside a pattern fault, and that request is refused whatever the
-/// deployment's bounds.
+/// The service's table name bounds. The gate lists a length clause beside
+/// a pattern fault, and that request is refused whatever the deployment's
+/// bounds. The item operations' one clause answer also needs the
+/// deployment's bounds to fail (`item_answer`).
 const NAME_BOUNDS: (usize, usize) = (3, 255);
 
 /// The operations that count a table name in UTF-16 code units when they
@@ -171,12 +177,14 @@ const UTF16_LENGTH: [&str; 10] = [
 /// missing, non-string or empty name passes, except an empty `DescribeTable`
 /// name and a member that `string_member` refuses for its JSON type.
 /// `account_id` is the caller's account, which the ARN rules compare with the
-/// ARN's, and `region` the server's.
+/// ARN's, `region` the server's, and `bounds` the deployment's table name
+/// bounds (`table_name_bounds`).
 pub(crate) fn check_table_name_chars(
     operation: &str,
     input: &Value,
     account_id: &str,
     region: &str,
+    bounds: (usize, usize),
 ) -> Result<(), DynamoDbError> {
     match operation {
         "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
@@ -204,17 +212,11 @@ pub(crate) fn check_table_name_chars(
         }
         "CreateBackup" => {
             extenddb_engine::check_create_backup_member_types(input)?;
-            check_name(
-                input.get("TableName"),
-                "tableName",
-                operation,
-                account_id,
-                region,
-            )
+            check_name(input, "tableName", operation, account_id, region, bounds)
         }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
-            check_name(input, "tableName", operation, account_id, region)
+            check_name(input, "tableName", operation, account_id, region, bounds)
         }
         "RestoreTableFromBackup" => {
             let target = input.get("TargetTableName");
@@ -316,7 +318,7 @@ pub(crate) fn check_table_name_chars(
                 }
                 return extenddb_engine::check_read_index_name(input, operation == "Scan");
             }
-            check_name(input, "tableName", operation, account_id, region)?;
+            check_name(input, "tableName", operation, account_id, region, bounds)?;
             match index {
                 Some(index) if !index.is_empty() && !in_pattern(index) => {
                     Err(one_error(index, "indexName", &pattern_clause()))
@@ -324,7 +326,7 @@ pub(crate) fn check_table_name_chars(
                 _ => Ok(()),
             }
         }
-        _ => check_name(input, "tableName", operation, account_id, region),
+        _ => check_name(input, "tableName", operation, account_id, region, bounds),
     }
 }
 
@@ -374,14 +376,16 @@ fn one_error(value: &str, location: &str, constraint: &str) -> DynamoDbError {
 }
 
 /// The `TableName` of `input`: a bare name outside the pattern is refused
-/// with the pattern clause (and the length clause when that fails too); an
-/// `arn:` value goes through the ARN rules.
+/// with the pattern clause, and with the length clause too when it is
+/// shorter than 3 or longer than 255 (see `item_answer` for the item
+/// operations); an `arn:` value goes through the ARN rules.
 fn check_name(
     input: &Value,
     location: &str,
     operation: &str,
     account_id: &str,
     region: &str,
+    bounds: (usize, usize),
 ) -> Result<(), DynamoDbError> {
     let Some(name) = input.get("TableName").and_then(Value::as_str) else {
         return Ok(());
@@ -394,33 +398,113 @@ fn check_name(
     if in_pattern(name) && !(name.is_empty() && operation == "DescribeTable") {
         return Ok(());
     }
-    // With their `Key` or `Item` present, even empty, the item operations
-    // answer a bad length without the pattern clause, and UpdateItem lists
-    // the pattern clause first (#1129, measured 2026-12-24). Without it the
-    // service answers the missing member, which is #1248.
-    let member = match operation {
-        "PutItem" => Some("Item"),
-        "GetItem" | "DeleteItem" | "UpdateItem" => Some("Key"),
-        _ => None,
-    };
-    let member_sent = member.is_none_or(|m| input.get(m).is_some_and(|v| !v.is_null()));
-    if let Some(length) = length_clause(name, NAME_BOUNDS).filter(|_| member_sent) {
-        match operation {
-            "GetItem" | "PutItem" | "DeleteItem" | "Query" | "Scan" => {
-                return Err(one_error(name, location, length));
-            }
-            "UpdateItem" => {
-                let pattern = pattern_clause();
-                return Err(DynamoDbError::ValidationException(validation_errors(&[
-                    (name, location, &pattern),
-                    (name, location, length),
-                ])));
-            }
-            _ => {}
-        }
+    if let Some(answer) = item_answer(input, name, location, operation, bounds) {
+        return Err(answer);
     }
     let utf16 = UTF16_LENGTH.contains(&operation);
     Err(bare_names_error(&[(name, location.to_owned())], utf16))
+}
+
+/// The item operations' answer for `name`, outside the pattern, when their
+/// `Key` or `Item` is an object, even an empty one, and every AttributeValue
+/// in the request is well formed (`well_formed`): a name over 1024
+/// characters gets the member's bound, and any other bad length the length
+/// clause alone, the pattern clause first on UpdateItem (#1129, measured
+/// 2026-12-24 and 2026-12-31). Otherwise the gate keeps both clauses, length
+/// first: the service answers a missing member (#1248) and a member of
+/// another JSON type (#1479) in other ways. The length is one the deployment
+/// refuses too, so a name the deployment can create keeps the pattern
+/// clause.
+fn item_answer(
+    input: &Value,
+    name: &str,
+    location: &str,
+    operation: &str,
+    bounds: (usize, usize),
+) -> Option<DynamoDbError> {
+    let member = match operation {
+        "PutItem" => Some("Item"),
+        "GetItem" | "DeleteItem" | "UpdateItem" => Some("Key"),
+        "Query" | "Scan" => None,
+        _ => return None,
+    };
+    if !member.is_none_or(|m| input.get(m).is_some_and(Value::is_object)) {
+        return None;
+    }
+    if !AV_MEMBERS.iter().all(|m| well_formed(input.get(*m))) {
+        return None;
+    }
+    let length = length_clause(name, bounds)?;
+    if name.chars().count() > MEMBER_MAX.max(bounds.1) {
+        return Some(DynamoDbError::ValidationException(
+            validation_errors_detected(&[format!(
+                "Value at 'TableName' failed to satisfy constraint: {MEMBER_TOO_LONG}"
+            )]),
+        ));
+    }
+    if operation != "UpdateItem" {
+        return Some(one_error(name, location, length));
+    }
+    let pattern = pattern_clause();
+    Some(DynamoDbError::ValidationException(validation_errors(&[
+        (name, location, &pattern),
+        (name, location, length),
+    ])))
+}
+
+/// The request members that hold AttributeValues, as maps of them
+/// (`Key`, `Item`, `ExclusiveStartKey`, `ExpressionAttributeValues`) or of
+/// conditions and updates with a `Value` or an `AttributeValueList`.
+const AV_MEMBERS: [&str; 9] = [
+    "Key",
+    "Item",
+    "ExclusiveStartKey",
+    "ExpressionAttributeValues",
+    "Expected",
+    "AttributeUpdates",
+    "KeyConditions",
+    "QueryFilter",
+    "ScanFilter",
+];
+
+/// False when a member of `AV_MEMBERS` holds an AttributeValue without
+/// exactly one known, non-null type descriptor, at any depth, or a null set
+/// element (measured 2026-12-24 and 2026-12-31). A payload of another JSON
+/// kind (`{"S": 5}`) counts as well formed here; the service answers it
+/// with `SerializationException`.
+fn well_formed(member: Option<&Value>) -> bool {
+    let Some(Value::Object(entries)) = member else {
+        return true;
+    };
+    entries.values().all(|v| match v {
+        Value::Object(c) if c.contains_key("Value") || c.contains_key("AttributeValueList") => {
+            c.get("Value").is_none_or(av_ok)
+                && c.get("AttributeValueList")
+                    .and_then(Value::as_array)
+                    .is_none_or(|l| l.iter().all(av_ok))
+        }
+        v => av_ok(v),
+    })
+}
+
+fn av_ok(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    let mut entries = map.iter();
+    let (Some((key, payload)), None) = (entries.next(), entries.next()) else {
+        return false;
+    };
+    match (key.as_str(), payload) {
+        (_, Value::Null) => false,
+        ("L", Value::Array(items)) => items.iter().all(av_ok),
+        ("M", Value::Object(m)) => m.values().all(av_ok),
+        ("SS" | "NS" | "BS", Value::Array(items)) => items.iter().all(|i| !i.is_null()),
+        (k, _) => matches!(
+            k,
+            "S" | "N" | "B" | "SS" | "NS" | "BS" | "M" | "L" | "NULL" | "BOOL"
+        ),
+    }
 }
 
 /// A member the service reads as a name (see the module docs): a value
@@ -635,7 +719,7 @@ mod tests {
         "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
 
     fn chars(op: &str, input: &Value) -> Result<(), DynamoDbError> {
-        check_table_name_chars(op, input, "123456789012", "us-east-1")
+        check_table_name_chars(op, input, "123456789012", "us-east-1", (3, 255))
     }
 
     fn message(operation: &str, input: Value) -> Option<String> {
@@ -781,10 +865,137 @@ mod tests {
             for input in [
                 json!({ "TableName": "a!" }),
                 item_request(op, "a!", Value::Null),
+                item_request(op, "a!", json!("x")),
+                item_request(op, "a!", json!([])),
+                item_request(op, "a!", json!(5)),
             ] {
                 let m = message(op, input.clone()).expect("refused");
                 assert_eq!(m, two("a!", SHORT, PAT), "{op} {input}");
             }
+        }
+    }
+
+    /// An AttributeValue without exactly one known, non-null type
+    /// descriptor anywhere in the request brings back both clauses, length
+    /// first; a bad payload of a known descriptor does not.
+    #[test]
+    fn a_malformed_attribute_value_keeps_both_clauses() {
+        let z = json!({ "Z": "a" });
+        let bad = [
+            z.clone(),
+            json!({}),
+            Value::Null,
+            json!({ "S": null }),
+            json!({ "S": "a", "N": "1" }),
+            json!({ "S": "a", "Z": "a" }),
+            json!({ "L": [z] }),
+            json!({ "M": { "x": z } }),
+            json!({ "SS": [null] }),
+        ];
+        for av in &bad {
+            for op in ["GetItem", "PutItem", "DeleteItem", "UpdateItem"] {
+                let input = item_request(op, "a!", json!({ "pk": av }));
+                assert_eq!(
+                    message(op, input).unwrap(),
+                    two("a!", SHORT, PAT),
+                    "{op} {av}"
+                );
+            }
+        }
+        let k = json!({ "pk": { "S": "a" } });
+        let cond = json!({ "x": { "ComparisonOperator": "EQ", "AttributeValueList": [z] } });
+        let cases = [
+            (
+                "Scan",
+                json!({ "TableName": "a!", "ExpressionAttributeValues": { ":v": z } }),
+            ),
+            (
+                "Query",
+                json!({ "TableName": "a!", "ExclusiveStartKey": { "pk": z } }),
+            ),
+            ("Query", json!({ "TableName": "a!", "KeyConditions": cond })),
+            ("Query", json!({ "TableName": "a!", "QueryFilter": cond })),
+            ("Scan", json!({ "TableName": "a!", "ScanFilter": cond })),
+            (
+                "PutItem",
+                json!({ "TableName": "a!", "Item": k, "Expected": cond }),
+            ),
+            (
+                "PutItem",
+                json!({ "TableName": "a!", "Item": k, "Expected": { "x": { "Value": z } } }),
+            ),
+            (
+                "UpdateItem",
+                json!({ "TableName": "a!", "Key": k, "AttributeUpdates": { "x": { "Value": z } } }),
+            ),
+        ];
+        for (op, input) in cases {
+            assert_eq!(
+                message(op, input.clone()).unwrap(),
+                two("a!", SHORT, PAT),
+                "{op} {input}"
+            );
+        }
+        for av in [
+            json!({ "N": "x" }),
+            json!({ "S": "" }),
+            json!({ "NULL": false }),
+            json!({ "SS": [] }),
+            json!({ "S": 5 }),
+        ] {
+            let input = item_request("GetItem", "a!", json!({ "pk": av }));
+            assert_eq!(
+                message("GetItem", input).unwrap(),
+                one("a!", "tableName", SHORT),
+                "{av}"
+            );
+        }
+    }
+
+    /// Over 1024 characters the item operations answer the member's bound,
+    /// counting characters.
+    #[test]
+    fn item_operations_answer_the_member_bound_over_1024_characters() {
+        let k = json!({ "pk": { "S": "a" } });
+        let over = format!("{}!", "a".repeat(1024));
+        let member = "1 validation error detected: Value at 'TableName' failed to satisfy \
+                      constraint: Member must have length less than or equal to 1024";
+        for op in ITEM_OPS {
+            assert_eq!(
+                message(op, item_request(op, &over, k.clone())).unwrap(),
+                member,
+                "{op}"
+            );
+        }
+        for name in [format!("{}!", "a".repeat(1023)), "\u{1F600}".repeat(513)] {
+            let m = message("GetItem", item_request("GetItem", &name, k.clone())).unwrap();
+            assert_eq!(m, one(&name, "tableName", LONG));
+        }
+    }
+
+    /// A length the deployment's `[limits]` allow keeps both clauses.
+    #[test]
+    fn item_operations_keep_both_clauses_for_a_length_the_deployment_allows() {
+        let k = json!({ "pk": { "S": "a" } });
+        let long = format!("{}!", "a".repeat(280));
+        for (name, length) in [("a!", SHORT), (long.as_str(), LONG)] {
+            for op in ITEM_OPS {
+                let input = item_request(op, name, k.clone());
+                let m = check_table_name_chars(op, &input, "123456789012", "us-east-1", (1, 300));
+                let Err(DynamoDbError::ValidationException(m)) = m else {
+                    panic!("{op} {m:?}");
+                };
+                assert_eq!(m, two(name, length, PAT), "{op}");
+            }
+        }
+    }
+
+    /// The other operations keep both clauses, length first.
+    #[test]
+    fn other_operations_keep_both_clauses() {
+        for op in ["DescribeTimeToLive", "SearchVectors", "DescribeTable"] {
+            let m = message(op, json!({ "TableName": "a!", "Key": {} })).unwrap();
+            assert_eq!(m, two("a!", SHORT, PAT), "{op}");
         }
     }
 
@@ -873,7 +1084,7 @@ mod tests {
         let shape = json!({ "TableName": "t*", "IndexName": "gg", "Limit": "x" });
         for op in ["Query", "Scan"] {
             assert!(matches!(
-                check_table_name_chars(op, &shape, "123456789012", "us-east-1"),
+                check_table_name_chars(op, &shape, "123456789012", "us-east-1", (3, 255)),
                 Err(DynamoDbError::SerializationException(_))
             ));
         }
