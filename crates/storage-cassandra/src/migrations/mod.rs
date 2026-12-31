@@ -371,6 +371,15 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
                 "0015_table_class_updates.cql"
             )],
         },
+        MigrationId::DeletedTableStreams => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0016_deleted_table_streams.cql"
+            )],
+        },
     }
 }
 

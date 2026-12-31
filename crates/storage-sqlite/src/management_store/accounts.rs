@@ -71,14 +71,23 @@ impl SqliteCatalogStore {
         let _writer = self.lock_writes().await;
         let mut tx = begin_write(self.pool(), "delete_account").await?;
         let result: OpResult<()> = async {
-            sqlx::query("DELETE FROM accounts WHERE account_id = ?")
-                .bind(account_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    tracing::error!("delete_account: {e}");
-                    OpError::Internal("Database error".to_owned())
-                })?;
+            // The streams the account's deleted tables kept, shards first
+            // (their records cascade).
+            for sql in [
+                "DELETE FROM stream_shards WHERE table_id IN \
+                 (SELECT table_id FROM deleted_table_streams WHERE account_id = ?)",
+                "DELETE FROM deleted_table_streams WHERE account_id = ?",
+                "DELETE FROM accounts WHERE account_id = ?",
+            ] {
+                sqlx::query(sql)
+                    .bind(account_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("delete_account: {e}");
+                        OpError::Internal("Database error".to_owned())
+                    })?;
+            }
             // The foreign keys remove the account's IAM rows; its users'
             // failed logins are keyed by sign-in name and have none.
             delete_account_login_history(&mut tx, account_id).await

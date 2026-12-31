@@ -70,6 +70,18 @@ impl PostgresCatalogStore {
             ));
         }
 
+        // The streams the account's deleted tables kept. Their shards and
+        // records in the data database have no catalog row left, so the
+        // orphan sweep removes them.
+        sqlx::query("DELETE FROM deleted_table_streams WHERE account_id = $1")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("delete_account deleted table streams: {e}");
+                OpError::Internal("Database error".to_owned())
+            })?;
+
         let r = sqlx::query("DELETE FROM accounts WHERE account_id = $1")
             .bind(account_id)
             .execute(&mut *tx)

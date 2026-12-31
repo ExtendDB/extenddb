@@ -364,6 +364,15 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
                 m0015_table_class_updates::SOURCE,
             )],
         },
+        MigrationId::DeletedTableStreams => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0016_deleted_table_streams.sql"
+            )],
+        },
     }
 }
 

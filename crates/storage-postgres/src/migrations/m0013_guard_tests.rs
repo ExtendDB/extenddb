@@ -195,7 +195,7 @@ async fn only_a_store_with_rows_is_checked() {
     // number. This scratch holds the catalog's stream_shards, whose table_id
     // references tables; the data database's has no such key.
     sqlx::raw_sql(
-        "ALTER TABLE stream_shards DROP CONSTRAINT stream_shards_table_id_fkey; \
+        "ALTER TABLE stream_shards DROP CONSTRAINT IF EXISTS stream_shards_table_id_fkey; \
          INSERT INTO stream_shards (shard_id, table_id, starting_sequence_number) \
          VALUES ('shard-0', 't0', '1'); \
          INSERT INTO stream_pending (shard_id, table_id, event_name, record_data, \

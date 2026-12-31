@@ -129,6 +129,12 @@ migration_ids! {
     /// with no other member (#2013).
     TableClassUpdates = 15, "table_class_updates",
         "add a nullable table_class_updates column to the tables catalog";
+    /// Creates `deleted_table_streams`, where DeleteTable keeps what a
+    /// deleted table's stream needs to stay describable and readable for
+    /// the retention window, and on SQLite lets `stream_shards` outlive its
+    /// table row.
+    DeletedTableStreams = 16, "deleted_table_streams",
+        "keep a deleted table's stream describable and readable for the retention window";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
