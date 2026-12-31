@@ -3563,6 +3563,13 @@ impl DataEngine for Fake {
         unused()
     }
 
+    fn record_cancelled_idempotency_token(
+        &self,
+        _: extenddb_storage::IdempotencyKey<'_>,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unused()
+    }
+
     fn cleanup_expired_idempotency_tokens(
         &self,
         _: i64,

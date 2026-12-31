@@ -404,6 +404,13 @@ impl DataEngine for FailingStore {
         unimplemented!("not exercised")
     }
 
+    fn record_cancelled_idempotency_token(
+        &self,
+        _idempotency: IdempotencyKey<'_>,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unimplemented!("not exercised")
+    }
+
     fn cleanup_expired_idempotency_tokens(
         &self,
         _max_age_seconds: i64,

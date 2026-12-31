@@ -497,6 +497,21 @@ impl DataEngine for CassandraEngine {
         })
     }
 
+    fn record_cancelled_idempotency_token(
+        &self,
+        idempotency: IdempotencyKey<'_>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let (a, t, f) = (
+            idempotency.account_id.to_owned(),
+            idempotency.token.to_owned(),
+            idempotency.fingerprint.to_owned(),
+        );
+        Box::pin(async move {
+            self.record_cancelled_idempotency_token_impl(&a, &t, &f)
+                .await
+        })
+    }
+
     fn cleanup_expired_idempotency_tokens(
         &self,
         _cutoff_ms: i64,
