@@ -115,7 +115,8 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither builds a tree; the first holds at most about six
+    // recurse, and so does a shallower one the parser refuses for an invalid
+    // UTF-8 byte or a lone surrogate escape in a string. Neither builds a tree; the first holds at most about six
     // copies of the body besides the caller's (the retry's copy and the
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
@@ -518,6 +519,7 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
+    crate::request_figures::mark_capacity_figures(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
@@ -657,8 +659,13 @@ async fn serve_request(
                 // A request refused here (a table name or ARN that breaks the
                 // rules, a batch outside its count limits, an IAM denial)
                 // records UserErrors and RequestCount, as a request the engine
-                // refuses does. A storage fault of the key info lookup records
-                // SystemErrors in place of UserErrors.
+                // refuses does. A single-item request with a value of the
+                // wrong JSON type gets that fault first, as the service reads
+                // the body before it checks anything, and it records
+                // UserErrors. A name refused beside a body of the older form
+                // gets that form's answer. Otherwise a storage fault of the
+                // key info lookup records SystemErrors in place of UserErrors.
+                let e = extenddb_engine::single_item_refusal(operation, &input, &state.limits, e);
                 record_refused_request(&state.metrics, &e, &account_id, operation);
                 return Err(Refused {
                     error: e,
