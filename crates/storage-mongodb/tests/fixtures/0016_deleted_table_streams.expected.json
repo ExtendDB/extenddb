@@ -1,0 +1,30 @@
+{
+  "deleted_table_streams": {
+    "type": "collection",
+    "options": {},
+    "indexes": {
+      "_id_": {
+        "key": [
+          [
+            "_id",
+            1
+          ]
+        ],
+        "options": {}
+      },
+      "account_id_1_table_name_1": {
+        "key": [
+          [
+            "account_id",
+            1
+          ],
+          [
+            "table_name",
+            1
+          ]
+        ],
+        "options": {}
+      }
+    }
+  }
+}

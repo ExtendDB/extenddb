@@ -161,14 +161,15 @@ impl Fixture {
         assert!(
             self.leftovers(&desc, &index_ids).await.len() == 6,
             "precondition: the document, both collections, the index document, the tag and \
-             the stream shards exist"
+             the open stream shards exist"
         );
         (desc, index_ids)
     }
 
     /// What of the table `desc` describes is still in the databases: its
     /// document, its data and index collections, its index documents, its
-    /// tags and its stream shards.
+    /// tags and its open stream shards. A delete closes the shards and
+    /// keeps them for the retention window.
     async fn leftovers(&self, desc: &TableDescription, index_ids: &[String]) -> Vec<String> {
         let mut left = Vec::new();
         if self.status().await.is_some() {
@@ -200,23 +201,27 @@ impl Fixture {
                 doc! { "resource_arn": &desc.table_arn },
             ),
             (
-                "stream shards",
+                "open stream shards",
                 &self.engine.data_db,
                 "stream_shards",
-                doc! { "table_id": &desc.table_id },
+                doc! { "table_id": &desc.table_id, "ending_sequence_number": Bson::Null },
             ),
         ];
         for (what, db, coll, filter) in counts {
-            let n = db
-                .collection::<Document>(coll)
-                .count_documents(filter)
-                .await
-                .expect("count documents");
+            let n = self.count(db, coll, filter).await;
             if n > 0 {
                 left.push(format!("{n} {what}"));
             }
         }
         left
+    }
+
+    /// The documents of `coll` in `db` that match `filter`.
+    async fn count(&self, db: &mongodb::Database, coll: &str, filter: Document) -> u64 {
+        db.collection::<Document>(coll)
+            .count_documents(filter)
+            .await
+            .expect("count documents")
     }
 
     async fn set_status(&self, status: &str) {
