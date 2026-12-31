@@ -206,6 +206,34 @@ fn key_condition_placeholder_fault_beats_the_count() {
     );
 }
 
+/// A reserved word in a key condition is a fault of the ordered walk, and the
+/// `enforce_reserved_keywords` limit switches it off. Measured 2026-12-24
+/// (us-east-1) on Query, each request twice.
+#[test]
+fn key_condition_reserved_word_is_reported_in_written_order() {
+    let mut limits = LimitsConfig::default();
+    let maps = key_maps();
+    let err_of =
+        |expr: &str, limits: &LimitsConfig| match parse_key_condition_expr(expr, &maps, limits) {
+            Err(DynamoDbError::ValidationException(msg)) => msg,
+            other => panic!("{expr}: got {other:?}"),
+        };
+    let nope = "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :nope";
+    let reserved = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: name";
+    let size = "Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N";
+    assert_eq!(err_of("pk = :nope AND name = :s", &limits), nope);
+    assert_eq!(err_of("pk = :p OR sk = :nope", &limits), nope);
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), reserved);
+    assert_eq!(err_of("pk = :p OR name = :s", &limits), reserved);
+    assert_eq!(err_of("size(:n) = :s AND name = :s", &limits), size);
+    assert_eq!(
+        err_of("((pk = :p)) AND name = :s", &limits),
+        "Invalid KeyConditionExpression: The expression has redundant parentheses;"
+    );
+    limits.enforce_reserved_keywords = false;
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), nope);
+}
+
 #[test]
 fn key_condition_syntax_errors_come_before_the_key_rules() {
     // Measured 2026-11-19 (us-east-1) on Query, probe cases in the first
@@ -305,20 +333,20 @@ fn projection_syntax_error_quotes_the_source() {
 fn update_reserved_word_follows_the_limit() {
     let maps = build_expression_maps(None, None);
     let mut limits = LimitsConfig::default();
-    let err = parse_update_expr_checked("REMOVE out", &maps, &limits).unwrap_err();
+    let err = parse_update_expr_checked("REMOVE out", &maps, &limits, false).unwrap_err();
     assert!(
         matches!(&err, DynamoDbError::ValidationException(msg)
             if msg == "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out"),
         "got {err:?}"
     );
     limits.enforce_reserved_keywords = false;
-    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits).is_ok());
+    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits, false).is_ok());
 }
 
 fn update_err(expr: &str) -> String {
     let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
     let maps = build_expression_maps(None, Some(&values));
-    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default()) {
+    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default(), false) {
         Err(DynamoDbError::ValidationException(msg)) => msg,
         other => panic!("{expr}: got {other:?}"),
     }
@@ -328,6 +356,16 @@ fn update_err(expr: &str) -> String {
 /// crosses the limit.
 fn crossing_call(call: &str) -> String {
     format!("{}{call}{}", "list_append(b, ".repeat(150), ")".repeat(150))
+}
+
+/// `SET out = :n, b = (` then `steps` calls, each with its second operand in
+/// a group, around `:n`.
+fn call_groups(steps: usize) -> String {
+    format!(
+        "SET out = :n, b = ({}:n{})",
+        "if_not_exists(b, (".repeat(steps),
+        "))".repeat(steps)
+    )
 }
 
 fn deep(levels: usize) -> String {
@@ -361,6 +399,10 @@ fn update_reserved_word_before_the_depth_crossing() {
         format!("SET b = list_append(out, {})", deep(150)),
         format!("SET out = :n, a = {}", crossing_call("foo(:n)")),
         format!("SET out = :n, a = {}", crossing_call("size(:n)")),
+        // The 151st level is the group of a function operand (measured
+        // 2026-12-24, 75 and 76 steps of a call and a group).
+        call_groups(75),
+        call_groups(76),
     ] {
         assert_eq!(update_err(&expr), reserved, "{expr}");
     }
@@ -381,7 +423,7 @@ fn update_depth_crossing_with_reserved_check_off() {
         ..LimitsConfig::default()
     };
     let expr = format!("SET out = :n, b = {}", deep(151));
-    match parse_update_expr_checked(&expr, &maps, &limits) {
+    match parse_update_expr_checked(&expr, &maps, &limits, false) {
         Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
             msg,
             "Invalid UpdateExpression: expression nesting depth exceeded"
