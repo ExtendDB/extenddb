@@ -4359,7 +4359,7 @@
       ]
     },
     {
-      "name": "table names: BatchGetItem with an empty RequestItems key answers the length clause at the key",
+      "name": "table names: BatchGetItem with an empty RequestItems key answers the length clause of the key",
       "op": "BatchGetItem",
       "body": {
         "RequestItems": {
