@@ -5,7 +5,8 @@
 //! 503 ServiceUnavailable, the answer the service documents for a temporary
 //! failure, and an `Internal` fault keeps the 500. The storage double fails
 //! every table call with the chosen storage error. The backends report a
-//! fault after a write as `Internal` (`written`); their own tests pin that.
+//! fault after a write as `Internal` (`written`); the MongoDB, SQLite and
+//! Cassandra crates pin that for UpdateTable in their own tests.
 
 // Only the table calls of the shared double are used here.
 #[allow(dead_code)]
