@@ -331,8 +331,9 @@ changes that answer: it lists the first 10 such Gets alone, as "Value at
 'TransactItems.&lt;n&gt;.member.Get.TableName' failed to satisfy constraint:
 Member must have length greater than or equal to 1" (or "… less than or equal
 to 1024"), with `<n>` counted from 0. A body with a value of another JSON type
-gets `SerializationException` instead, ahead of the count, and a null value is
-not such a value.
+gets `SerializationException` instead, ahead of the count. A null value is not
+such a value, nor is a `BOOL` or `NULL` string the service reads as a boolean
+(`yes`, `N`, `0` and the like).
 Three rows read a placeholder from elsewhere:
 the `ListBackups` row of **table ARNs** takes `<name>` from the ARN's
 `table/<name>` resource, **GetRecords iterator scope** takes `<value>` from the

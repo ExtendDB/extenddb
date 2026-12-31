@@ -81,6 +81,16 @@ fn a_value_of_another_json_type_is_refused_first_before_authorization() {
         );
     }
     assert!(check(&body(&[get("bad name"), null])).is_ok());
+    let flag =
+        |text: &str| json!({ "Get": { "TableName": "abc", "Key": { "pk": { "BOOL": text } } } });
+    for text in ["yes", "No", "t", "1"] {
+        assert!(
+            check(&body(&[get("bad name"), flag(text)])).is_ok(),
+            "{text}"
+        );
+    }
+    assert!(matches!(&check(&body(&[get("bad name"), flag("on")])),
+        Err(DynamoDbError::SerializationException(m)) if m == "Unexpected token received from parser"));
 }
 
 #[test]
@@ -108,4 +118,31 @@ async fn the_handler_refuses_a_name_of_a_bad_length_before_the_projection() {
         "{:?}",
         result.err()
     );
+}
+
+/// A dev-mode server reaches the type walk only in the handler.
+#[tokio::test]
+async fn the_handler_answers_the_type_fault_with_the_service_text() {
+    let ctx = context_on(memory_engine().await, "123456789012");
+    let set = json!({ "Get": { "TableName": "abc", "Key": { "pk": { "SS": [5] } } } });
+    for (gets, text) in [
+        (
+            vec![
+                get("bad name"),
+                json!({ "Get": { "TableName": 5, "Key": {} } }),
+            ],
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            vec![get("bad name"), set],
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+    ] {
+        let result = crate::handle_transact_get_items(body(&gets), &ctx).await;
+        assert!(
+            matches!(&result, Err(DynamoDbError::SerializationException(m)) if m == text),
+            "{:?}",
+            result.err()
+        );
+    }
 }

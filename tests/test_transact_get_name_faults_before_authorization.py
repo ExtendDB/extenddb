@@ -96,9 +96,14 @@ def test_the_control_request_is_denied(denied_client):
         ([get("abc"), get(5)], ("SerializationException", NUMBER)),
         ([get("abc")] * 100 + [get(5)], ("SerializationException", NUMBER)),
         ([get("bad name"), get("abc", {"pk": {"S": None}})], ("ValidationException", PATTERN)),
+        ([get("bad name"), get("abc", {"pk": {"BOOL": "yes"}})], ("ValidationException", PATTERN)),
+        ([get("bad name"), get("abc", {"pk": {"L": [{"NULL": "TRUE"}]}})],
+         ("ValidationException", PATTERN)),
+        ([get("bad name"), get("abc", {"pk": {"BOOL": "on"}})],
+         ("SerializationException", "Unexpected token received from parser")),
     ],
     ids=["short", "empty", "pattern_number", "projection", "missing_ahead", "number", "count",
-         "null"],
+         "null", "bool_text", "null_text_in_list", "bool_token"],
 )
 def test_the_fault_is_answered_before_authorization(denied_client, items, expected):
     assert answer(denied_client, items) == (400, *expected)

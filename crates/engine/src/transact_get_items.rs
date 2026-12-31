@@ -38,6 +38,11 @@ pub async fn handle_transact_get_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // The server checks this before authorization; a dev-mode server and the
+    // WebAssembly build reach it only here.
+    if let Some(text) = crate::transact_write_members::shape::get_shape_fault(&body) {
+        return Err(DynamoDbError::SerializationException(text));
+    }
     transact_get(body, ctx, &[]).await
 }
 

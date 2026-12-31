@@ -185,7 +185,10 @@ fn fault(value: &Value, shape: Shape, place: Place) -> Option<String> {
             START_OF_MAP.to_owned()
         }
         (Shape::Text | Shape::Flag | Shape::Bytes, Value::Array(_)) => String::new(),
-        (Shape::Flag, Value::String(s)) if s == "true" || s == "false" => return None,
+        // The service reads these strings as a boolean (measured 2026-12-31).
+        (Shape::Flag, Value::String(s)) if crate::query_key_values::reads_as_boolean(s) => {
+            return None;
+        }
         (Shape::Flag, Value::String(_)) => "Unexpected token received from parser".to_owned(),
         // shortcut: each `B` text is read alone, without the padded reading
         // `read_request` gives the later members of a `BS`; revisit if a
