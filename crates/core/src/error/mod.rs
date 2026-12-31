@@ -401,6 +401,7 @@ impl DynamoDbError {
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
     ///   `UnrecognizedClientException` (measured 2026-11-21),
     ///   `ExpiredTokenException` (measured 2026-12-10 and 2026-12-19),
+    ///   `AccessDeniedException` (measured 2026-12-24),
     ///   `InvalidSignatureException`)
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
     ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
@@ -424,6 +425,7 @@ impl DynamoDbError {
             | Self::IncompleteSignature(_)
             | Self::UnrecognizedClientException(_)
             | Self::ExpiredTokenException(_)
+            | Self::AccessDeniedException(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
@@ -648,19 +650,20 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 /// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
 /// 2026-11-20, and 2026-12-12 for `UnknownOperationException`), `message` on
 /// the others. `DynamoDB` also sends `Message` on
-/// `TransactionInProgressException`, which ExtendDB does not raise, and on
-/// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
-/// here. An `UnknownOperationException` has a message only in an engine
-/// build without its `backup` feature; `DynamoDB` sends its message under
-/// `Message` for an operation the endpoint does not serve (`SearchVectors` on
-/// us-east-1). REQ-ERR-002 in `docs/design/01-requirements.md` lists the
-/// errors measured.
+/// `TransactionInProgressException`, which ExtendDB does not raise. `DynamoDB`
+/// sends `Message` on every `AccessDeniedException` measured (2026-12-24):
+/// the IAM denial and `Access is denied`. An `UnknownOperationException` has
+/// a message only in an engine build without its `backup` feature; `DynamoDB`
+/// sends its message under `Message` for an operation the endpoint does not
+/// serve (`SearchVectors` on us-east-1). REQ-ERR-002 in
+/// `docs/design/01-requirements.md` lists the errors measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
         | DynamoDbError::IdempotentParameterMismatchException(_)
         | DynamoDbError::SerializationException(_)
-        | DynamoDbError::UnknownOperationException(_) => "Message",
+        | DynamoDbError::UnknownOperationException(_)
+        | DynamoDbError::AccessDeniedException(_) => "Message",
         _ => "message",
     }
 }
@@ -805,8 +808,9 @@ mod tests {
     }
 
     /// The `__type` the service sends for `UnrecognizedClientException`
-    /// (us-east-1, 21 Nov 2026) and `ExpiredTokenException` (us-east-1,
-    /// 10 and 19 Dec 2026), each request sent twice.
+    /// (us-east-1, 21 Nov 2026), `ExpiredTokenException` (us-east-1,
+    /// 10 and 19 Dec 2026) and `AccessDeniedException` (us-east-1, 24 Dec
+    /// 2026), each request sent twice.
     #[test]
     fn error_types_carry_the_namespace_the_service_sends() {
         let rows = [
@@ -817,6 +821,10 @@ mod tests {
             (
                 DynamoDbError::ExpiredTokenException(String::new()),
                 "com.amazon.coral.service#ExpiredTokenException",
+            ),
+            (
+                DynamoDbError::AccessDeniedException(String::new()),
+                "com.amazon.coral.service#AccessDeniedException",
             ),
         ];
         for (err, expected) in rows {

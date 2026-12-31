@@ -227,12 +227,29 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
 /// `"false"`, `"no"`, `"f"`, `"0"` and `"N"` read as false, `"TRUE"`,
 /// `"true"`, `"t"` and `"1"` as true, and `""`, `"on"` and `"maybe"` answer
 /// `Unexpected token received from parser`.
+///
+/// An `Enabled` that is absent or null reads as true when the specification
+/// names an `SSEType` or a `KMSMasterKeyId`, and as false otherwise. Measured
+/// on CreateTable on 2026-12-24, each body twice: `{"SSEType": "KMS"}` and
+/// the same with `"Enabled": null` enable KMS, `{"SSEType": "AES256"}` and
+/// `{"KMSMasterKeyId": "alias/no-such-key"}` get the refusals that
+/// `Enabled` true gets, and `{}` creates a table without encryption.
 fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
-    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+    let Some(spec) = spec.and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    if let Some(text) = enabled.as_str() {
-        *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
+    match spec.get_mut("Enabled") {
+        Some(enabled) if !enabled.is_null() => {
+            if let Some(text) = enabled.as_str() {
+                *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
+            }
+        }
+        _ => {
+            let named = |member: &str| spec.get(member).is_some_and(Value::is_string);
+            if named("SSEType") || named("KMSMasterKeyId") {
+                spec.insert("Enabled".to_owned(), Value::Bool(true));
+            }
+        }
     }
     Ok(())
 }
@@ -518,6 +535,81 @@ mod input_error_tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod sse_enabled_tests {
+    use serde_json::{Value, json};
+
+    use super::{check_sse_specification, read_sse_enabled};
+
+    fn read_spec(mut spec: Value) -> (Value, Option<String>) {
+        read_sse_enabled(Some(&mut spec)).expect("a boolean or absent Enabled reads");
+        let fault = check_sse_specification(Some(&spec))
+            .err()
+            .map(|e| e.to_string());
+        (spec, fault)
+    }
+
+    /// Measured on CreateTable on 2026-12-24, each body twice.
+    #[test]
+    fn an_absent_or_null_enabled_follows_the_other_members() {
+        for spec in [
+            json!({"SSEType": "KMS"}),
+            json!({"SSEType": "KMS", "Enabled": null}),
+        ] {
+            let (read, fault) = read_spec(spec);
+            assert_eq!(read["Enabled"], json!(true));
+            assert_eq!(fault, None);
+        }
+        let (read, fault) = read_spec(json!({"SSEType": "AES256"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType AES256 is not supported")));
+        let (read, fault) = read_spec(json!({"KMSMasterKeyId": "alias/k"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType KMS is required")));
+        let (read, fault) = read_spec(json!({}));
+        assert!(read.get("Enabled").is_none());
+        assert_eq!(fault, None);
+    }
+
+    /// A null member is not named, and neither is a member of another JSON
+    /// type, which the service refuses while it reads the body.
+    #[test]
+    fn a_null_or_mistyped_member_does_not_enable() {
+        for spec in [
+            json!({"SSEType": null}),
+            json!({"Enabled": null, "SSEType": null, "KMSMasterKeyId": null}),
+            json!({"Enabled": null}),
+            json!({"SSEType": 1}),
+            json!({"SSEType": true}),
+            json!({"KMSMasterKeyId": ["k"]}),
+        ] {
+            let (read, fault) = read_spec(spec.clone());
+            assert!(read.get("Enabled").is_none_or(Value::is_null), "{spec}");
+            assert_eq!(fault, None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_type_follows_the_type() {
+        let (read, fault) = read_spec(json!({"SSEType": "KMS", "KMSMasterKeyId": null}));
+        assert_eq!((read["Enabled"].clone(), fault), (json!(true), None));
+        let (_, fault) = read_spec(json!({"SSEType": "AES256", "KMSMasterKeyId": "alias/k"}));
+        assert!(fault.is_some_and(|m| m.contains("only supported for KMS")));
+        let (read, fault) = read_spec(json!({"SSEType": null, "KMSMasterKeyId": "alias/k"}));
+        assert_eq!(read["Enabled"], json!(true));
+        assert!(fault.is_some_and(|m| m.contains("SSEType KMS is required")));
+    }
+
+    #[test]
+    fn a_given_enabled_is_kept() {
+        let (read, fault) = read_spec(json!({"Enabled": false}));
+        assert_eq!(read["Enabled"], json!(false));
+        assert_eq!(fault, None);
+        let (read, _) = read_spec(json!({"Enabled": "true", "SSEType": "KMS"}));
+        assert_eq!(read["Enabled"], json!(true));
     }
 }
 
