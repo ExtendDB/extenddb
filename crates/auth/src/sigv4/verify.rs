@@ -240,7 +240,8 @@ fn validate_timestamp_at(
     }
 
     let skew = (now - request_epoch).abs();
-    if skew > max_clock_skew_secs(headers, body) {
+    // The body read decides only a skew between the two windows.
+    if skew > ITEM_OPERATION_CLOCK_SKEW_SECS && skew > max_clock_skew_secs(headers, body) {
         return Err(DynamoDbError::UnrecognizedClientException(
             "Signature expired: the signature is too old or the request date is too far in the future.".to_owned(),
         ));
