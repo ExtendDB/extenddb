@@ -61,7 +61,12 @@ pub async fn handle_update_table(
             );
         }
         Some(Value::String(name)) if !name.starts_with("arn:") => {
-            extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+            if let Err(fault) = extenddb_core::validation::validate_table_name(name, &ctx.limits) {
+                return Err(
+                    crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                        .unwrap_or(fault),
+                );
+            }
         }
         _ => {}
     }

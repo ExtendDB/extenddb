@@ -8,6 +8,7 @@
 //! `testdata/table-member-faults.json`. A `SerializationException` row
 //! checks the type alone: its text is #1012.
 
+#[cfg(feature = "partiql")]
 use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 

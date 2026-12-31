@@ -13,8 +13,8 @@
 //! The service lists these faults of the body in one
 //! `N validation errors detected` message, after the wrong JSON types, the
 //! table name, the tags and the `TableClass` (measured in us-east-1 on
-//! 2026-11-17, 2026-12-15 and 2026-12-24, #1109). A `ReplicaUpdates` or
-//! `GlobalTableWitnessUpdates` `Create` without a `RegionName` answers
+//! 2026-11-17, 2026-12-15 and 2026-12-24, #1109). A `ReplicaUpdates`
+//! `Create` without a `RegionName` answers
 //! `One or more parameter values were invalid` on the service, ahead of
 //! this group and of the `TableClass`, where ExtendDB answers this group
 //! (#2862). The service also lists `ReplicaUpdates: []` and a replica
@@ -148,8 +148,8 @@ impl EnumFaults {
             }
         }
         // The service requires a RegionName in these actions (measured
-        // 2026-12-24). A ReplicaUpdates or witness Create without one gets
-        // another sentence on the service, ahead of this group (#2862).
+        // 2026-12-24). A ReplicaUpdates Create without one gets another
+        // sentence on the service, ahead of this group (#2862).
         for (member, path, actions) in [
             ("ReplicaUpdates", "replicaUpdates", ["Update", "Delete"]),
             (
@@ -374,11 +374,11 @@ impl EnumFaults {
 /// 9146744073709551616 and `9.3e18` as -9146744073709551616, and is held at
 /// the nearest end when it has more (measured 2026-12-30, each figure twice).
 ///
-/// shortcut: the body holds a figure as an `f64`, so a 19 digit whole number
-/// below the range (such as `-9300000000000000000`, which the service holds
-/// at the end) reads like the same figure written with a fraction, and a
-/// figure that rounds to 1e19 is held at the end; revisit if the body keeps
-/// the figure's text.
+/// The server writes a figure of the body that `serde_json` read as an `f64`
+/// as the integer the service reads from its text, so this reading of an
+/// `f64` serves a body built in process only. There a figure of more than
+/// about 16 digits has lost digits, so a 19 digit whole number below the
+/// range reads like the same figure with a fraction.
 fn whole_units(units: &serde_json::Number) -> Option<i64> {
     if let Some(whole) = units.as_i64() {
         return Some(whole);
