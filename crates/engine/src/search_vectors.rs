@@ -59,20 +59,23 @@ pub struct CheckedSearchVectors(request::Checked);
 /// the member bounds, the table and index names, the backend's vector search,
 /// `TopK`, the expression maps, the projection and the search condition. The
 /// service makes them before it authorizes the request, so the server calls
-/// this ahead of the IAM decision. `table_arn` checks a `TableName` that is a
-/// table ARN, in its place among the name checks.
+/// this ahead of the IAM decision. `raw` is the body as received, from which
+/// `body` was parsed; a missing member's answer gives its position in it.
+/// `table_arn` checks a `TableName` that is a table ARN, in its place among
+/// the name checks.
 ///
 /// # Errors
 ///
 /// Returns the error of the first failed check.
 pub async fn check_search_vectors_request(
     body: &Value,
+    raw: &[u8],
     storage: &std::sync::Arc<dyn extenddb_storage::StorageEngine>,
     account_id: &str,
     limits: &extenddb_core::limits::LimitsConfig,
     table_arn: &(dyn Fn(&str) -> Result<(), DynamoDbError> + Sync),
 ) -> Result<CheckedSearchVectors, DynamoDbError> {
-    request::check(body, storage, account_id, limits, table_arn)
+    request::check(body, Some(raw), storage, account_id, limits, table_arn)
         .await
         .map(CheckedSearchVectors)
 }
@@ -87,10 +90,16 @@ pub async fn handle_search_vectors(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    // The ARN rules are the server's, which checks the ARN before dispatch.
-    let checked = request::check(&body, &ctx.storage, &ctx.account_id, &ctx.limits, &|_| {
-        Ok(())
-    })
+    // The server and the WebAssembly build call `check_search_vectors_request`
+    // instead; this path checks no table ARN.
+    let checked = request::check(
+        &body,
+        None,
+        &ctx.storage,
+        &ctx.account_id,
+        &ctx.limits,
+        &|_| Ok(()),
+    )
     .await?;
     search(checked, ctx).await
 }

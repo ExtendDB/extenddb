@@ -44,6 +44,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 mod migrate_legacy;
 mod override_refusals;
 mod restore_response;
+mod table_arn_name;
 mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
@@ -4357,10 +4358,13 @@ fn described(request: &RestoreRequest) -> TableDescription {
         key_schema: input.key_schema.clone(),
         attribute_definitions: input.attribute_definitions.clone(),
         table_status: TableStatus::Creating,
-        billing_mode_summary: Some(BillingModeSummary {
-            billing_mode: input.billing_mode.unwrap_or(BillingMode::Provisioned),
-            last_update_to_pay_per_request_date_time: Some(1.0),
-        }),
+        // As the backends describe a new table: a summary only when on demand.
+        billing_mode_summary: (input.billing_mode == Some(BillingMode::PayPerRequest)).then_some(
+            BillingModeSummary {
+                billing_mode: BillingMode::PayPerRequest,
+                last_update_to_pay_per_request_date_time: Some(1.0),
+            },
+        ),
         provisioned_throughput: ProvisionedThroughputDescription {
             read_capacity_units: 9,
             write_capacity_units: 9,
@@ -6632,10 +6636,9 @@ async fn the_response_matches_the_service_shape() {
     let gsi = td["GlobalSecondaryIndexes"][0].as_object().unwrap();
     assert!(!gsi.contains_key("IndexStatus"), "{gsi:?}");
     assert!(gsi.contains_key("IndexName"));
-    assert!(
-        td["BillingModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
+    assert_eq!(
+        td["BillingModeSummary"],
+        json!({ "BillingMode": "PROVISIONED" })
     );
     // Omitted by the service here; the backend's description carries them.
     assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
@@ -6889,7 +6892,7 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
 /// limits (`CreateBackup` and `ListBackups` agree with `CreateTable`);
 /// `BackupName` keeps the model's 3 to 255.
 #[tokio::test]
-async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits() {
+async fn name_lengths_are_counted_in_characters_and_plain_table_names_take_the_limits() {
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
     // Two characters, four bytes: too short, and not in the pattern (two
     // clauses, not one).
@@ -6929,11 +6932,15 @@ async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits(
         create_backup_table_name(&json!({ "TableName": "ab" }), ACCOUNT, REGION, &raised).unwrap(),
         "ab"
     );
+    // The ARN form takes the service's bounds, as the server's ARN gate does.
     let arn_form = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{long}");
-    assert_eq!(
+    let msg = validation_message(
         create_backup_table_name(&json!({ "TableName": arn_form }), ACCOUNT, REGION, &raised)
-            .unwrap(),
-        long
+            .unwrap_err(),
+    );
+    assert!(
+        msg.ends_with("Table name of ARN must have length less than or equal to 255"),
+        "{msg}"
     );
     let fake = fake_with_summaries(vec![]);
     list_backups(
@@ -7330,6 +7337,39 @@ async fn describe_backup_reports_features_of_an_on_demand_table() {
         f["SSEDescription"]["KMSMasterKeyArn"],
         format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/default")
     );
+}
+
+/// A table whose ceilings a switch to PROVISIONED cleared stores
+/// `OnDemandThroughput::UNSET`, and a backup of it records that. `DescribeBackup`
+/// leaves it out of `SourceTableDetails`, from a backend's recorded definition
+/// and from a catalog row's recorded source alike, as a table description
+/// leaves it out.
+#[tokio::test]
+async fn describe_backup_leaves_cleared_ceilings_out() {
+    let mut def = definition("PROVISIONED");
+    def.on_demand_throughput = Some(OnDemandThroughput::UNSET);
+    let from_definition = fake_with_backup("AVAILABLE", source(Some(def)));
+    let from_catalog_row = fake_with_row(BackupStatus::Available);
+    from_catalog_row
+        .rows
+        .lock()
+        .unwrap()
+        .get_mut(&arn(ACCOUNT))
+        .unwrap()
+        .source_table_details_json["on_demand_throughput"] =
+        serde_json::to_value(OnDemandThroughput::UNSET).unwrap();
+    for (case, fake) in [
+        ("recorded definition", from_definition),
+        ("catalog row", from_catalog_row),
+    ] {
+        let v = describe(&fake).await;
+        assert_eq!(v["SourceTableDetails"]["TableName"], "Music", "{case}");
+        assert_eq!(
+            v["SourceTableDetails"].get("OnDemandThroughput"),
+            None,
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]

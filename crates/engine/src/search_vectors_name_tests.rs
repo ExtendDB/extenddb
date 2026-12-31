@@ -240,8 +240,10 @@ async fn the_request_checks_answer_ahead_of_a_backend_without_vector_search() {
         ),
     ];
     for (fault, expected) in rows {
+        let request = body(&fault);
         let answer = crate::check_search_vectors_request(
-            &body(&fault),
+            &request,
+            request.to_string().as_bytes(),
             &storage,
             "123456789012",
             &limits,
