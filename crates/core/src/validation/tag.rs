@@ -4,6 +4,8 @@
 //! Tag key and value validation, shared by `TagResource`, `UntagResource` and
 //! `CreateTable.Tags`.
 
+use std::collections::HashSet;
+
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::DynamoDbError;
@@ -104,15 +106,26 @@ fn validate_tag_value(value: &str) -> Result<(), DynamoDbError> {
 }
 
 /// Validate the tags of a `TagResource` or `CreateTable` request. Tags are
-/// checked in request order, and the key of a tag before its value (measured).
+/// checked in request order: the key of a tag, then its value, then whether
+/// an earlier tag has the same key, compared with case (measured 2026-12-24,
+/// ahead of the ARN region, the table lookup, IAM and every other
+/// `CreateTable` check after the table name).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first key or value that is invalid.
+/// Returns `ValidationException` for the first key or value that is invalid
+/// or the first key that repeats.
 pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::with_capacity(tags.len());
     for tag in tags {
         validate_tag_key(&tag.key)?;
         validate_tag_value(&tag.value)?;
+        if !seen.insert(tag.key.as_str()) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found {}",
+                tag.key
+            )));
+        }
     }
     Ok(())
 }
@@ -162,14 +175,21 @@ pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbErr
 }
 
 /// Validate the tag keys of an `UntagResource` request. The service applies the
-/// same key rules there as on `TagResource` (measured).
+/// same key rules there as on `TagResource`, and refuses a repeated key in the
+/// same pass with its own wording (measured 2026-12-24).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first key that is invalid.
+/// Returns `ValidationException` for the first key that is invalid or repeats.
 pub fn validate_tag_keys(keys: &[String]) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::with_capacity(keys.len());
     for key in keys {
         validate_tag_key(key)?;
+        if !seen.insert(key.as_str()) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: {key}"
+            )));
+        }
     }
     Ok(())
 }
@@ -419,6 +439,44 @@ mod tests {
             message(validate_tag_keys(&["aws:foo".to_owned()]).unwrap_err()),
             "Tag Key cannot be prefixed with aws:, Key: aws:foo"
         );
+    }
+
+    #[test]
+    fn a_repeated_key_is_refused_after_the_checks_of_its_own_tag() {
+        let dup = |key: &str| {
+            format!("Duplicate Tag Keys provided as input: Duplicate Tag Key found {key}")
+        };
+        let tags = [
+            tag("owner", "p"),
+            tag("env", "a"),
+            tag("owner", "s"),
+            tag("env", "b"),
+        ];
+        assert_eq!(message(validate_tags(&tags).unwrap_err()), dup("owner"));
+        assert_eq!(
+            message(validate_tags(&[tag("d", "1"), tag("d", "2"), tag("k!", "x")]).unwrap_err()),
+            dup("d")
+        );
+        assert_eq!(
+            message(validate_tags(&[tag("d", "1"), tag("d", "v!")]).unwrap_err()),
+            "The Tag Value provided is invalid, Value: v!"
+        );
+        assert_eq!(
+            message(validate_tags(&[tag("aws:x", "1"), tag("aws:x", "2")]).unwrap_err()),
+            "Tag Key cannot be prefixed with aws:, Key: aws:x"
+        );
+        assert!(validate_tags(&[tag("d", "1"), tag("D", "2"), tag("d ", "3")]).is_ok());
+
+        let keys = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            message(validate_tag_keys(&keys(&["b", "a", "a", "b"])).unwrap_err()),
+            "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: a"
+        );
+        assert_eq!(
+            message(validate_tag_keys(&keys(&["k!", "d", "d"])).unwrap_err()),
+            "The Tag Key provided is invalid, Key: k!"
+        );
+        assert!(validate_tag_keys(&keys(&["d", "D"])).is_ok());
     }
 
     #[test]
