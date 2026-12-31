@@ -87,25 +87,44 @@ fn token_len(token: &Token) -> usize {
     }
 }
 
-/// Byte ranges of `tokens` in `source`, recovered by walking the source with
-/// the tokenizer's whitespace rule (space, tab, newline, carriage return).
-/// Returns `None` when the tokens do not line up with the source (a caller
-/// that passed a source the tokens did not come from), so the window falls
-/// back to the token texts.
-fn token_spans(source: &str, tokens: &[Token]) -> Option<Vec<Range<usize>>> {
+/// Byte ranges of `tokens[lo..=hi]` in `source`, recovered by walking the
+/// source with the tokenizer's whitespace rule (space, tab, newline, carriage
+/// return) from the nearer end, so a fault near either end of a long
+/// expression costs a few tokens. Returns `None` when the tokens do not line
+/// up with the source (a caller that passed a source the tokens did not come
+/// from), so the window falls back to the token texts.
+fn token_spans(source: &str, tokens: &[Token], lo: usize, hi: usize) -> Option<Vec<Range<usize>>> {
     let bytes = source.as_bytes();
-    let mut spans = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    for token in tokens {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
+    let space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let mut spans = Vec::with_capacity(hi + 1 - lo);
+    if hi < tokens.len() - lo {
+        let mut i = 0;
+        for (idx, token) in tokens.iter().enumerate().take(hi + 1) {
+            while i < bytes.len() && space(bytes[i]) {
+                i += 1;
+            }
+            let end = i + token_len(token);
+            if end > bytes.len() {
+                return None;
+            }
+            if idx >= lo {
+                spans.push(i..end);
+            }
+            i = end;
         }
-        let end = i + token_len(token);
-        if end > bytes.len() {
-            return None;
+    } else {
+        let mut end = bytes.len();
+        for (idx, token) in tokens.iter().enumerate().skip(lo).rev() {
+            while end > 0 && space(bytes[end - 1]) {
+                end -= 1;
+            }
+            let start = end.checked_sub(token_len(token))?;
+            if idx <= hi {
+                spans.push(start..end);
+            }
+            end = start;
         }
-        spans.push(i..end);
-        i = end;
+        spans.reverse();
     }
     Some(spans)
 }
@@ -126,56 +145,52 @@ pub fn syntax_error(
 }
 
 /// `Syntax error; token: "<t>", near: "<window>"` for the token at `pos`.
+///
+/// The window runs from the previous token to the next one, each dropped when
+/// absent. When the faulty token is the first one, the window starts at the
+/// start of the source, leading whitespace kept (measured 2026-10-25:
+/// `  = #v = :v` answers `near: "  = #v"`). At end of input the window is the
+/// last token and the rest of the source, trailing whitespace kept (measured
+/// 2026-11-19: `SET #v = :v,   ` answers `near: ",   "`). A faulty last token
+/// ends the window at the end of the source in the same way (measured
+/// 2026-12-30: `a b   ` answers `near: "a b   "`). The token is shown as the
+/// client wrote it: a lower-case `and` answers `token: "and"` (measured
+/// 2026-10-25 on FilterExpression, ConditionExpression and
+/// KeyConditionExpression).
 fn body(source: &str, tokens: &[Token], pos: usize) -> String {
-    // The token is shown as the client wrote it: a lower-case `and` answers
-    // `token: "and"` (measured 2026-10-25 on FilterExpression,
-    // ConditionExpression and KeyConditionExpression).
-    let spans = (!source.is_empty())
-        .then(|| token_spans(source, tokens))
-        .flatten();
-    let token = match (tokens.get(pos), &spans) {
-        (None, _) => "<EOF>".to_owned(),
-        (Some(_), Some(spans)) => source[spans[pos].clone()].to_owned(),
-        (Some(t), None) => token_text(t),
-    };
-    tokenizer::syntax_error(&token, &near_window(source, tokens, pos))
-}
-
-/// The window of source text around the token at `pos`: from the previous
-/// token to the next one, each dropped when absent. When the faulty token is
-/// the first one, the window starts at the start of the source, leading
-/// whitespace kept (measured 2026-10-25: `  = #v = :v` answers
-/// `near: "  = #v"`). At end of input the window is the last token and the
-/// rest of the source, trailing whitespace kept (measured 2026-11-19:
-/// `SET #v = :v,   ` answers `near: ",   "`).
-/// A faulty last token ends the window at the end of the source in the same
-/// way (measured 2026-12-30: `a b   ` answers `near: "a b   "`).
-fn near_window(source: &str, tokens: &[Token], pos: usize) -> String {
     if tokens.is_empty() {
-        return String::new();
+        return tokenizer::syntax_error("<EOF>", "");
     }
     let (first, last) = if pos >= tokens.len() {
         (tokens.len() - 1, tokens.len() - 1)
     } else {
         (pos.saturating_sub(1), (pos + 1).min(tokens.len() - 1))
     };
-    if let Some(spans) = (!source.is_empty())
-        .then(|| token_spans(source, tokens))
-        .flatten()
-    {
-        let start = if pos == 0 { 0 } else { spans[first].start };
-        let end = if pos + 1 >= tokens.len() {
-            source.len()
-        } else {
-            spans[last].end
-        };
-        return source[start..end].to_owned();
-    }
-    tokens[first..=last]
-        .iter()
-        .map(token_text)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let spans = (!source.is_empty())
+        .then(|| token_spans(source, tokens, first, last))
+        .flatten();
+    let token = match (tokens.get(pos), &spans) {
+        (None, _) => "<EOF>".to_owned(),
+        (Some(_), Some(spans)) => source[spans[pos - first].clone()].to_owned(),
+        (Some(t), None) => token_text(t),
+    };
+    let near = match &spans {
+        Some(spans) => {
+            let start = if pos == 0 { 0 } else { spans[0].start };
+            let end = if pos + 1 >= tokens.len() {
+                source.len()
+            } else {
+                spans[last - first].end
+            };
+            source[start..end].to_owned()
+        }
+        None => tokens[first..=last]
+            .iter()
+            .map(token_text)
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    tokenizer::syntax_error(&token, &near)
 }
 
 #[cfg(test)]
@@ -281,6 +296,26 @@ mod tests {
         assert_eq!(
             msg(ExpressionKind::Filter, "#v = :v and and #v = :v", 4),
             "Invalid FilterExpression: Syntax error; token: \"and\", near: \"and and #v\""
+        );
+    }
+
+    #[test]
+    fn a_fault_far_from_both_ends_reads_the_same_window() {
+        let source = format!(
+            "{}#v = = :v{}",
+            "#a = :a AND ".repeat(50),
+            " AND #b = :b".repeat(50)
+        );
+        let tokens = tokenize(&source).unwrap();
+        assert!(
+            msg(ExpressionKind::Condition, &source, 202)
+                .ends_with("token: \"=\", near: \"= = :v\"")
+        );
+        assert!(msg(ExpressionKind::Condition, &source, 201).ends_with("near: \"#v = =\""));
+        let last = tokens.len();
+        assert!(
+            msg(ExpressionKind::Condition, &source, last)
+                .ends_with("token: \"<EOF>\", near: \":b\"")
         );
     }
 

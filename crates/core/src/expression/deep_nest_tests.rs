@@ -468,3 +468,24 @@ fn a_translated_update_holds_sums_past_the_limit() {
     );
     assert_eq!(answer(&rooted, true), UPDATE_UNDEFINED_U);
 }
+
+/// An unbalanced chain of calls ends every chunk at a syntax error, and the
+/// error text reads only the tokens around the fault. At a limit of 1 the
+/// parse of 64 KB ran for 12 s while each error read the whole token list.
+#[test]
+fn an_unbalanced_chain_at_a_small_limit_costs_little() {
+    let expr = format!("{}a", "size(".repeat(12_800));
+    let tokens = tokenize_with_limit(&expr, usize::MAX).expect("tokens");
+    let err = within_10_s("an unbalanced chain at limit 1", move || {
+        condition_past_depth(
+            &tokens,
+            &expr,
+            1,
+            None,
+            &maps(),
+            ExpressionKind::Condition,
+            false,
+        )
+    });
+    assert!(message(err).starts_with("Invalid ConditionExpression: Syntax error"));
+}
