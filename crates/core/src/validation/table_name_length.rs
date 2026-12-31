@@ -64,7 +64,7 @@ pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3"
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.
-pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
+pub const TOO_LONG: &str = "Member must have length less than or equal to 255";
 
 /// The clause of a name outside the table name pattern.
 pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";

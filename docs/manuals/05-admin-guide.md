@@ -925,14 +925,17 @@ upgrading:
   also needs those actions on the target table name. From v0.1.15,
   RestoreTableToPointInTime is refused before authorization, for every
   principal, because point-in-time recovery is not supported.
-- **Denial messages.** An AccessDeniedException now ends with the clause the
-  service uses: "with an explicit deny in an identity-based policy" when an
-  explicit Deny matched the request, or "because no identity-based policy allows
-  the <action> action" otherwise. Earlier builds returned the common prefix with
-  no trailing clause and did not distinguish the two cases. The error code is
-  unchanged, so a client that checks the code or the substring "is not
-  authorized to perform" is unaffected; tooling that matched the full message
-  text verbatim will see the new clause.
+- **Denial messages.** An AccessDeniedException ends with the clause the
+  service uses. The clause names the policy type that refused the request:
+  "with an explicit deny in an identity-based policy", "in a permissions
+  boundary" or "in a session policy" when an explicit Deny matched, and
+  "because no identity-based policy allows the <action> action", "no
+  permissions boundary allows" or "no session policy allows" otherwise. A role
+  session is named by its `arn:aws:sts::` ARN. Earlier builds returned the
+  common prefix with no trailing clause and did not distinguish these cases.
+  The error code is unchanged, so a client that checks the code or the
+  substring "is not authorized to perform" is unaffected; tooling that matched
+  the full message text verbatim will see the new text.
 
 #### Backup and restore permissions
 
