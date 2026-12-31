@@ -175,6 +175,7 @@ mod credential_store;
 mod data;
 #[cfg(test)]
 mod delete_during_ttl_build_tests;
+
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
@@ -184,6 +185,8 @@ mod describe_pause;
 mod describe_status_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod dev_bootstrap_tests;
+#[cfg(test)]
+mod index_queue_order_tests;
 // wasm32 calls only `prepare`, which sets no mode there; the module compiles
 // its other items off wasm32.
 mod file_mode;
@@ -260,10 +263,14 @@ mod wasm_sqlx;
 
 /// Default secondary-index propagation delay (milliseconds) when the
 /// `index_propagation_delay_ms` setting is absent, as it is on a catalog the
-/// migrations created (releases before 0.1.15 seeded the same value). The single
+/// migrations created (releases before 0.1.15 seeded 10). The single
 /// definition used by both the live read on the write path and the background
 /// refresh worker.
-pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 10;
+///
+/// 0 applies index rows in the write. The service shows a new item in an index
+/// read sent right after the write for most writes, and no positive delay comes
+/// close: the queue worker's wake alone takes longer than a client's next call.
+pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 0;
 
 /// Default control-plane delay (seconds) when the `control_plane_delay_seconds`
 /// setting is absent or unparseable: CreateTable, DeleteTable, the

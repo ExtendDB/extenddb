@@ -208,7 +208,7 @@ impl SqliteEngine {
                 .ok()
                 .flatten()
                 .and_then(|(v,)| v.parse::<u64>().ok())
-                .unwrap_or(10);
+                .unwrap_or(crate::DEFAULT_INDEX_PROPAGATION_DELAY_MS);
 
         let backup_server_slot_count = crate::backup::backup_server_slot_count(max_connections);
         Ok(Self {
