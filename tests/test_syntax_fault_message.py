@@ -128,6 +128,27 @@ UNAUTHENTICATED_ROWS = {
     "one-object": (NAMED, False),
     "string": (b'"x"', False),
     "number": (b"5", False),
+    # The service reads only the syntax before authentication, so a string
+    # with an invalid UTF-8 byte or a lone surrogate escape passes, also after
+    # a number it reads loosely (measured 2026-12-25, 2 sends per row).
+    "invalid-byte": (_item(b"a\xffb"), False),
+    "invalid-lead-byte": (_item(b"a\xe2\x82b"), False),
+    "lone-surrogate": (_item(b"a\\ud800b"), False),
+    "lone-trailing-surrogate": (_item(b"a\\udc00b"), False),
+    "invalid-byte-in-key-name": (
+        b'{"TableName": "' + MISSING + b'", "Item": {"p\xffk": {"S": "a"}}}',
+        False,
+    ),
+    "leading-zero-then-invalid-byte": (
+        NAMED[:-1] + b', "x": 01, "y": "\xff"}',
+        False,
+    ),
+    "trailing-point-then-surrogate": (
+        NAMED[:-1] + b', "x": 1., "y": "\\ud800"}',
+        False,
+    ),
+    "lone-minus-then-invalid-byte": (NAMED[:-1] + b', "x": -, "y": "\xff"}', False),
+    "invalid-byte-then-syntax-fault": (NAMED[:-1] + b', "y": "\xff",}', True),
 }
 
 # The authentication error for each signing: the start of its type after the
@@ -168,3 +189,137 @@ def test_which_bodies_are_refused_before_authentication(
         assert err["__type"].rpartition("#")[2].startswith(error_type), resp.text
         if message is not None:
             assert err["message"] == message, resp.text
+
+
+# Rows: the text before the bad sequence in the string of the key attribute
+# `pk`, the sequence, and the offset in the message from the start of the
+# string's text. Each row went twice, signed, to the service in us-east-1 on
+# 2026-12-24 and 2026-12-25. Escapes count as the UTF-8 bytes they decode to;
+# a lone surrogate escape counts 3.
+OFFSET_ROWS = [
+    (b"", b"\x80", 0),
+    (b"", b"\xc0", 2),
+    (b"", b"\xe2\x82", 2),
+    (b"", b"\xf0", 3),
+    (b"", b"\xff", 0),
+    (b"\\u0041\\u0041", b"\xff", 2),
+    (b"\\n\\n", b"\xff", 2),
+    (b"\\u00e9", b"\xff", 2),
+    (b"\\ud83d\\ude00", b"\xff", 4),
+    (b"\\ud800", b"\xff", 3),
+    (b"\\ud800\\u0041", b"\xff", 4),
+    (b"\\u0041", b"\xf0", 4),
+    (b"\xc3\xa9\\u0041b", b"\xff", 4),
+]
+
+
+@pytest.mark.parametrize(
+    "before, sequence, offset",
+    OFFSET_ROWS,
+    ids=[str(i) for i in range(len(OFFSET_ROWS))],
+)
+def test_an_invalid_utf8_byte_names_its_offset(
+    dynamodb_client, before, sequence, offset
+):
+    prefix = b'{"TableName": "' + MISSING + b'", "Key": {"pk": {"S": "'
+    body = prefix + before + sequence + b'abc"}}}'
+    frozen = boto3.Session().get_credentials().get_frozen_credentials()
+    resp = signed_post(
+        dynamodb_client.meta.endpoint_url,
+        frozen.access_key,
+        frozen.secret_key,
+        dynamodb_client.meta.region_name,
+        "GetItem",
+        body,
+        session_token=frozen.token,
+    )
+    assert resp.status_code == 400, resp.text
+    err = resp.json()
+    assert err["__type"].endswith("#SerializationException"), resp.text
+    assert err["Message"] == f"malformed input around byte {len(prefix) + offset}", (
+        resp.text
+    )
+
+
+def _deep(levels: int) -> bytes:
+    return b"[" * levels + b"]" * levels
+
+
+# Rows: the operation, the body, and the offset the message names, or None
+# for the refusal with no message. Each row went twice, signed, to the service
+# in us-east-1 on 2026-12-31. An escaped quote counts as written, in the bad
+# byte's own string and in an earlier one. A first value that is not an object
+# gets no message. Past the depth this server parses, the byte is still named.
+BODY_ROWS = {
+    "escaped-quotes-in-own-string": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"pk":{"S":"a\\"b\\"c\xffabc"}}}',
+        52,
+    ),
+    "escaped-quote-in-key-name": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"q\\"x":{"S":"ab\xffabc"}}}',
+        51,
+    ),
+    "escaped-quote-in-earlier-string": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a\\"","Key":{"pk":{"S":"ab\xffabc"}}}',
+        51,
+    ),
+    "escaped-quotes-in-both": (
+        "GetItem",
+        b'{"TableName":"noarev-2884-a\\"b","Key":{"pk":{"S":"xy\\"z\xff"}}}',
+        54,
+    ),
+    "white-space-before-the-object": (
+        "DescribeTable",
+        b'  {"TableName":"t\xff"}',
+        17,
+    ),
+    "array": ("GetItem", b'["a\xff"]', None),
+    "array-of-object": ("GetItem", b'[{"S":"a\xff"}]', None),
+    "array-after-number": ("GetItem", b'[1,"a\xff"]', None),
+    "array-describe-table": ("DescribeTable", b'["a\xff"]', None),
+    "table-name-then-5300-levels": (
+        "DescribeTable",
+        b'{"TableName":"edbv-2884-a-\xfft","X":' + _deep(5300) + b"}",
+        26,
+    ),
+    "table-name-then-20000-levels": (
+        "DescribeTable",
+        b'{"TableName":"edbv-2884-a-\xfft","X":' + _deep(20000) + b"}",
+        26,
+    ),
+    "key-then-5300-levels": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"pk":{"S":"a\xffb"}},"X":'
+        + _deep(5300)
+        + b"}",
+        48,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "operation, body, offset", list(BODY_ROWS.values()), ids=list(BODY_ROWS)
+)
+def test_the_offset_follows_the_body(dynamodb_client, operation, body, offset):
+    frozen = boto3.Session().get_credentials().get_frozen_credentials()
+    resp = signed_post(
+        dynamodb_client.meta.endpoint_url,
+        frozen.access_key,
+        frozen.secret_key,
+        dynamodb_client.meta.region_name,
+        operation,
+        body,
+        session_token=frozen.token,
+    )
+    assert resp.status_code == 400, resp.text
+    err = resp.json()
+    if offset is None:
+        assert err == {
+            "__type": "com.amazon.coral.service#SerializationException"
+        }, resp.text
+    else:
+        assert err["__type"].endswith("#SerializationException"), resp.text
+        assert err["Message"] == f"malformed input around byte {offset}", resp.text
