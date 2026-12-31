@@ -384,8 +384,36 @@ async fn a_transaction_that_committed_a_member_does_not_answer_not_found() {
     );
 }
 
+/// Runs `ops` with `gone` deleted while the transaction holds after PREPARE.
+/// The ledger row goes COMMITTING once the drop is done.
+#[cfg(feature = "test-hooks")]
+async fn drop_after_prepare(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    gone: &TestTable,
+    ops: &[TransactWriteOp<'_>],
+) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
+    let pause = extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare(
+        &gone.key_info.account_id,
+    );
+    let transaction = engine.transact_write_items(ops, None);
+    let drop = async {
+        pause.reached().await;
+        engine
+            .delete_table(
+                &gone.key_info.account_id,
+                DeleteTableInput {
+                    table_name: TABLE.to_owned(),
+                },
+            )
+            .await
+            .expect("delete_table");
+        pause.release();
+    };
+    tokio::join!(transaction, drop).0
+}
+
 /// [Put dropped `a`, Put kept `a`] with the first table deleted after PREPARE,
-/// while the ledger row is COMMITTING. The kept table ends up holding the
+/// before the ledger row goes COMMITTING. The kept table ends up holding the
 /// item, so the answer must not be `TableNotFound`, which tells the client
 /// nothing was written.
 #[cfg(feature = "test-hooks")]
@@ -415,24 +443,7 @@ async fn a_transaction_past_its_commit_point_does_not_answer_not_found() {
         stream: None,
     };
     let ops = [put(&gone.key_info), put(&kept.key_info)];
-    let pause = extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare(
-        &gone.key_info.account_id,
-    );
-    let transaction = engine.transact_write_items(&ops, None);
-    let drop = async {
-        pause.reached().await;
-        engine
-            .delete_table(
-                &gone.key_info.account_id,
-                DeleteTableInput {
-                    table_name: TABLE.to_owned(),
-                },
-            )
-            .await
-            .expect("delete_table");
-        pause.release();
-    };
-    let (result, ()) = tokio::join!(transaction, drop);
+    let result = drop_after_prepare(&engine, &gone, &ops).await;
     let stored = engine
         .get_item(&kept.key_info, &item, ReadOptions::new(true))
         .await
@@ -442,4 +453,57 @@ async fn a_transaction_past_its_commit_point_does_not_answer_not_found() {
         !matches!(result, Err(StorageError::TableNotFound(_))),
         "answered not found with a member stored: {result:?}"
     );
+}
+
+/// [Put dropped `a`] and [Put dropped `a`, ConditionCheck kept `b`] with the
+/// dropped table deleted after PREPARE. Every member that writes is on the
+/// dropped table, so nothing is stored and the answer is `TableNotFound`. A
+/// ConditionCheck writes nothing, so its live table does not count.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_transaction_whose_writes_all_meet_the_drop_answers_not_found() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = Arc::new(setup_engine().await);
+    let item: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("a".to_owned()))].into();
+    let other: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("b".to_owned()))].into();
+    let maps = ExpressionMaps::default();
+    let absent = Expr::Function {
+        name: "attribute_not_exists".to_owned(),
+        args: vec![Expr::Path(vec![PathElement::Attribute("id".to_owned())])],
+    };
+    for with_check in [false, true] {
+        let gone = TestTable::new(&engine, TABLE, false).await;
+        let kept = TestTable::with_account_and_schema(
+            &engine,
+            &gone.key_info.account_id,
+            "KeptTable",
+            None,
+            false,
+        )
+        .await;
+        let mut ops = vec![TransactWriteOp::Put {
+            key_info: &gone.key_info,
+            item: &item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        if with_check {
+            ops.push(TransactWriteOp::ConditionCheck {
+                key_info: &kept.key_info,
+                key: &other,
+                condition: &absent,
+                maps: &maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            });
+        }
+        let result = drop_after_prepare(&engine, &gone, &ops).await;
+        assert!(
+            matches!(result, Err(StorageError::TableNotFound(_))),
+            "with_check {with_check}: {result:?}"
+        );
+    }
 }

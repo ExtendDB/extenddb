@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 
 use crate::CassandraEngine;
 
+/// Tag of a ConditionCheck member in `transact_write_items`, which writes
+/// nothing.
+const CONDITION_CHECK: u8 = 3;
+
 type Item = BTreeMap<String, AttributeValue>;
 
 impl DataEngine for CassandraEngine {
@@ -375,7 +379,7 @@ impl DataEngine for CassandraEngine {
                     maps,
                     return_values_on_ccf,
                 } => (
-                    3u8,
+                    CONDITION_CHECK,
                     (*key_info).clone(),
                     (*key).clone(),
                     None::<Item>,
@@ -438,7 +442,7 @@ impl DataEngine for CassandraEngine {
                                 return_values_on_ccf: *rv,
                                 stream: stream.clone(),
                             },
-                            3 => TransactWriteOp::ConditionCheck {
+                            &CONDITION_CHECK => TransactWriteOp::ConditionCheck {
                                 key_info,
                                 key: item_or_key,
                                 condition: cc_condition.as_ref().unwrap(),
@@ -478,9 +482,12 @@ impl DataEngine for CassandraEngine {
             let infos: Vec<_> = owned_ops.iter().map(|op| &op.1).collect();
             // Past the commit point a member can be stored, and a not-found
             // answer claims that nothing was written. The error stands unless
-            // every member that writes is on a dropped table.
-            if committed.load(std::sync::atomic::Ordering::Relaxed) {
-                for (_, key_info, ..) in owned_ops.iter().filter(|op| op.0 != 3) {
+            // every member that writes is on a dropped table. Only an error a
+            // drop can cause pays for the schema reads.
+            if committed.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(&result, Err(error) if super::may_be_dropped(error))
+            {
+                for (_, key_info, ..) in owned_ops.iter().filter(|op| op.0 != CONDITION_CHECK) {
                     if self.data_table_exists(key_info).await {
                         return result;
                     }
