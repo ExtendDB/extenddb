@@ -370,9 +370,10 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
 /// [`extenddb_core::types::read_request`] and one
 /// [`extenddb_core::serde_helpers::read_with_value_levels`].
 pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
+    operation: &str,
     body: serde_json::Value,
 ) -> Result<T, serde_json::Error> {
-    let levels = extenddb_core::serde_helpers::value_levels(&body);
+    let levels = extenddb_core::serde_helpers::value_levels(&body, operation);
     extenddb_core::serde_helpers::read_with_value_levels(levels, || {
         extenddb_core::types::read_request(|| serde_json::from_value(body))
     })
@@ -391,6 +392,7 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
 /// that message (#2576). Any other error of the read goes to
 /// [`deserialize_error`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
+    operation: &str,
     body: serde_json::Value,
 ) -> Result<T, DynamoDbError> {
     use serde::Deserialize as _;
@@ -404,7 +406,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(serde_json::Value::Object(entries)) => Some(entries.len()),
         Some(_) => None,
     };
-    read_body(body).map_err(|e| {
+    read_body(operation, body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
             .and_then(|n| {

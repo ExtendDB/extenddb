@@ -403,3 +403,91 @@ class TestValueContentFaultBeforeKey:
             assert message == KEY_FAULT
         else:
             assert "Null attribute value types must have the value of true" in message
+
+    @pytest.mark.parametrize("maps", [60, 61])
+    def test_action_level_counts_set_array(self, dynamodb_client, hash_table, maps):
+        # Measured 2026-12-31 (us-east-1), each body twice: a second action
+        # whose `Put` `Item` holds `SS` in 60 maps gets the `NULL` text, and in
+        # 61 maps the key text. A duplicate `SS` in 60 maps in the one action
+        # gets the duplicates text, and in 61 maps the key text.
+        update = VALUE_OPERATIONS["TransactWriteItems Update"](
+            hash_table, {"b": {"S": "p"}, ":c": {"NULL": False}}
+        )
+        deep = {"SS": ["x"]}
+        for _ in range(maps):
+            deep = {"M": {"a": deep}}
+        put = {"Put": {"TableName": hash_table, "Item": {"pk": {"S": "j"}, "d": deep}}}
+        body = {"TransactItems": update["TransactItems"] + [put]}
+        status, answer = client_post(dynamodb_client, "TransactWriteItems", body)
+        assert status == 400, answer
+        message = answer.get("message", answer.get("Message"))
+        if maps == 61:
+            assert message == KEY_FAULT
+        else:
+            assert "Null attribute value types must have the value of true" in message
+        value = {"SS": ["a", "a"]}
+        for _ in range(maps):
+            value = {"M": {"a": value}}
+        values = {"b": {"S": "p"}, ":c": value}
+        message = _values_message(
+            dynamodb_client, hash_table, "TransactWriteItems Update", values
+        )
+        if maps == 61:
+            assert message == KEY_FAULT
+        else:
+            assert "contains duplicates" in message
+
+    @pytest.mark.parametrize(
+        "operation, unread",
+        [
+            ("PutItem", {"Key": "pk"}),
+            ("UpdateItem", {"Item": "pk"}),
+            ("DeleteItem", {"Item": "pk"}),
+            ("Query", {"Item": "pk"}),
+            ("Query", {"Key": "pk"}),
+            ("TransactWriteItems Update", {"Item": "pk"}),
+            ("TransactWriteItems Update", {"Key": "pk"}),
+        ],
+    )
+    def test_member_the_operation_does_not_read_counts_nothing(
+        self, dynamodb_client, hash_table, operation, unread
+    ):
+        # Measured 2026-12-31 (us-east-1), each body twice: a member the
+        # operation does not read, 70 maps deep, leaves the `NULL` text, in a
+        # TransactWriteItems at the top level, beside an action, or in an
+        # action that does not read it.
+        deep = {"S": "x"}
+        for _ in range(70):
+            deep = {"M": {"a": deep}}
+        values = {"b": {"S": "p"}, ":c": {"NULL": False}}
+        body = VALUE_OPERATIONS[operation](hash_table, values)
+        name = operation.split()[0]
+        extra = {member: {"pk": deep} for member in unread}
+        if name == "TransactWriteItems":
+            body = {**body, **extra}
+            body["TransactItems"][0]["Zz"] = {"Key": {"pk": deep}}
+        else:
+            body = {**body, **extra}
+        status, answer = client_post(dynamodb_client, name, body)
+        assert status == 400, answer
+        message = answer.get("message", answer.get("Message"))
+        assert "Null attribute value types must have the value of true" in message
+
+    def test_condition_check_item_counts_nothing(self, dynamodb_client, hash_table):
+        # Measured 2026-12-31 (us-east-1), each body twice: an `Item` 70 maps
+        # deep in a `ConditionCheck` leaves the `NULL` text.
+        deep = {"S": "x"}
+        for _ in range(70):
+            deep = {"M": {"a": deep}}
+        update = VALUE_OPERATIONS["TransactWriteItems Update"](
+            hash_table, {"b": {"S": "p"}, ":c": {"NULL": False}}
+        )
+        check = {"ConditionCheck": {
+            "TableName": hash_table, "Key": {"pk": {"S": "j"}}, "Item": {"pk": deep},
+            "ConditionExpression": "pk = :z", "ExpressionAttributeValues": {":z": {"S": "a"}},
+        }}
+        body = {"TransactItems": update["TransactItems"] + [check]}
+        status, answer = client_post(dynamodb_client, "TransactWriteItems", body)
+        assert status == 400, answer
+        message = answer.get("message", answer.get("Message"))
+        assert "Null attribute value types must have the value of true" in message

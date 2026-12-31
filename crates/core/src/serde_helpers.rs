@@ -56,67 +56,83 @@ impl Drop for Restore {
     }
 }
 
-/// The JSON levels of the deepest attribute value in `body` that the service
-/// reads: `Item`, `Key`, `ExclusiveStartKey`, `Expected`, `AttributeUpdates`
-/// and `ExpressionAttributeValues`, at the top level and in each action of
-/// `TransactItems`. Measured 2026-12-31, us-east-1, each body twice: in
-/// `TransactWriteItems`, a `Put` `Item`, a `Delete` `Key` or a
+/// The JSON levels of the deepest attribute value in `body` that `operation`
+/// reads. Each operation reads its own members: `Item` (`PutItem`), `Key`
+/// (`GetItem`, `UpdateItem`, `DeleteItem`), `ExclusiveStartKey` (`Query`,
+/// `Scan`), `Expected` (`PutItem`, `UpdateItem`, `DeleteItem`),
+/// `AttributeUpdates` (`UpdateItem`) and `ExpressionAttributeValues` (all but
+/// `GetItem`). `TransactWriteItems` reads only the members of each action:
+/// `Item` of a `Put`, `Key` of a `Delete`, `Update` or `ConditionCheck`, and
+/// `ExpressionAttributeValues` of each. Measured 2026-12-31, us-east-1, each
+/// body twice: in `TransactWriteItems`, a `Put` `Item`, a `Delete` `Key` or a
 /// `ConditionCheck` value 61 maps deep (128 levels) in another action puts
 /// the key fault of an `Update` first, and one 60 maps deep does not. A member
-/// the service does not read changes nothing (measured 2026-12-30). Zero when
-/// every key of each such `ExpressionAttributeValues` is well formed, as the
-/// order then changes no answer, so most bodies are not walked.
-/// shortcut: an `Item` or `Key` in an operation without that member counts
-/// too, and `KeyConditions` and `QueryFilter` do not; revisit when measured.
+/// the operation does not read changes nothing (measured 2026-12-30 and
+/// 2026-12-31). Zero when every key of each such `ExpressionAttributeValues`
+/// is well formed, as the order then changes no answer, so most bodies are not
+/// walked.
+/// shortcut: `KeyConditions` and `QueryFilter` do not count; revisit when measured.
 #[must_use]
-pub fn value_levels(body: &Value) -> usize {
-    const READ: [&str; 6] = [
-        "Item",
-        "Key",
-        "ExclusiveStartKey",
-        "Expected",
-        "AttributeUpdates",
-        "ExpressionAttributeValues",
-    ];
-    let malformed = |holder: &Map<String, Value>| {
-        holder
-            .get("ExpressionAttributeValues")
-            .and_then(Value::as_object)
-            .is_some_and(|values| {
-                values
-                    .keys()
-                    .any(|key| validate_placeholder_key(key, ':', "").is_err())
-            })
+pub fn value_levels(body: &Value, operation: &str) -> usize {
+    const EAV: &str = "ExpressionAttributeValues";
+    let top: &[&str] = match operation {
+        "PutItem" => &["Item", "Expected", EAV],
+        "UpdateItem" => &["Key", "Expected", "AttributeUpdates", EAV],
+        "DeleteItem" => &["Key", "Expected", EAV],
+        "GetItem" => &["Key"],
+        "Query" | "Scan" => &["ExclusiveStartKey", EAV],
+        _ => &[],
     };
-    if !value_holders(body).any(|(_, holder)| malformed(holder)) {
+    let actions = body
+        .get("TransactItems")
+        .and_then(Value::as_array)
+        .filter(|_| operation == "TransactWriteItems")
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|entry| {
+            [
+                ("Put", "Item"),
+                ("Delete", "Key"),
+                ("Update", "Key"),
+                ("ConditionCheck", "Key"),
+            ]
+            .into_iter()
+            .filter_map(|(action, key)| {
+                let holder = entry.get(action)?.as_object()?;
+                Some((4, holder, vec![key, EAV]))
+            })
+        });
+    let holders: Vec<(usize, &Map<String, Value>, Vec<&str>)> = body
+        .as_object()
+        .map(|holder| (1, holder, top.to_vec()))
+        .into_iter()
+        .chain(actions)
+        .collect();
+    let malformed = holders.iter().any(|(_, holder, members)| {
+        members.contains(&EAV)
+            && holder
+                .get(EAV)
+                .and_then(Value::as_object)
+                .is_some_and(|values| {
+                    values
+                        .keys()
+                        .any(|key| validate_placeholder_key(key, ':', "").is_err())
+                })
+    });
+    if !malformed {
         return 0;
     }
-    value_holders(body)
-        .flat_map(|(above, holder)| {
-            READ.iter()
+    holders
+        .iter()
+        .flat_map(|(above, holder, members)| {
+            members
+                .iter()
                 .filter_map(|member| holder.get(*member))
                 .map(move |member| above + json_levels(member))
         })
         .max()
         .unwrap_or(0)
-}
-
-/// The parts of a request that hold the members [`value_levels`] counts, each
-/// with the JSON levels above its members: the body, and each action of each
-/// `TransactItems` entry.
-fn value_holders(body: &Value) -> impl Iterator<Item = (usize, &Map<String, Value>)> {
-    let actions = body
-        .get("TransactItems")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .flat_map(Map::values)
-        .filter_map(Value::as_object);
-    body.as_object()
-        .map(|top| (1, top))
-        .into_iter()
-        .chain(actions.map(|action| (4, action)))
 }
 
 /// A placeholder identifier (the text after the `#` / `:`) is one or more of
@@ -1082,7 +1098,7 @@ mod tests {
             "ExpressionAttributeValues": {"b": {"S": "p"}, ":c": {"NULL": false}}}});
         let answer = |second: serde_json::Value| {
             let body = serde_json::json!({"TransactItems": [update, second]});
-            let levels = value_levels(&body);
+            let levels = value_levels(&body, "TransactWriteItems");
             read_with_value_levels(levels, || {
                 serde_json::from_value::<crate::types::TransactWriteItemsInput>(body)
             })
@@ -1109,7 +1125,26 @@ mod tests {
         assert!(answer(unread).contains("Null attribute value types"));
         let well_formed = serde_json::json!({"TransactItems": [{"Put": {"Item": {"d": deep(70)},
             "ExpressionAttributeValues": {":c": {"S": "p"}}}}]});
-        assert_eq!(value_levels(&well_formed), 0);
+        assert_eq!(value_levels(&well_formed, "TransactWriteItems"), 0);
+        // Only the members an operation reads count (measured 2026-12-31).
+        let bad = serde_json::json!({"ExpressionAttributeValues": {"b": {"S": "p"}},
+            "Item": {"a": deep(70)}, "Key": {"a": deep(80)}});
+        assert_eq!(value_levels(&bad, "PutItem"), 1 + json_levels(&bad["Item"]));
+        assert_eq!(
+            value_levels(&bad, "UpdateItem"),
+            1 + json_levels(&bad["Key"])
+        );
+        assert_eq!(
+            value_levels(&bad, "Query"),
+            1 + json_levels(&bad["ExpressionAttributeValues"])
+        );
+        let top = serde_json::json!({"Item": {"a": deep(70)}, "TransactItems": [
+            {"Update": {"ExpressionAttributeValues": {"b": {"S": "p"}}}, "Zz": {"Key": {"a": deep(70)}}},
+            {"ConditionCheck": {"Item": {"a": deep(70)}}}]});
+        assert_eq!(
+            value_levels(&top, "TransactWriteItems"),
+            4 + json_levels(&top["TransactItems"][0]["Update"]["ExpressionAttributeValues"])
+        );
     }
 
     #[test]
