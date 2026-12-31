@@ -519,6 +519,7 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
+    crate::int32_text::truncate_int32_members(operation, body, &mut input);
     crate::request_figures::mark_capacity_figures(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
