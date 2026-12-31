@@ -45,6 +45,7 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::transact_write_members::check_transact_write_members(&body, &ctx.limits)?;
     handle_compared_transact_write_items(body, None, ctx, true).await
 }
 
@@ -71,19 +72,18 @@ pub(crate) async fn handle_compared_transact_write_items(
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
-    request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
+    request_limits::check_transact_count(input.transact_items.len())?;
 
-    // The client request token's length is checked after the item count and
-    // the enum members read during deserialization, and ahead of the table
-    // names, the one-operation check and each item's own checks (measured
+    // The client request token's length is checked ahead of the table names,
+    // the one-operation check and each item's own checks (measured
     // 2026-10-27: a 37-character token is reported ahead of a missing table,
     // a condition syntax error and a malformed key number; measured
     // 2026-11-11: ahead of an attribute name over the size limit and a
     // number the service cannot read; measured 2026-12-03: ahead of a table
-    // name of 2 characters and an action with two members). DynamoDB checks
-    // it ahead of the count and the enum members too, and lists it with a
-    // count fault or a table name over 1024 characters in one message
-    // (measured 2026-11-24 and 2026-12-03).
+    // name of 2 characters and an action with two members). A classic
+    // request had it checked already, with the count and the names the
+    // service lists beside it (see `transact_write_members`); an
+    // `ExecuteTransaction` write is checked here.
     if let Some(ref token) = input.client_request_token {
         validate_client_request_token(token)?;
     }
