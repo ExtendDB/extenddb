@@ -23,6 +23,7 @@ TYPE = "An operand in the update expression has an incorrect data type"
 MISSING = "The provided expression refers to an attribute that does not exist in the item"
 ONE = {":v": {"N": "1"}}
 NS2 = {":v": {"NS": ["2"]}}
+SS = {"SS": ["t"]}
 
 
 def n(v):
@@ -94,6 +95,13 @@ REFUSED = [
     ("map_parent", {"a": {"M": {"x": n("1")}}}, "ADD a[0] :v", ONE, INVALID),
     ("set_operand_fault_first", {"a": lst({"S": "s"})}, "SET a[5] = b ADD a[0] :v, a[7] :v", ONE, MISSING),
     ("missing_inner_list", {"a": lst(lst())}, "ADD a[1][0] :v", {":v": n("2")}, INVALID),
+    # Measured 2026-12-31, twice: ADD paths, then SET operands past the end.
+    ("add_path_before_set_operand", {"a": lst(n("1"))}, "SET a[3] = b ADD a[2] :v, c[0] :v", ONE, INVALID),
+    ("add_type_before_set_operand", {"a": lst(n("1")), "n": {"S": "s"}}, "SET a[3] = b ADD n :v, c[0] :v", ONE, TYPE),
+    # A DELETE at a list index beside an ADD at one is refused (#812) after
+    # the faults of the SETs and of the earlier ADDs.
+    ("delete_refusal_after_set", {"a": lst(n("1"))}, "SET b = c ADD a[0] :v DELETE a[1] :t", {**ONE, ":t": SS}, MISSING),
+    ("delete_refusal_after_add", {"a": lst(n("1")), "n": {"S": "s"}}, "ADD n :v, a[0] :v DELETE a[1] :t", {**ONE, ":t": SS}, TYPE),
 ]
 
 
@@ -201,3 +209,14 @@ def test_a_fraction_and_a_name_placeholder_are_applied(dynamodb_client, table):
 def test_an_append_and_a_set_of_another_attribute_both_apply(dynamodb_client, table):
     item = _run(dynamodb_client, table, "ord-set-b", {"a": lst()}, "ADD a[0] :v SET b = :v", ONE)
     assert (item["a"], item["b"]) == (lst(n("1")), n("1"))
+
+
+def test_transact_write_items_appends_in_index_order(dynamodb_client, table):
+    key = {"pk": {"S": "ord-transact"}}
+    dynamodb_client.put_item(TableName=table, Item={**key, "a": lst(n("5"))})
+    dynamodb_client.transact_write_items(TransactItems=[{"Update": {
+        "TableName": table, "Key": key, "UpdateExpression": "SET a[3] = :x, a[2] = :y ADD a[0] :z",
+        "ExpressionAttributeValues": XYZ,
+    }}])
+    stored = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True)["Item"]
+    assert stored["a"] == lst(n("35"), n("20"), n("10"))

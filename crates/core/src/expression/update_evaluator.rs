@@ -59,39 +59,54 @@ pub(crate) fn apply_update(
     let has_add = actions
         .iter()
         .any(|a| matches!(a, UpdateAction::Add { .. }));
-    if !has_add {
-        appends.clear();
-    }
     // An ADD at a list index is applied, but a DELETE at a list index is not
-    // (#812), so the pair is refused as it was before ADD learned the index.
-    if has_add
-        && actions.iter().any(|a| {
-            matches!(a, UpdateAction::Add { path, .. } if matches!(path.last(), Some(PathElement::Index(_))))
-        })
-        && actions.iter().any(|a| {
-            matches!(a, UpdateAction::Delete { path, .. } if matches!(path.last(), Some(PathElement::Index(_))))
-        })
-    {
-        return Err(add_path_invalid());
+    // (#812), so the pair is refused at the first ADD at a list index, after
+    // the earlier actions, as it was before ADD learned the index.
+    let ends_in_index = |path: &[PathElement]| matches!(path.last(), Some(PathElement::Index(_)));
+    let refuse = actions
+        .iter()
+        .any(|a| matches!(a, UpdateAction::Add { path, .. } if ends_in_index(path)))
+        && actions
+            .iter()
+            .any(|a| matches!(a, UpdateAction::Delete { path, .. } if ends_in_index(path)));
+    if !has_add || refuse {
+        appends.clear();
     }
     appends.sort_by_key(|&(idx, _)| idx);
     let is_append = |position: usize| appends.iter().any(|&(_, p)| p == position);
     for (position, action) in actions.iter().enumerate() {
-        if let UpdateAction::Set { value, .. } = action {
-            if is_append(position) {
-                // The operand is read now, so its fault wins over an ADD fault.
-                evaluate_set_value(value, &snapshot, maps, each_first)?;
+        if let UpdateAction::Set { .. } = action
+            && !is_append(position)
+        {
+            apply_set(action, &snapshot, item, maps, each_first)?;
+        }
+    }
+    // The service checks the path of every ADD before it reads the operand of
+    // a SET past the end, and that operand before the type of an ADD at a list
+    // index (measured 2026-12-31).
+    let mut element_adds = Vec::new();
+    for (position, action) in actions.iter().enumerate() {
+        if let UpdateAction::Add { path, .. } = action
+            && !is_append(position)
+        {
+            if !ends_in_index(path) {
+                apply_add_action(action, &snapshot, item, maps, each_first)?;
+            } else if refuse {
+                return Err(add_path_invalid());
             } else {
-                apply_set(action, &snapshot, item, maps, each_first)?;
+                remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
+                navigate_to_existing_parent(item, path, maps)?;
+                element_adds.push(action);
             }
         }
     }
-    for (position, action) in actions.iter().enumerate() {
-        if let UpdateAction::Add { .. } = action
-            && !is_append(position)
-        {
-            apply_add_action(action, &snapshot, item, maps, each_first)?;
+    for &(_, position) in &appends {
+        if let UpdateAction::Set { value, .. } = &actions[position] {
+            evaluate_set_value(value, &snapshot, maps, each_first)?;
         }
+    }
+    for action in element_adds {
+        apply_add_action(action, &snapshot, item, maps, each_first)?;
     }
     for &(_, position) in &appends {
         match &actions[position] {

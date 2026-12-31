@@ -389,3 +389,101 @@ fn a_delete_at_a_list_index_beside_an_add_at_one_is_refused() {
         refused(expr, BTreeMap::from([("a".to_owned(), list.clone())]));
     }
 }
+
+const MISSING: &str =
+    "The provided expression refers to an attribute that does not exist in the item";
+const TYPE: &str = "An operand in the update expression has an incorrect data type";
+
+fn fault(expr: &str, item: BTreeMap<String, AttributeValue>) -> String {
+    let actions = parse_update(&tokenize(expr).unwrap()).unwrap();
+    let values = HashMap::from([
+        ("x".to_owned(), n("1")),
+        ("t".to_owned(), AttributeValue::SS(["t".to_owned()].into())),
+    ]);
+    match apply_update(
+        &actions,
+        &mut item.clone(),
+        &ExpressionMaps::new(HashMap::new(), values),
+    ) {
+        Err(DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("{expr}: {other:?}"),
+    }
+}
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_owned())
+}
+
+/// Measured on live DynamoDB 2026-12-31, each request twice: plain SETs, then
+/// ADD paths and plain ADD types in written order, then the operands of SETs
+/// past the end, then the types of ADDs at a list index.
+#[test]
+fn faults_come_in_the_order_the_service_reports_them() {
+    let a1 = || BTreeMap::from([("a".to_owned(), nl(&["1"]))]);
+    let a1n = || BTreeMap::from([("a".to_owned(), nl(&["1"])), ("n".to_owned(), s("s"))]);
+    let cases: Vec<(&str, BTreeMap<String, AttributeValue>, &str)> = vec![
+        ("SET a[3] = b ADD a[2] :x, c[0] :x", a1(), INVALID),
+        ("SET a[3] = :x ADD c[0] :x", a1(), INVALID),
+        ("SET a[3] = b ADD m.c :x", a1(), INVALID),
+        ("SET a[3] = b ADD n :x, c[0] :x", a1n(), TYPE),
+        ("SET a[3] = b ADD a[2] :x, a[1] :x", a1(), MISSING),
+        ("SET a[3] = b, x = c ADD a[0] :x", a1(), MISSING),
+        ("SET x = b ADD c[0] :x", a1(), MISSING),
+        ("ADD n :x, c[0] :x", a1n(), TYPE),
+    ];
+    for (expr, item, msg) in cases {
+        assert_eq!(fault(expr, item), msg, "{expr}");
+    }
+}
+
+/// Measured on live DynamoDB 2026-12-31, each request twice: the refusal of a
+/// DELETE at a list index beside an ADD at one comes after the SETs and the
+/// earlier ADDs, as on main, and a DELETE of a plain path is not refused.
+#[test]
+fn the_delete_refusal_comes_after_earlier_faults() {
+    let a1 = || BTreeMap::from([("a".to_owned(), nl(&["1"]))]);
+    let cases: Vec<(&str, BTreeMap<String, AttributeValue>, &str)> = vec![
+        ("SET b = c ADD a[0] :x DELETE a[1] :t", a1(), MISSING),
+        (
+            "SET b = c ADD a[0] :x DELETE a[1] :t",
+            BTreeMap::new(),
+            MISSING,
+        ),
+        ("ADD a[0] :x DELETE a[1] :t SET b = c", a1(), MISSING),
+        (
+            "SET x = c + :x ADD a[0] :x DELETE a[1] :t",
+            BTreeMap::from([("a".to_owned(), nl(&["1"])), ("c".to_owned(), s("s"))]),
+            TYPE,
+        ),
+        (
+            "ADD n :x, a[0] :x DELETE a[1] :t",
+            BTreeMap::from([("a".to_owned(), nl(&["1"])), ("n".to_owned(), s("s"))]),
+            TYPE,
+        ),
+        ("SET a[3] = b ADD a[1] :x DELETE a[2] :t", a1(), MISSING),
+        ("ADD c[0] :x DELETE a[1] :t", a1(), INVALID),
+    ];
+    for (expr, item, msg) in cases {
+        assert_eq!(fault(expr, item), msg, "{expr}");
+    }
+    let mut item = BTreeMap::from([
+        ("a".to_owned(), nl(&["1"])),
+        (
+            "s".to_owned(),
+            AttributeValue::SS(["t".to_owned(), "u".to_owned()].into()),
+        ),
+    ]);
+    let actions = parse_update(&tokenize("ADD a[0] :x DELETE s :t").unwrap()).unwrap();
+    let values = HashMap::from([
+        ("x".to_owned(), n("1")),
+        ("t".to_owned(), AttributeValue::SS(["t".to_owned()].into())),
+    ]);
+    apply_update(
+        &actions,
+        &mut item,
+        &ExpressionMaps::new(HashMap::new(), values),
+    )
+    .unwrap();
+    assert_eq!(item["a"], nl(&["2"]));
+    assert_eq!(item["s"], AttributeValue::SS(["u".to_owned()].into()));
+}
