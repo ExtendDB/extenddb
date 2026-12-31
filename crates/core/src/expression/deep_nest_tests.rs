@@ -313,26 +313,92 @@ fn a_condition_with_no_fault_keeps_the_depth_refusal() {
     assert!(condition(&("NOT ".repeat(151) + "a = :n"), LIMIT, false).is_none());
 }
 
-/// With `max_expression_depth = 0` every call crosses the limit, the call a
-/// chunk starts with too: the answer is the depth refusal, as on main.
+/// With `max_expression_depth = 0` no expression is cut, so each keeps the
+/// answer of the parse that stops at the limit, faults or not.
 #[test]
-fn a_limit_of_zero_answers_the_depth_refusal() {
-    let answers = within_10_s("max_expression_depth 0", || {
-        let update_expr = "SET a = if_not_exists(a, :v)";
-        let tokens = tokenize_with_limit(update_expr, usize::MAX).expect("tokens");
-        let update = update_past_depth(&tokens, update_expr, 0, None, &maps(), true, false);
-        (
-            message(update),
-            message(condition("size(a) = :n", 0, false)),
-        )
+fn a_limit_of_zero_cuts_nothing() {
+    let cut = within_10_s("max_expression_depth 0", || {
+        let updates = [
+            "SET a = if_not_exists(a, :v)",
+            "SET a = size(:n)",
+            "SET a = foo(:u)",
+        ];
+        let filters = [
+            "size(a) = :n",
+            "size(size(a)) = :n",
+            "foo(:u) = :n",
+            "size(a) = :u",
+        ];
+        let mut cut: Vec<&str> = updates
+            .into_iter()
+            .filter(|expr| {
+                let tokens = tokenize_with_limit(expr, usize::MAX).expect("tokens");
+                update_past_depth(&tokens, expr, 0, None, &maps(), true, false).is_some()
+            })
+            .collect();
+        cut.extend(
+            filters
+                .into_iter()
+                .filter(|expr| condition(expr, 0, false).is_some()),
+        );
+        cut
     });
-    assert_eq!(
-        answers,
-        (
-            UPDATE_TOO_DEEP.to_owned(),
-            "Invalid ConditionExpression: expression nesting depth exceeded".to_owned()
-        )
+    assert!(cut.is_empty(), "{cut:?}");
+}
+
+/// 150 calls around 700 sibling calls that each cross the limit, the shape
+/// of 3956 bytes the service answers with `f` (measured 2026-12-31, Scan,
+/// twice). The parse reads the whole expression once and each chunk once,
+/// and each chunk keeps no room for leaves it does not have.
+#[test]
+fn sibling_cuts_parse_each_chunk_once() {
+    let expr = format!(
+        "{}{}a{} = :n",
+        "f(".repeat(LIMIT),
+        "f(a),".repeat(700),
+        ")".repeat(LIMIT)
     );
+    let tokens = tokenize_with_limit(&expr, usize::MAX).expect("tokens");
+    let (mut roots, mut calls) = (0, 0);
+    let chunked = parse_chunks(
+        |cuts| {
+            roots += 1;
+            parser::parse_condition_cutting(&tokens, &expr, LIMIT, cuts)
+        },
+        |cuts, pos| {
+            calls += 1;
+            parser::parse_operand_call_cutting(&tokens, &expr, pos, LIMIT, cuts)
+        },
+    )
+    .expect("no syntax error")
+    .expect("the parse cuts calls");
+    assert_eq!(
+        (roots, calls, chunked.leaves.len(), chunked.chunks.len()),
+        (1, 700, 700, 700)
+    );
+    let room: usize = chunked.chunks.iter().map(|c| c.leaves.capacity()).sum();
+    assert_eq!(room, 0);
+    assert_eq!(
+        message(filter(&expr)),
+        "Invalid FilterExpression: Invalid function name; function: f"
+    );
+}
+
+/// A syntax error inside a chunk comes before one after it, and gets the
+/// text of the one level form (measured 2026-12-31, Scan, twice each: 151
+/// nested `foo(` around `a a`, then ` = :n AND`, answers the inner `a` as
+/// `foo(a a) = :n AND` does). The text itself is the parser's own (#1507).
+#[test]
+fn a_syntax_error_in_a_chunk_comes_first() {
+    let one_level = "foo(a a) = :n AND";
+    let tokens = tokenize_with_limit(one_level, usize::MAX).expect("tokens");
+    let Err(DynamoDbError::ValidationException(expected)) =
+        parser::parse_condition_from(&tokens, one_level, LIMIT)
+    else {
+        panic!("{one_level} parses");
+    };
+    let expr = nest("foo(", 151, "a a") + " = :n AND";
+    assert_eq!(message(filter(&expr)), expected);
 }
 
 /// An update translated from `PartiQL` may hold a sum in a function

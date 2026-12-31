@@ -474,7 +474,7 @@ fn parse_set_operand(
                 nesting.check_ahead(tokens, *pos)?;
                 if nesting.depth >= nesting.max_depth {
                     if let Some(cuts) = nesting.cuts.as_deref_mut() {
-                        cuts.cross(pos, too_deep())?;
+                        cuts.cross(tokens, pos);
                         return Ok(deep_nest::leaf(name));
                     }
                     check_update_call_name(name)?;

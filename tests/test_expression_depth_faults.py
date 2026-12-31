@@ -136,6 +136,8 @@ FILTERS = [
     (nest("size(", 320, "a") + " > :n", SIZE_OF_N),
     (nest("size(", 200, nest("foo(", 120, "a")) + " > :n", NO_FOO),
     (nest("size(", 160, nest("size(", 160, "a")) + " > :n AND foo(a) = :n", SIZE_OF_N),
+    # 700 sibling calls past the limit, 3956 bytes (measured 2026-12-31).
+    ("f(" * 150 + "f(a)," * 700 + "a" + ")" * 150 + " = :n", "Invalid function name; function: f"),
 ]
 
 
@@ -226,3 +228,20 @@ def test_query_filter_names_the_first_fault(dynamodb_client, table):
     error = e.value.response["Error"]
     assert error["Code"] == "ValidationException"
     assert error["Message"] == "Invalid FilterExpression: " + SIZE_OF_N
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'SELECT * FROM "{table}" WHERE ' + nest("size(", 151, "a") + " > 1",
+        'DELETE FROM "{table}" WHERE pk = \'k\' AND sk = \'s\' AND ' + nest("size(", 151, "a") + " > 1",
+    ],
+)
+def test_partiql_where_names_the_first_fault(dynamodb_client, table, statement):
+    # Measured 2026-12-31 with SELECT and DELETE, twice each.
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_statement(Statement=statement.format(table=table))
+    error = e.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == SIZE_OF_N
+

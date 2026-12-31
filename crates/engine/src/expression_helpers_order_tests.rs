@@ -500,6 +500,41 @@ fn condition_calls_past_the_limit_name_the_condition() {
     }
 }
 
+/// With `max_expression_depth = 0` the answer is the parse that stops at
+/// the limit, on both paths, faults or not: the depth refusal, or the
+/// refusal of the call at the limit.
+#[test]
+fn a_limit_of_zero_keeps_the_answer_at_the_limit() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let limits = LimitsConfig {
+        max_expression_depth: 0,
+        ..LimitsConfig::default()
+    };
+    let too_deep = "Invalid FilterExpression: expression nesting depth exceeded";
+    for (expr, expected) in [
+        ("size(size(a)) = :n", too_deep),
+        (
+            "foo(:u) = :n",
+            "Invalid FilterExpression: Invalid function name; function: foo",
+        ),
+        ("size(:n) = :n", too_deep),
+        ("size(a) = :u", too_deep),
+    ] {
+        match parse_condition_checked(expr, &maps, &limits, true, ExpressionKind::Filter) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
+    }
+    match parse_update_expr_checked("SET a = size(:n)", &maps, &limits, false) {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
+            msg,
+            "Invalid UpdateExpression: The function is not allowed in an update expression; function: size"
+        ),
+        other => panic!("got {other:?}"),
+    }
+}
+
 /// A `PartiQL` update may hold a sum in a function operand's group past the
 /// limit: the service runs such a statement (measured 2026-12-31,
 /// ExecuteStatement UPDATE, 151 nested `if_not_exists(q, ` around

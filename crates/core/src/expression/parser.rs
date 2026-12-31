@@ -431,7 +431,7 @@ fn parse_operand(
             if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
                 if depth.level >= max_depth {
                     if let Some(cuts) = depth.cuts.as_deref_mut() {
-                        cuts.cross(pos, too_deep())?;
+                        cuts.cross(tokens, pos);
                         return Ok(deep_nest::leaf(name));
                     }
                     check_condition_call_name(name, true, ExpressionKind::Condition)?;
