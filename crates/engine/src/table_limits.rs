@@ -147,8 +147,10 @@ pub(crate) async fn taken_name(ctx: &OperationContext, name: &str) -> DynamoDbEr
 
 /// Whether a `CreateTable` of the name of the table `desc` describes, at
 /// `now` (seconds since the epoch), gets `Table is being created`: the table
-/// is being created and less than [`BEING_CREATED_SECONDS`] old.
-fn being_created_at(desc: &TableDescription, now: f64) -> bool {
+/// is being created and less than [`BEING_CREATED_SECONDS`] old. A refused
+/// `UpdateTimeToLive` on it is answered as for a missing table in the same
+/// window (measured 2026-12-30: 2.6 and 2.9 s).
+pub(crate) fn being_created_at(desc: &TableDescription, now: f64) -> bool {
     crate::create_table::is_being_created(desc)
         && desc
             .creation_date_time
