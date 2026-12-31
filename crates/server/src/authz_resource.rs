@@ -273,8 +273,9 @@ fn backup_arn_field(input: &Value) -> String {
 ///
 /// The cross-account refusal and `validate_tag_resource_arn_shape` have
 /// already run: the value is a table or stream ARN in the caller's account, or
-/// a foreign-service ARN (a resource in another account, an index, a backup or
-/// a non-table `DynamoDB` ARN is refused before authorization). A table ARN is
+/// a foreign-service ARN whose resource is `table/...` (a resource in another
+/// account, an index, a backup, a non-table `DynamoDB` ARN and any other
+/// non-table resource are refused before authorization). A table ARN is
 /// canonicalized to this deployment, where its resource tags are read. A
 /// stream ARN is kept as sent: it carries no resource tags for authorization,
 /// and the policies are matched against the ARN as sent (`match_supplied`), as
@@ -283,8 +284,9 @@ fn backup_arn_field(input: &Value) -> String {
 /// the exact canonical ARN is denied the `aws-cn` spelling; measured
 /// 2026-10-23, module docstring of `tests/test_stream_arn_scope.py`). The
 /// engine refuses another partition, service or region after authorization
-/// with `Invalid StreamArn`. A foreign-service ARN is left verbatim so
-/// authorization denies it, matching the service (measured, arn-1 table).
+/// with `Invalid StreamArn`. A foreign-service ARN with a `table/...`
+/// resource is left verbatim so authorization denies it, matching the service
+/// (measured, arn-1 table).
 fn tag_resource_arn(arn: &str, region: &str, account_id: &str) -> String {
     match parse_resource_identity(arn) {
         Some(rid @ ResourceId { sub: None, .. }) => canonical(region, account_id, &rid),
@@ -578,8 +580,11 @@ fn backup_wildcard(region: &str, account_id: &str) -> String {
 /// to every principal, before the IAM decision, for an ARN that does not start
 /// with `arn:`, a DynamoDB ARN whose resource is not a table or stream, or an
 /// index ARN (tags are accepted only on a table or stream). A table or stream
-/// ARN passes; so does a foreign-service ARN (for example an S3 bucket), which
-/// authorization then denies. The partition, service, region, and existence of
+/// ARN passes; so does a foreign-service ARN whose resource is `table/...`,
+/// which authorization then denies. Every other non-table resource of a
+/// five-field ARN (for example `arn:aws:s3:us-east-1:<caller>:x`) is refused
+/// here as not a `DynamoDB` resource arn; an empty account is refused by the
+/// cross-account answer first. The partition, service, region, and existence of
 /// a table or stream ARN are checked after authorization by the engine
 /// handler, so for those a no-permissions principal is denied first and only an
 /// authorized principal sees the shape error: the service runs the IAM

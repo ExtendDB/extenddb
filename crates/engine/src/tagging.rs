@@ -150,11 +150,10 @@ async fn refuse_while_deleting(
 /// | Input | Result |
 /// |---|---|
 /// | Does not start with `arn:` | `ValidationException` (ARNs must start with `arn:`) |
-/// | `DynamoDB` ARN whose resource is not a table | `ValidationException` (not a `DynamoDB` resource arn) |
-/// | Non-`DynamoDB`-service ARN whose resource is not a table | `AccessDeniedException` |
+/// | Account differs from the caller's, whatever else the ARN holds | `AccessDeniedException` (`Access is denied`) |
+/// | ARN of any service whose resource is not a table | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Table ARN naming a backup, export, or import | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Table ARN naming an index or other sub-resource | `ValidationException` (only table or stream is accepted) |
-/// | Account differs from the caller's | `AccessDeniedException` |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |

@@ -562,6 +562,44 @@ fn a_respelled_stream_arn_in_another_account_is_answered_as_measured() {
     }
 }
 
+/// In an account the catalog holds, a tag fault is answered after the ARN
+/// shape and before the policy denial; in one it does not hold the refusal
+/// comes first (measured 2026-12-31, #1243).
+#[test]
+fn a_tag_fault_in_a_known_account_comes_after_the_shape_before_the_denial() {
+    let p = "arn:aws:iam::444455556666:user/u";
+    let bad = "arn:aws:dynamodb:us-east-1:111122223333:table/bad!name";
+    let backup = "arn:aws:dynamodb:us-east-1:111122223333:table/t/backup/01-ab";
+    let tag = |k: &str| json!({ "ResourceArn": bad, "Tags": [{ "Key": k, "Value": "v" }] });
+    for (op, input) in [
+        ("TagResource", tag("")),
+        ("TagResource", tag("a!b")),
+        (
+            "UntagResource",
+            json!({ "ResourceArn": bad, "TagKeys": [""] }),
+        ),
+    ] {
+        let e = answer(op, &input, op, bad, true, p, R);
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if m.starts_with("The Tag Key provided is invalid")),
+            "{op} {e:?}"
+        );
+        let e = answer(op, &input, op, bad, false, p, R);
+        assert_eq!(
+            message(&e),
+            ("AccessDeniedException", "Access is denied".to_owned())
+        );
+    }
+    let input = json!({ "ResourceArn": backup, "Tags": [{ "Key": "a!b", "Value": "v" }] });
+    let e = answer("TagResource", &input, "TagResource", backup, true, p, R);
+    assert!(
+        matches!(&e, DynamoDbError::ValidationException(m) if m.contains("not a DynamoDB resource arn"))
+    );
+    let ok = json!({ "ResourceArn": bad, "Tags": [{ "Key": "k", "Value": "v" }] });
+    let e = answer("TagResource", &ok, "TagResource", bad, true, p, R);
+    assert_eq!(message(&e).1, resource_policy_denial(p, "TagResource", bad));
+}
+
 /// The service writes the apostrophe in "owner's" as U+2019, and the mixed
 /// account message as measured.
 #[test]

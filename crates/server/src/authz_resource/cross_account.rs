@@ -303,7 +303,8 @@ pub(crate) fn principal_arn(identity: &AuthIdentity) -> String {
 }
 
 /// The error for `operation` naming `resource` in another account. For an
-/// account that exists ExtendDB's ARN shape checks run first, and one that
+/// account that exists ExtendDB's ARN shape checks run first (for the tag
+/// operations the request's tags are checked after the shape), and one that
 /// does not is refused before them, as on the service (measured 2026-11-03
 /// with an index or backup ARN in `ResourceArn`, and 2026-11-05 with a
 /// `StreamArn` in another partition, service or region, an empty region
@@ -330,6 +331,7 @@ fn answer(
         let shape = match operation {
             "TagResource" | "UntagResource" | "ListTagsOfResource" => {
                 super::validate_tag_resource_arn_shape(resource)
+                    .and_then(|()| crate::request_tags::validate_request_tags(operation, input))
             }
             "GetRecords" => {
                 super::stream_scope::check_stream_arn_scope(resource, region).map_err(|_| {
