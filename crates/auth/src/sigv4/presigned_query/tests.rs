@@ -77,12 +77,7 @@ fn algorithm_parameter_beside_the_header_is_refused_without_a_message() {
         "X-Amz-Algorithm=AWS4%2DHMAC%2DSHA256",
         "&X-Amz-Algorithm=AWS4-HMAC-SHA256",
     ] {
-        for operation in [
-            "ListTables",
-            "DescribeTable",
-            "BatchWriteItem",
-            "ListStreams",
-        ] {
+        for operation in ["ListTables", "DescribeTable", "ListStreams"] {
             assert_eq!(
                 answer(operation, Some(VALID), Some(query)),
                 Some(String::new()),
@@ -173,6 +168,7 @@ fn item_operations_name_both_when_the_header_names_a_recognised_key() {
         "Query",
         "Scan",
         "BatchGetItem",
+        "BatchWriteItem",
         "TransactGetItems",
         "TransactWriteItems",
     ] {

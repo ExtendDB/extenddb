@@ -3,8 +3,8 @@
 
 """Which Authorization headers the item operations read by position.
 
-Measured against the service in us-east-1 on 2026-12-28 and 2026-12-29 with
-a valid body on the nine item operations, each request twice, with the same
+Measured against the service in us-east-1 on 2026-12-28, 2026-12-29 and
+2026-12-31 with a valid body on the ten item operations, each request twice, with the same
 answer each time. The item operations read the parts by position only when
 the value starts with ``AWS4-`` and the first ``Credential=`` that follows a
 space is followed by a key ID and a ``/``: ``AKIA``, ``ASIA`` or ``APKA``, an
@@ -96,16 +96,17 @@ _BODIES = {
     "BatchGetItem": {"RequestItems": {"no-such-table": {"Keys": [_KEY_DOC]}}},
     "TransactGetItems": {"TransactItems": [{"Get": {"TableName": "no-such-table", "Key": _KEY_DOC}}]},
     "TransactWriteItems": {"TransactItems": [{"Delete": {"TableName": "no-such-table", "Key": _KEY_DOC}}]},
+    "BatchWriteItem": {"RequestItems": {"no-such-table": [{"PutRequest": {"Item": _KEY_DOC}}]}},
     "DescribeTable": {"TableName": "no-such-table"},
     "ListTables": {},
 }
-_ITEM_OPERATIONS = list(_BODIES)[:9]
+_ITEM_OPERATIONS = list(_BODIES)[:10]
 
 _INCOMPLETE = "IncompleteSignatureException"
 _AKID = "Credential=AKID/20261228/us-east-1/dynamodb/aws4_request"
 _KEY_A0 = "Credential=AKIA\u00a0OSFODNN7EXAMPLE/20261228/us-east-1/dynamodb/aws4_request"
 
-# Full headers, measured on GetItem and PutItem 2026-12-29.
+# Full headers, measured on GetItem and PutItem 2026-12-29, and on BatchWriteItem 2026-12-31.
 _ITEM_HEADERS = [
     pytest.param(f"Bearer {_C}, {_S}, {_G}, garbage", _INCOMPLETE, _EQ, id="bearer-by-key"),
     pytest.param(f"Bearer {_C}, {_G}, {_S}", "MissingAuthenticationTokenException",
@@ -126,9 +127,15 @@ _ITEM_HEADERS = [
     pytest.param(f"AWS4-X, {_C}, {_G}, {_S}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
                  id="comma-after-other-algorithm"),
     pytest.param(f"{_ALG} {_KEY_A0}, {_G}, {_S}", _INCOMPLETE, _EQ, id="key-id-split-at-a0"),
+    # Measured on GetItem, PutItem and BatchWriteItem 2026-12-31.
+    pytest.param(f"AWS4-X,y {_C}, {_S}, {_G}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="comma-inside-other-algorithm"),
+    pytest.param(f"AWS4-X,y {_C}, {_G}, {_S}", _INCOMPLETE, "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="comma-inside-other-algorithm-swapped"),
 ]
 
-# Full headers, measured on GetItem, PutItem, DescribeTable and ListTables 2026-12-29.
+# Full headers, measured on GetItem, PutItem, DescribeTable and ListTables 2026-12-29, and on
+# BatchWriteItem 2026-12-31.
 _SEPARATOR_HEADERS = [
     pytest.param(f"{_ALG} {_AKID}, {_S}, {_G}\u00a0garbage", _EQ, id="a0-separator"),
     pytest.param(f"{_ALG} {_AKID}, {_S}, {_G}\u0085garbage", _EQ, id="85-separator"),
@@ -139,6 +146,9 @@ _SEPARATOR_HEADERS = [
         "(hashed with SHA-256 and encoded with Base64): '{hash}'.",
         id="a0-then-equal-sign",
     ),
+    # Measured on all five operations 2026-12-31.
+    pytest.param(f"AWS4-X\u00a0{_C}, {_S}, {_G}", "Unsupported AWS 'algorithm': 'AWS4-X'.",
+                 id="a0-ends-other-algorithm"),
 ]
 
 
@@ -200,13 +210,33 @@ def _check(url, operation, header, kind, want):
     assert payload["message"].strip() == want.format(hash=digest), payload
 
 
-@pytest.mark.parametrize("operation", ["PutItem", "GetItem"])
+@pytest.mark.parametrize("operation", ["PutItem", "GetItem", "BatchWriteItem"])
 @pytest.mark.parametrize("header,kind,want", _ITEM_HEADERS)
 def test_item_operation_algorithm_and_key_id(url, operation, header, kind, want):
     _check(url, operation, header, kind, want)
 
 
-@pytest.mark.parametrize("operation", ["PutItem", "GetItem", "DescribeTable", "ListTables"])
+@pytest.mark.parametrize("operation", ["PutItem", "GetItem", "BatchWriteItem", "DescribeTable", "ListTables"])
 @pytest.mark.parametrize("header,want", _SEPARATOR_HEADERS)
 def test_read_by_key_splits_at_a0_and_85(url, operation, header, want):
     _check(url, operation, header, _INCOMPLETE, want)
+
+
+# Measured on GetItem, PutItem and BatchWriteItem 2026-12-31. The hash after
+# these sentences is of the bytes as sent (#3000), so only the sentences are
+# compared.
+_POSITION_SEPARATOR_HEADERS = [
+    pytest.param(f"{_ALG}\u00a0garbage, {_C}, {_G}", ("Credential", "SignedHeaders"), id="a0-after-algorithm"),
+    pytest.param(f"{_ALG}\u0085garbage, {_C}, {_G}", ("Credential", "SignedHeaders"), id="85-after-algorithm"),
+    pytest.param(f"{_ALG} {_C},\u00a0{_S},\u00a0{_G}", ("Signature", "SignedHeaders"), id="a0-in-read-by-position"),
+    pytest.param(f"{_ALG} {_C},\u0085{_S},\u0085{_G}", ("Signature", "SignedHeaders"), id="85-in-read-by-position"),
+]
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "GetItem", "BatchWriteItem"])
+@pytest.mark.parametrize("header,names", _POSITION_SEPARATOR_HEADERS)
+def test_read_by_position_after_a0_and_85(url, operation, header, names):
+    status, payload = _send(*url, operation, header)
+    assert status == 400, (status, payload)
+    assert payload["__type"].endswith("#" + _INCOMPLETE), payload
+    assert payload["message"].startswith(_missing(*names).split("{hash}")[0]), payload

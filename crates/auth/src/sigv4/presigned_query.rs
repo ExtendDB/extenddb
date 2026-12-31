@@ -81,8 +81,9 @@ pub fn refuse_header_with_presigned_query(
         return Ok(());
     }
     // Measured 2026-12-29 on GetItem, PutItem and Scan, each request twice:
-    // the refusal carries the message when the item operation reads the
-    // header by position, so `AIDA` and a fifth character `0` do not.
+    // the refusal carries the message when the value starts with `AWS4`, a
+    // dash or not, and names a key ID of the form the read by position takes,
+    // so `AIDA` and a fifth character `0` do not.
     if reads_parts_by_position(headers)
         && header.starts_with("AWS4")
         && names_key_for_position(&header)

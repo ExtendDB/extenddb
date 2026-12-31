@@ -282,7 +282,9 @@ fn item_operation_reads_by_position_only_with_a_key_id() {
 
 /// Measured 2026-12-29 in us-east-1 on GetItem (`true`) and DescribeTable
 /// (`false`), each request twice, with the same answer each time. `None` is a
-/// header the service parses: it then refuses the scope date.
+/// header the service parses: it then refuses the scope date. The rows with
+/// the scope date 20261231 were measured that day, and there `None` is a
+/// header the service parses before it refuses the unknown key.
 #[test]
 fn algorithm_separators_and_key_id_form() {
     let rows = [
@@ -559,6 +561,65 @@ fn algorithm_separators_and_key_id_form() {
                 "Invalid key=value pair (missing key) in Authorization header (hashed with SHA-256 and encoded with Base64): '+DU0sSMiI0uWJ2bQG+uw1Hr/y5vgPze7m0nw6CEHyRg='.",
             ),
         ),
+        (
+            "AWS4-HMAC-SHA256\u{a0}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256\u{a0}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256\u{85}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            None,
+        ),
+        (
+            "AWS4-HMAC-SHA256\u{85}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            None,
+        ),
+        (
+            "AWS4-X\u{a0}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X\u{a0}Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X,y Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X,y Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-HMAC-SHA256\u{a0}garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'af7KNWIeGt8TLh0Uj7ny0LjRQqS2troJUnnMIRXTKZM='.",
+            ),
+        ),
+        (
+            "AWS4-X\u{a0}garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            true,
+            Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
+        ),
+        (
+            "AWS4-X\u{a0}garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): '1f5bnvUCTvq46vAQLNr7qy8VI1iuFn10cMxGwuHJRfs='.",
+            ),
+        ),
     ];
     for (header, by_position, want) in rows {
         let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
@@ -566,5 +627,24 @@ fn algorithm_separators_and_key_id_form() {
             .err()
             .map(|e| e.message().to_owned());
         assert_eq!(got.as_deref(), want, "{header:?} {by_position}");
+    }
+}
+
+/// Measured 2026-12-31 in us-east-1 on GetItem, PutItem and BatchWriteItem,
+/// each request twice: the byte A0 or 85 ends the algorithm before a read by
+/// position, as a space does.
+#[test]
+fn a0_and_85_end_the_algorithm_before_a_read_by_position() {
+    // shortcut: the sentences only, since DynamoDB hashes the bytes as sent
+    // here (#3000); compare the whole text once that is fixed.
+    let want = "Authorization header requires 'Credential' parameter. Authorization header requires 'SignedHeaders' parameter. (Hashed with SHA-256 and encoded with Base64) Authorization=";
+    for sep in ['\u{a0}', '\u{85}'] {
+        let header = format!(
+            "AWS4-HMAC-SHA256{sep}garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature={}",
+            "0".repeat(64)
+        );
+        let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
+        let got = parse_authorization(&bytes, true, true).unwrap_err();
+        assert!(got.message().starts_with(want), "{header:?} {got:?}");
     }
 }

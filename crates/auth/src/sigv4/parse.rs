@@ -35,8 +35,8 @@ pub struct ParsedAuthorization {
 /// Parse a `SigV4` `Authorization` header value.
 ///
 /// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
-/// header. With `by_position` and a key ID that [`names_key_for_position`]
-/// finds, the first part is read as `Credential`, the second as
+/// header. With `by_position`, a value that starts with `AWS4-` and a key ID
+/// that [`names_key_for_position`] finds, the first part is read as `Credential`, the second as
 /// `SignedHeaders` and the rest of the value, commas included, as
 /// `Signature`, as DynamoDB reads the header of an item operation whose body
 /// is a valid request.
@@ -84,8 +84,11 @@ pub fn parse_authorization(
         )));
     }
 
-    // A tab after the algorithm ends it as a space does.
-    let (algorithm, rest) = header.split_once([' ', '\t']).unwrap_or((header, ""));
+    // Measured 2026-12-31: a tab or the byte A0 or 85 after the algorithm
+    // ends it as a space does, on every operation.
+    let (algorithm, rest) = header
+        .split_once([' ', '\t', '\u{a0}', '\u{85}'])
+        .unwrap_or((header, ""));
 
     let mut credential = None;
     let mut signed_headers = None;
@@ -218,10 +221,12 @@ pub fn parse_authorization(
     })
 }
 
-/// Whether the request is one of the nine operations whose `Authorization`
+/// Whether the request is one of the ten operations whose `Authorization`
 /// header parts are read by position: `PutItem`, `GetItem`, `DeleteItem`,
-/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and
-/// `TransactWriteItems`, named by an `X-Amz-Target` of `DynamoDB_20120810`.
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `BatchWriteItem`,
+/// `TransactGetItems` and `TransactWriteItems`, named by an `X-Amz-Target` of
+/// `DynamoDB_20120810`. `BatchWriteItem` measured 2026-12-31, each request
+/// twice: it answers as `PutItem` does.
 pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
     headers
         .get("x-amz-target")
@@ -237,6 +242,7 @@ pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
                     | "Query"
                     | "Scan"
                     | "BatchGetItem"
+                    | "BatchWriteItem"
                     | "TransactGetItems"
                     | "TransactWriteItems"
             )
@@ -528,10 +534,11 @@ mod tests {
     /// position. The rows whose leading parts are empty or hold only
     /// whitespace were measured on 2026-12-07 and 2026-12-08. The two rows with
     /// a tab and a space before the credential, the rows with the byte A0 or
-    /// 85 and the four rows after them were measured on 2026-12-19. Each header
-    /// is written one character per byte, as DynamoDB reads it. `true` marks a
-    /// request with an `X-Amz-Date` header. `None` marks a value the parse
-    /// accepts: DynamoDB went on to the key lookup.
+    /// 85 and the four rows after them were measured on 2026-12-19. The rows
+    /// that name no key ID take the read by key, which gives the same answer.
+    /// Each header is written one character per byte, as DynamoDB reads it.
+    /// `true` marks a request with an `X-Amz-Date` header. `None` marks a
+    /// value the parse accepts: DynamoDB went on to the key lookup.
     #[test]
     fn item_operation_authorization_header() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
