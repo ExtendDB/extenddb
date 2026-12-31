@@ -14,7 +14,8 @@ const INT32_MEMBERS: [&str; 3] = ["Limit", "Segment", "TotalSegments"];
 /// reads as -1 there and as 0 in the service (measured 2026-12-31, us-east-1,
 /// each body twice: a `Scan` `Segment` of it beside `TotalSegments` 2 is
 /// accepted, and `Segment: -1.0` is named `-1`). The member stays a double, so
-/// a check of its JSON type answers as before.
+/// a check of its JSON type answers as before, though a refusal of #720 now
+/// names the rewritten number.
 pub(crate) fn truncate_int32_members(operation: &str, body: &[u8], value: &mut Value) {
     if !matches!(operation, "Query" | "Scan") {
         return;

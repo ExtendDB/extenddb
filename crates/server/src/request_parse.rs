@@ -458,7 +458,9 @@ pub(crate) fn member_texts_as_read(
 
 /// The text of each member of the object `body`, without reading the members.
 /// A duplicate member keeps its last text, as `Value` does.
-fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+pub(crate) fn member_texts(
+    body: &[u8],
+) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
     let mut de = serde_json::Deserializer::from_slice(body);
     de.disable_recursion_limit();
     HashMap::deserialize(&mut de).ok()
@@ -765,7 +767,7 @@ enum Token {
 /// structural nesting are unchanged. The pass never recurses. With `keep_dot`
 /// the `.` that ends digits is written as `.0` instead of removed, so a reader
 /// of the text can tell the token was a decimal ([`mark_integer_members`]).
-fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
+pub(crate) fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut strings = StringScan::default();
     let mut token = Token::Outside;

@@ -39,6 +39,7 @@ pub mod rate_limit;
 mod registration;
 mod repeated_headers;
 mod request_attributes;
+mod request_figures;
 mod request_helpers;
 mod request_items_quote;
 mod request_parse;
