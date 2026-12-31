@@ -143,19 +143,23 @@ impl StringScan {
 /// saturates at `MAX_REQUEST_JSON_DEPTH + 1` for a deeper body. The scan never
 /// recurses, so it is safe at any depth.
 pub(crate) fn nesting_depth(body: &[u8]) -> usize {
-    scan_depth(body, false)
+    nesting_depths(body).0
 }
 
 /// The [`nesting_depth`] of `body` up to where its first object or array
 /// closes: the depth [`parse_request_value`] reads, since it reads nothing
 /// after that value.
+#[cfg(test)]
 pub(crate) fn first_value_depth(body: &[u8]) -> usize {
-    scan_depth(body, true)
+    nesting_depths(body).1
 }
 
-fn scan_depth(body: &[u8], first_only: bool) -> usize {
+/// The [`nesting_depth`] and the [`first_value_depth`] of `body`, from one
+/// pass over it.
+pub(crate) fn nesting_depths(body: &[u8]) -> (usize, usize) {
     let mut depth: usize = 0;
     let mut deepest: usize = 0;
+    let mut first = None;
     let mut strings = StringScan::default();
     for &b in body {
         if !strings.outside(b) {
@@ -165,20 +169,20 @@ fn scan_depth(body: &[u8], first_only: bool) -> usize {
             b'{' | b'[' => {
                 depth += 1;
                 if depth > MAX_REQUEST_JSON_DEPTH {
-                    return depth;
+                    return (depth, first.unwrap_or(depth));
                 }
                 deepest = deepest.max(depth);
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
-                if first_only && depth == 0 {
-                    break;
+                if depth == 0 && first.is_none() {
+                    first = Some(deepest);
                 }
             }
             _ => {}
         }
     }
-    deepest
+    (deepest, first.unwrap_or(deepest))
 }
 
 /// Parse a request body whose [`first_value_depth`] is `depth` into a JSON
@@ -214,6 +218,8 @@ pub(crate) fn parse_request_value_for_operation(
     // rewritten too, whose nesting is the same.
     // The service ignores the bytes after a top-level object. After an array
     // or a scalar the signed body is refused, tail or not ([`first_value`]).
+    // `SearchVectors` keeps the parse that refuses any tail: the service
+    // endpoint answers UnknownOperationException for it (2026-12-31).
     let end = operation == "SearchVectors" || first_token(body) != Some(b'{');
     read_json(body, operation == "SearchVectors", |body| {
         parse_json_value(body, end)

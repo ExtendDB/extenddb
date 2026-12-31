@@ -12,7 +12,7 @@ use extenddb_core::error::DynamoDbError;
 
 use crate::request_parse::{
     check_before_authentication, check_request_syntax, check_request_value, first_value_depth,
-    nesting_depth, parse_request_value,
+    nesting_depth, nesting_depths, parse_request_value, parse_request_value_for_operation,
 };
 
 fn parse(body: &[u8]) -> Result<Value, DynamoDbError> {
@@ -173,4 +173,36 @@ fn the_first_value_depth_counts_past_an_inner_container() {
     .concat();
     assert_eq!(first_value_depth(&body), nesting_depth(&body));
     assert_eq!(first_value_depth(&body), 301);
+}
+
+#[test]
+fn one_pass_gives_the_depth_of_the_body_and_of_its_first_value() {
+    // Signed, a GetItem whose object is followed by 6000 `[` is a
+    // ResourceNotFoundException (measured 2026-12-31, us-east-1, each body
+    // twice), so the parse is bounded by the first value's depth only.
+    let body = [
+        br#"{"Key":{"pk":{"S":"a"}}}"#.as_slice(),
+        &b"[".repeat(6000),
+    ]
+    .concat();
+    let (whole, first) = nesting_depths(&body);
+    assert_eq!((whole, first), (nesting_depth(&body), 3));
+    assert!(whole > 5200, "{whole}");
+    assert_eq!(parse(&body).unwrap(), json!({"Key": {"pk": {"S": "a"}}}));
+    let open = b"[".repeat(6000);
+    assert_eq!(nesting_depths(&open), (whole, whole));
+}
+
+#[test]
+fn search_vectors_refuses_bytes_after_its_object() {
+    let body = br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":"1"}],"TopK":1}"#;
+    let with_tail = [body.as_slice(), b" x"].concat();
+    let parse = |body: &[u8]| {
+        parse_request_value_for_operation(body, first_value_depth(body), "SearchVectors")
+    };
+    parse(body).unwrap();
+    assert!(matches!(
+        parse(&with_tail),
+        Err(DynamoDbError::SerializationException(m)) if m.is_empty()
+    ));
 }

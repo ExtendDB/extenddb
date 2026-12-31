@@ -10,8 +10,9 @@ TAILS. Before authentication it also ignores every byte after a top-level
 array, and one byte after a top-level scalar; two or more bytes after a scalar
 are a SerializationException with no message, signed or not. Signed, an array
 or a scalar with a tail is a SerializationException. Measured in us-east-1 on
-2026-11-12, 2026-11-13, 2026-11-16, 2026-12-23, 2026-12-24 and 2026-12-30,
-each request twice.
+2026-11-12, 2026-11-13, 2026-11-16, 2026-12-23, 2026-12-24, 2026-12-30 and
+2026-12-31, each request twice. SearchVectors is the one exception: a signed
+body with bytes after its object is a SerializationException with no message.
 
 Dual-target: runs against the service and against extenddb with the same
 assertions.
@@ -25,10 +26,12 @@ import uuid
 import pytest
 from botocore.awsrequest import AWSRequest
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 # The newline row passes without the fix too: JSON allows whitespace there.
-TAILS = [b"\n", b" tail", b"{}", b"x", b"}", b"]", b",", b"\x00", b"1", b'{"a":1}', b"{", b'"']
+# A tail nested past the parse's depth ceiling (5200) is not read either.
+TAILS = [b"\n", b" tail", b"{}", b"x", b"}", b"]", b",", b"\x00", b"1", b'{"a":1}', b"{", b'"',
+         b"[" * 6000, b"{" * 6000]
 
 
 def post_bytes(client, operation: str, payload: bytes, signed: bool = True) -> tuple[int, dict]:
@@ -112,3 +115,17 @@ def test_a_put_beside_a_tail_stores_the_item(dynamodb_client, tail):
         assert status == 200
         got = dynamodb_client.get_item(TableName=name, Key={"pk": {"S": "a"}}, ConsistentRead=True)
         assert got["Item"] == item
+
+
+# SearchVectors keeps the answer it gave before bytes after an object were
+# ignored. The service endpoint answers UnknownOperationException for it in
+# us-east-1 and eu-north-1 (measured 2026-12-31), so the row runs on ExtendDB.
+@pytest.mark.parametrize("tail", [b" x", b"{}", b"\x00"])
+def test_a_signed_search_vectors_with_a_tail_is_refused(dynamodb_client, tail):
+    if _is_real_dynamodb():
+        pytest.skip("the service endpoint does not serve SearchVectors")
+    body = json.dumps({"TableName": "t", "IndexName": "i", "SearchVector": [{"N": "1"}],
+                       "TopK": 1}).encode()
+    status, payload = post_bytes(dynamodb_client, "SearchVectors", body + tail)
+    assert status == 400
+    assert payload == {"__type": "com.amazon.coral.service#SerializationException"}
