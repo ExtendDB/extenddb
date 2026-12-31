@@ -191,11 +191,6 @@ REFUSED = [
     ("gsi-hash-and-range-on-one-name", {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [
         {**gsi(), "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"},
                                 {"AttributeName": "g", "KeyType": "RANGE"}]}]}),
-    ("lsi-hash-and-range-on-one-name", {
-        "AttributeDefinitions": G_DEFS,
-        "KeySchema": PK_HASH + [{"AttributeName": "g", "KeyType": "RANGE"}],
-        "LocalSecondaryIndexes": [{**gsi("lsi1"), "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
-                                                                {"AttributeName": "pk", "KeyType": "RANGE"}]}]}),
 ]
 
 

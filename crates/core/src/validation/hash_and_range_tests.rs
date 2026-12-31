@@ -326,7 +326,7 @@ fn a_later_lsi_answers_after_the_rule() {
 }
 
 /// An LSI whose HASH and RANGE elements name one attribute answers ahead of
-/// every fault of a GSI key schema (measured 2026-12-24, twice each), and the
+/// the GSI key schema faults measured on 2026-12-24 (twice each), and the
 /// GSI billing check reads only the GSIs up to the one that answers. The last
 /// three rows pin the order of the checks that run before a GSI's rule.
 #[test]

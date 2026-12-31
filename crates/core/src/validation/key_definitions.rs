@@ -34,7 +34,7 @@
 //! and RANGE pair, gets `The KeySchema contains multiple key attributes with
 //! the same name` (`key_attribute_names.rs`, #1509) after rule 1 of a table
 //! or GSI key schema and before rule 4. `CreateTable` runs rule 2 on each
-//! index key schema too. An LSI's rule answers ahead of every GSI fault. A GSI's rule
+//! index key schema too. An LSI's rule answers ahead of the GSI key schema faults. A GSI's rule
 //! answers after the faults of the LSIs, the duplicate LSI names, the GSI
 //! billing checks of the GSIs up to it, and rule 1. An LSI's rule answers after the table's
 //! key definitions, the LSI count and the table's range key check. Each

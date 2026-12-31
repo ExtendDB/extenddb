@@ -415,7 +415,7 @@ fn validate_create_table_definition_with(
     // the table's key definitions, then the rule. An LSI runs no billing
     // check: it runs the table's key definitions, then the rule. GSIs are
     // checked before LSIs, as on main, except that an LSI rule answers
-    // ahead of every GSI fault (`validate_lsi_rule_before_gsis`). A provisioned GSI with no throughput
+    // ahead of the GSI key schema faults (`validate_lsi_rule_before_gsis`). A provisioned GSI with no throughput
     // (`gsi_throughput`, measured 2026-12-09) answers before its own repeated
     // name, as it does before that index's other faults; the rule of an
     // earlier GSI or of an LSI still answers first. The other definition
@@ -1494,9 +1494,11 @@ fn validate_multipart_key_schema(
 }
 
 /// An LSI whose HASH and RANGE elements name one attribute answers ahead of
-/// every fault of a GSI key schema (measured 2026-12-24, 2 of 2 each), so its
-/// LSI checks run before [`validate_gsi_key_schemas`]. Other LSI faults keep
-/// their place after the GSIs (#1493).
+/// the GSI key schema faults measured on 2026-12-24 (2 of 2 each), so its
+/// LSI checks run before [`validate_gsi_key_schemas`]. An empty GSI key
+/// schema still answers this rule where the service answers its length
+/// constraint (#1109). When no LSI repeats a name, the LSI faults keep their
+/// place after the GSIs (#1493).
 fn validate_lsi_rule_before_gsis(
     input: &CreateTableInput,
     limits: &LimitsConfig,
