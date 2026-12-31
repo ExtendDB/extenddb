@@ -76,11 +76,11 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         let depth = nesting_depth(body);
         let parsed = parse_request_value(body, depth).map(drop);
         let checked_value = check_request_value(body, depth);
-        // Only the parse refuses bytes after a top-level array: then the
-        // array alone must pass it.
+        // Only the parse refuses bytes after a top-level array or scalar:
+        // then the value alone must pass it.
         if let (Err(_), Ok(())) = (&parsed, &checked_value)
             && let Ok(end) = crate::request_syntax::skip_value(body)
-            && crate::request_syntax::first_token(body) == Some(b'[')
+            && crate::request_syntax::first_token(body) != Some(b'{')
             && end < body.len()
             && parse_request_value(&body[..end], depth).is_ok()
         {

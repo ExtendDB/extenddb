@@ -8,8 +8,9 @@ The service ignores every byte after a top-level object. A PutItem with
 table that does not exist answers ResourceNotFoundException with each tail in
 TAILS. Before authentication it also ignores every byte after a top-level
 array, and one byte after a top-level scalar; two or more bytes after a scalar
-are a SerializationException with no message, signed or not. Measured in
-us-east-1 on 2026-11-12, 2026-11-13, 2026-11-16, 2026-12-23 and 2026-12-24,
+are a SerializationException with no message, signed or not. Signed, an array
+or a scalar with a tail is a SerializationException. Measured in us-east-1 on
+2026-11-12, 2026-11-13, 2026-11-16, 2026-12-23, 2026-12-24 and 2026-12-30,
 each request twice.
 
 Dual-target: runs against the service and against extenddb with the same
@@ -83,6 +84,23 @@ def test_a_signed_array_with_a_tail_is_refused(dynamodb_client, body):
     status, payload = post_bytes(dynamodb_client, "GetItem", body)
     assert status == 400
     assert payload == {"__type": "com.amazon.coral.service#SerializationException"}
+
+
+# The service sends a message here (#2078), so only the type is compared.
+@pytest.mark.parametrize("operation", ["GetItem", "PutItem", "DescribeLimits", "ExecuteStatement"])
+@pytest.mark.parametrize("body", [b"1x", b"truex", b'"s"x', b"null}"])
+def test_a_signed_scalar_with_one_trailing_byte_is_refused(dynamodb_client, operation, body):
+    status, payload = post_bytes(dynamodb_client, operation, body)
+    assert status == 400
+    assert error_type(payload) == "SerializationException"
+
+
+@pytest.mark.parametrize("fault", [b"1e", b'"\xff"', b'"\\ud800"', b"1\x0b", b'"\\u12G4"'])
+def test_a_deep_tail_keeps_the_syntax_walk_before_authentication(dynamodb_client, fault):
+    body = b'{"TableName": "t", "Limit": ' + fault + b"}" + b"[" * 200
+    status, payload = post_bytes(dynamodb_client, "ListTables", body, signed=False)
+    assert status == 400
+    assert error_type(payload) == "MissingAuthenticationTokenException"
 
 
 @pytest.mark.parametrize("tail", [b" tail", b"{}"])

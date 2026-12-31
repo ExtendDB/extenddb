@@ -194,7 +194,7 @@ pub(crate) async fn handle_request(
             &request_id,
             &operation,
             known_operation,
-            depth,
+            crate::request_parse::first_value_depth(&body),
         ),
     )
     .await;

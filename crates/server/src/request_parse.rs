@@ -50,7 +50,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 
-use crate::request_syntax::number_byte;
+use crate::request_syntax::{first_token, number_byte};
 
 /// Largest structural nesting (`{`/`[` openers on one path) the request parser
 /// accepts; `serde_json`'s own default is 128.
@@ -137,9 +137,19 @@ impl StringScan {
 /// counted outside string literals (an escaped quote does not end a literal).
 /// Counting stops one level past [`MAX_REQUEST_JSON_DEPTH`], so the result
 /// saturates at `MAX_REQUEST_JSON_DEPTH + 1` for a deeper body. The scan never
-/// recurses, so it is safe at any depth. It stops where the first object or
-/// array closes, because the service ignores the bytes after it.
+/// recurses, so it is safe at any depth.
 pub(crate) fn nesting_depth(body: &[u8]) -> usize {
+    scan_depth(body, false)
+}
+
+/// The [`nesting_depth`] of `body` up to where its first object or array
+/// closes: the depth [`parse_request_value`] reads, since it reads nothing
+/// after that value.
+pub(crate) fn first_value_depth(body: &[u8]) -> usize {
+    scan_depth(body, true)
+}
+
+fn scan_depth(body: &[u8], first_only: bool) -> usize {
     let mut depth: usize = 0;
     let mut deepest: usize = 0;
     let mut strings = StringScan::default();
@@ -157,7 +167,7 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
+                if first_only && depth == 0 {
                     break;
                 }
             }
@@ -167,7 +177,7 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
     deepest
 }
 
-/// Parse a request body whose [`nesting_depth`] is `depth` into a JSON
+/// Parse a request body whose [`first_value_depth`] is `depth` into a JSON
 /// [`Value`], matching `serde_json::from_slice` for everything within the depth
 /// ceiling except a number [`rewrite_numbers`] rewrites (leading zeros, a lone
 /// `-`, digits that end in a `.`), and refusing a body nested past the
@@ -194,7 +204,9 @@ pub(crate) fn parse_request_value_for_operation(
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    let (body, end) = first_value(body, b"{")?;
+    // The service ignores the bytes after a top-level object. After an array
+    // or a scalar the signed body is refused, tail or not ([`first_value`]).
+    let end = operation == "SearchVectors" || first_token(body) != Some(b'{');
     read_json(body, operation == "SearchVectors", |body| {
         parse_json_value(body, end)
     })
@@ -452,28 +464,26 @@ fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::Ra
     HashMap::deserialize(&mut de).ok()
 }
 
-/// The bytes of `body` to read as its first value, and whether only JSON
-/// whitespace may follow that value in them. The service ignores every byte
-/// after a top-level value that opens with one of `ignored_after` (measured
-/// 2026-11-12 to 2026-12-24, us-east-1). After a top-level array it does so
-/// before authentication only: unsigned, `[] x` is a
-/// `MissingAuthenticationTokenException`, and signed, `[] x` and `[]` followed
-/// by NUL are a message-less `SerializationException`. After a top-level
-/// string, number, `true`, `false` or `null` it ignores one byte, whatever its
-/// value, and refuses two or more, signed or not (measured 2026-12-24,
+/// The bytes of `body` the checks before authentication read as its first
+/// value, and whether only JSON whitespace may follow that value in them.
+/// Before authentication the service ignores every byte after a top-level
+/// object or array (measured 2026-11-12 to 2026-12-24, us-east-1). After a
+/// top-level string, number, `true`, `false` or `null` it ignores one byte,
+/// whatever its value, and refuses two or more (measured 2026-12-24,
 /// us-east-1, each body twice: unsigned, `1x`, `null}`, `null` followed by NUL
 /// and `1` followed by 0xFF are a `MissingAuthenticationTokenException`, and
 /// `1  `, `1xyz`, `null x`, `1{}` and `1` followed by the two bytes of `é` a
-/// `SerializationException`; signed, the first four get the answer of the
-/// scalar alone and the others a message-less `SerializationException`).
-fn first_value<'a>(
-    body: &'a [u8],
-    ignored_after: &[u8],
-) -> Result<(&'a [u8], bool), DynamoDbError> {
-    use crate::request_syntax::{first_token, skip_value};
+/// `SerializationException`). Signed, it reads only the bytes after an object:
+/// `[] x` and `[]` followed by NUL are a message-less
+/// `SerializationException`, and `1x`, `truex`, `"s"x` and `null}` the
+/// `SerializationException` of the scalar alone (measured 2026-12-30,
+/// us-east-1), which [`parse_request_value`] answers without its message
+/// (#2078).
+fn first_value(body: &[u8]) -> Result<(&[u8], bool), DynamoDbError> {
+    use crate::request_syntax::skip_value;
     match first_token(body) {
-        Some(b) if ignored_after.contains(&b) => Ok((body, false)),
-        Some(b'{' | b'[') | None => Ok((body, true)),
+        Some(b'{' | b'[') => Ok((body, false)),
+        None => Ok((body, true)),
         Some(_) => match skip_value(body) {
             Ok(end) if body.len() - end > 1 => Err(serialization_refusal()),
             Ok(end) => Ok((&body[..end], true)),
@@ -516,7 +526,8 @@ pub(crate) fn check_before_authentication_for_operation(
 /// Read a request body whose [`nesting_depth`] is `depth` as
 /// [`parse_request_value`] does, and build nothing. It accepts and refuses the
 /// same bodies as `parse_request_value`, except a top-level array followed by
-/// more bytes, which only the parse refuses ([`first_value`]). The refusal is
+/// more bytes and a scalar followed by one byte, which only the parse refuses
+/// ([`first_value`]). The refusal is
 /// the same, a body nested
 /// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
 /// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
@@ -543,7 +554,7 @@ pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), Dynam
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
-    let (body, end) = first_value(body, b"{[")?;
+    let (body, end) = first_value(body)?;
     read_json(body, false, |body| {
         let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
@@ -832,7 +843,7 @@ fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
 /// [`parse_request_value`].
 pub(crate) fn check_request_syntax(body: &[u8]) -> Result<(), DynamoDbError> {
     crate::request_syntax::skip_value(body).map_err(|_| serialization_refusal())?;
-    first_value(body, b"{[").map(drop)
+    first_value(body).map(drop)
 }
 
 /// The refusal for a body with a JSON syntax fault or nested past
