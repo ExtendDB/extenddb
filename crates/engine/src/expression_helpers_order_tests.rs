@@ -526,7 +526,11 @@ fn a_limit_of_zero_keeps_the_answer_at_the_limit() {
             other => panic!("{expr}: got {other:?}"),
         }
     }
-    match parse_update_expr_checked("SET a = size(:n)", &maps, &limits, false) {
+    // Without the limit 0 guard this chunk cuts its own call again and again.
+    let update = super::tests::on_small_stack("max_expression_depth 0", move || {
+        parse_update_expr_checked("SET a = size(:n)", &maps, &limits, false).map(drop)
+    });
+    match update {
         Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
             msg,
             "Invalid UpdateExpression: The function is not allowed in an update expression; function: size"

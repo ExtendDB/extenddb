@@ -131,6 +131,7 @@ FILTERS = [
     ("foo(a) = :n AND " + nest("size(", 151, "a") + " > :n", NO_FOO),
     (nest("size(", 151, "a") + " > :n AND b = :u", SIZE_OF_N),
     (nest("foo(", 151, "a") + " = :n AND", 'Syntax error; token: "<EOF>", near: "AND"'),
+    (nest("size(", 151, "a") + " > :n :n", 'Syntax error; token: ":n", near: ":n :n"'),
     (nest("foo(", 151, "a") + " > :n AND " + nest("size(", 151, "a") + " > :n", NO_FOO),
     (nest("size(", 151, "a") + " > :n AND " + nest("foo(", 151, "a") + " > :n", SIZE_OF_N),
     (nest("size(", 320, "a") + " > :n", SIZE_OF_N),

@@ -393,10 +393,27 @@ fn sibling_cuts_parse_each_chunk_once() {
     );
 }
 
+/// The look-ahead for a parenthesised operand reads a call that crosses the
+/// limit too. Only the parse after it takes the call as a leaf.
+#[test]
+fn a_parenthesised_call_is_cut_once() {
+    let expr = format!("({}) AND a = :n", nest("f(", LIMIT + 1, "a"));
+    let tokens = tokenize_with_limit(&expr, usize::MAX).expect("tokens");
+    let chunked = parse_chunks(
+        |cuts| parser::parse_condition_cutting(&tokens, &expr, LIMIT, cuts),
+        |cuts, pos| parser::parse_operand_call_cutting(&tokens, &expr, pos, LIMIT, cuts),
+    )
+    .expect("no syntax error")
+    .expect("the parse cuts a call");
+    assert_eq!((chunked.leaves.len(), chunked.chunks.len()), (1, 1));
+}
+
 /// A syntax error inside a chunk comes before one after it, and gets the
 /// text of the one level form (measured 2026-12-31, Scan, twice each: 151
 /// nested `foo(` around `a a`, then ` = :n AND`, answers the inner `a` as
-/// `foo(a a) = :n AND` does). The text itself is the parser's own (#1507).
+/// `foo(a a) = :n AND` does). A syntax error after the deep calls has the
+/// service's text too (measured 2026-12-31, Scan, twice each: 151 nested
+/// `size(` around `a`, then ` > :n :n`, answers as `size(a) > :n :n`).
 #[test]
 fn a_syntax_error_in_a_chunk_comes_first() {
     let one_level = "foo(a a) = :n AND";
@@ -408,6 +425,11 @@ fn a_syntax_error_in_a_chunk_comes_first() {
     };
     let expr = nest("foo(", 151, "a a") + " = :n AND";
     assert_eq!(message(filter(&expr)), expected);
+    let expr = nest("size(", 151, "a") + " > :n :n";
+    assert_eq!(
+        message(filter(&expr)),
+        "Invalid ConditionExpression: Syntax error; token: \":n\", near: \":n :n\""
+    );
 }
 
 /// An update translated from `PartiQL` may hold a sum in a function
@@ -439,4 +461,10 @@ fn a_translated_update_holds_sums_past_the_limit() {
         answer(&deep, false),
         "Invalid UpdateExpression: Syntax error; token: \"+\", near: \":n + :n\""
     );
+    // The root chunk, ahead of the deep value, holds a sum too.
+    let rooted = format!(
+        "SET b = if_not_exists(q, (:n + :n)), {}, c = :u",
+        &deep[4..]
+    );
+    assert_eq!(answer(&rooted, true), UPDATE_UNDEFINED_U);
 }
