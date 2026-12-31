@@ -6800,6 +6800,43 @@
           "equals": "2 validation errors detected: Value at 'TransactItems.0.member.Get.TableName' failed to satisfy constraint: Member must have length greater than or equal to 1; Value at 'TransactItems.1.member.Get.TableName' failed to satisfy constraint: Member must have length less than or equal to 1024"
         }
       ]
+    },
+    {
+      "name": "TransactGetItems answers a set of numbers in a key ahead of the name pattern",
+      "op": "TransactGetItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Get": {
+              "TableName": "bad name",
+              "Key": {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            }
+          },
+          {
+            "Get": {
+              "TableName": "Products",
+              "Key": {
+                "productId": {
+                  "SS": [
+                    5
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "NUMBER_VALUE cannot be converted to String"
+        }
+      ]
     }
   ]
 }
