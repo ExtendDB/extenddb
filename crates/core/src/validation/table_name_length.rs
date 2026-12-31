@@ -25,18 +25,17 @@
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
 //! it gets that clause, with no value quoted, at the member as the request
-//! names it: `TableName`, `RequestItems.<key>` in `BatchGetItem` and `BatchWriteItem`, and
-//! `TransactItems.<n>.member.<Op>.TableName` with `n` counted from 0.
-//! `BatchWriteItem` gave the map-key sentence on 2026-12-03 and the member
-//! clause on 2026-12-28 (two sends, one and two keys). The
-//! clause comes alone, ahead of a name of 2 characters, a name outside the
-//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03), except
-//! in the older form of a body, where it is listed with the enum faults
-//! (measured 2026-12-31). These checks give it to a name that does not start
-//! with `arn:`; the server's member bound check gives it to a table ARN. A
-//! deployment
-//! whose maximum is above 1024 can create longer names, so for it the bound
-//! is that maximum.
+//! names it: `TableName`, `RequestItems.<key>` in `BatchGetItem` and
+//! `BatchWriteItem`, and `TransactItems.<n>.member.<Op>.TableName` with `n`
+//! counted from 0. `BatchWriteItem` gave the map-key sentence on 2026-12-03 and
+//! the member clause on 2026-12-28 (two sends, one and two keys). The clause
+//! comes alone, ahead of a name of 2 characters, a name outside the pattern and
+//! an ARN that the ARN rules refuse (measured 2026-12-03), except in the older
+//! form of a body, where it is listed with the enum faults (measured
+//! 2026-12-31). These checks give it to a name that does not start with `arn:`;
+//! the server's member bound check gives it to a table ARN. A deployment whose
+//! maximum is above 1024 can create longer names, so for it the bound is that
+//! maximum.
 //!
 //! A table ARN names its table after `table/`. The service refuses a table
 //! name shorter than 3 or longer than 255 there with the clauses of
