@@ -225,14 +225,14 @@ ROWS = [
         "TransactWriteItems",
         lambda t: _put({"TableName": 5, "Item": "x"}),
         NUMBER_TO_STRING,
-        NUMBER_FOR_STRING.format(5),
+        None,
         id="transact_put_table_name_then_item",
     ),
     pytest.param(
         "TransactWriteItems",
         lambda t: _put({"Item": "x", "TableName": 5}),
         UNEXPECTED_FIELD_TYPE,
-        STRING_FOR_MAP,
+        None,
         id="transact_put_item_then_table_name",
     ),
     pytest.param(

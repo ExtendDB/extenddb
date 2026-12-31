@@ -397,3 +397,44 @@ def test_a_float_limit_is_cut_before_the_arn_fault(raw_client, table):
         assert exc.value.response["Error"]["Message"] == (
             f"1 validation error detected: Value '{cut}' at 'limit' failed to satisfy "
             "constraint: Member must have value greater than or equal to 1"), limit
+    # Below 32 bits the cut is clamped, as the service answers it.
+    for limit in (-2147483649.0, -1e10):
+        with pytest.raises(ClientError) as exc:
+            _raw(raw_client, "Scan", {"TableName": arn, "Limit": limit})
+        assert "Value '-2147483648' at 'limit'" in exc.value.response["Error"]["Message"], limit
+    # Another fault in the body, or another account, keeps the ARN clause or
+    # the service's own answer: no cut.
+    for extra in ({"Segment": "x"}, {"ConsistentRead": 5}):
+        assert _code(raw_client, "Scan", {"TableName": arn, "Limit": 0.5, **extra}) == (
+            "SerializationException"
+        ), extra
+    foreign = f"arn:aws:dynamodb:{o}:111122223333:table/T"
+    with pytest.raises(ClientError) as exc:
+        _raw(raw_client, "Scan", {"TableName": foreign, "Limit": 0.5})
+    assert "'limit'" not in exc.value.response["Error"]["Message"]
+
+
+def test_a_validation_fault_keeps_the_arn_clause(raw_client, table):
+    o, a = table["other"], table["account"]
+    arn = f"arn:aws:dynamodb:{o}:{a}:table/T"
+    for operation, body in [
+        ("GetItem", {"TableName": arn}),
+        ("PutItem", {"TableName": arn}),
+        ("DeleteItem", {"TableName": arn, "Key": None}),
+        ("GetItem", {"TableName": arn, "Key": {"pk": {"S": None}}}),
+        ("GetItem", {"TableName": arn, "Key": {"pk": {"Z": "x"}}}),
+        ("CreateTable", {"TableName": arn, "BillingMode": "NOPE"}),
+        ("UpdateTimeToLive", {"TableName": arn, "TimeToLiveSpecification": None}),
+        ("Scan", {"TableName": arn, "Segment": 1.5}),
+    ]:
+        assert _code(raw_client, operation, body) == "ValidationException", (operation, body)
+    for body in [{"TableName": arn, "ConsistentRead": 1.5}, {"TableName": arn, "Select": 1.5}]:
+        assert _code(raw_client, "Scan", body) == "SerializationException", body
+
+
+def test_a_list_backups_limit_of_another_type_comes_before_the_arn_clause(raw_client, table):
+    o, a = table["other"], table["account"]
+    arn = f"arn:aws:dynamodb:{o}:{a}:table/T"
+    assert _code(raw_client, "ListBackups", {"TableName": arn, "Limit": "x"}) == (
+        "SerializationException"
+    )

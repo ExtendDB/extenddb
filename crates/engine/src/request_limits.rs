@@ -742,13 +742,9 @@ pub fn batch_type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> 
         .flatten()
 }
 
-/// The `SerializationException` of the typed read of `body` for `operation`,
-/// or `None`. The service gives it ahead of a `TableName` ARN fault, as it
-/// does ahead of every other member fault. Only the operations below are read,
-/// and only for a refusal the table name gate has already made, so the copy
-/// of the body that the read takes costs nothing on a request that passes.
-#[must_use]
-pub fn typed_read_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+/// The error of the typed read of `body` for `operation`, or `None`. Only the
+/// operations below are read.
+fn typed_read(operation: &str, body: &Value) -> Option<DynamoDbError> {
     use extenddb_core::types::DeleteItemInput;
     use extenddb_core::types::{
         CreateTableInput, DeleteTableInput, DescribeTableInput, DescribeTimeToLiveInput,
@@ -760,7 +756,7 @@ pub fn typed_read_fault(operation: &str, body: &Value) -> Option<DynamoDbError> 
             .err()
             .map(crate::deserialize_error)
     }
-    let fault = match operation {
+    match operation {
         "GetItem" => read::<GetItemInput>(body),
         "PutItem" => read::<PutItemInput>(body),
         "UpdateItem" => read::<UpdateItemInput>(body),
@@ -774,11 +770,64 @@ pub fn typed_read_fault(operation: &str, body: &Value) -> Option<DynamoDbError> 
         "DescribeTimeToLive" => read::<DescribeTimeToLiveInput>(body),
         "UpdateTimeToLive" => read::<UpdateTimeToLiveInput>(body),
         _ => None,
-    };
-    // The service reads a JSON float where it expects an integer, cutting it.
-    fault.filter(
-        |f| matches!(f, DynamoDbError::SerializationException(m) if !m.contains("floating point")),
-    )
+    }
+}
+
+/// True when `value` holds an attribute value object such as `{"S": null}`.
+/// The service answers a null member as a missing one, not as a type fault.
+fn has_null_descriptor(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => {
+            (m.len() == 1
+                && m.iter().any(|(k, v)| {
+                    v.is_null()
+                        && matches!(
+                            k.as_str(),
+                            "S" | "N" | "B" | "SS" | "NS" | "BS" | "BOOL" | "L" | "M"
+                        )
+                }))
+                || m.values().any(has_null_descriptor)
+        }
+        Value::Array(a) => a.iter().any(has_null_descriptor),
+        _ => false,
+    }
+}
+
+/// The `SerializationException` of the typed read of `body` for `operation`,
+/// or `None`. The service gives a type fault ahead of a `TableName` ARN fault,
+/// as it does ahead of every other member fault. A missing member, an unknown
+/// enum value, a null value and a JSON float where an integer goes are not
+/// type faults for the service: it answers the ARN clause (or reads the float).
+/// The read copies the body, and runs only for a refusal the table name gate
+/// has already made, so it costs nothing on a request that passes.
+#[must_use]
+pub fn typed_read_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    // A float `Limit` is read as an integer, so it must not hide a later fault.
+    let mut read = std::borrow::Cow::Borrowed(body);
+    if body.get("Limit").is_some_and(Value::is_f64) {
+        read.to_mut()["Limit"] = Value::from(1);
+    }
+    typed_read(operation, &read).filter(|f| match f {
+        DynamoDbError::SerializationException(m) => {
+            !(m.contains("missing field")
+                || m.contains("unknown variant")
+                || m.contains("unknown AttributeValue type")
+                || m.contains("invalid type: null")
+                || (m.contains("floating point")
+                    && (m.contains("expected i") || m.contains("expected u")))
+                || (m.contains(" value must be ") && has_null_descriptor(body)))
+        }
+        _ => false,
+    })
+}
+
+/// True when the typed read of `body` finds no fault once `Limit` is 1, so a
+/// float `Limit` is the only fault of the request.
+#[must_use]
+pub fn float_limit_is_only_fault(operation: &str, body: &Value) -> bool {
+    let mut copy = body.clone();
+    copy["Limit"] = Value::from(1);
+    typed_read(operation, &copy).is_none()
 }
 
 #[cfg(test)]
@@ -789,6 +838,54 @@ mod binary_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_read_keeps_type_faults_only() {
+        let arn = "arn:aws:dynamodb:us-west-2:111122223333:table/T";
+        let kept = [
+            ("GetItem", json!({"TableName": arn, "Key": {"a": {"S": 5}}})),
+            (
+                "GetItem",
+                json!({"TableName": arn, "Key": {"a": {"BOOL": "true"}}}),
+            ),
+            ("Scan", json!({"TableName": arn, "Limit": "0"})),
+            ("Scan", json!({"TableName": arn, "ConsistentRead": 1.5})),
+            ("Scan", json!({"TableName": arn, "Select": 1.5})),
+            (
+                "Scan",
+                json!({"TableName": arn, "Limit": 0.5, "Segment": "x"}),
+            ),
+        ];
+        for (op, b) in kept {
+            assert!(typed_read_fault(op, &b).is_some(), "{op} {b}");
+        }
+        let dropped = [
+            ("GetItem", json!({"TableName": arn})),
+            ("PutItem", json!({"TableName": arn})),
+            ("DeleteItem", json!({"TableName": arn, "Key": null})),
+            (
+                "GetItem",
+                json!({"TableName": arn, "Key": {"a": {"Z": "x"}}}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": arn, "Key": {"a": {"S": null}}}),
+            ),
+            (
+                "CreateTable",
+                json!({"TableName": arn, "BillingMode": "NOPE"}),
+            ),
+            (
+                "UpdateTimeToLive",
+                json!({"TableName": arn, "TimeToLiveSpecification": null}),
+            ),
+            ("Scan", json!({"TableName": arn, "Limit": 1.5})),
+            ("Scan", json!({"TableName": arn, "Segment": 1.5})),
+        ];
+        for (op, b) in dropped {
+            assert!(typed_read_fault(op, &b).is_none(), "{op} {b}");
+        }
+    }
 
     fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
         check_request_item_counts(operation, body, &LimitsConfig::default())

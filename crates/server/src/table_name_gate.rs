@@ -325,7 +325,7 @@ pub(crate) fn check_table_name_chars(
             // A `Limit` below 1 is answered ahead of every fault of a
             // `TableName` ARN (measured 2026-12-28, #794); a `Segment` is not.
             if operation != "SearchVectors"
-                && let Some(limit) = limit_below_one(input)
+                && let Some(limit) = limit_below_one(operation, input, account_id)
                 && input
                     .get("TableName")
                     .and_then(Value::as_str)
@@ -360,17 +360,32 @@ pub(crate) fn check_table_name_chars(
     }
 }
 
-/// The refusal of a `Limit` below 1. A JSON float is cut toward zero and the
-/// text quotes the result, in `limit` (measured 2026-12-31 with 0.0, 0.5,
-/// -0.5, -1.5 and -2.0, each twice).
-fn limit_below_one(input: &Value) -> Option<DynamoDbError> {
+/// The refusal of a `Limit` below 1. A JSON float is cut toward zero, clamped
+/// to 32 bits, and the text quotes the result, in `limit` (measured
+/// 2026-12-31 with 0.0, 0.5, -0.5, -1.5 and -2.0, each twice). The cut applies
+/// only in the caller's account and when the float is the only fault of the
+/// request. Another account gets `Access is denied`, and a later fault of the
+/// body is listed or answered first by the service.
+/// shortcut: a body with a second fault keeps the ARN clause, as before this
+/// cut; revisit with the service's full clause order.
+fn limit_below_one(operation: &str, input: &Value, account_id: &str) -> Option<DynamoDbError> {
     let limit = input.get("Limit")?;
     if limit.as_i64().is_some_and(|l| l < 1) {
         return Some(DynamoDbError::ValidationException(
             extenddb_engine::query_key_values::LIMIT_BELOW_ONE.to_owned(),
         ));
     }
-    let cut = limit.as_f64().filter(|_| limit.is_f64())?.trunc() as i64;
+    let own_account = input
+        .get("TableName")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.split(':').nth(4) == Some(account_id));
+    if !limit.is_f64()
+        || !own_account
+        || !extenddb_engine::float_limit_is_only_fault(operation, input)
+    {
+        return None;
+    }
+    let cut = (limit.as_f64()?.trunc() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     (cut < 1).then(|| {
         DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{cut}' at 'limit' failed to satisfy \
@@ -1770,8 +1785,23 @@ mod tests {
             let got = message("Scan", json!({ "TableName": west, "Limit": limit }));
             assert_eq!(got, Some(at(cut)), "{limit}");
         }
+        for (limit, cut) in [(-2147483649.0, -2147483648), (-1e10, -2147483648)] {
+            let got = message("Scan", json!({ "TableName": west, "Limit": limit }));
+            assert_eq!(got, Some(at(cut)), "{limit}");
+        }
         let one = message("Scan", json!({ "TableName": west, "Limit": 1.5 })).unwrap();
         assert!(one.contains("Invalid AWS region"), "{one}");
+        // A second fault in the body, and another account, keep the ARN clause.
+        let other = "arn:aws:dynamodb:us-west-2:111122223333:table/ab";
+        for body in [
+            json!({ "TableName": west, "Limit": 0.5, "Segment": "x" }),
+            json!({ "TableName": west, "Limit": 0.5, "ConsistentRead": 5 }),
+            json!({ "TableName": west, "Limit": 0.5, "Select": "NOPE" }),
+            json!({ "TableName": other, "Limit": 0.5 }),
+        ] {
+            let got = message("Scan", body.clone()).unwrap();
+            assert!(got.contains("Invalid AWS region"), "{body}: {got}");
+        }
     }
 
     /// Measured 2026-12-28 (#794): a `Limit` below 1 is answered before every
