@@ -19,6 +19,7 @@ members = [
     "crates/config",
     "crates/storage-postgres",
     "crates/storage-cassandra",
+    "crates/storage-couchbase",
     "crates/storage-mongodb",
     "crates/storage-sqlite",
     "crates/auth",
@@ -73,6 +74,7 @@ extenddb-engine = { path = "crates/engine", version = "=1.3.0", default-features
 extenddb-storage = { path = "crates/storage", version = "=1.3.0" }
 extenddb-config = { path = "crates/config", version = "=1.3.0" }
 extenddb-storage-cassandra = { path = "crates/storage-cassandra", version = "=1.3.0" }
+extenddb-storage-couchbase = { path = "crates/storage-couchbase", version = "=1.3.0" }
 extenddb-storage-mongodb = { path = "crates/storage-mongodb", version = "=1.3.0" }
 extenddb-storage-postgres = { path = "crates/storage-postgres", version = "=1.3.0" }
 extenddb-storage-sqlite = { path = "crates/storage-sqlite", version = "=1.3.0" }

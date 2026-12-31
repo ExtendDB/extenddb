@@ -11,7 +11,8 @@
 //!
 //! In-tree backends are selected by mutually exclusive Cargo features:
 //! `postgres` (the default production backend), `mongodb` (production, built with
-//! `--no-default-features --features mongodb`), `cassandra`, and `sqlite`/`sqlite-memory`.
+//! `--no-default-features --features mongodb`), `cassandra`, `couchbase`, and
+//! `sqlite`/`sqlite-memory`.
 //! `sqlite` is for production on a single node, and `sqlite-memory` keeps the database
 //! in memory for development and CI. Exactly one must be enabled. [`set_backend`]
 //! installs one backend per process, so a build with more than one would be ambiguous
@@ -25,10 +26,14 @@
     all(feature = "sqlite", feature = "cassandra"),
     all(feature = "sqlite", feature = "mongodb"),
     all(feature = "cassandra", feature = "mongodb"),
+    all(feature = "couchbase", feature = "postgres"),
+    all(feature = "couchbase", feature = "mongodb"),
+    all(feature = "couchbase", feature = "sqlite"),
+    all(feature = "couchbase", feature = "cassandra"),
 ))]
 compile_error!(
-    "the `postgres`, `mongodb`, `sqlite`, and `cassandra` features are mutually exclusive: \
-     a thin bin installs exactly one backend (e.g. build the MongoDB binary with \
+    "the `postgres`, `mongodb`, `sqlite`, `cassandra`, and `couchbase` features are mutually \
+     exclusive: a thin bin installs exactly one backend (e.g. build the MongoDB binary with \
      `--no-default-features --features mongodb`)"
 );
 
@@ -36,10 +41,11 @@ compile_error!(
     feature = "postgres",
     feature = "mongodb",
     feature = "sqlite",
-    feature = "cassandra"
+    feature = "cassandra",
+    feature = "couchbase"
 )))]
 compile_error!(
-    "no backend selected: enable the `postgres` (default), `mongodb`, `sqlite` or `cassandra` feature"
+    "no backend selected: enable the `postgres` (default), `mongodb`, `sqlite`, `cassandra` or `couchbase` feature"
 );
 
 // Developer mode relaxes the security posture (plain HTTP on loopback, open
@@ -52,7 +58,7 @@ compile_error!(
 #[cfg(all(feature = "dev-mode", not(feature = "sqlite")))]
 compile_error!(
     "the `dev-mode` feature requires the `sqlite` backend and does not build with \
-     `postgres`, `mongodb` or `cassandra` (build with \
+     `postgres`, `mongodb`, `cassandra` or `couchbase` (build with \
      `--no-default-features --features sqlite-memory,dev-mode`)"
 );
 
@@ -62,6 +68,15 @@ fn main() -> anyhow::Result<()> {
     // missing or mistyped backend cannot become a runtime error.
     #[cfg(feature = "cassandra")]
     extenddb_storage::set_backend(extenddb_storage_cassandra::backend())?;
+    // The Couchbase SDK logs about 36 INFO lines while it connects, so a command's
+    // result would share stdout with them: the Couchbase build sets its own
+    // stderr subscriber before upstream's (`serve` keeps upstream's).
+    #[cfg(feature = "couchbase")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        extenddb_storage_couchbase::cli::init_cli_logging_for(&args);
+        extenddb_storage::set_backend(extenddb_storage_couchbase::backend())?;
+    }
     #[cfg(feature = "mongodb")]
     extenddb_storage::set_backend(extenddb_storage_mongodb::backend())?;
     #[cfg(feature = "postgres")]

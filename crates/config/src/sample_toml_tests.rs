@@ -55,6 +55,9 @@ fn no_default_marker_matches_the_example_keys() {
         "storage.cassandra.tls.server_name",
         "storage.cassandra.tls.client_cert_path",
         "storage.cassandra.tls.client_key_path",
+        "storage.couchbase.bucket",
+        "storage.couchbase.username",
+        "storage.couchbase.password",
         "auth.encryption.key_file",
         "backup.spool_path",
         "backup.store.s3.region",
@@ -66,6 +69,7 @@ fn no_default_marker_matches_the_example_keys() {
         "max_import_bytes",
         "storage.mongodb.connection_string",
         "storage.cassandra.contact_points",
+        "storage.couchbase.connection_string",
         "backup.store.filesystem.path",
         "backup.store.s3.bucket",
     ];
@@ -80,7 +84,7 @@ fn storage_section_names_only_the_backend() {
     assert_eq!(support::scalar_keys(storage), ["backend"]);
     assert_eq!(
         support::table_keys(storage),
-        ["cassandra", "mongodb", "postgres", "sqlite"]
+        ["cassandra", "couchbase", "mongodb", "postgres", "sqlite"]
     );
 }
 

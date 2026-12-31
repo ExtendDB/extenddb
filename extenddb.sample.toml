@@ -203,13 +203,13 @@
 [storage]
 # Each ExtendDB binary contains exactly one storage backend and reads the
 # [storage.<backend>] section with that backend's name. The other
-# [storage.*] sections are ignored, so one file can carry all four. ExtendDB
+# [storage.*] sections are ignored, so one file can carry all five. ExtendDB
 # owns the collections, tables and indexes of its catalog and data databases.
 # A change to them, such as an added index, is not supported and can make a
 # later migration fail.
 
 # Name of the storage backend this file is written for: "postgres",
-# "sqlite", "mongodb" or "cassandra". The key is optional; when present it
+# "sqlite", "mongodb", "cassandra" or "couchbase". The key is optional; when present it
 # is checked against the binary's compiled-in backend and the server refuses
 # to start on a mismatch. No default.
 # backend = "postgres"
@@ -431,6 +431,34 @@
 # PEM private key of client_cert_path. Root or the server's user owns it,
 # and other users have no access. No default.
 # client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+
+[storage.couchbase]
+# Couchbase backend. One bucket holds the catalog and the data. See
+# [Couchbase setup](./couchbase-setup.md).
+#
+# `max_connections` and `max_catalog_connections` are accepted and have no
+# effect on this backend: the SDK manages its own connections.
+
+# The endpoint, the user, the password and the bucket, as
+# couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of
+# this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. No
+# default.
+# connection_string = "couchbase://Administrator@localhost/extenddb"
+
+# Optional cross-check: the bucket name, which must agree with the connection
+# string. No default.
+# bucket = "extenddb"
+
+# Optional cross-check: the user name, which must agree with the connection
+# string. No default.
+# username = "Administrator"
+
+# Optional cross-check: the password, which must equal the connection string's
+# password (startup fails if it differs). The connection string is what is
+# used, so keep the password out of this file by setting
+# EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING, and leave this key unset.
+# No default.
+# password = "..."
 
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption
@@ -795,7 +823,8 @@
 # [backup.store]
 # Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB
 # (CreateBackup answers CREATING and a job of the server uploads; Cassandra
-# writes in-catalog backups with or without a store), and where restores and
+# and Couchbase write in-catalog backups with or without a store, and Couchbase
+# ignores this section), and where restores and
 # deletes of store-backed backups read. The section's keys, defaults and the
 # refusals of a bad value are the backup store crate's
 # (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a

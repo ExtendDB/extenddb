@@ -50,11 +50,11 @@ Transport Layer Security (TLS) is mandatory. `extenddb init` generates a self-si
 
 ## `[storage]`
 
-Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
+Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all five. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `backend` | none | Name of the storage backend this file is written for: "postgres", "sqlite", "mongodb" or "cassandra". The key is optional; when present it is checked against the binary's compiled-in backend and the server refuses to start on a mismatch. Example: `backend = "postgres"` |
+| `backend` | none | Name of the storage backend this file is written for: "postgres", "sqlite", "mongodb", "cassandra" or "couchbase". The key is optional; when present it is checked against the binary's compiled-in backend and the server refuses to start on a mismatch. Example: `backend = "postgres"` |
 
 ## `[storage.postgres]`
 
@@ -113,6 +113,19 @@ TLS between the server and the Cassandra nodes. Without this section the server 
 | `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host name of a contact point given as one, for the nodes reached through it, and each other node's IP address, the address the server connects to it at. Example: `server_name = "cassandra.example.internal"` |
 | `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
 | `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
+
+## `[storage.couchbase]`
+
+Couchbase backend. One bucket holds the catalog and the data. See [Couchbase setup](./couchbase-setup.md).
+
+`max_connections` and `max_catalog_connections` are accepted and have no effect on this backend: the SDK manages its own connections.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `connection_string` | none | The endpoint, the user, the password and the bucket, as couchbase[s]://user:password@host[,host...]/bucket. Keep the password out of this file: set EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING. Required. Example: `connection_string = "couchbase://Administrator@localhost/extenddb"` |
+| `bucket` | none | Optional cross-check: the bucket name, which must agree with the connection string. Example: `bucket = "extenddb"` |
+| `username` | none | Optional cross-check: the user name, which must agree with the connection string. Example: `username = "Administrator"` |
+| `password` | none | Optional cross-check: the password, which must equal the connection string's password (startup fails if it differs). The connection string is what is used, so keep the password out of this file by setting EXTENDDB__STORAGE__COUCHBASE__CONNECTION_STRING, and leave this key unset. Example: `password = "..."` |
 
 ## `[auth]`
 
@@ -201,7 +214,7 @@ The knobs backup and restore jobs and the reconciler read. Every key has a defau
 
 ## `[backup.store]`
 
-Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB (CreateBackup answers CREATING and a job of the server uploads; Cassandra writes in-catalog backups with or without a store), and where restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a filesystem store at `backups/` beside the database file. Absent on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database: no store, and CreateBackup writes in-catalog backups with a deprecation warning. Instances that share a catalog must share one store root (an S3 bucket and prefix, or a shared mount). The administration guide's section on the backup store covers startup validation, the store identity file and the `extenddb backup` commands.
+Where CreateBackup writes its backups on PostgreSQL, SQLite and MongoDB (CreateBackup answers CREATING and a job of the server uploads; Cassandra and Couchbase write in-catalog backups with or without a store, and Couchbase ignores this section), and where restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`). Absent on file-backed SQLite: a filesystem store at `backups/` beside the database file. Absent on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database: no store, and CreateBackup writes in-catalog backups with a deprecation warning. Instances that share a catalog must share one store root (an S3 bucket and prefix, or a shared mount). The administration guide's section on the backup store covers startup validation, the store identity file and the `extenddb backup` commands.
 
 | Key | Default | Description |
 |-----|---------|-------------|

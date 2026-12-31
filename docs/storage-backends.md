@@ -13,6 +13,7 @@ ExtendDB stores tables, items, indexes and its own catalog in a database you run
 | MongoDB | `mongodb` | `extenddb/extenddb-mongodb` | MongoDB 7.0 or newer as a replica set, including for a single node | [from source](install-from-source.md#install-mongodb), [MongoDB container](https://github.com/ExtendDB/extenddb/blob/main/docker/README-mongodb.md) |
 | SQLite | `sqlite` | `extenddb/extenddb-dev` (built in developer mode, see below) | None; a file, or `:memory:` | [development image](dev-image.md), [from source](install-from-source.md#initialize-on-sqlite) |
 | Cassandra (experimental) | `cassandra` | `extenddb/extenddb-cassandra` | An Apache Cassandra 4.1 or newer cluster | [Cassandra setup](cassandra-setup.md), [Cassandra container](https://github.com/ExtendDB/extenddb/blob/main/docker/README-cassandra.md), [from source](install-from-source.md#install-cassandra), [upgrade manual](manuals/07-upgrade-manual.md), [backend RFC (draft)](rfcs/draft-cassandra-backend.md) |
+| Couchbase (experimental) | `couchbase` | none yet | Couchbase Server 8.0 with the data, index and query services, Enterprise or Community Edition | [Couchbase setup](couchbase-setup.md) |
 
 ## Selecting a backend
 
@@ -23,6 +24,7 @@ cargo build --release                                            # PostgreSQL
 cargo build --release --no-default-features --features mongodb   # MongoDB
 cargo build --release --no-default-features --features sqlite    # SQLite
 cargo build --release --no-default-features --features cassandra # Cassandra
+cargo build --release --no-default-features --features couchbase # Couchbase
 ```
 
 `extenddb init` writes a configuration for the backend the binary was built with; `--backend` selects the matching `[storage.<name>]` section. The MongoDB binary reads its connection string from an existing `extenddb.toml`, so write that section first and pass `--overwrite`:
@@ -45,8 +47,9 @@ Most of the DynamoDB API behaves the same on every backend. Where a backend diff
 - MongoDB: no vector indexes or `SearchVectors`. `Query` on a global secondary index with more than one RANGE attribute takes a key condition on the first one only. Partition and sort key numbers carry 34 significant digits (BSON Decimal128) against the service's 38; larger precision is refused with a `ValidationException`.
 - SQLite: one server per database file, enforced with a lock file next to the database. The `extenddb/extenddb-dev` image compiles this backend in developer mode: plain HTTP, open authorization, a seeded credential, for local development and CI only ([development image](dev-image.md)).
 - Cassandra: the backend is experimental. It does not implement vector indexes or `SearchVectors`, so every vector operation is refused. It has the same `Query` limit as MongoDB on a GSI with more than one RANGE attribute. PutItem, UpdateItem and DeleteItem on a table without TTL, and the writes of a TransactWriteItems, commit the item before its stream record is written, so a failure between the two leaves the item changed with no stream record. `CreateBackup` keeps each backup in the catalog, with or without a backup store, and backups copy the live table and are not point-in-time. The vector, stream and backup rows on the differences page give the detail.
+- Couchbase: the backend is experimental. It does not implement vector indexes or `SearchVectors`, so every vector operation is refused. A Query or Scan on a GSI or LSI answers with the index's projection. Backups stay in the catalog. See [Couchbase setup](couchbase-setup.md#known-limitations).
 
-Running more than one server against one PostgreSQL, MongoDB or Cassandra catalog is not supported; the [deployment guide](manuals/11-deployment-guide.md#multi-instance-considerations) explains why.
+Running more than one server against one PostgreSQL, MongoDB, Cassandra or Couchbase catalog is not supported; the [deployment guide](manuals/11-deployment-guide.md#multi-instance-considerations) explains why.
 
 ## Developer notes
 

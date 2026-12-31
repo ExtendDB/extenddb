@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a25eb1e5d84554144e2018926d6aa6a2533eecfd228df52a38114a3aa22cbd51 # shrinks to mut attrs = {"a": L([L([N("-956812.3544249871")])])}, pk = "0", sk = "0"

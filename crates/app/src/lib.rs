@@ -269,6 +269,13 @@ fn print_version(build: BuildInfo) {
     }
 }
 
+/// The warning for a failed logging install, or none when a subscriber is already
+/// set: a thin bin may install its own before the command runs, and logging then
+/// works as it chose.
+fn logging_init_warning(err: impl std::fmt::Display, subscriber_set: bool) -> Option<String> {
+    (!subscriber_set).then(|| format!("Warning: logging init failed: {err}"))
+}
+
 /// Run an async subcommand with a single-threaded tokio runtime and stderr logging.
 /// All non-serve subcommands are interactive (D-24).
 fn run_interactive<T>(
@@ -288,7 +295,11 @@ fn run_interactive<T>(
         .finish()
         .with(extenddb_server::log_filter::driver_parameter_filter())
         .try_init()
-        .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
+        .unwrap_or_else(|e| {
+            if let Some(w) = logging_init_warning(e, tracing::dispatcher::has_been_set()) {
+                eprintln!("{w}");
+            }
+        });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -317,7 +328,19 @@ pub(crate) fn run_then_shut_down<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNTIME_SHUTDOWN_TIMEOUT, run_then_shut_down};
+    use super::{RUNTIME_SHUTDOWN_TIMEOUT, logging_init_warning, run_then_shut_down};
+
+    /// A thin bin that installed its own subscriber before the command ran (the
+    /// Couchbase binary does, to log to stderr) has logging: the failed second
+    /// install is not worth a warning. With no subscriber set it still is.
+    #[test]
+    fn a_failed_logging_install_warns_only_when_no_subscriber_is_set() {
+        assert_eq!(logging_init_warning("boom", true), None);
+        assert_eq!(
+            logging_init_warning("boom", false).as_deref(),
+            Some("Warning: logging init failed: boom")
+        );
+    }
 
     /// A blocking task that never returns (a filesystem call on a mount that
     /// has stopped answering) whose handle the caller dropped does not hold
