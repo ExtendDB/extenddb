@@ -86,20 +86,42 @@ pub(crate) fn check_single_item_table_name(
         }
         _ => return Ok(()),
     };
+    Err(single_item_refusal(operation, body, limits, refused))
+}
+
+/// The answer of a `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem` that
+/// ExtendDB refuses with `refused` before it reads the body: the
+/// [`single_item_type_fault`] of the body, else, for a `ValidationException`
+/// of the table name and a body that the service reads in its older form
+/// ([`reads_in_older_form`]), the answer of that form, else `refused`. The
+/// server calls it for a refusal before authorization and for an IAM
+/// denial.
+pub fn single_item_refusal(
+    operation: &str,
+    body: &Value,
+    limits: &LimitsConfig,
+    refused: DynamoDbError,
+) -> DynamoDbError {
     if let Some(fault) = single_item_type_fault(operation, body) {
-        return Err(fault);
+        return fault;
     }
-    if !reads_in_older_form(operation, body) {
-        return Err(refused);
+    if !matches!(refused, DynamoDbError::ValidationException(_))
+        || !reads_in_older_form(operation, body)
+    {
+        return refused;
     }
-    match operation {
+    let answer = match operation {
         "GetItem" => match type_fault::<GetItemInput>(body, "Key", Walk::Key, decode_padded_base64)
         {
             Some(fault) => Err(fault),
-            None => get_item_older_form(body, limits).and(Err(refused)),
+            None => get_item_older_form(body, limits),
         },
-        _ => check_older_form_members(operation, body, limits).and(Err(refused)),
-    }
+        "PutItem" | "UpdateItem" | "DeleteItem" => {
+            check_older_form_members(operation, body, limits)
+        }
+        _ => Ok(()),
+    };
+    answer.err().unwrap_or(refused)
 }
 
 /// The older form's refusal of a `GetItem` name: absent or null, or of a bad
@@ -111,6 +133,8 @@ fn get_item_older_form(body: &Value, limits: &LimitsConfig) -> Result<(), Dynamo
     let mut found = Found::default();
     match body.get("TableName").and_then(Value::as_str) {
         None => found.null("tableName"),
+        // A table ARN is left to the checks that refused it, as in the other three.
+        Some(name) if name.starts_with("arn:") => {}
         Some(name) if name.chars().count() > MEMBER_MAX.max(limits.max_table_name_length) => {
             found.add(name, "tableName", MEMBER_TOO_LONG);
         }

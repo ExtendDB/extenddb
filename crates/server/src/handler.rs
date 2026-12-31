@@ -662,9 +662,10 @@ async fn serve_request(
                 // refuses does. A single-item request with a value of the
                 // wrong JSON type gets that fault first, as the service reads
                 // the body before it checks anything, and it records
-                // UserErrors. Otherwise a storage fault of the key info lookup
-                // records SystemErrors in place of UserErrors.
-                let e = extenddb_engine::single_item_type_fault(operation, &input).unwrap_or(e);
+                // UserErrors. A name refused beside a body of the older form
+                // gets that form's answer. Otherwise a storage fault of the
+                // key info lookup records SystemErrors in place of UserErrors.
+                let e = extenddb_engine::single_item_refusal(operation, &input, &state.limits, e);
                 record_refused_request(&state.metrics, &e, &account_id, operation);
                 return Err(Refused {
                     error: e,

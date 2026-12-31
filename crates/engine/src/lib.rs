@@ -115,7 +115,7 @@ mod search_vectors_params;
 mod service_error_log_tests;
 mod single_item;
 pub(crate) use single_item::check_single_item_table_name;
-pub use single_item::single_item_type_fault;
+pub use single_item::{single_item_refusal, single_item_type_fault};
 #[cfg(test)]
 mod single_item_tests;
 mod start_key;
