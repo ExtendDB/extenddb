@@ -188,6 +188,13 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
     decode_with(&UNPADDED, text)
 }
 
+/// Whether the standard decoder of [`decode_base64`] reads `text`, without
+/// the service's second reading of a text it refuses (such as `Y=Q=`).
+#[must_use]
+pub fn reads_unpadded(text: &str) -> bool {
+    UNPADDED.decode(text).is_ok()
+}
+
 /// Decode the text of a `B` value or a `BS` member of a PartiQL parameter,
 /// which must carry its `=` padding (measured 2026-11-21).
 pub fn decode_padded_base64(text: &str) -> Result<Vec<u8>, String> {

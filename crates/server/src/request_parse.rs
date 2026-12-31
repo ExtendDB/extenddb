@@ -26,7 +26,10 @@
 //! authentication it builds no tree. It reads a
 //! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
-//! which does not recurse. It builds the tree with [`parse_request_value`]
+//! which does not recurse. A body within that depth that the parser refuses
+//! for an invalid UTF-8 byte or a lone surrogate escape in a string gets
+//! [`check_request_syntax`] too, as the service passes both before
+//! authentication. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
 //! tree. Besides the body, which the caller holds, it holds at most about six
 //! copies of it, however many raw values are nested in each other, and a
@@ -53,6 +56,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 
 use crate::request_syntax::number_byte;
+use crate::request_utf8::{invalid_utf8_refusal, string_content_fault};
 
 mod number_range;
 
@@ -186,13 +190,24 @@ pub(crate) fn parse_request_value_for_operation(
     depth: usize,
     operation: &str,
 ) -> Result<Value, DynamoDbError> {
+    // The service names an invalid UTF-8 byte at any depth (measured
+    // 2026-12-31, us-east-1, 2 sends each: a bad byte in the table name, then
+    // a member 5199, 5300 or 20000 levels deep, is `malformed input around
+    // byte 26`). The scan does not recurse.
     if depth > MAX_REQUEST_JSON_DEPTH {
-        return Err(serialization_refusal());
+        return Err(invalid_utf8_refusal(body).unwrap_or_else(serialization_refusal));
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    read_json(body, operation == "SearchVectors", parse_json_value)
+    read_json(body, operation == "SearchVectors", parse_json_value).map_err(|(refusal, _)| {
+        match refusal {
+            DynamoDbError::SerializationException(_) => {
+                invalid_utf8_refusal(body).unwrap_or(refusal)
+            }
+            refusal => refusal,
+        }
+    })
 }
 
 /// The typed `SearchVectors` request shape, used only to classify a parse
@@ -417,10 +432,9 @@ pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Val
     {
         return;
     }
-    // A body that does not parse as sent is read with its numbers rewritten
-    // and each dropped `.` kept as `.0`, so the text still names a decimal.
-    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?));
-    let Some(texts) = texts else { return };
+    let Some(texts) = member_texts_as_read(body) else {
+        return;
+    };
     for &name in checked {
         if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
             && let Value::Number(n) = member
@@ -437,9 +451,20 @@ pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Val
     }
 }
 
+/// The text of each member of the object `body`. A body that does not parse
+/// as sent is read with its numbers rewritten and each dropped `.` kept as
+/// `.0`, so the text still names a decimal.
+pub(crate) fn member_texts_as_read(
+    body: &[u8],
+) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+    member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?))
+}
+
 /// The text of each member of the object `body`, without reading the members.
 /// A duplicate member keeps its last text, as `Value` does.
-fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+pub(crate) fn member_texts(
+    body: &[u8],
+) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
     let mut de = serde_json::Deserializer::from_slice(body);
     de.disable_recursion_limit();
     HashMap::deserialize(&mut de).ok()
@@ -449,7 +474,9 @@ fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::Ra
 /// caller, for a body whose [`nesting_depth`] is `depth`. An empty body passes
 /// (the service checks it after authentication). A body within
 /// [`UNAUTHENTICATED_PARSE_DEPTH`] is read by [`check_request_value`], a deeper
-/// one by [`check_request_syntax`]. Neither builds a tree.
+/// one by [`check_request_syntax`]. A body within that depth that the read
+/// refuses for the content of a string only (`string_content_fault`) is
+/// checked by [`check_request_syntax`] instead. Neither builds a tree.
 #[cfg(test)]
 pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
     check_before_authentication_for_operation(body, depth, "PutItem")
@@ -469,7 +496,16 @@ pub(crate) fn check_before_authentication_for_operation(
     if body.is_empty() {
         Ok(())
     } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
-        check_request_value(body, depth)
+        // The fault is the last read's, which is of the body with its numbers
+        // rewritten when it has such a number, so a number written as `01`,
+        // `1.` or `-` before the string does not hide the string's fault.
+        read_request_value(body).or_else(|(refusal, fault)| {
+            if string_content_fault(&fault) {
+                check_request_syntax(body)
+            } else {
+                Err(refusal)
+            }
+        })
     } else {
         check_request_syntax(body)
     }
@@ -480,8 +516,9 @@ pub(crate) fn check_before_authentication_for_operation(
 /// same bodies as `parse_request_value`, with the same refusal: a body nested
 /// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
 /// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
-/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
-/// builds no tree. Besides the body, which the caller holds, it holds at most
+/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, and
+/// passes a body it refuses for the content of a string only to
+/// [`check_request_syntax`]. It builds no tree. Besides the body, which the caller holds, it holds at most
 /// about six copies of it, however many raw values are nested in each other,
 /// and a capacity figure past the float range adds a copy of up to about 1.8
 /// times the body that grows by doubling: the retry for a body whose numbers
@@ -500,10 +537,17 @@ pub(crate) fn check_before_authentication_for_operation(
 /// that is not the parser's is the raw value key, which `Skip` repeats. A test
 /// compares the two over mutated bodies; it is not a proof that no other body
 /// differs.
+#[cfg(test)]
 pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
+    read_request_value(body).map_err(|(refusal, _)| refusal)
+}
+
+/// The read of [`check_request_value`], within the depth ceiling. A refused
+/// body gives the refusal and the parser's last error.
+fn read_request_value(body: &[u8]) -> Result<(), (DynamoDbError, serde_json::Error)> {
     read_json(body, false, |body| {
         let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
@@ -674,16 +718,18 @@ impl serde::de::Visitor<'_> for RawText {
 /// Run `read` on `body`. When it fails and [`rewrite_numbers`] rewrites a
 /// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), or
 /// [`number_range::saturate_capacity_figures`] a capacity figure past the
-/// range of a 64-bit float, run it again on the rewritten body. A body that
-/// `read` accepts takes one pass, as before.
+/// range of a 64-bit float, run it again on the rewritten body. A body that `read` accepts takes one pass,
+/// as before. A refused body gives the refusal and the error of the last
+/// read.
 fn read_json<T>(
     body: &[u8],
     search_vectors: bool,
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
-) -> Result<T, DynamoDbError> {
-    if let Ok(value) = read(body) {
-        return Ok(value);
-    }
+) -> Result<T, (DynamoDbError, serde_json::Error)> {
+    let fault = match read(body) {
+        Ok(value) => return Ok(value),
+        Err(fault) => fault,
+    };
     let first_message = if search_vectors {
         search_vectors_typed_message(body)
     } else {
@@ -693,16 +739,14 @@ fn read_json<T>(
     // leading zeros toward its length rule.
     let saturated = number_range::saturate_capacity_figures(body);
     let rewritten = rewrite_numbers(saturated.as_deref().unwrap_or(body), false);
-    if let Some(retry) = rewritten.or(saturated)
-        && let Ok(value) = read(&retry)
-    {
-        return Ok(value);
-    }
-    if let Some(message) = first_message {
-        Err(DynamoDbError::ValidationException(message))
-    } else {
-        Err(serialization_refusal())
-    }
+    let fault = match rewritten.or(saturated).map(|retry| read(&retry)) {
+        Some(Ok(value)) => return Ok(value),
+        Some(Err(fault)) => fault,
+        None => fault,
+    };
+    let refusal =
+        first_message.map_or_else(serialization_refusal, DynamoDbError::ValidationException);
+    Err((refusal, fault))
 }
 
 /// What the bytes of a number read so far spell, for [`rewrite_numbers`].
@@ -733,7 +777,7 @@ enum Token {
 /// structural nesting are unchanged. The pass never recurses. With `keep_dot`
 /// the `.` that ends digits is written as `.0` instead of removed, so a reader
 /// of the text can tell the token was a decimal ([`mark_integer_members`]).
-fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
+pub(crate) fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut strings = StringScan::default();
     let mut token = Token::Outside;
@@ -775,8 +819,9 @@ fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
 }
 
 /// Check the JSON syntax of a request body without building it, so the handler
-/// can refuse a malformed body nested past [`UNAUTHENTICATED_PARSE_DEPTH`]
-/// before authentication, as the service does.
+/// can refuse a malformed body nested past [`UNAUTHENTICATED_PARSE_DEPTH`],
+/// or one the parser refuses for the content of a string only, before
+/// authentication, as the service does.
 /// [`crate::request_syntax::skip_value`] reads the body's first value in one
 /// loop that keeps the closers of the open containers on a heap stack, so the
 /// check does not recurse at any depth.
@@ -793,7 +838,9 @@ fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
 /// `SerializationException` of [`serialization_refusal`], as from
 /// [`parse_request_value`].
 pub(crate) fn check_request_syntax(body: &[u8]) -> Result<(), DynamoDbError> {
-    crate::request_syntax::skip_value(body).map_err(|_| serialization_refusal())
+    crate::request_syntax::skip_value(body)
+        .map(|_| ())
+        .map_err(|_| serialization_refusal())
 }
 
 /// The refusal for a body with a JSON syntax fault or nested past
@@ -1321,6 +1368,126 @@ mod tests {
             assert!(check_request_syntax(body).is_ok(), "{} bytes", body.len());
         }
     }
+
+    /// A GetItem body whose first string holds `leaf`, `wrappers` maps deep.
+    fn body_with_string(wrappers: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut inner = br#"{"S":""#.to_vec();
+        inner.extend_from_slice(leaf);
+        inner.extend_from_slice(br#""}"#);
+        for _ in 0..wrappers {
+            inner = [br#"{"M":{"k":"#.as_slice(), &inner, b"}}"].concat();
+        }
+        [
+            br#"{"TableName":"t","Key":{"pk":{"S":"a"},"d":"#.as_slice(),
+            &inner,
+            b"}}",
+        ]
+        .concat()
+    }
+
+    fn passes_before_authentication(body: &[u8]) -> bool {
+        check_before_authentication(body, nesting_depth(body)).is_ok()
+    }
+
+    fn refused_before_authentication_without_a_text(body: &[u8]) -> bool {
+        matches!(
+            check_before_authentication(body, nesting_depth(body)),
+            Err(DynamoDbError::SerializationException(m)) if m.is_empty()
+        )
+    }
+
+    /// Measured 2026-12-24 and 2026-12-25, us-east-1, 2 sends per row: unsigned,
+    /// a string with an invalid UTF-8 byte or a lone surrogate escape is a
+    /// `MissingAuthenticationTokenException` at 0, 10, 60 and 200 wrappers, in
+    /// a value or in a key name, and also after a number the service reads
+    /// loosely (`01`, `00`, `1.`, `-`). A syntax fault, even after such a
+    /// string, and a bad byte outside a string are refused with no message.
+    #[test]
+    fn a_string_content_fault_passes_before_authentication() {
+        let leaves: [&[u8]; 8] = [
+            b"le\xffaf",
+            b"le\xc0\x80af",
+            b"le\xe2\x82af",
+            br"le\ud800af",
+            br"le\ud800",
+            br"le\udc00af",
+            br"le\ud800\u0041",
+            br"le\ud83d\ude00af",
+        ];
+        for wrappers in [0, 10, 60, 200] {
+            for leaf in leaves {
+                let body = body_with_string(wrappers, leaf);
+                assert!(
+                    passes_before_authentication(&body),
+                    "{wrappers} wrappers, {leaf:?}"
+                );
+            }
+        }
+        for number in ["01", "00", "-01", "1.", "-"] {
+            for leaf in [b"\xff".as_slice(), br"\ud800"] {
+                let body = [
+                    format!("{{\"Limit\":{number},\"S\":\"").as_bytes(),
+                    leaf,
+                    b"\"}",
+                ]
+                .concat();
+                assert!(passes_before_authentication(&body), "{number}, {leaf:?}");
+                let first = [
+                    b"{\"S\":\"".as_slice(),
+                    leaf,
+                    format!("\",\"Limit\":{number}}}").as_bytes(),
+                ]
+                .concat();
+                assert!(passes_before_authentication(&first), "{number}, {leaf:?}");
+            }
+        }
+        for key in [b"p\xffk".as_slice(), br"p\ud800k", br"p\udc00k"] {
+            let body = [b"{\"".as_slice(), key, b"\":{\"S\":\"a\"}}"].concat();
+            assert!(passes_before_authentication(&body), "{key:?}");
+        }
+        let faults: [&[u8]; 4] = [
+            b"{\"TableName\":\"t\xff\",,}",
+            b"{\"TableName\":\"t\",\xff\"Key\":{}}",
+            b"{\"TableName\":\"t\xff\",\"Key\":{},}",
+            b"{\"TableName\":\"t\\q\xff\"}",
+        ];
+        for body in faults {
+            assert!(
+                refused_before_authentication_without_a_text(body),
+                "{body:?}"
+            );
+        }
+    }
+
+    /// A refusal before authentication carries no text, whatever else the
+    /// body holds: the service sends `malformed input around byte N` only
+    /// after authentication (measured 2026-12-25, us-east-1, 2 sends per row:
+    /// unsigned and with a wrong signature, each is the authentication error).
+    /// A `\u12G4` escape and a number past the double range are still refused
+    /// before authentication (#1433, #2077), so the rows pin the text only.
+    #[test]
+    fn a_refusal_before_authentication_names_no_offset() {
+        let bodies: [&[u8]; 4] = [
+            br#"{"TableName":"t","k0":"\u12G4","k1":"a"}"#,
+            b"{\"TableName\":\"t\",\"k0\":\"\\u12G4\",\"k1\":\"\xff\"}",
+            b"{\"TableName\":\"t\",\"Zed\":1e400,\"k1\":\"\xff\"}",
+            b"{\"TableName\":\"t\",\"Zed\":\"\\ud800\",\"k1\":1e400}",
+        ];
+        for body in bodies {
+            assert!(
+                refused_before_authentication_without_a_text(body)
+                    || passes_before_authentication(body),
+                "{body:?}"
+            );
+        }
+        for body in &bodies[1..3] {
+            assert!(
+                refused_before_authentication_without_a_text(body),
+                "{body:?}"
+            );
+        }
+    }
+
     #[test]
     fn search_vectors_eof_faults_are_validation_errors_with_the_parser_text() {
         let rows: [(&[u8], &str); 7] = [

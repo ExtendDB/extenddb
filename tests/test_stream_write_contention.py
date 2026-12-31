@@ -289,10 +289,16 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
     this covers. A put that has spent its retry budget answers 503
     ServiceUnavailable on the PutItem arm, and so does a batch of which no
     request could be applied; the SDKs retry both, and the batch arm retries
-    it here.
+    it here. The service answers 200 to every batch of this test. On a
+    Cassandra TTL table a batch put that loses this race past its retries is
+    a conflict, so a batch of which no request applied answers 500 there
+    (#2695); the batch arm retries that 500 on Cassandra only.
     """
     prefix = f"batch-{uuid.uuid4().hex[:8]}-"
     raced = {"pk": {"S": f"{prefix}raced"}}
+    retryable = {"503 ServiceUnavailable"}
+    if _backend() == "cassandra":
+        retryable.add("500 InternalServerError")
 
     def body(i: int) -> tuple[list[str], int, int]:
         failures: list[str] = []
@@ -312,8 +318,9 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
                     # rounds put the side key first. Both answer 200 with the
                     # request that could not be applied in UnprocessedItems
                     # and the other request applied. A batch of which no
-                    # request could be applied answers 503 ServiceUnavailable,
-                    # which the SDKs retry, so the loop retries it too.
+                    # request could be applied answers 503 (500 on
+                    # Cassandra), which the SDKs retry, so the loop retries
+                    # it too.
                     pending = (
                         [raced_req, side_req] if raced_first else [side_req, raced_req]
                     )
@@ -324,7 +331,7 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
                         try:
                             r = raw_client.batch_write_item(RequestItems={stream_table: pending})
                         except ClientError as e:
-                            if _error_code(e) != "503 ServiceUnavailable":
+                            if _error_code(e) not in retryable:
                                 raise
                             time.sleep(REPLAY_PAUSE)
                             continue
