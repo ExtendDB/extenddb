@@ -89,8 +89,9 @@ pub(crate) fn check_request(
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
     let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body, limits);
-    // A value with no type or two types beside a name outside the member's
-    // bounds, or an empty `AttributesToGet`, gets the quoted form.
+    // A key value of the older form beside a name outside the member's
+    // bounds, an empty `AttributesToGet` or an empty `Keys` gets the quoted
+    // form.
     if let Some(fault) = request_limits::quoted_member_fault(&body, limits) {
         return Err(fault);
     }

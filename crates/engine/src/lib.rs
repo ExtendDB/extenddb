@@ -361,16 +361,14 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     }
 }
 
-/// `fault`, a refusal of the read of a `GetItem` or `BatchGetItem` body, or
-/// the table name fault of `name_check` when the service answers that first.
-/// It does for a value fault of the read: an empty or invalid
-/// `ExpressionAttributeNames` entry, an empty `AttributeValue` or one with two
-/// types, and a `NULL` of false (measured 2026-12-24). A
-/// `SerializationException` stays first, and a fault in the
-/// `N validation error(s) detected:` form stays as it is, because the service
-/// lists it beside the name fault in one message. Only that prefix counts: a
-/// fault that quotes the phrase from the request does not (measured
-/// 2026-12-30).
+/// `fault`, a refusal of the read of a `BatchGetItem` body, or the table name
+/// fault of `name_check` when the service answers that first. It does for a
+/// value fault of the read: an empty or invalid `ExpressionAttributeNames`
+/// entry, an empty `AttributeValue` or one with two types, and a `NULL` of
+/// false (measured 2026-12-24). A `SerializationException` stays first, and
+/// a fault in the `N validation error(s) detected:` form keeps its answer
+/// (#2855). Only that prefix counts: a fault that quotes the phrase from the
+/// request does not (measured 2026-12-30).
 pub(crate) fn name_ahead_of_read_fault(
     fault: DynamoDbError,
     name_check: impl FnOnce() -> Result<(), DynamoDbError>,

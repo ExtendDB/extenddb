@@ -49,12 +49,10 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    BatchGetItemInput, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER,
-    decode_member, decode_padded_base64, is_base64_refusal, read_request,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
+    decode_padded_base64, is_base64_refusal, read_request,
 };
-use extenddb_core::validation::table_name_length::{
-    MAP_KEYS_MEMBER, member_clause, quoted_name_clauses,
-};
+use extenddb_core::validation::table_name_length::{MAP_KEYS_MEMBER, member_clause};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::de::IgnoredAny;
@@ -125,77 +123,59 @@ pub(crate) fn batch_get_members<'a>(
     members
 }
 
-/// Whether `fault`, a refusal of a read, is for a value with no type or with
-/// two types, which the service lists in the quoted form of its constraint
-/// messages (see [`quoted_member_fault`]).
-pub(crate) fn is_type_descriptor_fault(fault: &DynamoDbError) -> bool {
-    matches!(fault, DynamoDbError::ValidationException(text)
-        if [EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE].iter().any(|known| text.contains(known)))
-}
-
-/// The refusal of a `BatchGetItem` `body` that holds a value with no type or
-/// two types beside a table name outside the `TableName` member's bounds or an
-/// empty `AttributesToGet`. The service then lists those faults in the quoted
-/// form: the map-key constraint list of the member's bounds for the name, and
-/// `Value '[]' at 'requestItems.<table>.member.attributesToGet'`. A name of
-/// 1 to 2 or 256 to 1024 characters gets neither, so the `AttributesToGet`
-/// clause stands alone (measured 2026-12-30).
+/// The refusal of a `BatchGetItem` `body` that the service reads in its older
+/// form, a key value of which reads in that form (see `older_value` in
+/// `single_item`), beside a table name outside the `TableName` member's
+/// bounds, an empty `AttributesToGet` or an empty `Keys`. The service then
+/// lists those faults in the quoted form: the map-key constraint list of the
+/// member's bounds once for the whole map, then for each table
+/// `Value '[]' at 'requestItems.<table>.member.attributesToGet'` and
+/// `Value '[]' at 'requestItems.<table>.member.keys'`. A name of 1 to 2 or 256
+/// to 1024 characters gets no clause here (measured 2026-12-30 and
+/// 2026-12-31). A value of the wrong JSON type answers first. Where the
+/// service quotes its rendering of the whole map, this quotes the first
+/// failing key alone, as the server's table name gate does.
 pub(crate) fn quoted_member_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
-    let members = batch_get_members(body, limits);
-    if members.is_empty() {
-        return None;
+    let items = body.get("RequestItems").and_then(Value::as_object)?;
+    fn keys(entry: &Value) -> Option<&Vec<Value>> {
+        entry.get("Keys").and_then(Value::as_array)
     }
-    let fault = read::<BatchGetItemInput>(Cow::Borrowed(body)).err()?;
-    if !is_type_descriptor_fault(&fault) {
-        return None;
-    }
-    let clauses = members.iter().flat_map(|m| {
-        let name = m.name_bound.map(|_| {
-            format!(
-                "Value '{}' at 'requestItems' failed to satisfy constraint: {MAP_KEYS_MEMBER}",
-                m.table
-            )
-        });
-        let projection = m.empty_attributes_to_get.then(|| {
-            format!(
-                "Value '[]' at 'requestItems.{}.member.attributesToGet' failed to satisfy \
-                 constraint: {AT_LEAST_ONE}",
-                m.table
-            )
-        });
-        [name, projection].into_iter().flatten()
+    let older = items.values().filter_map(keys).flatten().any(|key| {
+        key.as_object()
+            .is_some_and(|key| key.values().any(crate::single_item::older_value))
     });
-    Some(validation_refusal(clauses.collect()))
+    if !older {
+        return None;
+    }
+    let members = batch_get_members(body, limits);
+    let mut tables: Vec<(&String, &Value)> = items.iter().collect();
+    tables.sort_unstable_by_key(|t| t.0);
+    let name = members.iter().find(|m| m.name_bound.is_some()).map(|m| {
+        format!(
+            "Value '{}' at 'requestItems' failed to satisfy constraint: {MAP_KEYS_MEMBER}",
+            m.table
+        )
+    });
+    let per_table = tables.iter().flat_map(|&(table, entry)| {
+        let projection = members
+            .iter()
+            .any(|m| m.table == table && m.empty_attributes_to_get)
+            .then(|| quoted_empty(&format!("requestItems.{table}.member.attributesToGet")));
+        let no_keys = keys(entry)
+            .is_some_and(Vec::is_empty)
+            .then(|| quoted_empty(&format!("requestItems.{table}.member.keys")));
+        [projection, no_keys].into_iter().flatten()
+    });
+    let clauses: Vec<String> = name.into_iter().chain(per_table).collect();
+    if clauses.is_empty() {
+        return None;
+    }
+    Some(type_fault("BatchGetItem", body).unwrap_or_else(|| validation_refusal(clauses)))
 }
 
-/// The clauses of a `GetItem` body that fails a bound of the `TableName`
-/// member or holds an empty `AttributesToGet`, or none. The service lists
-/// the `AttributesToGet` clause first, in the form of the member's bounds. With
-/// a value with no type or two types in the body (`quoted`) it lists the name
-/// clauses of [`quoted_name_clauses`] first and the `AttributesToGet` clause
-/// as `Value '[]' at 'attributesToGet'` (measured 2026-12-30).
-pub(crate) fn get_item_member_clauses(
-    name: Option<&str>,
-    empty_attributes_to_get: bool,
-    quoted: bool,
-    limits: &LimitsConfig,
-) -> Vec<String> {
-    if quoted {
-        let mut clauses = name.map_or_else(Vec::new, |n| quoted_name_clauses(n, limits));
-        if empty_attributes_to_get {
-            clauses.push(format!(
-                "Value '[]' at 'attributesToGet' failed to satisfy constraint: {AT_LEAST_ONE}"
-            ));
-        }
-        return clauses;
-    }
-    let projection = empty_attributes_to_get.then(|| {
-        format!("Value at 'AttributesToGet' failed to satisfy constraint: {AT_LEAST_ONE}")
-    });
-    let name = name
-        .and_then(|n| member_clause(n, limits.max_table_name_length))
-        .map(|bound| format!("Value at 'TableName' failed to satisfy constraint: {bound}"));
-    [projection, name].into_iter().flatten().collect()
+/// The quoted clause of an empty list at `path`.
+fn quoted_empty(path: &str) -> String {
+    format!("Value '[]' at '{path}' failed to satisfy constraint: {AT_LEAST_ONE}")
 }
 
 /// The constraint a member the request does not carry fails.

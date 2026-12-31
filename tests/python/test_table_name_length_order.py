@@ -214,6 +214,36 @@ GET_ITEM_MEMBER_ROWS = [
                  _one("ab", LEN3), id="short-before-quoting-invalid-name-key"),
 ]
 
+# A set that quotes the two-types sentence is no value of the older form, an
+# empty AttributesToGet comes ahead of a ReturnConsumedCapacity fault, and a
+# name the server's gate refuses keeps the AttributesToGet answer, measured in
+# us-east-1 on 2026-12-31.
+TWO_TYPES_TEXT = ("Supplied AttributeValue has more than one datatypes set, "
+                  "must contain exactly one of the supported datatypes")
+QUOTING_SET = {"pk": {"SS": [TWO_TYPES_TEXT] * 2}}
+RCC_QUOTED = _quoted("BAD", "returnConsumedCapacity",
+                     "Member must satisfy enum value set: [INDEXES, TOTAL, NONE]")
+GET_ITEM_MEMBER_ROWS += [
+    pytest.param({"TableName": "", "Key": QUOTING_SET}, _list(_member_at("TableName", LEN1)),
+                 id="empty-name-quoting-set"),
+    pytest.param({"TableName": "okname", "Key": QUOTING_SET, "AttributesToGet": []}, _list(ATG_CLAUSE),
+                 id="empty-projection-quoting-set"),
+    pytest.param({"TableName": "okname", "Key": KEY, "AttributesToGet": [], "ReturnConsumedCapacity": "BAD"},
+                 _list(ATG_CLAUSE), id="empty-projection-before-consumed-capacity"),
+    pytest.param({"TableName": "", "Key": {"pk": {}}, "AttributesToGet": [], "ReturnConsumedCapacity": "BAD"},
+                 _list(_quoted("", "tableName", LEN3), _quoted("", "tableName", PATTERN), ATG_QUOTED, RCC_QUOTED),
+                 id="empty-name-empty-value-empty-projection-consumed-capacity"),
+    pytest.param({"TableName": "okname", "Key": TWO_TYPES, "AttributesToGet": [], "ReturnConsumedCapacity": "BAD"},
+                 _list(ATG_QUOTED, RCC_QUOTED), id="two-types-empty-projection-consumed-capacity"),
+    pytest.param({"TableName": "a b c", "Key": KEY, "AttributesToGet": []}, _list(ATG_CLAUSE),
+                 id="pattern-name-empty-projection"),
+    pytest.param({"TableName": "a b c", "Key": {"pk": {}}, "AttributesToGet": []},
+                 _list(_quoted("a b c", "tableName", PATTERN), ATG_QUOTED), id="pattern-name-empty-value-empty-projection"),
+    pytest.param({"Key": KEY, "AttributesToGet": []},
+                 _list("Value null at 'tableName' failed to satisfy constraint: Member must not be null", ATG_QUOTED),
+                 id="no-name-empty-projection"),
+]
+
 
 @pytest.mark.parametrize("request_body,expected", GET_ITEM_MEMBER_ROWS)
 def test_get_item_lists_the_member_faults(raw_client, request_body, expected):
@@ -268,6 +298,17 @@ BATCH_QUOTED_ROWS = [
                  [MAP_KEYS_MEMBER, "attributesToGet"], id="empty-key-empty-projection-two-types"),
     pytest.param({"ab": {"Keys": [TWO_TYPES], "AttributesToGet": []}}, ["attributesToGet"],
                  id="short-key-empty-projection-two-types"),
+    # Measured in us-east-1 on 2026-12-31: the map-key clause comes once, and
+    # an empty Keys gets the quoted form too.
+    pytest.param({"": {"Keys": [{"pk": {}}]}, LONG: {"Keys": [{"pk": {}}]}}, [MAP_KEYS_MEMBER],
+                 id="two-bad-keys-empty-value"),
+    pytest.param({"": {"Keys": [TWO_TYPES]}, "other": {"Keys": []}}, [MAP_KEYS_MEMBER, "keys:other"],
+                 id="empty-key-two-types-empty-keys"),
+    pytest.param({"okname": {"Keys": [TWO_TYPES], "AttributesToGet": []}, "other": {"Keys": []}},
+                 ["attributesToGet", "keys:other"], id="empty-projection-two-types-empty-keys"),
+    pytest.param({"okname": {"Keys": [TWO_TYPES]}, "other": {"Keys": []}}, ["keys:other"],
+                 id="two-types-empty-keys"),
+    pytest.param({"": {"Keys": [{"pk": {"NULL": "true"}}]}}, [MAP_KEYS_MEMBER], id="empty-key-null-text"),
 ]
 
 
@@ -280,7 +321,10 @@ def test_batch_get_item_quotes_the_member_faults_beside_a_value_fault(raw_client
     # The service quotes its rendering of the whole map, so only the clauses are compared.
     assert msg.count("validation error") == 1 and msg.startswith(f"{len(parts)} validation error"), msg
     for part in parts:
-        if part == "attributesToGet":
+        if part.startswith("keys:"):
+            assert (f"Value '[]' at 'requestItems.{part[5:]}.member.keys' failed to satisfy "
+                    f"constraint: {LEN1}") in msg, msg
+        elif part == "attributesToGet":
             table = next(iter(request_items))
             assert (f"Value '[]' at 'requestItems.{table}.member.attributesToGet' failed to satisfy "
                     f"constraint: {LEN1}") in msg, msg

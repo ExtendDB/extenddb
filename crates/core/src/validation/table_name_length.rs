@@ -245,32 +245,6 @@ pub fn member_clause(name: &str, max: usize) -> Option<&'static str> {
     }
 }
 
-/// The clauses of a name of a bad length in the form the service gives when
-/// the body also holds a value with no type or two types: `Value '<name>' at
-/// 'tableName'`, with the 3 to 255 clause, the pattern clause as well for an
-/// empty name, and the 1024 clause for a name over the member's bound
-/// (measured 2026-12-30). A table ARN and a name within the bounds give none.
-#[must_use]
-pub fn quoted_name_clauses(name: &str, limits: &LimitsConfig) -> Vec<String> {
-    let clause = |constraint: &str| {
-        format!("Value '{name}' at 'tableName' failed to satisfy constraint: {constraint}")
-    };
-    if over_member_bound(name, limits.max_table_name_length) {
-        return vec![clause(MEMBER_TOO_LONG)];
-    }
-    if name.starts_with("arn:") {
-        return Vec::new();
-    }
-    let mut clauses: Vec<String> = length_clause(name, table_name_bounds(limits))
-        .map(clause)
-        .into_iter()
-        .collect();
-    if name.is_empty() {
-        clauses.push(clause(PATTERN_CLAUSE));
-    }
-    clauses
-}
-
 /// A `RequestItems` key of a bad length in `operation`, `BatchGetItem` or
 /// `BatchWriteItem`. A key over 1024 characters gets the member's bound (see
 /// the module comment); any other gets the map-key sentence at
