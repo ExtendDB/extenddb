@@ -124,10 +124,10 @@ ROWS = [
         NO_RANGE,
     ),
     (
-        "lsi_projection_before_gsi_repeated_name",
+        "lsi_projection_before_undefined_gsi_repeated_name",
         body(
             LocalSecondaryIndexes=[lsi(proj=INC)],
-            GlobalSecondaryIndexes=[gsi(keys=ks(("g", "HASH"), ("g", "HASH")))],
+            GlobalSecondaryIndexes=[gsi(keys=ks(("a0", "HASH"), ("a0", "HASH")))],
         ),
         INCLUDE,
     ),
