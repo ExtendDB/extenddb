@@ -6,7 +6,7 @@ use super::{
     refuse_update_in_window, window_change,
 };
 use crate::error::StorageError;
-use crate::util::StoredCapacity;
+use crate::util::{StoredCapacity, TableThroughputRecord, WindowCause};
 use extenddb_core::types::UpdateTableInput;
 use serde_json::json;
 
@@ -35,125 +35,139 @@ fn text(e: Option<StorageError>) -> Option<String> {
     })
 }
 
-fn stream(enabled: bool, changed_at: Option<f64>) -> Option<StreamChangeStamp> {
-    Some(StreamChangeStamp {
-        enabled,
-        changed_at,
-    })
+fn gi1() -> Vec<String> {
+    vec!["gi1".to_owned()]
 }
 
-/// The window that ends at `UNTIL` after a delay `d` opened at `UNTIL - d`.
+/// The window that ends at `UNTIL` is named by the cause stored with the
+/// same end. Any other record reads as a units change.
 #[test]
-fn the_change_made_when_the_window_opened_names_it() {
+fn the_stored_cause_of_the_window_names_it() {
     const UNTIL: f64 = 1_798_000_005.7;
-    #[allow(clippy::cast_possible_truncation)]
-    let second = |d: f64| ((UNTIL - d).floor() as i64).to_string();
-    let class = WindowChange::Class(Some(SIA.to_owned()));
-    let enable = WindowChange::Stream {
-        label: LABEL.to_owned(),
-        enabled: true,
+    let stamp = |at: f64, cause| {
+        Some(super::CapacityStamp {
+            window_until: Some(at),
+            window_cause: cause,
+        })
     };
-    let capacity = Some(super::CapacityStamp {
-        window_until: Some(UNTIL),
-    });
-    let old_capacity = Some(super::CapacityStamp {
-        window_until: Some(UNTIL - 10.0),
-    });
-    // The class changes, the stream stamp, the capacity stamp, the delay and
-    // the change.
-    let rows: Vec<(
-        Option<String>,
-        Option<StreamChangeStamp>,
-        _,
-        f64,
-        WindowChange,
-    )> = vec![
-        (None, None, None, 5.0, WindowChange::Capacity),
+    let rows = [
+        (None, WindowChange::Capacity),
+        (stamp(UNTIL, None), WindowChange::Capacity),
         (
-            Some(format!("[{}]", second(5.0))),
-            None,
-            None,
-            5.0,
-            class.clone(),
-        ),
-        // The class change of an earlier window.
-        (
-            Some(format!("[{}]", second(5.0).parse::<i64>().unwrap() - 2)),
-            None,
-            None,
-            5.0,
+            stamp(UNTIL, Some(WindowCause::Units)),
             WindowChange::Capacity,
         ),
         (
-            None,
-            stream(true, Some(UNTIL - 5.0)),
-            None,
-            5.0,
-            enable.clone(),
+            stamp(UNTIL + 0.001, Some(WindowCause::BillingMode)),
+            WindowChange::Switch { indexes: gi1() },
         ),
         (
-            None,
-            stream(false, Some(UNTIL - 5.0)),
-            None,
-            5.0,
+            stamp(UNTIL, Some(WindowCause::TableClass)),
+            WindowChange::Class {
+                class: Some(SIA.to_owned()),
+                indexes: gi1(),
+            },
+        ),
+        (
+            stamp(UNTIL, Some(WindowCause::Stream)),
             WindowChange::Stream {
                 label: LABEL.to_owned(),
                 enabled: false,
             },
         ),
-        // A stream change of an earlier window, or stored before #1091.
+        // The cause of an earlier window, even one 10 ms earlier.
         (
-            None,
-            stream(true, Some(UNTIL - 6.0)),
-            None,
-            5.0,
-            WindowChange::Capacity,
-        ),
-        (None, stream(true, None), None, 5.0, WindowChange::Capacity),
-        // At the default delay: a class change, then 0.3 s later a stream
-        // enable that opened this window.
-        (
-            Some(format!("[{}]", second(0.55))),
-            stream(true, Some(UNTIL - 0.25)),
-            None,
-            0.25,
-            enable,
-        ),
-        // A class change, then 0.4 s later a capacity change that opened it.
-        (
-            Some(format!("[{}]", second(0.65))),
-            None,
-            capacity,
-            0.25,
+            stamp(UNTIL - 0.01, Some(WindowCause::TableClass)),
             WindowChange::Capacity,
         ),
         (
-            Some(format!("[{}]", second(0.25))),
-            None,
-            old_capacity,
-            0.25,
-            class,
+            stamp(UNTIL - 10.0, Some(WindowCause::Stream)),
+            WindowChange::Capacity,
         ),
     ];
-    for (updates, spec, cap, delay, want) in rows {
+    let indexes = gi1();
+    for (capacity, want) in rows {
         let stamps = WindowStamps {
-            class_updates: updates.as_deref(),
             class: Some(SIA),
-            stream: spec,
+            stream: Some(StreamChangeStamp { enabled: false }),
             label: Some(LABEL),
-            capacity: cap,
+            capacity,
+            indexes: &indexes,
         };
-        let got = window_change(stamps, UNTIL, delay).expect("a change");
-        assert_eq!(got, want, "{updates:?} {spec:?} {cap:?} {delay}");
+        assert_eq!(window_change(stamps, UNTIL), want, "{capacity:?}");
     }
-    let bad = WindowStamps {
-        class_updates: Some("{"),
-        ..WindowStamps::default()
+}
+
+/// The record each change that opens a window writes, read back as the
+/// stamp `window_change` reads.
+#[test]
+fn each_change_stores_its_cause_with_the_end_of_its_window() {
+    let pt = json!({"ProvisionedThroughput": {"ReadCapacityUnits": 7, "WriteCapacityUnits": 7}});
+    let rows = [
+        (
+            json!({"BillingMode": "PAY_PER_REQUEST"}),
+            WindowCause::BillingMode,
+        ),
+        (
+            json!({"BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 3}}),
+            WindowCause::Units,
+        ),
+        (pt.clone(), WindowCause::Units),
+        (json!({"TableClass": SIA}), WindowCause::TableClass),
+        (
+            json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}}),
+            WindowCause::Stream,
+        ),
+    ];
+    let stored_record = TableThroughputRecord {
+        read_capacity_units: 5,
+        write_capacity_units: 5,
+        ..TableThroughputRecord::default()
     };
-    assert!(matches!(
-        window_change(bad, UNTIL, 5.0),
-        Err(StorageError::Internal(_))
-    ));
+    for (members, want) in rows {
+        let record = TableThroughputRecord::for_request(
+            Some(stored_record),
+            &stored(),
+            &input(members.clone()),
+            Some(NOW),
+        )
+        .expect("a record");
+        let value = serde_json::to_value(record).expect("json");
+        let stamp: super::CapacityStamp = serde_json::from_value(value).expect("a stamp");
+        assert_eq!(
+            (stamp.window_until, stamp.window_cause),
+            (Some(NOW), Some(want)),
+            "{members}"
+        );
+        if members.get("ProvisionedThroughput").is_none() {
+            assert_eq!(
+                (record.read_capacity_units, record.write_capacity_units),
+                (5, 5)
+            );
+        }
+    }
+    // A switch from PAY_PER_REQUEST is a switch whatever units it sets.
+    let on_demand = StoredCapacity {
+        pay_per_request: true,
+        ..stored()
+    };
+    let back = input(json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 3}}));
+    let record = TableThroughputRecord::for_request(None, &on_demand, &back, Some(NOW));
+    assert_eq!(
+        record.and_then(|r| r.window_cause),
+        Some(WindowCause::BillingMode)
+    );
+    // No window: no record unless units are set, and then no stamp.
+    let class = input(json!({"TableClass": SIA}));
+    assert_eq!(
+        TableThroughputRecord::for_request(None, &stored(), &class, None),
+        None
+    );
+    let record =
+        TableThroughputRecord::for_request(None, &stored(), &input(pt), None).expect("a record");
+    assert_eq!((record.window_until, record.window_cause), (None, None));
 }
 
 /// Every first change by every second request, with the texts DynamoDB sent
@@ -161,7 +175,10 @@ fn the_change_made_when_the_window_opened_names_it() {
 #[test]
 fn each_pair_gets_the_service_text() {
     let prefix = "Attempt to change a resource which is still in use: ";
-    let class = WindowChange::Class(Some(SIA.to_owned()));
+    let class = WindowChange::Class {
+        class: Some(SIA.to_owned()),
+        indexes: Vec::new(),
+    };
     let enable = WindowChange::Stream {
         label: LABEL.to_owned(),
         enabled: true,
@@ -271,6 +288,9 @@ fn each_pair_gets_the_service_text() {
             ),
         ),
     ];
+    let switch = WindowChange::Switch {
+        indexes: Vec::new(),
+    };
     for (change, members, want) in rows {
         let got = text(refuse_update_in_window(
             &input(members.clone()),
@@ -278,6 +298,15 @@ fn each_pair_gets_the_service_text() {
             change,
         ));
         assert_eq!(got, Some(format!("{prefix}{want}")), "{change:?} {members}");
+        // A billing switch gets the texts of a units change.
+        if *change == WindowChange::Capacity {
+            let got = text(refuse_update_in_window(
+                &input(members.clone()),
+                &stored(),
+                &switch,
+            ));
+            assert_eq!(got, Some(format!("{prefix}{want}")), "switch {members}");
+        }
     }
     for change in [&WindowChange::Capacity, &class, &enable] {
         let dp = input(json!({"DeletionProtectionEnabled": false}));
@@ -296,9 +325,20 @@ fn each_pair_gets_the_service_text() {
     }
     let in_update = format!("{prefix}Table: t is in the process of being updated.");
     let in_stream = format!("{prefix}Cannot delete table while stream is being enabled/disabled.");
+    let in_indexes = format!(
+        "{prefix}Cannot delete table while indexes are being created, updated, or deleted."
+    );
+    let class_gsi = WindowChange::Class {
+        class: Some(SIA.to_owned()),
+        indexes: gi1(),
+    };
+    let switch_gsi = WindowChange::Switch { indexes: gi1() };
     for (change, want) in [
         (&WindowChange::Capacity, &in_update),
         (&class, &in_update),
+        (&switch, &in_update),
+        (&class_gsi, &in_indexes),
+        (&switch_gsi, &in_indexes),
         (&enable, &in_stream),
         (&disable, &in_stream),
     ] {
@@ -309,23 +349,60 @@ fn each_pair_gets_the_service_text() {
     }
 }
 
+/// On a table with GSI `gi1`, a class change or a billing switch updates
+/// `gi1` too: a GSI `Update` or `Delete` of it gets the index text, and a GSI
+/// `Create` keeps the text of the change. A units change or a stream change
+/// leaves `gi1` alone.
 #[test]
-fn a_stored_specification_carries_its_change_time() {
-    let stored = super::StoredStreamSpecification {
-        specification: serde_json::from_value(
-            json!({"StreamEnabled": false, "StreamViewType": "NEW_IMAGE"}),
-        )
-        .expect("a specification"),
-        changed_at: NOW,
+fn a_class_change_or_a_switch_updates_the_gsis() {
+    let prefix = "Attempt to change a resource which is still in use: ";
+    let delete = json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gi1"}}]});
+    let update = json!({"GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "gi1",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}}}]});
+    let other = json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gi2"}}]});
+    let create = json!({"GlobalSecondaryIndexUpdates": [{"Create": {
+        "IndexName": "gi2", "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}}]});
+    let busy = format!("{prefix}Index is being updated.  Table: t Index: gi1");
+    let class = WindowChange::Class {
+        class: Some(SIA.to_owned()),
+        indexes: gi1(),
     };
-    let value = serde_json::to_value(&stored).expect("json");
-    assert_eq!(
-        value,
-        json!({"StreamEnabled": false, "StreamViewType": "NEW_IMAGE", "ChangedAt": NOW})
-    );
-    let spec: extenddb_core::types::StreamSpecification =
-        serde_json::from_value(value.clone()).expect("readers ignore ChangedAt");
-    assert!(!spec.stream_enabled);
-    let stamp: StreamChangeStamp = serde_json::from_value(value).expect("a stamp");
-    assert_eq!((stamp.enabled, stamp.changed_at), (false, Some(NOW)));
+    let switch = WindowChange::Switch { indexes: gi1() };
+    let iops = |what: &str| {
+        Some(format!(
+            "{prefix}Can't create or delete {what} while table IOPS are being updated. Table: t"
+        ))
+    };
+    let in_class = |what: &str| {
+        Some(format!(
+            "{prefix}Can't create or delete {what} when a table class update is in progress. \
+             Table: t TableClassUpdateInProgress: {SIA}"
+        ))
+    };
+    let enable = WindowChange::Stream {
+        label: LABEL.to_owned(),
+        enabled: true,
+    };
+    let rows = [
+        (&class, &delete, Some(busy.clone())),
+        (&class, &update, Some(busy.clone())),
+        (&class, &other, in_class("an index")),
+        (&class, &create, in_class("an index")),
+        (&switch, &delete, Some(busy.clone())),
+        (&switch, &update, Some(busy)),
+        (&switch, &create, iops("indexes")),
+        (&WindowChange::Capacity, &delete, iops("indexes")),
+        (&WindowChange::Capacity, &update, None),
+        (&enable, &update, None),
+    ];
+    for (change, members, want) in rows {
+        let got = text(refuse_update_in_window(
+            &input(members.clone()),
+            &stored(),
+            change,
+        ));
+        assert_eq!(got, want, "{change:?} {members}");
+    }
 }

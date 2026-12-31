@@ -1169,15 +1169,17 @@ impl MongoEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                table_doc
-                    .get("provisioned_throughput")
-                    .and_then(|b| bson::from_bson(b.clone()).ok()),
-                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
-            );
+        // A switch to PAY_PER_REQUEST clears the stored units, so its window
+        // stamp carries none.
+        if let Some(record) = TableThroughputRecord::for_request(
+            table_doc
+                .get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok())
+                .filter(|_| !clear_provisioned_throughput),
+            &stored,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        ) {
             let pt_bson =
                 bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);

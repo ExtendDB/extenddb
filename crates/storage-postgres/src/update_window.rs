@@ -24,13 +24,12 @@ impl PostgresEngine {
         let row: Option<(
             f64,
             Option<String>,
-            Option<String>,
             Option<serde_json::Value>,
             Option<String>,
             Option<serde_json::Value>,
         )> = sqlx::query_as(
             "SELECT EXTRACT(EPOCH FROM status_transition_at)::FLOAT8, table_class, \
-             table_class_updates, stream_specification, stream_label, provisioned_throughput \
+             stream_specification, stream_label, provisioned_throughput \
              FROM tables \
              WHERE table_id = $1 AND table_status = 'ACTIVE' AND status_transition_at > NOW()",
         )
@@ -38,10 +37,16 @@ impl PostgresEngine {
         .fetch_optional(&mut *conn)
         .await
         .map_err(internal)?;
-        let Some((until, class, class_updates, spec, label, capacity)) = row else {
+        let Some((until, class, spec, label, capacity)) = row else {
             return Ok(None);
         };
-        let delay = Self::control_plane_delay_secs(conn).await?;
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT index_name FROM indexes WHERE table_id = $1 AND index_type = 'GSI'",
+        )
+        .bind(table_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(internal)?;
         let stream: Option<StreamChangeStamp> = spec
             .map(serde_json::from_value)
             .transpose()
@@ -51,12 +56,12 @@ impl PostgresEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(format!("provisioned_throughput: {e}")))?;
         let stamps = WindowStamps {
-            class_updates: class_updates.as_deref(),
             class: class.as_deref(),
             stream,
             label: label.as_deref(),
             capacity,
+            indexes: &indexes,
         };
-        window_change(stamps, until, delay).map(Some)
+        Ok(Some(window_change(stamps, until)))
     }
 }

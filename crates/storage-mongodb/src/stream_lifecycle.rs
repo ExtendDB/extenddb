@@ -244,7 +244,6 @@ impl MongoEngine {
                 change,
                 table.stream_specification.as_ref(),
                 requested,
-                extenddb_core::types::epoch_seconds_now(),
             ))
             .map_err(internal)?,
         );

@@ -3,11 +3,12 @@
 
 //! The change that opened a table's `UPDATING` window.
 
-use bson::Document;
+use bson::{Document, doc};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     CapacityStamp, StreamChangeStamp, WindowChange, WindowStamps, window_change,
 };
+use futures::TryStreamExt;
 
 use crate::MongoEngine;
 
@@ -37,18 +38,35 @@ impl MongoEngine {
         // Read leniently: the description reads the same value on its own.
         let capacity: Option<CapacityStamp> =
             stamp("provisioned_throughput").and_then(|b| bson::from_bson(b).ok());
+        let table_id = table.get_str("table_id").unwrap_or_default();
+        let mut cursor = self
+            .catalog_db
+            .collection::<Document>("indexes")
+            .find(doc! { "_id.table_id": table_id, "index_type": "GSI" })
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let mut indexes = Vec::new();
+        while let Some(index) = cursor
+            .try_next()
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?
+        {
+            if let Ok(id) = index.get_document("_id")
+                && let Ok(name) = id.get_str("index_name")
+            {
+                indexes.push(name.to_owned());
+            }
+        }
         let stamps = WindowStamps {
-            class_updates: table.get_str("table_class_updates").ok(),
             class: table.get_str("table_class").ok(),
             stream,
             label: table.get_str("stream_label").ok(),
             capacity,
+            indexes: &indexes,
         };
-        window_change(
+        Ok(Some(window_change(
             stamps,
             crate::backup_catalog::datetime_epoch_secs(until),
-            self.control_plane_delay_seconds().await,
-        )
-        .map(Some)
+        )))
     }
 }

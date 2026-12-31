@@ -26,9 +26,8 @@ impl SqliteEngine {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
         )> = sqlx::query_as(
-            "SELECT status_transition_at, table_class, table_class_updates, \
+            "SELECT status_transition_at, table_class, \
              stream_specification, stream_label, provisioned_throughput FROM tables \
              WHERE table_id = ? AND table_status = 'ACTIVE'",
         )
@@ -36,7 +35,7 @@ impl SqliteEngine {
         .fetch_optional(&mut *conn)
         .await
         .map_err(internal)?;
-        let Some((at, class, class_updates, spec, label, capacity)) = row else {
+        let Some((at, class, spec, label, capacity)) = row else {
             return Ok(None);
         };
         let Some(until) = crate::table_helpers::parse_transition_at(at.as_deref())?
@@ -44,7 +43,13 @@ impl SqliteEngine {
         else {
             return Ok(None);
         };
-        let delay = Self::control_plane_delay_secs(conn).await?;
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT index_name FROM indexes WHERE table_id = ? AND index_type = 'GSI'",
+        )
+        .bind(table_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(internal)?;
         let stream: Option<StreamChangeStamp> = spec
             .as_deref()
             .map(serde_json::from_str)
@@ -56,14 +61,14 @@ impl SqliteEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(format!("provisioned_throughput: {e}")))?;
         let stamps = WindowStamps {
-            class_updates: class_updates.as_deref(),
             class: class.as_deref(),
             stream,
             label: label.as_deref(),
             capacity,
+            indexes: &indexes,
         };
         #[allow(clippy::cast_precision_loss)]
         let until = until.unix_timestamp_nanos() as f64 / 1e9;
-        window_change(stamps, until, delay).map(Some)
+        Ok(Some(window_change(stamps, until)))
     }
 }

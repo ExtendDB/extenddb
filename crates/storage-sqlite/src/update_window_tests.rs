@@ -261,3 +261,55 @@ async fn a_units_change_in_the_second_of_a_class_change_names_itself() {
         "Can't update table class while table IOPS are being updated. Table: t"
     );
 }
+
+/// Close the window of the last change, as the worker does.
+async fn activate(engine: &SqliteEngine) {
+    sqlx::query("UPDATE tables SET status_transition_at = NULL WHERE table_name = 't'")
+        .execute(&engine.pool)
+        .await
+        .expect("close the window");
+}
+
+/// A billing switch made in the second of an earlier class change, at the
+/// default delay, is named as the switch (DynamoDB and main answer the
+/// throughput text).
+#[tokio::test]
+async fn a_switch_in_the_second_of_a_class_change_names_itself() {
+    let engine = engine(false).await;
+    sqlx::query("UPDATE settings SET value = '0.25' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&engine.pool)
+        .await
+        .expect("delay");
+    update(&engine, &json!({"TableClass": CLASS}))
+        .await
+        .expect("the class change");
+    activate(&engine).await;
+    update(&engine, &json!({"BillingMode": "PAY_PER_REQUEST"}))
+        .await
+        .expect("the switch");
+    assert_eq!(
+        refused(update(&engine, &pt(3)).await),
+        "Table IOPS are currently being updated. Table: t"
+    );
+}
+
+/// A stream window is named by its stored end, whatever delay the settings
+/// hold when the next request comes.
+#[tokio::test]
+async fn a_delay_changed_inside_a_stream_window_keeps_its_name() {
+    let engine = engine(false).await;
+    update(
+        &engine,
+        &json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}}),
+    )
+    .await
+    .expect("the stream enable");
+    sqlx::query("UPDATE settings SET value = '20' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&engine.pool)
+        .await
+        .expect("delay");
+    assert_eq!(
+        refused(delete(&engine).await),
+        "Cannot delete table while stream is being enabled/disabled."
+    );
+}

@@ -205,10 +205,13 @@ async fn a_wrong_typed_literal_for_a_gsi_the_cached_key_info_lacks_names_the_ind
         .create_table_impl(account, input, false)
         .await
         .expect("create table");
-    sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = 't'")
-        .execute(&engine.pool)
-        .await
-        .expect("activate the table");
+    sqlx::query(
+        "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+         WHERE table_name = 't'",
+    )
+    .execute(&engine.pool)
+    .await
+    .expect("activate the table");
     let cached = engine.table_key_info(account, "t").await.expect("key info");
     let update: UpdateTableInput = serde_json::from_value(json!({
         "TableName": "t",
