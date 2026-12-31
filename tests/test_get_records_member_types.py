@@ -174,6 +174,8 @@ def at_first_record(dynamodb_client, streams_client):
         ('{"ShardIterator": []}', None),
         ('{"ShardIterator": ["a"]}', None),
         ('{"Foo": 5, "ShardIterator": 5}', TO_STRING.format("NUMBER_VALUE")),
+        ('{"Limit": 5, "ShardIterator": 5}', TO_STRING.format("NUMBER_VALUE")),
+        ('{"Limit": 0, "ShardIterator": 5}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": 5, "Limit": 0}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": 5, "Limit": 5000}', TO_STRING.format("NUMBER_VALUE")),
         ('{"ShardIterator": 5, "Limit": 5.5}', TO_STRING.format("NUMBER_VALUE")),
@@ -237,8 +239,8 @@ LE_1000 = "One or more parameter values were invalid: Limit should be less than 
 @pytest.mark.parametrize(
     ("limit", "answer"),
     [
-        ("2.9", 2),
-        ("1000.9", 6),
+        ("2.9", "2"),
+        ("1000.9", "1000"),
         ("0.9", GE_1),
         ("-0.5", GE_1),
         ("-2147483649", GE_1),
@@ -247,12 +249,17 @@ LE_1000 = "One or more parameter values were invalid: Limit should be less than 
     ],
 )
 def test_a_numeric_limit_is_truncated_and_saturated(streams_client, at_first_record, limit, answer):
-    """Six records follow the iterator, so a served Limit is the record count."""
+    """A served decimal Limit returns as many records as its integer part does
+    on the same iterator: the service can return fewer records than the Limit
+    (#2875), so the count is compared, not fixed."""
     body = f'{{"ShardIterator": {at_first_record()}, "Limit": {limit}}}'
     status, doc = _post(streams_client, "GetRecords", body)
-    if isinstance(answer, int):
+    if answer in {"2", "1000"}:
         assert status == 200, doc
-        assert len(doc["Records"]) == answer, body
+        whole = f'{{"ShardIterator": {at_first_record()}, "Limit": {answer}}}'
+        status, expected = _post(streams_client, "GetRecords", whole)
+        assert status == 200, expected
+        assert len(doc["Records"]) == len(expected["Records"]), body
     else:
         assert _error((status, doc)) == (400, "ValidationException", answer), body
 

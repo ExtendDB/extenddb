@@ -125,6 +125,14 @@ mod tests {
                 r#"{"ShardIterator": 5, "Limit": 0}"#,
                 Some("NUMBER_VALUE cannot be converted to String"),
             ),
+            (
+                r#"{"Limit": 5, "ShardIterator": 5}"#,
+                Some("NUMBER_VALUE cannot be converted to String"),
+            ),
+            (
+                r#"{"Limit": 0, "ShardIterator": 5}"#,
+                Some("NUMBER_VALUE cannot be converted to String"),
+            ),
             (r#"{"ShardIterator": "a", "Limit": 5.5}"#, None),
             (r#"{"ShardIterator": null, "Limit": null}"#, None),
             (r#"{}"#, None),
