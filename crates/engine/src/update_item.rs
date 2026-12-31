@@ -83,6 +83,14 @@ pub(crate) async fn handle_update_item_with(
     // attribute name and a value nested past the limit in the key, ahead of
     // the parameter and expression checks, the table lookup and the key
     // schema checks (measured 2026-10-27 and 2026-12-18).
+    // A key attribute name over the size limit comes first, at any depth
+    // of its value (measured 2026-12-31, us-east-1, each request twice on
+    // an existing and a missing table, beside a value of 0, 32 or 33 maps).
+    extenddb_core::validation::validate_attribute_name_sizes(
+        &input.key,
+        &ctx.limits,
+        extenddb_core::validation::AttributeNameRequestForm::SingleItem,
+    )?;
     extenddb_core::validation::number::operations::update_item_key(&input)?;
 
     // An attribute name over the size limit is input validation: it is

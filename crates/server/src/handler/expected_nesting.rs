@@ -87,6 +87,11 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
     // A `DeleteItem` key `{"": <63 maps>}` answers this text alone (measured
     // 2026-12-18, us-east-1, each request twice).
     const EMPTY_NAME: &str = "Empty attribute name";
+    // A key with a name of 65,536 bytes or a number of `abc` beside an
+    // `AttributeUpdates` value of 62 maps answers these texts alone too
+    // (measured 2026-12-31, us-east-1, each request twice).
+    const NAME_SIZE: &str = "Attribute name is too large, must be less than ";
+    const NUMBER: &str = "The parameter cannot be converted to a numeric value: ";
     match err {
         DynamoDbError::ValidationException(message) => {
             let bare = message
@@ -94,6 +99,8 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
                 .filter(|text| {
                     *text == NESTING_MESSAGE
                         || *text == EMPTY_NAME
+                        || text.starts_with(NAME_SIZE)
+                        || text.starts_with(NUMBER)
                         || text.starts_with(VALUE_AND_LIST)
                         || text.starts_with(LIST_WITHOUT_OPERATOR)
                 })
@@ -230,6 +237,8 @@ mod tests {
         for bare in [
             NESTING_MESSAGE,
             "Empty attribute name",
+            "Attribute name is too large, must be less than 65536 bytes",
+            "The parameter cannot be converted to a numeric value: abc",
             "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
             "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: a",
         ] {
@@ -241,8 +250,8 @@ mod tests {
                 bare
             );
         }
-        let other =
-            "1 validation error detected: The parameter cannot be converted to a numeric value: x";
+        let other = "1 validation error detected: One or more parameter values were invalid: \
+             Type mismatch for attribute to update";
         assert_eq!(
             text(bare_nesting_text(DynamoDbError::ValidationException(
                 other.to_owned()

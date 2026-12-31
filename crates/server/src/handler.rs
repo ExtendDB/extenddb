@@ -562,8 +562,12 @@ async fn serve_request(
         && let Err(e) = extenddb_engine::check_older_form_members(operation, &input, &state.limits)
             .and_then(|()| extenddb_engine::check_older_form_expressions(operation, &input))
             .and_then(|()| {
-                extenddb_engine::check_older_form_attribute_updates(operation, &input)
-                    .map_err(bare_nesting_text)
+                extenddb_engine::check_older_form_attribute_updates(
+                    operation,
+                    &input,
+                    &state.limits,
+                )
+                .map_err(bare_nesting_text)
             })
     {
         record_refused_request(&state.metrics, &e, &account_id, operation);

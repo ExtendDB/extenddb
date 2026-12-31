@@ -143,8 +143,8 @@ const TABLE_NAME: &str = "tableName";
 /// When every member passes, it checks a `TableName` of more than 1024 UTF-16
 /// code units, and then a `TableName` that is not a table ARN against the
 /// name bounds, counted in UTF-16 code units, and the name pattern. A request
-/// with a fault here and a value of the wrong JSON type gets the
-/// `SerializationException` of [`type_fault`] instead. Measured in us-east-1
+/// with a value of the wrong JSON type gets the `SerializationException` of
+/// [`type_fault`] instead, with or without a fault here. Measured in us-east-1
 /// on 2026-12-17, each request twice, on table names that no table carries.
 ///
 /// # Errors
@@ -233,15 +233,18 @@ pub fn check_older_form_members(
         }
         found.into_result()
     });
-    if answer.is_err() {
-        let fault = match operation {
-            "PutItem" => type_fault::<PutItemInput>(body, "Item", false),
-            "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true),
-            _ => type_fault::<DeleteItemInput>(body, "Key", false),
-        };
-        if let Some(fault) = fault {
-            return Err(fault);
-        }
+    // The service reads the whole body before any member check, so a value
+    // of the wrong JSON type answers first, beside a member fault or not
+    // (measured 2026-12-31, us-east-1, each request twice on an existing and
+    // a missing table: an `Item` of 63 maps beside `ConditionExpression: 5`
+    // or `ReturnValues: 5` and valid `ExpressionAttributeValues`).
+    let fault = match operation {
+        "PutItem" => type_fault::<PutItemInput>(body, "Item", false),
+        "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true),
+        _ => type_fault::<DeleteItemInput>(body, "Key", false),
+    };
+    if let Some(fault) = fault {
+        return Err(fault);
     }
     answer
 }
@@ -457,6 +460,39 @@ mod tests {
                 panic!("{answer:?}");
             };
             assert_eq!(message, refusal);
+        }
+    }
+
+    #[test]
+    fn a_type_fault_beside_well_typed_members_is_the_answer() {
+        // No member fault: the service still answers `SerializationException`
+        // (measured 2026-12-31, us-east-1, each request twice).
+        let values = json!({":s": {"S": "s"}});
+        for (op, mut body) in [
+            (
+                "PutItem",
+                json!({"ConditionExpression": 5, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "PutItem",
+                json!({"ReturnValues": 5, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "UpdateItem",
+                json!({"UpdateExpression": {}, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "DeleteItem",
+                json!({"Expected": "x", "ExpressionAttributeValues": values}),
+            ),
+        ] {
+            body["TableName"] = json!("t");
+            body[if op == "PutItem" { "Item" } else { "Key" }] = json!({"pk": {"S": "a"}});
+            let answer = check_older_form_members(op, &body, &LimitsConfig::default());
+            assert!(
+                matches!(answer, Err(DynamoDbError::SerializationException(_))),
+                "{op} {body}: {answer:?}"
+            );
         }
     }
 

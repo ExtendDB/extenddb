@@ -349,3 +349,54 @@ def test_a_key_name_too_large_beside_a_deep_key_value(dynamodb_client, operation
     assert (status, kind) == (400, "ValidationException")
     too_large = "1 validation error detected: Attribute name is too large, must be less than 65536 bytes"
     assert message in (PREFIXED, too_large)
+
+
+TOO_LARGE = "Attribute name is too large, must be less than 65536 bytes"
+
+
+@pytest.mark.parametrize("levels", [0, 32, 33])
+@pytest.mark.parametrize("operation", ["DeleteItem", "UpdateItem"])
+def test_a_key_name_too_large_comes_before_the_nesting_of_its_value(dynamodb_client, operation, levels):
+    body = {"TableName": missing(), "Key": {"pk": {"S": "a"}, "n" * 65536: in_maps(levels)}}
+    assert answer(dynamodb_client, operation, body) == (
+        400, "ValidationException", "1 validation error detected: " + TOO_LARGE)
+
+
+@pytest.mark.parametrize(
+    ("key", "updates", "message"),
+    [
+        ({"": {"S": "e"}}, {"Action": "PUT", "Value": in_maps(62)}, "Empty attribute name"),
+        ({"pk": {"N": "abc"}}, {"Action": "PUT", "Value": in_maps(62)},
+         "The parameter cannot be converted to a numeric value: abc"),
+        ({"pk": {"S": "a"}, "n" * 65536: {"S": "x"}}, {"Action": "ADD", "Value": in_maps(32)}, TOO_LARGE),
+    ],
+)
+def test_the_key_checks_of_the_older_form_come_before_the_attribute_updates_nesting(
+    dynamodb_client, key, updates, message
+):
+    body = {
+        "TableName": missing(),
+        "Key": key,
+        "AttributeUpdates": {"a": updates},
+        "Expected": {"e": {"Value": in_maps(62)}},
+    }
+    assert answer(dynamodb_client, "UpdateItem", body) == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize(
+    ("operation", "extra"),
+    [
+        ("PutItem", {"ConditionExpression": 5, "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+        ("PutItem", {"ReturnValues": 5, "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+        ("PutItem", {"ConditionalOperator": 5}),
+        ("PutItem", {"ExpressionAttributeNames": 5, "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+        ("DeleteItem", {"Expected": "x", "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+        ("UpdateItem", {"UpdateExpression": 5, "ExpressionAttributeNames": {"#a": "a"}}),
+        ("UpdateItem", {"UpdateExpression": {}, "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+        ("PutItem", {"TableName": 5, "ExpressionAttributeValues": {":s": {"S": "s"}}}),
+    ],
+)
+def test_a_wrong_type_beside_well_typed_members_is_a_serialization_fault(dynamodb_client, operation, extra):
+    deep = {"pk": {"S": "a"}, "x": in_maps(63)}
+    body = {"TableName": missing(), ("Item" if operation == "PutItem" else "Key"): deep, **extra}
+    assert answer(dynamodb_client, operation, body)[:2] == (400, "SerializationException")
