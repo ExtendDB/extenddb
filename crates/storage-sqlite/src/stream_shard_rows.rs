@@ -64,4 +64,19 @@ impl SqliteEngine {
             Err(StorageError::Internal(format!("no shard {old}")))
         }
     }
+
+    /// Rename the `stream_shards` table away, so that every read of a shard
+    /// fails as a storage fault.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the rename fails.
+    #[doc(hidden)]
+    pub async fn break_shards_for_tests(&self) -> Result<(), StorageError> {
+        sqlx::query("ALTER TABLE stream_shards RENAME TO stream_shards_gone")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(())
+    }
 }

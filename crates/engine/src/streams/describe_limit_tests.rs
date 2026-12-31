@@ -472,3 +472,22 @@ async fn describe_stream_pages_a_stream_with_long_shard_ids() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The handler answers a storage fault on the lookup of a long start id as
+/// the fault, not as the length clause.
+#[tokio::test]
+async fn describe_stream_answers_a_failed_long_start_lookup_as_the_fault() {
+    let name = "t".repeat(50);
+    let (ctx, arn, engine) = context_with_stream_named(&name).await;
+    engine
+        .break_shards_for_tests()
+        .await
+        .expect("the shard table is renamed");
+    let start = format!("shardId-{name}-{:016}", 0);
+    let body = json!({"StreamArn": arn, "ExclusiveStartShardId": start});
+    let answer = handle_describe_stream(body, &ctx).await;
+    assert!(
+        matches!(answer, Err(DynamoDbError::InternalServerError(_))),
+        "{answer:?}"
+    );
+}
