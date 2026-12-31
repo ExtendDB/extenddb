@@ -39,7 +39,9 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+pub use backup_requests::{
+    check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
+};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -78,6 +80,7 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
+mod table_constraints;
 pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
@@ -111,6 +114,11 @@ mod search_vectors_extended;
 mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
+mod single_item;
+pub(crate) use single_item::check_single_item_table_name;
+pub use single_item::{single_item_refusal, single_item_type_fault};
+#[cfg(test)]
+mod single_item_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
@@ -124,6 +132,7 @@ mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
+mod transact_write_members;
 mod ttl;
 mod update_item;
 mod update_table;
@@ -151,7 +160,7 @@ pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
-    handle_search_vectors, search_vectors_lacks_required_member,
+    handle_search_vectors,
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
@@ -167,6 +176,7 @@ pub use streams::{
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
+pub use transact_write_members::check_transact_write_members;
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;
@@ -325,26 +335,6 @@ pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -
     }
     log_storage_fault!(e, "storage internal error");
     DynamoDbError::InternalServerError("Internal server error".to_owned())
-}
-
-/// The null-member sentence for a `StreamSpecification` object without
-/// `StreamEnabled`, on `CreateTable` and `UpdateTable` alike (measured
-/// 2026-10-24). Checked before the body is deserialised, where the missing
-/// field would otherwise surface as a serialization error; its order against
-/// the other request checks is not measured. A `StreamSpecification` that is
-/// not an object is left to deserialisation, which refuses it as a
-/// `SerializationException`.
-pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<(), DynamoDbError> {
-    if let Some(spec) = body.get("StreamSpecification").filter(|v| v.is_object())
-        && spec
-            .get("StreamEnabled")
-            .is_none_or(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// Map a serde deserialization error to the appropriate `DynamoDB` error type.
