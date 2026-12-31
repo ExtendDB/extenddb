@@ -41,6 +41,26 @@ pub(crate) async fn handle_put_item_with(
     ctx: &OperationContext,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // The service reads the JSON of the whole item before it checks any value
+    // for its content, so a value of the wrong JSON type, such as a set member
+    // that is not a string, is a SerializationException ahead of every other
+    // check: an empty value, the table name, an enum member (measured
+    // 2026-12-28, us-east-1; #1104).
+    // shortcut: the text is this reader's, not the service's own (#1012).
+    if let Some(Value::Object(item)) = body.get("Item") {
+        extenddb_core::types::read_request(|| {
+            item.values()
+                .filter(|value| !value.is_null())
+                .try_for_each(|value| {
+                    extenddb_core::serde_helpers::check_written_types(
+                        value,
+                        extenddb_core::types::decode_member,
+                    )
+                })
+        })
+        .map_err(crate::serialization_exception)?;
+    }
+
     // Validate table name from raw body first (takes priority over enum
     // errors), after a value of the wrong JSON type.
     crate::check_single_item_table_name("PutItem", &body, &ctx.limits)?;
@@ -350,3 +370,7 @@ pub(crate) async fn handle_put_item_with(
         },
     })
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "put_item_type_tests.rs"]
+mod put_item_type_tests;
