@@ -100,7 +100,13 @@ impl TableEngine for SqliteEngine {
         input: UpdateTableInput,
     ) -> BoxFuture<'_, Result<TableDescription, StorageError>> {
         let account_id = account_id.to_owned();
-        Box::pin(async move { self.update_table_impl(&account_id, input).await })
+        // A fault after the catalog commit follows a change that applied, so
+        // no fault of this call answers as one that clears on retry.
+        Box::pin(async move {
+            self.update_table_impl(&account_id, input)
+                .await
+                .map_err(extenddb_storage::error::written)
+        })
     }
 
     fn table_key_info(
@@ -139,5 +145,67 @@ impl TableEngine for SqliteEngine {
             self.fetch_index_info_by_table_id(&table_id, &index_name)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use crate::SqliteEngine;
+    use crate::update_table::FAIL_AFTER_COMMIT;
+    use extenddb_storage::TableEngine;
+    use extenddb_storage::error::StorageError;
+    use serde_json::json;
+
+    /// A fault after the catalog commit answers `Internal`, which the engine
+    /// answers 500, because the change applied.
+    #[tokio::test]
+    async fn a_fault_after_the_commit_is_internal() {
+        let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        let account = "000000000000";
+        let table = "fault_after_commit";
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
+            .bind(account)
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        let input = serde_json::from_value(json!({
+            "TableName": table,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .expect("input");
+        engine
+            .create_table_impl(account, input, false)
+            .await
+            .expect("create table");
+        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = ?")
+            .bind(table)
+            .execute(&engine.pool)
+            .await
+            .expect("ACTIVE");
+        let update = serde_json::from_value(json!({
+            "TableName": table,
+            "DeletionProtectionEnabled": true
+        }))
+        .expect("update input");
+
+        *FAIL_AFTER_COMMIT.lock().expect("the fault lock") = Some(table.to_owned());
+        let answer = engine.update_table(account, update).await;
+        assert!(
+            matches!(answer, Err(StorageError::Internal(_))),
+            "{answer:?}"
+        );
+        let stored: bool = sqlx::query_scalar(
+            "SELECT deletion_protection_enabled FROM tables WHERE table_name = ?",
+        )
+        .bind(table)
+        .fetch_one(&engine.pool)
+        .await
+        .expect("read the row");
+        assert!(stored, "the change applied");
     }
 }

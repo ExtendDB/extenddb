@@ -3,6 +3,7 @@
 
 //! Helper methods for `TableEngine` operations.
 
+use crate::cassandra_util::FromDbError as _;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use cdrs_tokio::types::{IntoRustByName, rows::Row};
@@ -45,7 +46,9 @@ impl CassandraEngine {
                 cdrs_tokio::query_values!(account_id, table_name),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("Query tables failed: {e}")))?;
+            .map_err(|e| {
+                StorageError::from_driver(format!("Query tables failed: {e}"), Stmt::Read, &e)
+            })?;
 
         let table_body = table_result
             .response_body()
@@ -75,7 +78,9 @@ impl CassandraEngine {
                 cdrs_tokio::query_values!(table_id.as_str()),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("Query indexes failed: {e}")))?;
+            .map_err(|e| {
+                StorageError::from_driver(format!("Query indexes failed: {e}"), Stmt::Read, &e)
+            })?;
 
         let index_body = index_result
             .response_body()

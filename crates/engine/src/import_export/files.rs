@@ -469,7 +469,7 @@ async fn wait_for_table_active(
                 },
             )
             .await
-            .map_err(storage_err_to_dynamo)?;
+            .map_err(after_create)?;
         if desc.table_status == TableStatus::Active {
             return Ok(());
         }
@@ -513,6 +513,25 @@ fn epoch_seconds() -> f64 {
 #[cfg(test)]
 mod import_table_tests {
     use super::*;
+
+    /// After the import created its table, a fault that would answer 503
+    /// answers 500: the table exists, so a retry finds a different state.
+    #[test]
+    fn a_fault_after_the_create_is_an_internal_server_error() {
+        use extenddb_storage::error::StorageError;
+        for error in [
+            StorageError::Transient("t".to_owned()),
+            StorageError::Connection("c".to_owned()),
+            StorageError::SnapshotExpired("s".to_owned()),
+        ] {
+            let what = format!("{error:?}");
+            let err = after_create(error);
+            assert!(
+                matches!(err, DynamoDbError::InternalServerError(_)),
+                "{what} answered {err:?}"
+            );
+        }
+    }
 
     /// An imported index's WarmThroughput is not stored, as the table's is
     /// not: a value CreateTable refuses (-7) cannot reach the catalog.

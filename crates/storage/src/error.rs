@@ -146,14 +146,41 @@ pub enum StorageError {
     Service(extenddb_core::error::DynamoDbError),
 }
 
-/// The error of a request that has already written: `Transient` becomes
+/// The error of a request that has already written: `Transient`,
+/// `Connection` and `SnapshotExpired`, which the engine answers 503, become
 /// `Internal`, because the request can have applied. BatchWriteItem reports a
 /// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
 /// and the engine answers 503.
 #[must_use]
 pub fn written(error: StorageError) -> StorageError {
     match error {
-        StorageError::Transient(text) => StorageError::Internal(text),
+        StorageError::Transient(text)
+        | StorageError::Connection(text)
+        | StorageError::SnapshotExpired(text) => StorageError::Internal(text),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StorageError, written};
+
+    #[test]
+    fn written_folds_every_fault_that_answers_503_into_internal() {
+        for error in [
+            StorageError::Transient("t".to_owned()),
+            StorageError::Connection("c".to_owned()),
+            StorageError::SnapshotExpired("s".to_owned()),
+        ] {
+            let what = format!("{error:?}");
+            assert!(
+                matches!(written(error), StorageError::Internal(_)),
+                "{what}"
+            );
+        }
+        assert!(matches!(
+            written(StorageError::TableNotFound("t".to_owned())),
+            StorageError::TableNotFound(_)
+        ));
     }
 }

@@ -60,6 +60,9 @@ pub struct FailingStore {
     error: DynamoDbError,
     /// Writes that reached the backend, in call order.
     applied: Mutex<Vec<Applied>>,
+    /// The error the table calls (`describe_table`, `update_table`,
+    /// `delete_table`) give, when set.
+    table_fault: Option<fn() -> StorageError>,
 }
 
 impl FailingStore {
@@ -70,7 +73,20 @@ impl FailingStore {
             failing: HashMap::new(),
             error,
             applied: Mutex::new(Vec::new()),
+            table_fault: None,
         }
+    }
+
+    /// The table calls fail with the error `fault` builds.
+    #[allow(dead_code)] // Used by table_unreachable.rs, not by batch_partial.rs.
+    pub fn table_fault(mut self, fault: fn() -> StorageError) -> Self {
+        self.table_fault = Some(fault);
+        self
+    }
+
+    fn table_call(&self) -> BoxedFuture<'_, Result<TableDescription, StorageError>> {
+        let fault = self.table_fault.expect("not exercised");
+        Box::pin(async move { Err(fault()) })
     }
 
     pub fn throttling() -> Self {
@@ -229,14 +245,14 @@ impl TableEngine for FailingStore {
         _account_id: &str,
         _input: DeleteTableInput,
     ) -> BoxedFuture<'_, Result<TableDescription, StorageError>> {
-        unimplemented!("not exercised")
+        self.table_call()
     }
     fn describe_table(
         &self,
         _account_id: &str,
         _input: DescribeTableInput,
     ) -> BoxedFuture<'_, Result<TableDescription, StorageError>> {
-        unimplemented!("not exercised")
+        self.table_call()
     }
     fn list_tables(
         &self,
@@ -250,7 +266,7 @@ impl TableEngine for FailingStore {
         _account_id: &str,
         _input: UpdateTableInput,
     ) -> BoxedFuture<'_, Result<TableDescription, StorageError>> {
-        unimplemented!("not exercised")
+        self.table_call()
     }
     fn table_key_info(
         &self,

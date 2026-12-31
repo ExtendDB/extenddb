@@ -183,9 +183,11 @@ docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 # Published on the loopback interface only: the replica set has no
 # authentication, and everything that connects to it (the printed URI, the
 # server config below, the CI job) uses 127.0.0.1. `--bind_ip_all` applies
-# inside the container, where Docker's port forwarding arrives.
+# inside the container, where Docker's port forwarding arrives. The live
+# tests of the table reads use `configureFailPoint`, a test command.
 docker run -d --name "$CONTAINER_NAME" -p "127.0.0.1:$MONGO_PORT:27017" mongo:7 \
-    mongod --replSet rs0 --bind_ip_all --wiredTigerCacheSizeGB 1 >/dev/null
+    mongod --replSet rs0 --bind_ip_all --wiredTigerCacheSizeGB 1 \
+    --setParameter enableTestCommands=1 >/dev/null
 
 # Wait for mongod to accept pings
 for i in $(seq 1 30); do

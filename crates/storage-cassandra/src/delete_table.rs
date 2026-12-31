@@ -3,6 +3,7 @@
 
 //! `delete_table` implementation for `CassandraEngine`.
 
+use crate::cassandra_util::FromDbError as _;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use cdrs_tokio::types::IntoRustByName;
@@ -61,7 +62,7 @@ impl CassandraEngine {
                 cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("Query table: {e}")))?;
+            .map_err(|e| StorageError::from_driver(format!("Query table: {e}"), Stmt::Read, &e))?;
 
         let table_body = table_result
             .response_body()
@@ -147,7 +148,9 @@ impl CassandraEngine {
                 cdrs_tokio::query_values!(table_id.as_str()),
             )
             .await
-            .map_err(|e| StorageError::Internal(format!("Query indexes: {e}")))?;
+            .map_err(|e| {
+                StorageError::from_driver(format!("Query indexes: {e}"), Stmt::Read, &e)
+            })?;
 
         let index_body = index_result
             .response_body()

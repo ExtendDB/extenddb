@@ -518,6 +518,88 @@ mod tests {
         }
     }
 
+    /// An UpdateTable whose read of the tables catalog times out answers
+    /// `Transient` when its change was not stored and `Internal` when it was,
+    /// and DescribeTable and DeleteTable answer `Transient` for their first
+    /// read. A test hook lets `after` reads answer and times out the next one.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn test_a_tables_read_fault_is_transient_only_before_a_write() {
+        use extenddb_core::types::{DeleteTableInput, DescribeTableInput, UpdateTableInput};
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+        use extenddb_storage_cassandra::test_hooks::time_out_reads;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let (isolated, account) = engine_without_delay("tablesreadfault").await;
+        let engine = &isolated.engine;
+        let tables = format!("{}.tables", engine.catalog_keyspace());
+        let input = crate::update_item_retry::table_input("t");
+        engine
+            .create_table(&account, input)
+            .await
+            .expect("CreateTable");
+        time_out_reads(&tables, 0, 1);
+        let describe = engine
+            .describe_table(
+                &account,
+                DescribeTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await;
+        time_out_reads(&tables, 0, 1);
+        let delete = engine
+            .delete_table(
+                &account,
+                DeleteTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await;
+        time_out_reads(&tables, 0, 0);
+        assert!(
+            matches!(describe, Err(StorageError::Transient(_))),
+            "{describe:?}"
+        );
+        assert!(
+            matches!(delete, Err(StorageError::Transient(_))),
+            "{delete:?}"
+        );
+
+        let (mut before, mut after_write) = (0, 0);
+        for after in 0..6 {
+            let name = format!("dp{after}");
+            let input = crate::update_item_retry::table_input(&name);
+            engine
+                .create_table(&account, input)
+                .await
+                .expect("CreateTable");
+            let update: UpdateTableInput = serde_json::from_value(
+                serde_json::json!({"TableName": name, "DeletionProtectionEnabled": true}),
+            )
+            .expect("input");
+            time_out_reads(&tables, after, 1);
+            let answer = engine.update_table(&account, update).await;
+            time_out_reads(&tables, 0, 0);
+            let stored = crate::stream_disable::describe_table(engine, &account, &name)
+                .await
+                .deletion_protection_enabled;
+            match answer {
+                Ok(_) => {}
+                Err(StorageError::Transient(_)) if !stored => before += 1,
+                Err(StorageError::Internal(_)) if stored => after_write += 1,
+                other => panic!("after {after} reads, stored {stored}: {other:?}"),
+            }
+        }
+        assert!(
+            before > 0 && after_write > 0,
+            "{before} faults before the write, {after_write} after it"
+        );
+    }
+
     /// ImportTable of a table `name` keyed as `table_input` keys it, from a
     /// file of one item, through the engine's handler on `engine`.
     #[cfg(feature = "test-hooks")]

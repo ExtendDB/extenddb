@@ -28,6 +28,12 @@ use extenddb_storage::util::{
 use crate::sqlite_util::{format_timestamp, timestamp_epoch_seconds};
 use crate::store::SqliteEngine;
 
+/// Test-only fault: the next UpdateTable of the table named here fails with
+/// `Transient` after its catalog commit, as a real SQLITE_BUSY in a later
+/// read would, which no test can produce on demand.
+#[cfg(test)]
+pub(crate) static FAIL_AFTER_COMMIT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Refuse a GSI Create, or a Delete of a GSI other than the one building, while
 /// a GSI on the table is `CREATING`.
 async fn refuse_while_building(
@@ -984,6 +990,16 @@ impl SqliteEngine {
             }
         }
 
+        #[cfg(test)]
+        {
+            let mut armed = FAIL_AFTER_COMMIT.lock().expect("the fault lock");
+            if armed.as_deref() == Some(input.table_name.as_str()) {
+                *armed = None;
+                return Err(StorageError::Transient(
+                    "injected after the commit".to_owned(),
+                ));
+            }
+        }
         let mut desc = self
             .build_table_description(account_id, &input.table_name)
             .await?;
