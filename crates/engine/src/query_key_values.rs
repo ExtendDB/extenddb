@@ -321,9 +321,9 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            |_| (None, None),
             validate_table_arn_names_and_parameter_mix,
             |_| Ok(()),
+            false,
         );
     }
 

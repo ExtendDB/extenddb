@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionKind;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::{AttributeValue, QueryInput};
+use extenddb_core::types::{AttributeValue, QueryInput, saturated_int32};
 use serde_json::{Map, Value};
 
 use super::{
@@ -125,19 +125,27 @@ fn null_value() -> Value {
     Value::Object(Map::from_iter([("NULL".to_owned(), Value::Bool(true))]))
 }
 
+/// The members of `ConditionalOperator`, in the order the service lists them
+/// here, alone or beside other clauses (measured 2026-12-30, each request
+/// twice).
+const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
+
 /// The checks for a request whose `ExpressionAttributeValues` holds a value
 /// the service cannot read as one type. Measured 2026-11-11, the service then
 /// answers in this order:
 ///
-/// 1. an invalid `Select`, `TotalSegments`, an invalid
-///    `ReturnConsumedCapacity`, `Segment` and a `Limit` below 1, reported
-///    together in that order, with the range texts naming the value: `2
-///    validation errors detected: Value 'bad' at 'returnConsumedCapacity'
-///    failed to satisfy constraint: ...; Value '0' at 'limit' failed to
-///    satisfy constraint: Member must have value greater than or equal to 1`;
-///    `range_violations` gives the `Scan` clauses for `TotalSegments`, which
-///    comes after `Select`, and for `Segment`, which comes after
-///    `ReturnConsumedCapacity`;
+/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity`, an invalid
+///    `ConditionalOperator` and a `Limit` below 1, reported together in that
+///    order (a value outside 32 bits is named saturated, as `Value
+///    '2147483647'`), with the `Limit` text naming the value: `2 validation errors
+///    detected: Value 'bad' at 'returnConsumedCapacity' failed to satisfy
+///    constraint: ...; Value '0' at 'limit' failed to satisfy constraint:
+///    Member must have value greater than or equal to 1`. The set of the
+///    `ConditionalOperator` clause is `[OR, AND]` here. On `Scan` a
+///    `TotalSegments` out of range comes after `Select` and ahead of
+///    `ReturnConsumedCapacity`, and a `Segment` out of range comes after the
+///    `ConditionalOperator` (measured 2026-12-24 on both,
+///    each request twice);
 /// 2. the checks `validate_parameter_mix` makes with the operation's members:
 ///    the length of the table name of a table ARN, then names without an
 ///    expression (see [`names_without_expression`]), then the expression and
@@ -145,7 +153,7 @@ fn null_value() -> Value {
 ///    [`values_without_expression`]), then a fault in `ExclusiveStartKey`,
 ///    then the `Segment` and `TotalSegments` pairing
 ///    (`validate_segment_pairing`);
-/// 3. the `ExpressionAttributeNames` key checks: an invalid key a key over
+/// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
 ///    text, in either member order, and beside such a value a `Limit` of 0,
@@ -189,8 +197,9 @@ fn null_value() -> Value {
 /// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
 /// name `:b`, where this order names `:z`.
 ///
-/// The `Scan` request-time checks call this ahead of `validate_ranges`, which
-/// they skip on this path. Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
+/// The `Scan` request-time checks call this too, ahead of their range checks,
+/// which it makes itself (see `scan`).
+/// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
 /// `ReturnConsumedCapacity` beside `{}` answer both clauses in one message,
 /// and a null, `{"L": [null]}` or `{"S": null}` beside an invalid `Select`
 /// answers the `Select` text. `:a` with `{}` beside `:n` with `{"N": "bob"}`
@@ -198,32 +207,45 @@ fn null_value() -> Value {
 pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
-    range_violations: fn(&Value) -> (Option<String>, Option<String>),
     validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
     validate_segment_pairing: fn(&Value) -> Result<(), DynamoDbError>,
+    scan: bool,
 ) -> Result<(), DynamoDbError> {
-    let (total_segments, segment) = range_violations(body);
-    let limit = body
-        .get("Limit")
-        .and_then(int32_value)
-        .filter(|limit| *limit < 1)
-        .map(|limit| {
-            format!(
-                "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
-                 greater than or equal to 1"
-            )
-        });
+    let range = |field: &str, api_name: &str, low: i64, high: i64| {
+        // The service drops a fraction and saturates a number outside 32 bits.
+        let value = i64::from(saturated_int32(body.get(field)?.as_number()?));
+        let bound = if value < low {
+            format!("greater than or equal to {low}")
+        } else if value > high {
+            format!("less than or equal to {high}")
+        } else {
+            return None;
+        };
+        Some(format!(
+            "Value '{value}' at '{api_name}' failed to satisfy constraint: Member must have \
+             value {bound}"
+        ))
+    };
+    // `Segment` and `TotalSegments` belong to `Scan` only; `Query` ignores them.
+    let segments =
+        |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
     let violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
-        total_segments,
+        segments("TotalSegments", "totalSegments", 1, 1_000_000),
         enum_violation(
             body,
             "ReturnConsumedCapacity",
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
-        segment,
-        limit,
+        enum_violation(
+            body,
+            "ConditionalOperator",
+            "conditionalOperator",
+            CONDITIONAL_OPERATOR,
+        ),
+        segments("Segment", "segment", 0, 999_999),
+        range("Limit", "limit", 1, i64::MAX),
     ]
     .into_iter()
     .flatten()

@@ -34,9 +34,9 @@
 //! read as one type (a null, no type descriptor, an unknown one, more than
 //! one, a null payload), or whose `ExpressionAttributeNames` holds a null
 //! name, takes another order on the service. An invalid `Select`,
-//! `TotalSegments`, `ReturnConsumedCapacity`, `Segment` and `Limit` are
-//! reported together, each naming its value, ahead of `validate_ranges`, which
-//! this path skips. Then come the table ARN, names without an expression, the
+//! `TotalSegments`, `ReturnConsumedCapacity`, `ConditionalOperator`, `Segment`
+//! and `Limit` are reported together, each naming its value, ahead of
+//! `validate_ranges`, which `unreadable_value_checks` makes itself. Then come the table ARN, names without an expression, the
 //! mix, values without an expression, an invalid `ExclusiveStartKey`, the
 //! `Segment` and `TotalSegments` pairing, the names keys, an empty values map,
 //! the values and last the null name as an empty name; see
@@ -100,9 +100,9 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            segment_violations,
             validate_table_arn_names_and_parameter_mix,
             validate_body_segment_pairing,
+            true,
         );
     }
     validate_ranges(body)?;
@@ -163,37 +163,6 @@ fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), Dynamo
     names_without_expression(body, &["FilterExpression", "ProjectionExpression"])?;
     validate_parameter_mix(body)?;
     values_without_expression(body, &[ExpressionKind::Filter])
-}
-
-/// The `TotalSegments` and `Segment` range clauses `unreadable_value_checks`
-/// reports with the enums and `Limit`, in that order, each naming its value
-/// (measured 2026-12-25, each body twice, beside `{"#a": null}` or
-/// `{"S": "a", "X": "1"}`: `TotalSegments` 0 beside `Segment` -1 answers
-/// `2 validation errors detected: Value '0' at 'totalSegments' ...; Value
-/// '-1' at 'segment' ...`, and `Segment` -1 beside `Limit` 0 lists the
-/// segment clause first).
-fn segment_violations(body: &Value) -> (Option<String>, Option<String>) {
-    let get = |field: &str| body.get(field).and_then(int32_value);
-    let clause = |value: i64, name: &str, bound: &str| {
-        format!(
-            "Value '{value}' at '{name}' failed to satisfy constraint: Member must have value {bound}"
-        )
-    };
-    let total = get("TotalSegments").and_then(|total| match total {
-        ..1 => Some(clause(total, "totalSegments", "greater than or equal to 1")),
-        1_000_001.. => Some(clause(
-            total,
-            "totalSegments",
-            "less than or equal to 1000000",
-        )),
-        _ => None,
-    });
-    let segment = get("Segment").and_then(|segment| match segment {
-        ..0 => Some(clause(segment, "segment", "greater than or equal to 0")),
-        1_000_000.. => Some(clause(segment, "segment", "less than or equal to 999999")),
-        _ => None,
-    });
-    (total, segment)
 }
 
 /// [`validate_segment_pairing`] on the raw body, a null member read as an
@@ -333,3 +302,6 @@ mod null_name_order_tests;
 mod null_name_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod counted_tests;
