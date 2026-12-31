@@ -1329,12 +1329,12 @@ async fn switching_a_vector_table_to_provisioned_is_refused_with_the_measured_me
 /// The delayed propagation path for vector rows, end to end, on a default
 /// deployment's shape.
 ///
-/// Vector maintenance used to ignore `index_propagation_delay_ms` unless the table
-/// also had a secondary index, so a vector-only table applied every write inline and
-/// no suite ever exercised the queued path for a vector row: not the delay, not the
-/// jitter, not the monotonic clamp on `ready_at`. Fixing that made the queued path
-/// the ONLY path on a vector-only table with a positive delay, so the queue is what
-/// every such deployment relies on.
+/// The default delay is 0 on PostgreSQL and SQLite, which applies a vector row in
+/// the write, so this test sets a positive delay first. Vector maintenance used to
+/// ignore `index_propagation_delay_ms` unless the table also had a secondary index,
+/// so no suite exercised the queued path for a vector row: not the delay, not the
+/// jitter, not the monotonic clamp on `ready_at`. With a positive delay the queue is
+/// the ONLY path on a vector-only table.
 ///
 /// Convergence is the assertion rather than absence-then-presence: a delay is a lower
 /// bound, so checking that the hit is missing immediately after the write is a race

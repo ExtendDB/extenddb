@@ -175,6 +175,9 @@ mod credential_store;
 mod data;
 #[cfg(test)]
 mod delete_during_ttl_build_tests;
+
+#[cfg(test)]
+mod index_queue_order_tests;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;

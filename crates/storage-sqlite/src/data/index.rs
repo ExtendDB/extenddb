@@ -42,6 +42,34 @@ fn partition_for(base_pk_text: &str) -> i64 {
     (hash % NUM_PARTITIONS) as i64
 }
 
+/// The delay a write must use for its base item. At a system delay of 0 a write
+/// applies index rows inline, which would run ahead of rows an earlier positive
+/// delay queued for the same partition, and the worker would later apply the older
+/// image over the newer one. While the partition has queued rows, answer 1 so the
+/// write queues behind them (the monotonic `ready_at` clamp keeps the order).
+pub(crate) async fn delay_behind_queue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    base_key_schema: &[KeySchemaElement],
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+    system_delay: u64,
+) -> Result<u64, StorageError> {
+    let Some(item) = new_item.or(old_item) else {
+        return Ok(system_delay);
+    };
+    if system_delay != 0 {
+        return Ok(system_delay);
+    }
+    let partition = partition_for(&composite_pk_to_text(item, base_key_schema)?);
+    let queued: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM gsi_pending WHERE worker_partition = ? LIMIT 1")
+            .bind(partition)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::sqlite_util::map_sqlx_err)?;
+    Ok(u64::from(queued.is_some()))
+}
+
 /// Jittered propagation delay (ms), uniform in `[delay_ms / 2, delay_ms]`.
 ///
 /// Simulates DynamoDB's eventual-consistency variability (a fixed delay is
@@ -224,6 +252,14 @@ pub(crate) async fn enqueue_async_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<usize, StorageError> {
+    let system_default_delay = delay_behind_queue(
+        tx,
+        &key_info.key_schema,
+        old_item,
+        new_item,
+        system_default_delay,
+    )
+    .await?;
     let mut enqueued = 0usize;
     for idx in indexes {
         if idx.index_type == "LSI" {
@@ -380,6 +416,8 @@ pub(crate) async fn sync_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<(), StorageError> {
+    let system_default_delay =
+        delay_behind_queue(tx, base_key_schema, old_item, new_item, system_default_delay).await?;
     let base_sks = all_sort_key_info(base_key_schema, attr_defs);
     for idx in indexes {
         if idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0 {

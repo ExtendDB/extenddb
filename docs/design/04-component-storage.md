@@ -680,8 +680,9 @@ migrations/
 
 ## 6. GSI Consistency Model
 
-**Decision:** GSI updates are **asynchronous by default** with a configurable
-propagation delay. LSI updates are always synchronous.
+**Decision:** GSI updates are **synchronous by default on PostgreSQL and SQLite**
+(delay 0) and asynchronous on Cassandra (10 ms), with a configurable propagation
+delay. LSI updates are always synchronous.
 
 **Implementation:**
 - Each GSI has an optional `propagation_delay_ms` column in the `indexes` table
@@ -698,8 +699,8 @@ propagation delay. LSI updates are always synchronous.
   with propagation delays typically in the range of milliseconds to seconds
 - **Surfaces real bugs**: Applications that incorrectly assume immediate GSI
   consistency will fail in ExtendDB just as they would in production DynamoDB
-- **Configurable**: Can be set to 0ms for synchronous behavior when needed for
-  testing or specific use cases
+- **Configurable**: A positive delay gives eventually consistent GSIs; 0 applies
+  them in the write
 
 **Trade-off:** Asynchronous GSI updates add complexity (queue, workers, delay
 tracking) but provide higher fidelity to DynamoDB behavior. The synchronous
