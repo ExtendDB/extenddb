@@ -589,5 +589,8 @@ impl SetWalk<'_> {
     }
 }
 
+mod repeat;
+pub use repeat::repeated_first_operand;
+
 #[cfg(test)]
 mod tests;

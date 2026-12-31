@@ -10,13 +10,17 @@
 //! `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems` answered
 //! `SerializationException` for a short name beside a member of the wrong
 //! type (measured 2026-11-18). So the handlers run these checks after the
-//! request is read and before the first lookup. A name outside the pattern is
+//! request is read and before the first lookup. `GetItem`, `PutItem`,
+//! `UpdateItem` and `DeleteItem` run them after a walk of the body for a value
+//! of the wrong JSON type and before the rest of their checks (measured
+//! 2026-12-24). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
 //!
 //! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! leave to the code after them, except in `GetItem`, `PutItem`, `UpdateItem`
+//! and `DeleteItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -26,8 +30,11 @@
 //! `BatchWriteItem` gave the map-key sentence on 2026-12-03 and the member
 //! clause on 2026-12-28 (two sends, one and two keys). The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
-//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
-//! checks give it to a table ARN too (measured 2026-12-29). A deployment
+//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03), except
+//! in the older form of a body, where it is listed with the enum faults
+//! (measured 2026-12-31). These checks give it to a name that does not start
+//! with `arn:`; the server's member bound check gives it to a table ARN. A
+//! deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
 //!
@@ -61,11 +68,11 @@ pub const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
 /// The clause of a table name under the minimum length. It names the
 /// service's minimum, 3, whatever the deployment's is, as the sentence of
 /// [`validate_table_name`] does.
-pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
+pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.
-pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
+pub const TOO_LONG: &str = "Member must have length less than or equal to 255";
 
 /// The clause of a name outside the table name pattern.
 pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
@@ -202,10 +209,11 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
     DynamoDbError::ValidationException(validation_errors_detected(&clauses))
 }
 
-/// The table name check `GetItem` and `PutItem` run before the lookup. The
-/// service answers an empty name and a name over 1024 characters in both
-/// with `Value at 'TableName'` and the member's bound (measured 2026-11-18
-/// and 2026-12-03). Any other name gets the answer of
+/// The table name check `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
+/// run before the lookup. The service answers an empty name and a name over
+/// 1024 characters in each with `Value at 'TableName'` and the member's bound
+/// (measured 2026-11-18, 2026-12-03 and 2026-12-31), unless it reads the body
+/// in its older form. Any other name gets the answer of
 /// [`validate_table_name`].
 ///
 /// # Errors
