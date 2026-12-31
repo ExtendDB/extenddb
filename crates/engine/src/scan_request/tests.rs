@@ -29,7 +29,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
     }
 }
 
-fn check(body: &Value) -> Option<String> {
+pub(super) fn check(body: &Value) -> Option<String> {
     message(validate_scan_request_body(body, &LimitsConfig::default()))
 }
 

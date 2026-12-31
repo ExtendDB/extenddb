@@ -34,9 +34,9 @@
 //! read as one type (a null, no type descriptor, an unknown one, more than
 //! one, a null payload) takes another order on the service. An invalid
 //! `Select` and `ReturnConsumedCapacity` are reported together, with the
-//! range faults in an older form, then the table ARN, the mix, the names and
-//! the values. Here the range checks above come first, then
-//! `unreadable_value_checks`.
+//! range faults, then the table ARN, the mix, the names and the values.
+//! Here `unreadable_value_checks` takes the request ahead of the range
+//! checks above and reports the range faults in the counted form.
 //!
 //! On the service the checks of the expression members (the values size,
 //! the parameter usage, `ConditionalOperator`, the filter and projection
@@ -95,16 +95,16 @@ pub fn validate_scan_request_body(
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
-    validate_ranges(body)?;
-
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
     if let Some(values) = values
         && values.values().any(unreadable)
     {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
+        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix, true);
     }
+
+    validate_ranges(body)?;
 
     validate_table_arn(body)?;
     crate::validate_enum_fields(
@@ -298,3 +298,6 @@ fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod counted_tests;

@@ -6,6 +6,7 @@
 //! Handles the complete `DynamoDB` expression grammar including identifiers,
 //! `#name` references, `:value` placeholders, operators, and keywords.
 
+use super::redundant_parens::parens_ahead;
 use crate::error::DynamoDbError;
 
 /// Token produced by the tokenizer.
@@ -136,6 +137,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty name reference '#'",
                     ));
@@ -153,6 +155,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty value placeholder ':'",
                     ));
@@ -173,9 +176,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 // List index numbers are parsed as identifiers for bracket access
                 push_token(
                     &mut tokens,
@@ -184,6 +185,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, None)?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(validation_err(&format!(
                     "Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -299,6 +301,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \"#\", near: \"#\""
                     )));
@@ -316,6 +319,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \":\", near: \":\""
                     )));
@@ -336,9 +340,7 @@ pub fn tokenize_for(
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 push_token(
                     &mut tokens,
                     Token::Ident(input[start..i].to_owned()),
@@ -346,6 +348,7 @@ pub fn tokenize_for(
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, Some(kind))?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(DynamoDbError::ValidationException(format!(
                     "Invalid {kind}: Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -466,9 +469,24 @@ fn next_token_end(input: &str, from: usize) -> Option<usize> {
         b'(' | b')' | b'[' | b']' | b',' | b'.' | b'+' | b'-' | b'=' | b'<' | b'>' => i + 1,
         b'#' | b':' => run(i + 1, is_ident_char),
         c if is_ident_start(c) => run(i, is_ident_char),
-        c if c.is_ascii_digit() => run(i, |b| b.is_ascii_digit()),
+        c if c.is_ascii_digit() => number_end(bytes, i),
         _ => i + input[i..].chars().next().map_or(1, char::len_utf8),
     })
+}
+
+/// The end of the number token that starts at `start`, a digit. Amazon
+/// `DynamoDB` reads `0` as a number of its own and any other number as a run
+/// of digits, so `01` is the tokens `0` and `1` (measured 2026-12-24: `a = 01`
+/// answers token "0", near "= 01"; `a = 10` answers token "10").
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    if bytes[start] == b'0' {
+        return start + 1;
+    }
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
 }
 
 fn keyword_or_ident(word: &str) -> Token {
