@@ -19,7 +19,8 @@
 //! bounds.
 //!
 //! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! leave to the code after them, except in `GetItem`, `PutItem`, `UpdateItem`
+//! and `DeleteItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -210,10 +211,11 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
     DynamoDbError::ValidationException(validation_errors_detected(&clauses))
 }
 
-/// The table name check `GetItem` and `PutItem` run before the lookup. The
-/// service answers an empty name and a name over 1024 characters in both
-/// with `Value at 'TableName'` and the member's bound (measured 2026-11-18
-/// and 2026-12-03). Any other name gets the answer of
+/// The table name check `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
+/// run before the lookup. The service answers an empty name and a name over
+/// 1024 characters in each with `Value at 'TableName'` and the member's bound
+/// (measured 2026-11-18, 2026-12-03 and 2026-12-31), unless it reads the body
+/// in its older form. Any other name gets the answer of
 /// [`validate_table_name`].
 ///
 /// # Errors

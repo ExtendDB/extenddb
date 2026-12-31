@@ -213,3 +213,56 @@ def test_a_boolean_text_in_consistent_read_leaves_the_pattern_first(dynamodb_cli
     assert doc["message"] == (
         "1 validation error detected: Value 'a*b' at 'tableName' failed to satisfy "
         "constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")
+
+
+# Values that make DynamoDB read the body in its older form, and two it reads
+# in the newer form (measured in us-east-1 on 31 Dec 2026, each request twice).
+OLDER_FORM = [{"BOOL": "true"}, None, {"B": "Y=Q="}, {"BS": ["Y=Q="]}, {"M": {"x": None}}]
+NEWER_FORM = [{"B": "YQ"}, {"BOOL": False}]
+BOGUS = ("Value 'BOGUS' at 'returnValues' failed to satisfy constraint: Member must "
+         "satisfy enum value set: [ALL_NEW, UPDATED_OLD, ALL_OLD, NONE, UPDATED_NEW]")
+
+
+def quoted(name: str, constraint: str) -> str:
+    return f"Value '{name}' at 'tableName' failed to satisfy constraint: Member must {constraint}"
+
+
+def older_answer(operation: str, name: str) -> str:
+    if name:
+        return "1 validation error detected: " + quoted(name, "have length less than or equal to 1024")
+    if operation == "GetItem":
+        return ("2 validation errors detected: "
+                + quoted("", "have length greater than or equal to 3") + "; "
+                + quoted("", "satisfy regular expression pattern: [a-zA-Z0-9_.-]+"))
+    return "1 validation error detected: " + quoted("", "have length greater than or equal to 1")
+
+
+@pytest.mark.parametrize("name", ["", "a" * 1025], ids=["empty", "1025"])
+@pytest.mark.parametrize("value", OLDER_FORM + NEWER_FORM)
+@pytest.mark.parametrize("operation", list(VALUES))
+def test_a_body_of_the_older_form_quotes_the_name(dynamodb_client, operation, value, name):
+    body = {"TableName": name, VALUES[operation]: {"pk": {"S": "a"}, "b": value}}
+    status, doc = client_post(dynamodb_client, operation, body)
+    assert status == 400, doc
+    if value in OLDER_FORM:
+        assert doc["message"] == older_answer(operation, name)
+    else:
+        bound = "less than or equal to 1024" if name else "greater than or equal to 1"
+        assert doc["message"] == ("1 validation error detected: Value at 'TableName' failed "
+                                  f"to satisfy constraint: Member must have length {bound}")
+
+
+@pytest.mark.parametrize("name", ["ab", "a*b", "a" * 1024, None], ids=["ab", "pattern", "1024", "absent"])
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem", "DeleteItem"])
+def test_a_body_of_the_older_form_lists_an_enum_fault_first(dynamodb_client, operation, name):
+    body = {VALUES[operation]: {"pk": {"S": "a"}, "b": {"BOOL": "true"}}, "ReturnValues": "BOGUS"}
+    if name is not None:
+        body["TableName"] = name
+    status, doc = client_post(dynamodb_client, operation, body)
+    assert status == 400, doc
+    if name is not None:
+        assert doc["message"] == "1 validation error detected: " + BOGUS
+    elif operation == "UpdateItem":
+        assert doc["message"] == f"2 validation errors detected: {NULL_NAME[29:]}; {BOGUS}"
+    else:
+        assert doc["message"] == f"2 validation errors detected: {BOGUS}; {NULL_NAME[29:]}"

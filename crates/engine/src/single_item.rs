@@ -9,12 +9,18 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     DeleteItemInput, GetItemInput, PutItemInput, UpdateItemInput, decode_base64,
-    decode_padded_base64,
+    decode_padded_base64, reads_unpadded,
 };
-use extenddb_core::validation::table_name_length::validate_item_table_name;
-use serde_json::Value;
+use extenddb_core::validation::table_name_length::{
+    MEMBER_MAX, MEMBER_TOO_LONG, PATTERN_CLAUSE, count_clause, table_name_bounds,
+    validate_item_table_name,
+};
+use extenddb_core::validation::validate_table_name_chars;
+use serde_json::{Map, Value};
 
-use crate::older_form::{Decode, Walk, type_fault};
+use crate::older_form::{Decode, Walk, check_older_form_members, type_fault};
+use crate::query_key_values::reads_as_boolean;
+use crate::request_limits::Found;
 
 /// The `SerializationException` of a `GetItem`, `PutItem`, `UpdateItem` or
 /// `DeleteItem` body that holds a value of the wrong JSON type, or `None`.
@@ -59,7 +65,10 @@ pub fn single_item_type_fault(operation: &str, body: &Value) -> Option<DynamoDbE
 /// outside its set, a null attribute value, an empty attribute value, an
 /// unknown type descriptor and the expression checks, and after a value of
 /// the wrong JSON type ([`single_item_type_fault`]) (measured in us-east-1 on
-/// 2026-12-24, each request twice).
+/// 2026-12-24, each request twice). A body that the service reads in its
+/// older form ([`reads_in_older_form`]) gets the answer of that form for a
+/// refused name: the name quoted at `tableName`, listed with the enum faults
+/// (measured in us-east-1 on 2026-12-31, each request twice).
 pub(crate) fn check_single_item_table_name(
     operation: &str,
     body: &Value,
@@ -77,5 +86,119 @@ pub(crate) fn check_single_item_table_name(
         }
         _ => return Ok(()),
     };
-    Err(single_item_type_fault(operation, body).unwrap_or(refused))
+    if let Some(fault) = single_item_type_fault(operation, body) {
+        return Err(fault);
+    }
+    if !reads_in_older_form(operation, body) {
+        return Err(refused);
+    }
+    match operation {
+        "GetItem" => match type_fault::<GetItemInput>(body, "Key", Walk::Key, decode_padded_base64)
+        {
+            Some(fault) => Err(fault),
+            None => get_item_older_form(body, limits).and(Err(refused)),
+        },
+        _ => check_older_form_members(operation, body, limits).and(Err(refused)),
+    }
+}
+
+/// The older form's refusal of a `GetItem` name: absent or null, or of a bad
+/// length or outside the pattern, quoted at `tableName`, then a
+/// `ReturnConsumedCapacity` outside its set (measured in us-east-1 on
+/// 2026-12-31: an empty name gets the 3 clause and the pattern, one over 1024
+/// characters the 1024 clause alone).
+fn get_item_older_form(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+    let mut found = Found::default();
+    match body.get("TableName").and_then(Value::as_str) {
+        None => found.null("tableName"),
+        Some(name) if name.chars().count() > MEMBER_MAX.max(limits.max_table_name_length) => {
+            found.add(name, "tableName", MEMBER_TOO_LONG);
+        }
+        Some(name) => {
+            if let Some(clause) =
+                count_clause(name.encode_utf16().count(), table_name_bounds(limits))
+            {
+                found.add(name, "tableName", clause);
+            }
+            if name.is_empty() || validate_table_name_chars(name).is_err() {
+                found.add(name, "tableName", PATTERN_CLAUSE);
+            }
+        }
+    }
+    found.consumed_capacity(body);
+    found.into_result()
+}
+
+/// Whether the service reads `body` in its older form, the one
+/// [`check_older_form_members`] checks: an attribute value of the body reads
+/// in that form ([`older_value`]), or an `Exists` text or a `GetItem`
+/// `ConsistentRead` text reads as a boolean. Measured in us-east-1 on
+/// 2026-12-31, each request twice, in `Item` or `Key`, in
+/// `ExpressionAttributeValues` (`GetItem` does not read them), in the
+/// `Value` and `AttributeValueList` of an `Expected` entry and in the
+/// `Value` of an `AttributeUpdates` entry. A `B` text without its padding,
+/// an enum value outside its set and `BOOL` false are read in the newer form.
+fn reads_in_older_form(operation: &str, body: &Value) -> bool {
+    let map = |member: &str| {
+        body.get(member)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::values)
+    };
+    let values = if operation == "PutItem" {
+        "Item"
+    } else {
+        "Key"
+    };
+    if map(values).any(older_value) {
+        return true;
+    }
+    if operation == "GetItem" {
+        return body
+            .get("ConsistentRead")
+            .and_then(Value::as_str)
+            .is_some_and(reads_as_boolean);
+    }
+    let updates = if operation == "UpdateItem" {
+        "AttributeUpdates"
+    } else {
+        ""
+    };
+    map("ExpressionAttributeValues").any(older_value)
+        || map("Expected").chain(map(updates)).any(|entry| {
+            entry
+                .get("Exists")
+                .and_then(Value::as_str)
+                .is_some_and(reads_as_boolean)
+                || entry.get("Value").is_some_and(older_value)
+                || entry
+                    .get("AttributeValueList")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(older_value))
+        })
+}
+
+/// Whether the attribute value `value` reads in the older form: it is null,
+/// it holds no type descriptor, more than one or one this model does not
+/// know, a `BOOL` or `NULL` text, a `B` text or `BS` member that only the
+/// service's second reading decodes (such as `Y=Q=`), or such a value in an
+/// `M` or `L`. Each payload of the wrong JSON type is answered before this.
+fn older_value(value: &Value) -> bool {
+    let Value::Object(members) = value else {
+        return value.is_null();
+    };
+    let mut present = members.iter().filter(|(_, payload)| !payload.is_null());
+    let (Some((tag, payload)), None) = (present.next(), present.next()) else {
+        return true;
+    };
+    match (tag.as_str(), payload) {
+        ("BOOL" | "NULL", payload) => payload.is_string(),
+        ("B", Value::String(text)) => !reads_unpadded(text),
+        ("BS", Value::Array(items)) => items
+            .iter()
+            .any(|item| item.as_str().is_some_and(|text| !reads_unpadded(text))),
+        ("M", Value::Object(entries)) => entries.values().any(older_value),
+        ("L", Value::Array(items)) => items.iter().any(older_value),
+        (tag, _) => !matches!(tag, "S" | "N" | "SS" | "NS"),
+    }
 }

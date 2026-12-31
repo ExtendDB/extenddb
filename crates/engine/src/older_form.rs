@@ -11,7 +11,7 @@ use std::iter::once;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::serde_helpers::check_types;
+use extenddb_core::serde_helpers::check_written_types;
 use extenddb_core::types::{
     AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput, UpdateItemInput,
     decode_padded_base64,
@@ -345,7 +345,7 @@ fn read_fault<'de, T: Deserialize<'de>>(
         .filter(|fault| matches!(fault, DynamoDbError::SerializationException(_)))
 }
 
-/// The `SerializationException` of [`check_types`] for the attribute value
+/// The `SerializationException` of [`check_written_types`] for the attribute value
 /// `value`, or `None`. It decodes a `B` text or `BS` member with `decode`.
 /// The older form decodes it with its `=` padding, as for a `PartiQL`
 /// parameter: the service refuses `YQ` and `YQ=` in that form (measured
@@ -359,39 +359,14 @@ fn read_fault<'de, T: Deserialize<'de>>(
 /// or two maps deep (measured 2026-12-17). A `BOOL` or `NULL` text that
 /// reads as a boolean ([`reads_as_boolean`]) is no fault, at any depth and
 /// beside a valid or refused name and in the older form (measured
-/// 2026-12-24); [`check_types`] stays strict for the `PartiQL` parameters.
+/// 2026-12-24). It reads the value in place, with no copy.
 fn value_fault(value: &Value, decode: Decode) -> Option<DynamoDbError> {
     if value.is_null() {
         return None;
     }
-    check_types(&boolean_texts_read(value), decode)
+    check_written_types(value, decode)
         .err()
         .map(crate::serialization_exception)
-}
-
-/// `value` with each `BOOL` or `NULL` text that reads as a boolean made a
-/// boolean, in each `M` and `L` too.
-fn boolean_texts_read(value: &Value) -> Value {
-    let Value::Object(members) = value else {
-        return value.clone();
-    };
-    let read = |(tag, payload): (&String, &Value)| {
-        let payload = match (tag.as_str(), payload) {
-            ("BOOL" | "NULL", Value::String(text)) if reads_as_boolean(text) => Value::Bool(true),
-            ("M", Value::Object(entries)) => Value::Object(
-                entries
-                    .iter()
-                    .map(|(name, entry)| (name.clone(), boolean_texts_read(entry)))
-                    .collect(),
-            ),
-            ("L", Value::Array(items)) => {
-                Value::Array(items.iter().map(boolean_texts_read).collect())
-            }
-            _ => payload.clone(),
-        };
-        (tag.clone(), payload)
-    };
-    Value::Object(members.iter().map(read).collect())
 }
 
 /// The `SerializationException` of an entry of `Expected` or

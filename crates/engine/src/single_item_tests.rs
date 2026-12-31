@@ -336,3 +336,177 @@ async fn the_table_name_comes_before_the_rest_of_the_body() {
         );
     }
 }
+
+/// A body the service reads in its older form gets the name quoted at
+/// `tableName`, with the enum faults of that form (measured 2026-12-31,
+/// us-east-1, each request twice). A body in the newer form keeps the
+/// member bound at `TableName`.
+#[tokio::test]
+async fn a_body_of_the_older_form_quotes_a_refused_name() {
+    let ctx = context_on(memory_engine().await, "123456789012");
+    let long = "a".repeat(1025);
+    let clause = |value: &str, constraint: &str| {
+        format!(
+            "Value '{value}' at 'tableName' failed to satisfy constraint: Member must {constraint}"
+        )
+    };
+    let empty = format!(
+        "1 validation error detected: {}",
+        clause("", "have length greater than or equal to 1")
+    );
+    let over = format!(
+        "1 validation error detected: {}",
+        clause(&long, "have length less than or equal to 1024")
+    );
+    let get_empty = format!(
+        "2 validation errors detected: {}; {}",
+        clause("", "have length greater than or equal to 3"),
+        clause("", "satisfy regular expression pattern: [a-zA-Z0-9_.-]+")
+    );
+    let bound = |constraint: &str| {
+        format!(
+            "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must {constraint}"
+        )
+    };
+    let values = [
+        json!({"BOOL": "true"}),
+        Value::Null,
+        json!({"B": "Y=Q="}),
+        json!({"BS": ["Y=Q="]}),
+        json!({}),
+        json!({"S": "a", "X": "1"}),
+        json!({"M": {"x": {"NULL": "yes"}}}),
+        json!({"L": [null]}),
+    ];
+    for operation in ["PutItem", "UpdateItem", "DeleteItem", "GetItem"] {
+        let member = if operation == "PutItem" {
+            "Item"
+        } else {
+            "Key"
+        };
+        let short = if operation == "GetItem" {
+            get_empty.clone()
+        } else {
+            empty.clone()
+        };
+        for value in &values {
+            let body = json!({member: {"pk": {"S": "a"}, "b": value}});
+            for (name, message) in [("", &short), (long.as_str(), &over)] {
+                let e = answer(&ctx, operation, body.clone(), Some(json!(name))).await;
+                assert!(
+                    matches!(&e, DynamoDbError::ValidationException(m) if m == message),
+                    "{operation} {body} {}: {e:?}",
+                    name.len()
+                );
+            }
+        }
+        for value in [json!({"B": "YQ"}), json!({"BOOL": false})] {
+            let body = json!({member: {"pk": {"S": "a"}, "b": value}});
+            for (name, message) in [
+                ("", bound("have length greater than or equal to 1")),
+                (
+                    long.as_str(),
+                    bound("have length less than or equal to 1024"),
+                ),
+            ] {
+                let e = answer(&ctx, operation, body.clone(), Some(json!(name))).await;
+                assert!(
+                    matches!(&e, DynamoDbError::ValidationException(m) if *m == message),
+                    "{operation} {body} {}: {e:?}",
+                    name.len()
+                );
+            }
+        }
+        let body = json!({member: {"pk": {"S": "a"}, "b": {"B": "YQ"}, "c": {"BOOL": "true"}}});
+        let e = answer(&ctx, operation, body.clone(), Some(json!(""))).await;
+        assert!(
+            matches!(e, DynamoDbError::SerializationException(_)),
+            "{operation} {body}: {e:?}"
+        );
+    }
+    let extra = [
+        (
+            "PutItem",
+            json!({"Item": {"pk": {"S": "a"}}, "Expected": {"a": {"Exists": "true"}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"Key": {"pk": {"S": "a"}}, "AttributeUpdates": {"a": {"Value": {"BOOL": "true"}}}}),
+        ),
+        (
+            "DeleteItem",
+            json!({"Key": {"pk": {"S": "a"}}, "Expected": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"BOOL": "true"}]}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"Key": {"pk": {"S": "a"}}, "ExpressionAttributeValues": {":v": {"BOOL": "true"}}}),
+        ),
+    ];
+    for (operation, body) in extra {
+        let e = answer(&ctx, operation, body.clone(), Some(json!(""))).await;
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if *m == empty),
+            "{operation} {body}: {e:?}"
+        );
+    }
+    for (body, message) in [
+        (
+            json!({"Key": {"pk": {"S": "a"}}, "ConsistentRead": "true"}),
+            &get_empty,
+        ),
+        (
+            json!({"Key": {"pk": {"S": "a"}}, "ExpressionAttributeValues": {":v": {"BOOL": "true"}}}),
+            &bound("have length greater than or equal to 1"),
+        ),
+    ] {
+        let e = answer(&ctx, "GetItem", body.clone(), Some(json!(""))).await;
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if m == message),
+            "GetItem {body}: {e:?}"
+        );
+    }
+}
+
+/// Beside a value of the older form, an enum fault comes ahead of a name
+/// that passes the member bound and is listed with an absent one (measured
+/// 2026-12-31, us-east-1, each request twice).
+#[tokio::test]
+async fn a_body_of_the_older_form_lists_its_enum_faults_with_the_name() {
+    let ctx = context_on(memory_engine().await, "123456789012");
+    let bogus = "Value 'BOGUS' at 'returnValues' failed to satisfy constraint: Member must \
+                 satisfy enum value set: [ALL_NEW, UPDATED_OLD, ALL_OLD, NONE, UPDATED_NEW]";
+    let null = "Value null at 'tableName' failed to satisfy constraint: Member must not be null";
+    for operation in ["PutItem", "UpdateItem", "DeleteItem"] {
+        let member = if operation == "PutItem" {
+            "Item"
+        } else {
+            "Key"
+        };
+        let body =
+            json!({member: {"pk": {"S": "a"}, "b": {"BOOL": "true"}}, "ReturnValues": "BOGUS"});
+        for name in [json!("ab"), json!("a*b"), json!("a".repeat(1024))] {
+            let e = answer(&ctx, operation, body.clone(), Some(name)).await;
+            let one = format!("1 validation error detected: {bogus}");
+            assert!(
+                matches!(&e, DynamoDbError::ValidationException(m) if *m == one),
+                "{operation}: {e:?}"
+            );
+        }
+        let both = if operation == "UpdateItem" {
+            format!("2 validation errors detected: {null}; {bogus}")
+        } else {
+            format!("2 validation errors detected: {bogus}; {null}")
+        };
+        let e = answer(&ctx, operation, body.clone(), None).await;
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if *m == both),
+            "{operation}: {e:?}"
+        );
+    }
+    let body = json!({"Key": {"pk": {"S": "a"}, "b": {"BOOL": "true"}}, "ReturnConsumedCapacity": "BOGUS"});
+    let e = answer(&ctx, "GetItem", body, Some(json!(""))).await;
+    assert!(
+        matches!(&e, DynamoDbError::ValidationException(m) if m.starts_with("3 validation errors detected: Value '' at 'tableName'") && m.contains("at 'returnConsumedCapacity'")),
+        "GetItem: {e:?}"
+    );
+}
