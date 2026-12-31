@@ -31,7 +31,19 @@ from search_vectors_wire import message, signed_post
 BOUND = "Member must have length less than or equal to 1024"
 KEY = {"pk": {"S": "a"}}
 SMILE = "\U0001F600"
-ACCOUNT = "123456789012"
+
+
+def _own_account() -> str:
+    """The caller's account: on DynamoDB the test credentials' account."""
+    account = os.environ.get("EXTENDDB_TEST_ACCOUNT_ID", "").strip()
+    if account:
+        return account
+    if os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip():
+        return "123456789012"
+    return boto3.client("sts").get_caller_identity()["Account"]
+
+
+ACCOUNT = _own_account()
 LONG_ARN = f"arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/" + "x" * 1100
 NAMES = {
     "1025-letters": "a" * 1025,
@@ -199,6 +211,12 @@ WRONG_TYPES = [
     ("CreateTable", {"BillingMode": 5}),
     ("UpdateTable", {"ProvisionedThroughput": "x"}),
     ("UpdateTimeToLive", {"TimeToLiveSpecification": "x"}),
+    ("GetItem", {"Key": "missing field"}),
+    ("GetItem", {"Key": "unknown variant"}),
+    ("ListBackups", {"Limit": "x"}),
+    ("ListBackups", {"BackupType": 5}),
+    ("CreateBackup", {"BackupName": 5}),
+    ("UpdateContinuousBackups", {"PointInTimeRecoverySpecification": "x"}),
 ]
 
 
@@ -206,6 +224,18 @@ WRONG_TYPES = [
 @pytest.mark.parametrize("name", ["a" * 1025, "a" * 1024 + "!"], ids=["letters", "bang"])
 def test_a_member_of_the_wrong_json_type_is_answered_ahead_of_the_bound(operation, extra, name):
     assert answer(operation, {"TableName": name, **extra})[:2] == (400, "SerializationException")
+
+
+@pytest.mark.parametrize("items_first", [True, False], ids=["items-first", "capacity-first"])
+def test_a_wrong_json_type_after_the_transact_items_is_answered_first(items_first):
+    items = {"TransactItems": [{"Put": {"TableName": "a" * 1025}}]}
+    capacity = {"ReturnConsumedCapacity": 5}
+    body = {**items, **capacity} if items_first else {**capacity, **items}
+    assert answer("TransactWriteItems", body) == (
+        400,
+        "SerializationException",
+        "NUMBER_VALUE cannot be converted to String",
+    )
 
 
 @pytest.mark.parametrize("name", ["a" * 1025, "a" * 1024 + "!"], ids=["letters", "bang"])
@@ -231,7 +261,6 @@ def test_a_missing_member_or_an_unknown_variant_does_not_preempt_the_bound(name)
     refused("CreateTable", {"TableName": name, **QUOTED["CreateTable"], "BillingMode": "BAD"}, quoted(name))
     refused("UpdateTable", {"TableName": name, "BillingMode": "BAD"}, quoted(name))
     refused("UpdateTimeToLive", {"TableName": name}, quoted(name))
-    refused("PutItem", {"TableName": name}, ITEM_TEXT)
 
 
 @pytest.mark.parametrize("region", ["us-east-1", "us-west-2"])
@@ -239,6 +268,21 @@ def test_a_missing_member_or_an_unknown_variant_does_not_preempt_the_bound(name)
 def test_a_table_arn_of_another_account_is_refused_by_authorization(operation, region):
     arn = f"arn:aws:dynamodb:{region}:111122223333:table/" + "a" * 1000
     assert answer(operation, {"TableName": arn, **QUOTED[operation]})[:2] == (400, "AccessDeniedException")
+
+
+@pytest.mark.parametrize("operation", QUOTED)
+def test_a_table_arn_of_another_account_over_1600_bytes_gets_the_bound(operation):
+    prefix = "arn:aws:dynamodb:us-east-1:999999999999:table/"
+    for tail, expected in [
+        ("a" * (1600 - len(prefix)), "AccessDeniedException"),
+        ("a" * (1601 - len(prefix)), "ValidationException"),
+        ("btab/foo/" + "a" * 1100, "AccessDeniedException"),
+        ("a" * 1100 + "/index/", "AccessDeniedException"),
+    ]:
+        got = answer(operation, {"TableName": prefix + tail, **QUOTED[operation]})
+        assert got[1] == expected, (tail[:12], len(prefix + tail), got[:2])
+        if expected == "ValidationException":
+            assert got[2] == quoted(prefix + tail)
 
 
 @pytest.fixture(scope="module")

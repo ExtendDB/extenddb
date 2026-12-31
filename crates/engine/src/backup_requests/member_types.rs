@@ -39,7 +39,7 @@ pub fn check_create_backup_member_types(body: &Value) -> Result<(), DynamoDbErro
 /// The service's text for a string member of `value`'s JSON type, or `None`
 /// for a string or null. A number the server's parser reads as an `f64` is a
 /// decimal (`5.0`, `1e2`); an array gets no message.
-fn string_member_text(value: &Value) -> Option<&'static str> {
+pub(crate) fn string_member_text(value: &Value) -> Option<&'static str> {
     Some(match value {
         Value::Null | Value::String(_) => return None,
         Value::Number(n) if n.is_f64() => "DECIMAL_VALUE cannot be converted to String",

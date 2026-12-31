@@ -21,8 +21,13 @@
 //! The service lists other constraint clauses beside the bound (`Limit` 0, a
 //! count over its maximum). This check answers the bound alone (#3012).
 //!
-//! A table ARN of another account, in the control plane operations, goes on to
-//! the authorization refusal (measured 2026-12-29).
+//! In the control plane operations, a table ARN of another account gets the
+//! bound when the account exists or the ARN is over 1600 UTF-8 bytes, and
+//! goes on to the authorization refusal otherwise (measured 2026-12-31 with
+//! an account that exists and one that does not, ARNs of 1100 characters and
+//! of 1600 and 1601 bytes, and resource parts that the ARN rules refuse).
+//! The account is the fifth field of the ARN, whatever the resource part
+//! holds. An account exists when this deployment's catalog holds it.
 //!
 //! A deployment whose maximum name length is above 1024 can create longer
 //! names, so for it the bound is that maximum. An operation that does not
@@ -59,19 +64,47 @@ const QUOTED_OPERATIONS: [&str; 10] = [
     "UpdateTimeToLive",
 ];
 
+/// The longest table ARN of an account that does not exist, in UTF-8 bytes,
+/// that the service refuses by authorization rather than by the bound.
+const UNKNOWN_ACCOUNT_ARN_MAX: usize = 1600;
+
+/// The account of a control plane `TableName` over the bound that names
+/// another account than `account_id` in an ARN of at most
+/// [`UNKNOWN_ACCOUNT_ARN_MAX`] bytes. Such a name gets the bound only when
+/// the account exists, which the caller looks up in the catalog.
+pub(crate) fn foreign_account<'a>(
+    operation: &str,
+    input: &'a Value,
+    limits: &LimitsConfig,
+    account_id: &str,
+) -> Option<&'a str> {
+    let name = name_of(input).filter(|_| QUOTED_OPERATIONS.contains(&operation))?;
+    let max = MEMBER_MAX.max(limits.max_table_name_length);
+    if name.encode_utf16().count() <= max || name.len() > UNKNOWN_ACCOUNT_ARN_MAX {
+        return None;
+    }
+    let account = extenddb_core::arn::fields(name)?.account;
+    (account != account_id).then_some(account)
+}
+
 /// Refuse a table name over the member's bound, ahead of every other check of
-/// the name and of authorization.
+/// the name and of authorization. `account_known` says whether the account
+/// that [`foreign_account`] names exists.
 pub(crate) fn check_member_bound(
     operation: &str,
     input: &Value,
     limits: &LimitsConfig,
     account_id: &str,
+    account_known: bool,
 ) -> Result<(), DynamoDbError> {
     let max = MEMBER_MAX.max(limits.max_table_name_length);
     let refusal = match operation {
         "TransactGetItems" => transact_bound(input, &["Get"], max),
+        // TransactWriteItems lists its token, count and member-bound name
+        // faults ahead of a name outside the pattern (see
+        // `transact_write_members`).
         "TransactWriteItems" => {
-            transact_bound(input, &["Put", "Delete", "Update", "ConditionCheck"], max)
+            return extenddb_engine::check_transact_write_members(input, limits);
         }
         "BatchGetItem" | "BatchWriteItem" => {
             let keys = input.get("RequestItems").and_then(Value::as_object);
@@ -86,11 +119,12 @@ pub(crate) fn check_member_bound(
             _ => Ok(()),
         },
         _ if QUOTED_OPERATIONS.contains(&operation) => match name_of(input) {
-            // A table ARN of another account is refused by authorization first.
+            // A table ARN of an account that does not exist is refused by
+            // authorization first.
             Some(name)
                 if name.encode_utf16().count() > max
-                    && !extenddb_core::arn::parse(name)
-                        .is_some_and(|r| r.account != account_id) =>
+                    && (account_known
+                        || foreign_account(operation, input, limits, account_id).is_none()) =>
             {
                 Err(DynamoDbError::ValidationException(validation_error(
                     name,
@@ -136,7 +170,7 @@ mod tests {
     const ITEM: &str = "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length less than or equal to 1024";
 
     fn run(operation: &str, body: &Value, limits: &LimitsConfig) -> Option<String> {
-        match check_member_bound(operation, body, limits, "123456789012") {
+        match check_member_bound(operation, body, limits, "123456789012", false) {
             Ok(()) => None,
             Err(
                 DynamoDbError::ValidationException(m) | DynamoDbError::SerializationException(m),
@@ -331,32 +365,92 @@ mod tests {
         }
     }
 
+    /// Measured 2026-12-31 on `DescribeTable` (request ids in
+    /// `.git/reports/pr-3045/FEEDBACK-2026-12-31n.md`).
     #[test]
-    fn a_table_arn_of_another_account_goes_to_authorization_on_the_quoted_operations() {
+    fn a_table_arn_of_another_account_gets_the_bound_when_the_account_exists_or_the_arn_is_long() {
         let limits = LimitsConfig::default();
-        let name = format!(
-            "arn:aws:dynamodb:us-west-2:111122223333:table/{}",
-            "x".repeat(1100)
-        );
-        let own = format!(
-            "arn:aws:dynamodb:us-west-2:123456789012:table/{}",
-            "x".repeat(1100)
-        );
+        let other = |tail: &str| format!("arn:aws:dynamodb:us-west-2:111122223333:table/{tail}");
+        let long = "x".repeat(1100);
+        let at_1600 = other(&"x".repeat(1600 - other("").len()));
+        let over_1600 = other(&"x".repeat(1601 - other("").len()));
+        let refused_shapes = [
+            other(&long),
+            other(&format!("btab/foo/{long}")),
+            other(&format!("{long}/index/")),
+            format!("arn:aws:dynamodb:us-west-2:12345:table/{long}"),
+            at_1600,
+        ];
+        let check = |op: &str, name: &str, known: bool| {
+            let body = request(op, name);
+            match check_member_bound(op, &body, &limits, "123456789012", known) {
+                Ok(()) => None,
+                Err(DynamoDbError::ValidationException(m)) => Some(m),
+                Err(other) => panic!("unexpected error {other:?}"),
+            }
+        };
         for op in QUOTED_OPERATIONS {
-            assert_eq!(answer(op, &name), None, "{op}");
-            assert_eq!(answer(op, &own), Some(quoted(&own)), "{op}");
+            for name in &refused_shapes {
+                let body = request(op, name);
+                assert!(
+                    foreign_account(op, &body, &limits, "123456789012").is_some(),
+                    "{op} {name}"
+                );
+                assert_eq!(check(op, name, false), None, "{op} {name}");
+                assert_eq!(check(op, name, true), Some(quoted(name)), "{op} {name}");
+            }
+            let body = request(op, &over_1600);
+            assert_eq!(foreign_account(op, &body, &limits, "123456789012"), None);
+            assert_eq!(
+                check(op, &over_1600, false),
+                Some(quoted(&over_1600)),
+                "{op}"
+            );
+            let own = arn(&long);
+            assert_eq!(check(op, &own, false), Some(quoted(&own)), "{op}");
         }
         for op in ITEM_OPERATIONS {
-            assert_eq!(answer(op, &name).as_deref(), Some(ITEM), "{op}");
+            assert_eq!(answer(op, &other(&long)).as_deref(), Some(ITEM), "{op}");
         }
         assert!(
             run(
                 "BatchGetItem",
-                &json!({ "RequestItems": { name.as_str(): {} } }),
+                &json!({ "RequestItems": { other(&long).as_str(): {} } }),
                 &limits
             )
             .is_some()
         );
+    }
+
+    /// Batch keys and transact members count code points: 513 x U+1F600 (1026
+    /// UTF-16 units) gets the 255 or pattern answer, not the bound (measured
+    /// 2026-12-31 on all four operations).
+    #[test]
+    fn batch_and_transact_names_count_code_points() {
+        let limits = LimitsConfig::default();
+        let wide: String = std::iter::repeat_n('\u{1F600}', 513).collect();
+        let key = json!({ "pk": { "S": "a" } });
+        let bodies = [
+            (
+                "BatchGetItem",
+                json!({ "RequestItems": { wide.as_str(): { "Keys": [key] } } }),
+            ),
+            (
+                "BatchWriteItem",
+                json!({ "RequestItems": { wide.as_str(): [{ "PutRequest": { "Item": key } }] } }),
+            ),
+            (
+                "TransactGetItems",
+                json!({ "TransactItems": [{ "Get": { "TableName": wide, "Key": key } }] }),
+            ),
+            (
+                "TransactWriteItems",
+                json!({ "TransactItems": [{ "Put": { "TableName": wide, "Item": key } }] }),
+            ),
+        ];
+        for (op, body) in bodies {
+            assert_eq!(run(op, &body, &limits), None, "{op}");
+        }
     }
 
     #[test]
