@@ -191,7 +191,7 @@ fn a_list_without_an_operator_gets_the_measured_text() {
 /// and 2026-12-18 for the number). `Exists` beside a
 /// `ComparisonOperator` comes ahead of a `Value` beside an
 /// `AttributeValueList` (2026-12-16). The `Exists` faults and the empty
-/// entry get the texts of #1077.
+/// entry were measured on 2026-12-24.
 #[test]
 fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
     const PREFIX: &str = "1 validation error detected: One or more parameter values were invalid: ";
@@ -208,37 +208,54 @@ fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
                 exists: Some(true),
                 ..make_expected(Some("EQ"), Some(vec![s("x")]), None)
             },
-            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
+            format!(
+                "{PREFIX}Exists and ComparisonOperator cannot be used together for Attribute: z"
+            ),
         ),
         (
             ExpectedAttributeValue {
                 exists: Some(false),
                 ..make_expected(None, None, Some(s("x")))
             },
-            "One or more parameter values were invalid: Value cannot be used when Exists is set to false".to_owned(),
+            format!("{PREFIX}Value cannot be used when Exists is false for Attribute: z"),
+        ),
+        (
+            ExpectedAttributeValue {
+                exists: Some(true),
+                ..make_expected(None, None, None)
+            },
+            format!("{PREFIX}Value must be provided when Exists is true for Attribute: z"),
         ),
         (
             make_expected(None, None, None),
-            "One or more parameter values were invalid: Value or ComparisonOperator must be specified".to_owned(),
+            format!("{PREFIX}Value must be provided when Exists is null for Attribute: z"),
         ),
         (
             make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x"))),
-            format!("{PREFIX}Value and AttributeValueList cannot be used together for Attribute: z"),
+            format!(
+                "{PREFIX}Value and AttributeValueList cannot be used together for Attribute: z"
+            ),
         ),
         (
             make_expected(Some("EQ"), None, None),
-            format!("{PREFIX}Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z"),
+            format!(
+                "{PREFIX}Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z"
+            ),
         ),
         (
             make_expected(None, Some(vec![s("x")]), None),
-            format!("{PREFIX}AttributeValueList can only be used with a ComparisonOperator for Attribute: z"),
+            format!(
+                "{PREFIX}AttributeValueList can only be used with a ComparisonOperator for Attribute: z"
+            ),
         ),
         (
             ExpectedAttributeValue {
                 exists: Some(true),
                 ..make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x")))
             },
-            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
+            format!(
+                "{PREFIX}Exists and ComparisonOperator cannot be used together for Attribute: z"
+            ),
         ),
     ];
     for a in &value_faults {
@@ -415,9 +432,8 @@ fn value_shorthand_without_comparison_operator() {
 
 /// A field fault in entry `z` gets the answer it gets alone when entry `a`
 /// holds a value nested 33 levels (measured 2026-12-14 on `PutItem`,
-/// `UpdateItem` and `DeleteItem`, each request twice). The service also
-/// answers `{"Exists": true}` with no `Value` first, which the engine
-/// does not refuse (#1077).
+/// `UpdateItem` and `DeleteItem`, each request twice), `{"Exists": true}`
+/// with no `Value` included (2026-12-24).
 #[test]
 fn a_field_fault_comes_ahead_of_a_deep_value_in_another_entry() {
     let mut deep = s("leaf");
@@ -437,6 +453,7 @@ fn a_field_fault_comes_ahead_of_a_deep_value_in_another_entry() {
     let faults = [
         exists(false, make_expected(None, None, Some(s("1")))),
         exists(true, make_expected(Some("EQ"), Some(vec![s("1")]), None)),
+        exists(true, make_expected(None, None, None)),
         make_expected(None, None, None),
         make_expected(None, Some(vec![s("1")]), None),
         make_expected(Some("EQ"), Some(vec![s("1")]), Some(s("1"))),
@@ -517,16 +534,18 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
     // checks of the values of a later entry. The service answered either
     // entry (2026-12-18, eight sends of each request per operation). A later
     // value of 32 maps or 32 lists passes the depth check, and the operator
-    // is refused. The service answered the enum text of the operator
-    // (2026-12-19, four sends of each request per operation), and the engine
-    // answers its own text (#1077).
+    // is refused with the enum text of the operator, as on the service
+    // (2026-12-19, four sends of each request per operation).
     let bob = || make_expected(None, None, Some(n("bob")));
     let (mut maps_32, mut lists_32) = (s("leaf"), s("leaf"));
     for _ in 0..32 {
         maps_32 = AttributeValue::M([("n".to_owned(), maps_32)].into());
         lists_32 = AttributeValue::L(vec![lists_32]);
     }
-    let unknown = "One or more parameter values were invalid: unknown ComparisonOperator: FOO";
+    let unknown = format!(
+        "1 validation error detected: {}",
+        unknown_operator("FOO", "a")
+    );
     for (op, later, shape, entry, want) in [
         ("FOO", "b", "N bob", bob(), number("bob")),
         ("FOO", "z", "N bob", bob(), number("bob")),
@@ -550,14 +569,14 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
             "b",
             "M32",
             make_expected(None, None, Some(maps_32)),
-            unknown.to_owned(),
+            unknown.clone(),
         ),
         (
             "FOO",
             "b",
             "L32",
             make_expected(None, None, Some(lists_32)),
-            unknown.to_owned(),
+            unknown.clone(),
         ),
     ] {
         let two = HashMap::from([
@@ -571,3 +590,14 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
         assert_eq!(got, want, "{op} beside {later}: {shape}");
     }
 }
+
+/// The enum text of an unknown `ComparisonOperator` in the entry `attr`.
+fn unknown_operator(op: &str, attr: &str) -> String {
+    format!(
+        "Value '{op}' at 'expected.{attr}.member.comparisonOperator' failed to satisfy constraint: \
+         Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+    )
+}
+
+#[path = "expected_field_tests.rs"]
+mod field_texts;
