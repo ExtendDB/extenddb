@@ -16,6 +16,11 @@ pub(crate) fn number_byte(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
 }
 
+/// The first byte of `body` after the whitespace [`Scan::token`] skips.
+pub(crate) fn first_token(body: &[u8]) -> Option<u8> {
+    Scan { body, at: 0 }.token()
+}
+
 /// A cursor over a request body, for [`skip_value`].
 struct Scan<'a> {
     body: &'a [u8],

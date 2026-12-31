@@ -115,7 +115,8 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither builds a tree; the first holds at most about six
+    // recurse, and so does a shallower one the parser refuses for an invalid
+    // UTF-8 byte or a lone surrogate escape in a string. Neither builds a tree; the first holds at most about six
     // copies of the body besides the caller's (the retry's copy and the
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a

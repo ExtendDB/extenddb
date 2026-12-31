@@ -236,5 +236,90 @@ def test_an_invalid_utf8_byte_names_its_offset(
     assert resp.status_code == 400, resp.text
     err = resp.json()
     assert err["__type"].endswith("#SerializationException"), resp.text
-    message = err.get("Message") or err.get("message")
-    assert message == f"malformed input around byte {len(prefix) + offset}", resp.text
+    assert err["Message"] == f"malformed input around byte {len(prefix) + offset}", (
+        resp.text
+    )
+
+
+def _deep(levels: int) -> bytes:
+    return b"[" * levels + b"]" * levels
+
+
+# Rows: the operation, the body, and the offset the message names, or None
+# for the refusal with no message. Each row went twice, signed, to the service
+# in us-east-1 on 2026-12-31. An escaped quote counts as written, in the bad
+# byte's own string and in an earlier one. A first value that is not an object
+# gets no message. Past the depth this server parses, the byte is still named.
+BODY_ROWS = {
+    "escaped-quotes-in-own-string": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"pk":{"S":"a\\"b\\"c\xffabc"}}}',
+        52,
+    ),
+    "escaped-quote-in-key-name": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"q\\"x":{"S":"ab\xffabc"}}}',
+        51,
+    ),
+    "escaped-quote-in-earlier-string": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a\\"","Key":{"pk":{"S":"ab\xffabc"}}}',
+        51,
+    ),
+    "escaped-quotes-in-both": (
+        "GetItem",
+        b'{"TableName":"noarev-2884-a\\"b","Key":{"pk":{"S":"xy\\"z\xff"}}}',
+        54,
+    ),
+    "white-space-before-the-object": (
+        "DescribeTable",
+        b'  {"TableName":"t\xff"}',
+        17,
+    ),
+    "array": ("GetItem", b'["a\xff"]', None),
+    "array-of-object": ("GetItem", b'[{"S":"a\xff"}]', None),
+    "array-after-number": ("GetItem", b'[1,"a\xff"]', None),
+    "array-describe-table": ("DescribeTable", b'["a\xff"]', None),
+    "table-name-then-5300-levels": (
+        "DescribeTable",
+        b'{"TableName":"edbv-2884-a-\xfft","X":' + _deep(5300) + b"}",
+        26,
+    ),
+    "table-name-then-20000-levels": (
+        "DescribeTable",
+        b'{"TableName":"edbv-2884-a-\xfft","X":' + _deep(20000) + b"}",
+        26,
+    ),
+    "key-then-5300-levels": (
+        "GetItem",
+        b'{"TableName":"oracle-2884-a","Key":{"pk":{"S":"a\xffb"}},"X":'
+        + _deep(5300)
+        + b"}",
+        48,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "operation, body, offset", list(BODY_ROWS.values()), ids=list(BODY_ROWS)
+)
+def test_the_offset_follows_the_body(dynamodb_client, operation, body, offset):
+    frozen = boto3.Session().get_credentials().get_frozen_credentials()
+    resp = signed_post(
+        dynamodb_client.meta.endpoint_url,
+        frozen.access_key,
+        frozen.secret_key,
+        dynamodb_client.meta.region_name,
+        operation,
+        body,
+        session_token=frozen.token,
+    )
+    assert resp.status_code == 400, resp.text
+    err = resp.json()
+    if offset is None:
+        assert err == {
+            "__type": "com.amazon.coral.service#SerializationException"
+        }, resp.text
+    else:
+        assert err["__type"].endswith("#SerializationException"), resp.text
+        assert err["Message"] == f"malformed input around byte {offset}", resp.text
