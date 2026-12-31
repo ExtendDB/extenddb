@@ -6,7 +6,9 @@
 Amazon DynamoDB reads a ConditionExpression or FilterExpression in written
 order and reports the first fault it meets: an undefined #name, an undefined
 :value, an operand of the wrong type, an unknown function, or a bare reserved
-word used as an attribute name. A syntax error comes before all of them. Each
+word used as an attribute name. A syntax error that ExtendDB words as the
+service does comes before all of them; for a shape the ExtendDB parser words
+its own way, the reserved word is still reported first. Each
 row was sent to DynamoDB twice in us-east-1 on 2026-12-25, as PutItem,
 UpdateItem, DeleteItem, Scan, Query and TransactWriteItems, and every send of a
 row got the same answer on every operation.

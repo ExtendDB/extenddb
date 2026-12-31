@@ -1,0 +1,5 @@
+### A reserved word in a condition or filter is reported in written order
+
+**What changed** (#1031). A reserved word used as an attribute name in a `ConditionExpression` or `FilterExpression` is now one fault among the others, and the first fault in written order is the one reported, as Amazon DynamoDB does (measured 2026-12-25). An undefined `#name` or `:value`, a wrong operand type, an unknown function, a list index out of range and a path with too many nesting levels come before a reserved word written after them. Before this change, ExtendDB checked every reserved word first. A reserved word is still reported before an expression that is nested too deep. Where the parser refuses text that DynamoDB words as a syntax error, or accepts, the reserved word is still reported first, as before.
+
+**Who is affected.** Clients and tests that send `PutItem`, `UpdateItem`, `DeleteItem`, `TransactWriteItems`, `Query` or `Scan` with a reserved word beside an earlier fault, and expect the reserved word message. Key conditions and projections are not affected. No migration or configuration change is required.

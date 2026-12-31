@@ -46,12 +46,18 @@ pub enum ConditionFault {
     /// Any other refusal: redundant parentheses, the nesting depth, a bare
     /// operand, a token the grammar has no rule for.
     Other(DynamoDbError),
+    /// A call that crosses the depth limit and is refused by its name.
+    /// `end` is the token index after the call's closing parenthesis, so a
+    /// caller can check the words written up to there first.
+    CallAtDepth { err: DynamoDbError, end: usize },
 }
 
 impl From<ConditionFault> for DynamoDbError {
     fn from(fault: ConditionFault) -> Self {
         match fault {
-            ConditionFault::Syntax(err) | ConditionFault::Other(err) => err,
+            ConditionFault::Syntax(err)
+            | ConditionFault::Other(err)
+            | ConditionFault::CallAtDepth { err, .. } => err,
         }
     }
 }
@@ -379,7 +385,12 @@ fn parse_operand(
             if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
                 *depth += 1;
                 if *depth > max_depth {
-                    check_condition_call_name(name, true, ExpressionKind::Condition)?;
+                    check_condition_call_name(name, true, ExpressionKind::Condition).map_err(
+                        |err| {
+                            let end = call_end(tokens, *pos + 1);
+                            ConditionFault::CallAtDepth { err, end }
+                        },
+                    )?;
                     return Err(validation_err(
                         "Invalid ConditionExpression: expression nesting depth exceeded",
                     ));
@@ -402,6 +413,25 @@ fn parse_operand(
             "Invalid ConditionExpression: expected attribute path or value placeholder",
         )),
     }
+}
+
+/// The token index after the parenthesis that closes the one at `open`, or
+/// the end of the tokens when it never closes.
+fn call_end(tokens: &[Token], open: usize) -> usize {
+    let mut level = 0usize;
+    for (i, token) in tokens.iter().enumerate().skip(open) {
+        match token {
+            Token::LParen => level += 1,
+            Token::RParen => {
+                level -= 1;
+                if level == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
 }
 
 fn parse_function_call(

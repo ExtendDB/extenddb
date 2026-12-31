@@ -10,8 +10,8 @@ use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
     UpdateAction, check_expression_size, check_expression_size_with,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
-    parse_condition_from, parse_key_condition_with_maps, parse_projection_from,
-    parse_translated_update, parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
+    parse_key_condition_with_maps, parse_projection_from, parse_translated_update,
+    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
     validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
     validate_update_semantics,
 };
@@ -119,7 +119,9 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-const DEPTH_EXCEEDED: &str = "expression nesting depth exceeded";
+fn is_redundant_parentheses(err: &DynamoDbError) -> bool {
+    matches!(err, DynamoDbError::ValidationException(msg) if msg.contains("redundant parentheses"))
+}
 
 /// Tokenize and parse a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
@@ -142,18 +144,29 @@ pub fn parse_condition_expr_with(
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
     tokenize_with_limit(expr, limits.max_expression_tokens)
         .and_then(|tokens| {
-            let parsed = match parse_condition_from(&tokens, expr, limits.max_expression_depth) {
-                Ok(parsed) => parsed,
-                // The service has no depth limit, so a reserved word anywhere
-                // comes before the refusal of the depth.
-                Err(DynamoDbError::ValidationException(msg))
-                    if limits.enforce_reserved_keywords && msg.ends_with(DEPTH_EXCEEDED) =>
-                {
-                    validate_no_reserved_words(&tokens)?;
-                    return Err(DynamoDbError::ValidationException(msg));
-                }
-                Err(err) => return Err(err),
-            };
+            let parsed =
+                match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
+                    Ok(parsed) => parsed,
+                    // A reserved word written up to the end of a call refused by
+                    // its name at the depth limit comes before that refusal.
+                    Err(ConditionFault::CallAtDepth { err, end }) => {
+                        if limits.enforce_reserved_keywords {
+                            validate_no_reserved_words(&tokens[..end])?;
+                        }
+                        return Err(err);
+                    }
+                    // The service words a syntax error itself, and it refuses
+                    // redundant parentheses while it parses. Any other parser text
+                    // is ExtendDB's own, and the service has no depth limit, so a
+                    // reserved word anywhere comes first (as on main).
+                    Err(ConditionFault::Other(err))
+                        if limits.enforce_reserved_keywords && !is_redundant_parentheses(&err) =>
+                    {
+                        validate_no_reserved_words(&tokens)?;
+                        return Err(err);
+                    }
+                    Err(fault) => return Err(fault.into()),
+                };
             Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
         })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
@@ -488,7 +501,7 @@ pub fn parse_key_condition_expr(
                 }
             }
             Err(ConditionFault::Syntax(err)) => return Err(err),
-            Err(ConditionFault::Other(_)) => {}
+            Err(ConditionFault::Other(_) | ConditionFault::CallAtDepth { .. }) => {}
         }
         parse_key_condition_with_maps(&tokens, expr, maps)
     })
@@ -846,6 +859,7 @@ mod tests {
             )])),
         );
         let deep = "NOT ".repeat(limits.max_expression_depth + 1);
+        let at_limit = "NOT ".repeat(limits.max_expression_depth);
         let paren = format!("{}a = :w{}", "(".repeat(100), ")".repeat(100));
         let rows = [
             ("name = :w", RESERVED_NAME),
@@ -865,6 +879,33 @@ mod tests {
             (
                 &format!("{deep}a = :w"),
                 "expression nesting depth exceeded",
+            ),
+            // The parser's own text for a shape the service words as a
+            // syntax error or accepts: main's answer, the reserved word.
+            ("a = :w AND name", RESERVED_NAME),
+            ("NOT name", RESERVED_NAME),
+            ("(name)", RESERVED_NAME),
+            ("name BETWEEN :w", RESERVED_NAME),
+            ("attribute_exists(name", RESERVED_NAME),
+            ("(name) = :w", RESERVED_NAME),
+            ("a = (name)", RESERVED_NAME),
+            ("(a) = :w AND name = :w", RESERVED_NAME),
+            ("contains((name), :w)", RESERVED_NAME),
+            ("a BETWEEN (name) AND :w", RESERVED_NAME),
+            // A call refused by its name where the depth limit is crossed:
+            // a reserved word up to the end of the call comes first.
+            (
+                &format!("name = :w AND {at_limit}foo(a) = :w"),
+                RESERVED_NAME,
+            ),
+            (&format!("{at_limit}foo(name) = :w"), RESERVED_NAME),
+            (
+                &format!("{at_limit}attribute_exists(a) = :w AND name = :w"),
+                "The function is not allowed to be used this way in an expression; function: attribute_exists",
+            ),
+            (
+                &format!("{at_limit}foo(a) = :w AND name = :w"),
+                "Invalid function name; function: foo",
             ),
         ];
         for (expr, want) in rows {
