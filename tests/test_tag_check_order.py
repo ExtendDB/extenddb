@@ -3,9 +3,11 @@
 
 """The order of the tag checks against the ARN checks and the table definition.
 
-TagResource and UntagResource check, in this order: the ARN prefix, the
-resource kind, the account, the partition, service and region of a stream ARN,
-the tag keys and values, a table ARN's table segment, partition, service and
+TagResource and UntagResource check, in this order: the ARN prefix, a
+ResourceArn over 1600 bytes, the resource kind, the account, on a stream ARN
+the length bounds of the ARN and the tag members
+(``test_tag_stream_lengths.py``), the partition, service and region of a
+stream ARN, the tag keys and values, a table ARN's table segment, partition, service and
 region, the table's existence, and last a key that reads ``aws:`` once U+017F
 is read as ``s``. CreateTable checks a member of the wrong JSON type first,
 then a TableName of bad length or outside the pattern, then a missing
