@@ -9,7 +9,8 @@ use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, UpdateTableInput,
+    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, TableStatus,
+    UpdateTableInput,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
@@ -171,7 +172,7 @@ impl CassandraEngine {
         };
 
         // Collect column updates for `tables`. These will be executed as a single
-        // LWT UPDATE ... IF EXISTS to avoid mixing plain/LWT writes on a row
+        // LWT UPDATE to avoid mixing plain/LWT writes on a row
         // created with IF NOT EXISTS. See ADR-0021.
         let mut table_cols: Vec<(&'static str, Value)> = Vec::new();
         // Separate plain batch for `indexes` (plain INSERT/DELETE, no LWT mixing issue).
@@ -554,6 +555,16 @@ impl CassandraEngine {
             );
         }
         outcome.map(|mut desc| {
+            // The description is read after the write, and a DeleteTable can
+            // claim the row in between. The request applied to a row that was
+            // not DELETING, which the service answers with its status then.
+            if desc.table_status == TableStatus::Deleting {
+                desc.table_status = if updating_until.is_some() {
+                    TableStatus::Updating
+                } else {
+                    TableStatus::Active
+                };
+            }
             answer_status(&mut desc, opens_window);
             desc
         })
@@ -620,9 +631,10 @@ impl CassandraEngine {
         }
 
         // Execute tables update as a single LWT, conditional on the values the
-        // request read (`tables_write_condition`), or IF EXISTS.
+        // request read (`tables_write_condition`).
         // This avoids mixing plain/LWT writes on the tables row (created with IF NOT EXISTS).
         if !table_cols.is_empty() {
+            crate::test_hooks::before_update_table_write(account_id).await;
             let warm_col = table_cols
                 .iter()
                 .position(|(col, _)| *col == "warm_throughput");
@@ -819,6 +831,7 @@ impl CassandraEngine {
                 }
                 return Err(StorageError::TableNotFound(input.table_name.clone()));
             }
+            crate::test_hooks::after_update_table_write(account_id).await;
         }
 
         // Execute indexes batch (plain INSERT/DELETE — no LWT mixing issue).
@@ -957,8 +970,10 @@ impl CassandraEngine {
 
     /// One attempt of `update_table`'s write of the `tables` row: `UPDATE ...
     /// SET` the columns of `set`, conditional on [`tables_write_condition`].
-    /// `true` when the write applied. Public for the direct tests, which run
-    /// it against a row that does not exist.
+    /// `true` when the write applied. `TableBeingDeleted` when it did not
+    /// apply because the row of table `table_id` is DELETING, as the
+    /// unapplied answer's columns show. Public for the direct tests, which run
+    /// it against a missing, a DELETING and an ACTIVE row.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn write_tables_row(
@@ -998,7 +1013,24 @@ impl CassandraEngine {
         let result =
             crate::cassandra_util::query_lwt(&self.session, &cql, QueryValues::SimpleValues(vals))
                 .await?;
-        crate::cassandra_util::lwt_applied(&result)
+        if crate::cassandra_util::lwt_applied(&result)? {
+            return Ok(true);
+        }
+        // An unapplied answer carries the row's condition columns, none when
+        // the row is gone.
+        let row = result
+            .response_body()
+            .map_err(|e| StorageError::Internal(format!("update_table response_body: {e}")))?
+            .into_rows()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(row) = row {
+            let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            let status: Option<String> = row.get_by_name("table_status").ok().flatten();
+            if id.as_deref() == Some(table_id) && status.as_deref() == Some("DELETING") {
+                return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+            }
+        }
+        Ok(false)
     }
 
     /// The refusal of a capacity change whose conditional write of the
@@ -1141,9 +1173,10 @@ fn on_demand_json(
 /// the `table_class_updates` a request that names a `TableClass` read: a
 /// class change that another request counted since fails the write.
 /// `on_demand_read` is the on-demand ceilings text the request read, when the
-/// write carries `on_demand_throughput`. With any of the five, the condition
-/// starts with `table_id = ?`. With none of them, the write is conditional on
-/// the row existing.
+/// write carries `on_demand_throughput`. With none of the five, the write is
+/// conditional on `table_id` alone. Every write also requires a status other
+/// than DELETING, so a DeleteTable claim that lands after the request read the
+/// row is not overwritten.
 fn tables_write_condition(
     table_id: &str,
     warm_read: Option<Option<&str>>,
@@ -1152,17 +1185,8 @@ fn tables_write_condition(
     transition_read: Option<Option<i64>>,
     class_read: Option<Option<&str>>,
 ) -> (String, Vec<Value>) {
-    let mut parts = Vec::new();
-    let mut values = Vec::new();
-    if warm_read.is_some()
-        || on_demand_read.is_some()
-        || stream_read.is_some()
-        || transition_read.is_some()
-        || class_read.is_some()
-    {
-        parts.push("table_id = ?");
-        values.push(Value::from(table_id));
-    }
+    let mut parts = vec!["table_id = ?", "table_status != 'DELETING'"];
+    let mut values = vec![Value::from(table_id)];
     if let Some(read) = warm_read {
         parts.push("warm_throughput = ?");
         values.push(crate::warm_throughput::condition_value(read));
@@ -1184,9 +1208,6 @@ fn tables_write_condition(
     if let Some(read) = class_read {
         parts.push("table_class_updates = ?");
         values.push(Value::from(read));
-    }
-    if parts.is_empty() {
-        return ("IF EXISTS".to_owned(), values);
     }
     (format!("IF {}", parts.join(" AND ")), values)
 }
@@ -1229,12 +1250,20 @@ mod tests {
     /// The condition of the `tables` write and the values it binds, in order,
     /// with neither a WarmThroughput nor a stream change, with each alone, and
     /// with both, and with on-demand ceilings and a capacity change. Every
-    /// case with a part is also conditional on `table_id`, bound first.
+    /// case is also conditional on `table_id`, bound first, and on a status
+    /// other than DELETING.
     #[test]
     fn the_tables_write_condition_binds_its_values_in_the_order_of_its_parts() {
-        assert_eq!(condition(None, None), ("IF EXISTS".to_owned(), vec![]));
+        assert_eq!(
+            condition(None, None),
+            (
+                "IF table_id = ? AND table_status != 'DELETING'".to_owned(),
+                vec![Value::from(TID)]
+            )
+        );
 
-        let warm_only = "IF table_id = ? AND warm_throughput = ?".to_owned();
+        let warm_only =
+            "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ?".to_owned();
         assert_eq!(
             condition(Some(Some(WARM)), None),
             (warm_only.clone(), vec![Value::from(TID), Value::from(WARM)])
@@ -1246,7 +1275,9 @@ mod tests {
 
         // On-demand ceilings bind the text read: null on a table created
         // without them.
-        let on_demand = "IF table_id = ? AND on_demand_throughput = ?".to_owned();
+        let on_demand =
+            "IF table_id = ? AND table_status != 'DELETING' AND on_demand_throughput = ?"
+                .to_owned();
         assert_eq!(
             condition_of(None, Some(Some(ODT)), None, None),
             (on_demand.clone(), vec![Value::from(TID), Value::from(ODT)])
@@ -1258,7 +1289,9 @@ mod tests {
         assert_eq!(
             condition_of(Some(Some(WARM)), Some(Some(ODT)), None, None),
             (
-                "IF table_id = ? AND warm_throughput = ? AND on_demand_throughput = ?".to_owned(),
+                "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ? \
+                 AND on_demand_throughput = ?"
+                    .to_owned(),
                 vec![Value::from(TID), Value::from(WARM), Value::from(ODT)]
             )
         );
@@ -1266,8 +1299,9 @@ mod tests {
         // A table created without a stream has both stream columns null, so
         // its first enable binds two nulls. `table_id` keeps a row that does
         // not exist from meeting the condition.
-        let stream_only =
-            "IF table_id = ? AND stream_specification = ? AND stream_label = ?".to_owned();
+        let stream_only = "IF table_id = ? AND table_status != 'DELETING' \
+             AND stream_specification = ? AND stream_label = ?"
+            .to_owned();
         assert_eq!(
             condition(None, Some((None, None))),
             (
@@ -1286,7 +1320,7 @@ mod tests {
         assert_eq!(
             condition(Some(Some(WARM)), Some((Some(SPEC), None))),
             (
-                "IF table_id = ? AND warm_throughput = ? AND stream_specification = ? \
+                "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ? AND stream_specification = ? \
                  AND stream_label = ?"
                     .to_owned(),
                 vec![
@@ -1300,7 +1334,8 @@ mod tests {
 
         // A capacity change binds the `status_transition_at` it read: null on
         // a table that never opened a window.
-        let window = "IF table_id = ? AND status_transition_at = ?".to_owned();
+        let window = "IF table_id = ? AND table_status != 'DELETING' AND status_transition_at = ?"
+            .to_owned();
         assert_eq!(
             condition_of(None, None, None, Some(None)),
             (window.clone(), vec![Value::from(TID), Value::Null])
@@ -1315,7 +1350,8 @@ mod tests {
 
         // A counted TableClass change binds the `table_class_updates` it
         // read: null on a table whose class never changed.
-        let class = "IF table_id = ? AND table_class_updates = ?".to_owned();
+        let class =
+            "IF table_id = ? AND table_status != 'DELETING' AND table_class_updates = ?".to_owned();
         for read in [None, Some("[1797000000]")] {
             assert_eq!(
                 tables_write_condition(TID, None, None, None, None, Some(read)),
