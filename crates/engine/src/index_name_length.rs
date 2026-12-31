@@ -53,18 +53,27 @@ pub fn check_read_index_name(body: &Value, scan: bool) -> Result<(), DynamoDbErr
 ///
 /// `ValidationException` with the service's text for the bound `name` breaks.
 pub fn check_index_name_length(name: &str) -> Result<(), DynamoDbError> {
+    match index_name_length_clause(name) {
+        None => Ok(()),
+        Some(clause) => Err(DynamoDbError::ValidationException(format!(
+            "1 validation error detected: {clause}"
+        ))),
+    }
+}
+
+/// The clause of an `IndexName` outside its length bounds, or `None`.
+pub(crate) fn index_name_length_clause(name: &str) -> Option<String> {
     let length = name.chars().count();
     let bound = if length < MIN {
         format!("greater than or equal to {MIN}")
     } else if length > MAX {
         format!("less than or equal to {MAX}")
     } else {
-        return Ok(());
+        return None;
     };
-    Err(DynamoDbError::ValidationException(format!(
-        "1 validation error detected: Value at 'IndexName' failed to satisfy constraint: \
-         Member must have length {bound}"
-    )))
+    Some(format!(
+        "Value at 'IndexName' failed to satisfy constraint: Member must have length {bound}"
+    ))
 }
 
 #[cfg(test)]
