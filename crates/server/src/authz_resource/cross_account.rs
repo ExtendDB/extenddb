@@ -346,8 +346,8 @@ fn answer(
 /// a value of another JSON type or a `B` text that DynamoDB does not decode,
 /// or for a batch over its total the first fault of its body. A batch over
 /// its total whose tables are in more than one account gets [`MIXED_ACCOUNTS`]
-/// in place of the total, unless the tables of one account pass it, as
-/// `check_mixed_account_item_counts` says. The ARN
+/// in place of the total, except as `check_mixed_account_item_counts` says
+/// for a batch where the tables of one account pass it. The ARN
 /// shape checks run as [`answer`] describes.
 pub(crate) async fn refuse(
     state: &AppState,

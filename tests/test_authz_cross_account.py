@@ -337,6 +337,22 @@ def test_a_batch_over_its_total_in_more_than_one_account(env, table, policy):
         code, msg = _error(lambda: d.batch_get_item(RequestItems=gets, ReturnConsumedCapacity="BAD"))
         assert code == "ValidationException", account
         assert msg.startswith("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'"), msg
+    # Measured 2026-12-31, 8 samples each: 12 bare names and 12 ARNs of the
+    # caller's account with 13 puts each, and 1 put in another account, got
+    # the total in 8 of 8, where the walk reaches it first in 23 of 25 orders.
+    # 2 tables of 13 puts and 1 other put got it in 2 of 6, a third of the
+    # orders, and ExtendDB gives the single account text.
+    far = f"arn:aws:dynamodb:{region}:{env['unknown']}:table/far"
+    mine = f"arn:aws:dynamodb:{region}:{env['caller']}:table/"
+    writes = {f"{own}{i}": [put] * 13 for i in range(12)}
+    writes.update({f"{mine}{own}{i}": [put] * 13 for i in range(12, 24)})
+    writes[far] = [put]
+    assert _error(lambda: d.batch_write_item(RequestItems=writes)) == (
+        "ValidationException",
+        "Too many items requested for the BatchWriteItem call",
+    )
+    writes = {own: [put] * 13, f"{own}2": [put] * 13, far: [put]}
+    assert _error(lambda: d.batch_write_item(RequestItems=writes)) == MIXED_ACCOUNTS
     t = f"arn:aws:dynamodb:{region}:{env['unknown']}:table/{table['name']}"
     other = {t: [put] * 13, t + "x": [put] * 13}
     assert _error(lambda: d.batch_write_item(RequestItems=other)) == (
