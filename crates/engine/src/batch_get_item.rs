@@ -110,9 +110,15 @@ pub(crate) fn check_request(
     bounds?;
 
     // An empty table name comes ahead of the projections, the duplicate keys
-    // and the numbers below (measured 2026-12-24).
+    // and the numbers below, and is listed with each empty AttributesToGet
+    // (measured 2026-12-24 and 2026-12-31).
     extenddb_core::validation::table_name_length::check_request_items_member_bound(
-        input.request_items.keys(),
+        input.request_items.iter().map(|(key, entry)| {
+            (
+                key,
+                entry.attributes_to_get.as_ref().is_some_and(Vec::is_empty),
+            )
+        }),
         limits.max_table_name_length,
     )?;
 

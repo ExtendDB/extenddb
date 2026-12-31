@@ -139,14 +139,17 @@ fn rows() -> Vec<(&'static str, Value, String)> {
             json!({ "RequestItems": { "": write(), "bad name!": write() } }),
             clauses(&[empty]),
         ),
-        // Behind an enum value outside its set, which the engine refuses
-        // while it reads the body. The server's table name gate answers the
-        // empty name first, as the service does.
+        // TransactWriteItems checks its member bounds before it reads the
+        // body, so the empty name comes ahead of an enum value outside its
+        // set, as the service answers it.
         (
             "TransactWriteItems",
             json!({ "TransactItems": [put("")], "ReturnConsumedCapacity": "BAD" }),
-            ENUM_FAULT.to_owned(),
+            clauses(&[put0]),
         ),
+        // Behind an enum value outside its set, which the engine refuses
+        // while it reads the body. The server's table name gate answers the
+        // empty name first, as the service does.
         (
             "BatchGetItem",
             json!({ "RequestItems": { "": keys() }, "ReturnConsumedCapacity": "BAD" }),
@@ -158,6 +161,18 @@ fn rows() -> Vec<(&'static str, Value, String)> {
             "BatchGetItem",
             json!({ "RequestItems": { "": { "Keys": [key()], "ProjectionExpression": "#z" } } }),
             clauses(&[empty]),
+        ),
+        // Listed with each empty AttributesToGet, after its entry's key
+        // (measured 2026-12-31).
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "": { "Keys": [key()], "AttributesToGet": [] },
+                "abc": { "Keys": [key()], "AttributesToGet": [] } } }),
+            clauses(&[
+                empty,
+                ("RequestItems..member.AttributesToGet", AT_LEAST_ONE),
+                ("RequestItems.abc.member.AttributesToGet", AT_LEAST_ONE),
+            ]),
         ),
         (
             "TransactWriteItems",

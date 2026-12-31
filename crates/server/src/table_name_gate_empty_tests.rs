@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::check_table_name_chars;
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 
 const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 const AT_MOST_1024: &str = "Member must have length less than or equal to 1024";
@@ -20,8 +21,18 @@ const ARN_AB: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/ab";
 /// A table ARN that the ARN rules refuse: its resource is not a table.
 const ARN_BACKUP: &str = "arn:aws:dynamodb:us-east-1:123456789012:backup/ab";
 
+/// The answer of the server's checks before authorization: for
+/// `TransactWriteItems` the engine's member check runs ahead of the gate, as
+/// in `authorize_request`.
 fn message(operation: &str, input: &Value) -> Option<String> {
-    match check_table_name_chars(operation, input, "123456789012", "us-east-1") {
+    let checked = if operation == "TransactWriteItems" {
+        extenddb_engine::check_transact_write_members(input, &LimitsConfig::default())
+    } else {
+        Ok(())
+    };
+    match checked
+        .and_then(|()| check_table_name_chars(operation, input, "123456789012", "us-east-1"))
+    {
         Ok(()) => None,
         Err(DynamoDbError::ValidationException(m)) => Some(m),
         Err(other) => panic!("unexpected error {other:?}"),
@@ -136,6 +147,22 @@ fn an_empty_request_items_key_comes_first_and_is_listed_with_long_keys() {
     }
 }
 
+/// Each empty `BatchGetItem` `AttributesToGet` is listed after its entry's
+/// key, beside an empty key only (measured 2026-12-31, each body twice).
+#[test]
+fn an_empty_attributes_to_get_is_listed_beside_an_empty_key() {
+    let entry = json!({ "Keys": [{ "pk": { "S": "a" } }], "AttributesToGet": [] });
+    let input = json!({ "RequestItems": { "": entry, "abc": entry } });
+    let want = clauses(&[
+        ("RequestItems.", AT_LEAST_ONE),
+        ("RequestItems..member.AttributesToGet", AT_LEAST_ONE),
+        ("RequestItems.abc.member.AttributesToGet", AT_LEAST_ONE),
+    ]);
+    assert_eq!(message("BatchGetItem", &input), want);
+    let input = json!({ "RequestItems": { "abc": entry } });
+    assert_eq!(message("BatchGetItem", &input), None);
+}
+
 /// With no empty name the gate answers as before: a key over 1024 characters
 /// alone goes on to the engine, and a name outside the pattern is refused
 /// with the pattern.
@@ -146,8 +173,6 @@ fn without_an_empty_name_the_gate_answers_as_before() {
         let input = json!({ "RequestItems": { long.as_str(): {} } });
         assert_eq!(message(operation, &input), None, "{operation}");
     }
-    let input = json!({ "TransactItems": [put(&long)] });
-    assert_eq!(message("TransactWriteItems", &input), None);
     let input = json!({ "TransactItems": [put("abc"), put("bad name!")] });
     let m = message("TransactWriteItems", &input).expect("refused");
     assert!(m.contains("regular expression pattern"), "{m}");
@@ -257,10 +282,6 @@ fn the_list_is_capped_takes_long_arns_and_waits_for_a_type_fault() {
     }
 
     let typed = [
-        (
-            "TransactWriteItems",
-            json!({ "TransactItems": [put(""), { "Put": { "TableName": 5, "Item": {} } }] }),
-        ),
         (
             "BatchGetItem",
             json!({ "RequestItems": { "": { "Keys": [{ "pk": { "S": "a" } }], "ConsistentRead": "x" } } }),

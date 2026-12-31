@@ -18,9 +18,12 @@
 //! An empty name gets the clause of the `TableName` member's lower bound,
 //! 1, at the member as the request names it (see below). In
 //! `TransactWriteItems`, `BatchGetItem` and `BatchWriteItem` it comes ahead of
-//! every other fault of the request's names, its enum members and its
-//! projections, after a value of another JSON type, and is listed with the
-//! names over 1024 characters, table ARNs included (measured 2026-12-24).
+//! every other fault of the request's names, its enum members, an unresolved
+//! projection placeholder and a mixed projection, and is listed with the
+//! names over 1024 characters, table ARNs included, and each empty
+//! `BatchGetItem` `AttributesToGet` (measured 2026-12-24 and 2026-12-31). In
+//! the batch operations it comes after a value the handler's typed read
+//! refuses (see `extenddb_engine::is_serialization_fault`).
 //! The other operations still look an empty name up (#2740), except `GetItem`
 //! and `PutItem`.
 //!
@@ -226,29 +229,41 @@ const MAX_MEMBER_CLAUSES: usize = 10;
 /// The `RequestItems` keys outside the `TableName` member's bounds, when one
 /// of them is empty: one `Value at 'RequestItems.<key>'` clause for each, a
 /// table ARN over 1024 characters included, at most [`MAX_MEMBER_CLAUSES`],
-/// the keys sorted, in `BatchGetItem` and `BatchWriteItem` alike. The service
-/// listed the keys in another order from one request to the next in both
-/// operations (measured 2026-12-24). With no empty key it passes, and
-/// [`validate_request_items_keys`] answers.
+/// the keys sorted, in `BatchGetItem` and `BatchWriteItem` alike. Each entry
+/// is `(key, empty AttributesToGet)`: a `BatchGetItem` entry with an empty
+/// `AttributesToGet` also gets `Value at 'RequestItems.<key>.member.AttributesToGet'`
+/// with the list's lower bound, after its key's clause. The service listed
+/// the entries in another order from one request to the next in both
+/// operations (measured 2026-12-24 and 2026-12-31). With no empty key it
+/// passes, and [`validate_request_items_keys`] answers.
 ///
 /// # Errors
 ///
-/// `ValidationException` listing each such key.
+/// `ValidationException` listing each such key and list.
 pub fn check_request_items_member_bound<'a>(
-    keys: impl IntoIterator<Item = &'a String>,
+    entries: impl IntoIterator<Item = (&'a String, bool)>,
     max: usize,
 ) -> Result<(), DynamoDbError> {
-    let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
-    if !keys.iter().any(|k| k.is_empty()) {
+    let mut entries: Vec<(&str, bool)> = entries
+        .into_iter()
+        .map(|(k, empty_list)| (k.as_str(), empty_list))
+        .collect();
+    if !entries.iter().any(|(k, _)| k.is_empty()) {
         return Ok(());
     }
-    keys.sort_unstable();
-    Err(member_error(keys.iter().filter_map(|k| {
-        Some((
-            format!("RequestItems.{k}"),
-            member_bound_clause(k, max, true)?,
-        ))
-    })))
+    entries.sort_unstable();
+    Err(member_error(entries.into_iter().flat_map(
+        |(k, empty_list)| {
+            let key = member_bound_clause(k, max, true).map(|c| (format!("RequestItems.{k}"), c));
+            let list = empty_list.then(|| {
+                (
+                    format!("RequestItems.{k}.member.AttributesToGet"),
+                    MEMBER_TOO_SHORT,
+                )
+            });
+            key.into_iter().chain(list)
+        },
+    )))
 }
 
 /// The service's message for members outside the `TableName` member's
@@ -308,7 +323,10 @@ pub fn validate_request_items_keys<'a>(
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
     let keys: Vec<&String> = keys.into_iter().collect();
-    check_request_items_member_bound(keys.iter().copied(), limits.max_table_name_length)?;
+    check_request_items_member_bound(
+        keys.iter().map(|k| (*k, false)),
+        limits.max_table_name_length,
+    )?;
     let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
     keys.sort_unstable();
     let over: Vec<&str> = keys

@@ -125,7 +125,7 @@
 
 use extenddb_core::error::{DynamoDbError, validation_error, validation_errors};
 use extenddb_core::validation::table_name_length::{
-    MAP_KEYS_NAME, TRANSACT_MEMBER_ORDER, count_clause, length_clause, transact_name_location,
+    MAP_KEYS_NAME, count_clause, length_clause, transact_name_location,
 };
 use serde_json::Value;
 
@@ -180,17 +180,8 @@ pub(crate) fn check_table_name_chars(
         "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            let bound = TRANSACT_MEMBER_ORDER;
-            // An empty name comes ahead of every other name fault, and of the
-            // enum members and the items the engine reads, but after a value
-            // of another JSON type (measured 2026-12-24).
-            if transact_names(input, &bound).any(|(_, _, name)| name.is_empty())
-                && !extenddb_engine::is_serialization_fault(operation, input)
-            {
-                transact_member_bound(input, &bound)?;
-            }
             check_transact_items(input, &subs, true, account_id).or_else(|e| {
-                transact_member_bound(input, &bound)?;
+                transact_member_bound(input, &subs)?;
                 Err(e)
             })
         }
@@ -495,11 +486,18 @@ fn check_request_items_keys(
         return Ok(());
     };
     // An empty key comes ahead of every other key fault, the enum members and
-    // the projections, with the service's bounds, but after a value of another
-    // JSON type (measured 2026-12-24).
+    // the projections, with the service's bounds, but after a value the
+    // handler's typed read refuses (measured 2026-12-24). Each empty
+    // BatchGetItem AttributesToGet is listed with it (measured 2026-12-31).
     if map.contains_key("") && !extenddb_engine::is_serialization_fault(operation, input) {
         extenddb_core::validation::table_name_length::check_request_items_member_bound(
-            map.keys(),
+            map.iter().map(|(key, entry)| {
+                let list = entry.get("AttributesToGet").and_then(Value::as_array);
+                (
+                    key,
+                    operation == "BatchGetItem" && list.is_some_and(Vec::is_empty),
+                )
+            }),
             NAME_BOUNDS.1,
         )?;
     }

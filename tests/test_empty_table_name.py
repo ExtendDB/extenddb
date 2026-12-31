@@ -9,13 +9,14 @@ with n counted from 0, and `RequestItems.` followed by the empty key. The
 fault comes ahead of a missing table, a name of 2 characters, a name outside
 the pattern, a table ARN of a bad length, an action with no operation, an
 unknown ReturnConsumedCapacity and a projection fault, and is listed with a
-name over 1024 characters. Measured in us-east-1 on 2026-12-24, each request
+name over 1024 characters and, in BatchGetItem, each empty AttributesToGet. Measured in us-east-1 on 2026-12-24, each request
 sent twice with the same answer, except that BatchGetItem and BatchWriteItem
 listed an empty key and a key over 1024 characters in either order, so the
 batch tests compare the clauses in any order. The members of one action come
 in the order ConditionCheck, Delete, Put, Update, and one message lists at
-most 10 clauses. A value of another JSON type comes first, as
-SerializationException.
+most 10 clauses. In the batch operations a value the handler's typed read
+refuses comes first, as SerializationException; that set differs from the
+service's (see crates/engine/src/serialization_fault.rs).
 """
 
 from __future__ import annotations
@@ -181,6 +182,28 @@ def test_batch_get_item_empty_name_comes_ahead_of_a_projection_fault_and_an_unkn
         RequestItems={"": GET_ENTRY}, ReturnConsumedCapacity="BAD")) == want
     assert refused(lambda: client.batch_write_item(
         RequestItems={"": WRITE_ENTRY}, ReturnConsumedCapacity="BAD")) == want
+
+
+def test_batch_get_item_empty_name_is_listed_with_each_empty_attributes_to_get(dynamodb_client_no_validation):
+    """Measured on 2026-12-31, each request sent twice; the service lists the
+    entries in either order."""
+    client = dynamodb_client_no_validation
+    empty_list = ("RequestItems..member.AttributesToGet", AT_LEAST_ONE)
+    rows = [
+        ({"": {"Keys": [KEY], "AttributesToGet": []}}, [empty_list]),
+        ({"": {"Keys": [KEY], "AttributesToGet": [], "ProjectionExpression": "a"}}, [empty_list]),
+        (
+            {"": {"Keys": [KEY]}, "abc": {"Keys": [KEY], "AttributesToGet": []}},
+            [("RequestItems.abc.member.AttributesToGet", AT_LEAST_ONE)],
+        ),
+        (
+            {"": {"Keys": [KEY], "AttributesToGet": []}, LONG: {"Keys": [KEY]}},
+            [empty_list, (f"RequestItems.{LONG}", AT_MOST_1024)],
+        ),
+    ]
+    for request_items, faults in rows:
+        want = clauses(("RequestItems.", AT_LEAST_ONE), *faults)
+        assert unordered(refused(lambda: client.batch_get_item(RequestItems=request_items))) == unordered(want)
 
 
 @pytest.mark.parametrize(

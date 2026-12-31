@@ -26,6 +26,16 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
     }
 }
 
+/// [`check_request_items_member_bound`] over `keys`, the ones in `empty_lists`
+/// with an empty `AttributesToGet`.
+fn bound(keys: &[&str], empty_lists: &[&str], max: usize) -> Option<String> {
+    let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+    message(check_request_items_member_bound(
+        keys.iter().map(|k| (k, empty_lists.contains(&k.as_str()))),
+        max,
+    ))
+}
+
 #[test]
 fn request_items_keys_pass_without_an_empty_key_and_are_listed_sorted_with_one() {
     let long = "a".repeat(1025);
@@ -33,23 +43,16 @@ fn request_items_keys_pass_without_an_empty_key_and_are_listed_sorted_with_one()
         "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
         "a".repeat(2000)
     );
-    let keys = |k: &[&str]| k.iter().map(|k| (*k).to_owned()).collect::<Vec<String>>();
+    assert_eq!(bound(&[&long, "ab"], &[], 255), None);
     assert_eq!(
-        message(check_request_items_member_bound(&keys(&[&long, "ab"]), 255)),
-        None
-    );
-    assert_eq!(
-        message(check_request_items_member_bound(
-            &keys(&[&long, "ab", ""]),
-            255
-        )),
+        bound(&[&long, "ab", ""], &[], 255),
         Some(clauses(&[
             ("RequestItems.", MEMBER_TOO_SHORT),
             (&format!("RequestItems.{long}"), MEMBER_TOO_LONG),
         ]))
     );
     assert_eq!(
-        message(check_request_items_member_bound(&keys(&[&arn, ""]), 255)),
+        bound(&[&arn, ""], &[], 255),
         Some(clauses(&[
             ("RequestItems.", MEMBER_TOO_SHORT),
             (&format!("RequestItems.{arn}"), MEMBER_TOO_LONG),
@@ -57,7 +60,7 @@ fn request_items_keys_pass_without_an_empty_key_and_are_listed_sorted_with_one()
     );
     // A deployment whose maximum is above 1024 can create the long name.
     assert_eq!(
-        message(check_request_items_member_bound(&keys(&[&long, ""]), 1100)),
+        bound(&[&long, ""], &[], 1100),
         Some(clauses(&[("RequestItems.", MEMBER_TOO_SHORT)]))
     );
 }
@@ -98,4 +101,41 @@ fn the_member_order_is_the_measured_one() {
         TRANSACT_MEMBER_ORDER,
         ["ConditionCheck", "Delete", "Put", "Update"]
     );
+}
+
+/// An empty `AttributesToGet` is listed after its entry's key clause, and
+/// only beside an empty key (measured 2026-12-31, each body twice).
+#[test]
+fn an_empty_attributes_to_get_is_listed_beside_an_empty_key() {
+    let long = "a".repeat(1025);
+    assert_eq!(bound(&["abc"], &["abc"], 255), None);
+    assert_eq!(
+        bound(&["", "abc"], &["", "abc"], 255),
+        Some(clauses(&[
+            ("RequestItems.", MEMBER_TOO_SHORT),
+            ("RequestItems..member.AttributesToGet", MEMBER_TOO_SHORT),
+            ("RequestItems.abc.member.AttributesToGet", MEMBER_TOO_SHORT),
+        ]))
+    );
+    assert_eq!(
+        bound(&["", &long], &[""], 255),
+        Some(clauses(&[
+            ("RequestItems.", MEMBER_TOO_SHORT),
+            ("RequestItems..member.AttributesToGet", MEMBER_TOO_SHORT),
+            (&format!("RequestItems.{long}"), MEMBER_TOO_LONG),
+        ]))
+    );
+    let names: Vec<String> = (0..10).map(|n| format!("t{n:02}")).collect();
+    let mut keys: Vec<&str> = names.iter().map(String::as_str).collect();
+    keys.push("");
+    let at: Vec<String> = names[..8]
+        .iter()
+        .map(|k| format!("RequestItems.{k}.member.AttributesToGet"))
+        .collect();
+    let mut want = vec![
+        ("RequestItems.", MEMBER_TOO_SHORT),
+        ("RequestItems..member.AttributesToGet", MEMBER_TOO_SHORT),
+    ];
+    want.extend(at.iter().map(|l| (l.as_str(), MEMBER_TOO_SHORT)));
+    assert_eq!(bound(&keys, &keys, 255), Some(clauses(&want)));
 }
