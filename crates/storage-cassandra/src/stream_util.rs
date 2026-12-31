@@ -308,8 +308,9 @@ pub struct StreamRecordIdentity {
 
 /// Build a CQL INSERT statement for a stream record to be included in a LOGGED BATCH.
 ///
-/// Returns `None` if no record should be written (both old and new items are absent,
-/// i.e. a delete of a non-existent item).
+/// Returns `None` if no record should be written: [`StreamEventName::of_write`]
+/// chooses no event, because both items are absent (a delete of a non-existent
+/// item) or the write left the item as it was.
 ///
 /// The statement comes with its [`UnstoredSequence`]. The caller keeps it until
 /// the batch that runs the statement returns.

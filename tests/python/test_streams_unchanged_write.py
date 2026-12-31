@@ -7,9 +7,6 @@ Amazon DynamoDB writes no stream record for a write whose item after the
 write equals the item before it, on every write path and every view type.
 Numbers compare by value, so `1.0` over `1` is no change. A change in list
 order or in an attribute's type is a change and records a MODIFY.
-
-These tests require an extenddb endpoint (DYNAMODB_ENDPOINT) because real
-DynamoDB uses a separate Streams endpoint.
 """
 
 from __future__ import annotations
@@ -22,11 +19,6 @@ import botocore.config
 import pytest
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
-
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("DYNAMODB_ENDPOINT", "").strip(),
-    reason="Streams tests require extenddb (DYNAMODB_ENDPOINT)",
-)
 
 ONE = {"N": "1"}
 
@@ -67,13 +59,19 @@ def _events_by_key(streams_client, stream_arn: str) -> dict[str, list[str]]:
 
 
 def _events_of(streams_client, stream_arn: str, expected: dict[str, list[str]]) -> dict[str, list[str]]:
-    """The events of each expected key, read again for up to 10 s while they differ."""
+    """The events of each expected key, read again for up to 10 s while they differ.
+
+    Once they match, they are read once more 5 s later, so a record that
+    arrives late on another shard is not missed.
+    """
     for _ in range(10):
         time.sleep(1)
         events = _events_by_key(streams_client, stream_arn)
         got = {key: events.get(key, []) for key in expected}
         if got == expected:
-            break
+            time.sleep(5)
+            events = _events_by_key(streams_client, stream_arn)
+            return {key: events.get(key, []) for key in expected}
     return got
 
 
@@ -141,6 +139,12 @@ def _writes(client, table: str) -> dict[str, list[str]]:
         "put-ss",
         {"s": {"SS": ["a", "b"]}},
         lambda k: _put(client, table, k, s={"SS": ["b", "a"]}),
+        unchanged,
+    )
+    row(
+        "put-bs",
+        {"s": {"BS": [b"a", b"b"]}},
+        lambda k: _put(client, table, k, s={"BS": [b"b", b"a"]}),
         unchanged,
     )
     row(
@@ -276,9 +280,9 @@ def test_a_write_that_leaves_the_item_as_it_was_records_nothing(
         BillingMode="PAY_PER_REQUEST",
         StreamSpecification={"StreamEnabled": True, "StreamViewType": view_type},
     )
-    stream_arn = resp["TableDescription"]["LatestStreamArn"]
-    wait_for_active(dynamodb_client, name)
     try:
+        stream_arn = resp["TableDescription"]["LatestStreamArn"]
+        wait_for_active(dynamodb_client, name)
         expected = _writes(dynamodb_client, name)
         got = _events_of(streams_client, stream_arn, expected)
         assert got == expected
@@ -296,9 +300,9 @@ def test_a_transaction_records_only_the_item_it_changed(dynamodb_client, streams
         BillingMode="PAY_PER_REQUEST",
         StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
     )
-    stream_arn = resp["TableDescription"]["LatestStreamArn"]
-    wait_for_active(dynamodb_client, name)
     try:
+        stream_arn = resp["TableDescription"]["LatestStreamArn"]
+        wait_for_active(dynamodb_client, name)
         for key in ("same", "changed"):
             _put(dynamodb_client, name, key, v=ONE)
         dynamodb_client.transact_write_items(
