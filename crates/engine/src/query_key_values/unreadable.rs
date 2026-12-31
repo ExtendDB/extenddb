@@ -142,10 +142,10 @@ fn null_value() -> Value {
 ///    the length of the table name of a table ARN, then names without an
 ///    expression (see [`names_without_expression`]), then the expression and
 ///    non-expression parameter mix, then values without an expression (see
-///    [`values_without_expression`]);
-/// 2a. a fault in `ExclusiveStartKey`, then the `Segment` and `TotalSegments`
-///    pairing (`validate_segment_pairing`), then an empty
-///    `ExpressionAttributeValues` map;
+///    [`values_without_expression`]), then a fault in `ExclusiveStartKey`,
+///    then the `Segment` and `TotalSegments` pairing
+///    (`validate_segment_pairing`), then an empty `ExpressionAttributeValues`
+///    map;
 /// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
