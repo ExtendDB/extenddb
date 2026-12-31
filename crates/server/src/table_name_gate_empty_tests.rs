@@ -30,9 +30,9 @@ fn message(operation: &str, input: &Value) -> Option<String> {
     } else {
         Ok(())
     };
-    match checked
-        .and_then(|()| check_table_name_chars(operation, input, "123456789012", "us-east-1"))
-    {
+    match checked.and_then(|()| {
+        check_table_name_chars(operation, input, "123456789012", "us-east-1", (3, 255))
+    }) {
         Ok(()) => None,
         Err(DynamoDbError::ValidationException(m)) => Some(m),
         Err(other) => panic!("unexpected error {other:?}"),

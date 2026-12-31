@@ -446,8 +446,10 @@ fn item_answer(
         return None;
     }
     let (values, conditions) = av_members(operation);
-    let ok = values.iter().all(|m| well_formed(input.get(*m), false))
-        && conditions.iter().all(|m| well_formed(input.get(*m), true));
+    let ok = values.iter().all(|m| well_formed(input.get(*m), None))
+        && conditions
+            .iter()
+            .all(|m| well_formed(input.get(*m), Some(*m)));
     if !ok {
         return None;
     }
@@ -495,29 +497,34 @@ fn av_members(operation: &str) -> (&'static [&'static str], &'static [&'static s
 }
 
 /// False when `member` is not absent, null or an object, or holds an
-/// AttributeValue that is not well formed (`av_ok`) at any depth. With
-/// `conditions`, each entry is an object and only its `Value` and the
-/// elements of its `AttributeValueList` are read, null counting as absent
-/// (measured 2026-12-31). Anything else the service answers in another way.
-fn well_formed(member: Option<&Value>, conditions: bool) -> bool {
+/// AttributeValue that is not well formed (`av_ok`) at any depth. With a
+/// `condition` member name, each entry is an object and only the values that
+/// member reads are checked, null counting as absent: `AttributeUpdates`
+/// reads `Value`, the three filters read `AttributeValueList`, `Expected`
+/// reads both (measured 2026-12-31). Anything else the service answers in
+/// another way.
+fn well_formed(member: Option<&Value>, condition: Option<&str>) -> bool {
     let entries = match member {
         None | Some(Value::Null) => return true,
         Some(Value::Object(entries)) => entries,
         Some(_) => return false,
     };
     entries.values().all(|v| {
-        if !conditions {
+        let Some(name) = condition else {
             return av_ok(v);
-        }
+        };
         let Some(c) = v.as_object() else {
             return false;
         };
-        let list = match c.get("AttributeValueList") {
-            None | Some(Value::Null) => true,
-            Some(Value::Array(l)) => l.iter().all(av_ok),
-            Some(_) => false,
-        };
-        list && c.get("Value").is_none_or(|v| v.is_null() || av_ok(v))
+        let list = name == "Expected" || name != "AttributeUpdates";
+        let value = name == "Expected" || name == "AttributeUpdates";
+        let list_ok = !list
+            || match c.get("AttributeValueList") {
+                None | Some(Value::Null) => true,
+                Some(Value::Array(l)) => l.iter().all(av_ok),
+                Some(_) => false,
+            };
+        list_ok && (!value || c.get("Value").is_none_or(|v| v.is_null() || av_ok(v)))
     })
 }
 
@@ -1107,6 +1114,51 @@ mod tests {
                 message(op, input.clone()).unwrap(),
                 expected,
                 "{op} {input}"
+            );
+        }
+    }
+
+    /// `AttributeUpdates` reads only `Value`, the filters only
+    /// `AttributeValueList`; `Expected` reads both.
+    #[test]
+    fn a_condition_member_reads_only_its_own_values() {
+        let z = json!({ "Z": "a" });
+        let k = json!({ "pk": { "S": "a" } });
+        let ok = json!({ "S": "a" });
+        let one_clause = [
+            (
+                "Scan",
+                json!({ "ScanFilter": { "x": { "Value": z, "AttributeValueList": [ok] } } }),
+            ),
+            (
+                "Query",
+                json!({ "KeyConditions": { "x": { "Value": z } }, "QueryFilter": { "x": { "Value": z } } }),
+            ),
+        ];
+        for (op, mut input) in one_clause {
+            input["TableName"] = json!("a!");
+            assert_eq!(
+                message(op, input.clone()).unwrap(),
+                one("a!", "tableName", SHORT),
+                "{op} {input}"
+            );
+        }
+        let update = json!({ "Key": k, "TableName": "a!",
+            "AttributeUpdates": { "x": { "Action": "PUT", "Value": ok, "AttributeValueList": "x" } } });
+        assert_eq!(
+            message("UpdateItem", update).unwrap(),
+            two("a!", PAT, SHORT)
+        );
+        let both_read = [
+            json!({ "Item": k, "Expected": { "x": { "Value": ok, "AttributeValueList": "x" } } }),
+            json!({ "Item": k, "Expected": { "x": { "Value": z } } }),
+        ];
+        for mut input in both_read {
+            input["TableName"] = json!("a!");
+            assert_eq!(
+                message("PutItem", input.clone()).unwrap(),
+                two("a!", SHORT, PAT),
+                "{input}"
             );
         }
     }
