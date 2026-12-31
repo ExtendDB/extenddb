@@ -14,10 +14,17 @@ id answered ResourceNotFoundException "Requested resource not found: Stream
 does not exist". ListStreams listed the stream. Once the table was ACTIVE,
 DescribeStream answered ENABLED with four shards, and the same
 GetShardIterator answered "Requested resource not found: Shard does not
-exist". A GetShardIterator sent while the table was CREATING kept answering
-"Stream does not exist" for 2 to 3 seconds after DescribeTable read ACTIVE
-(measured on 2026-12-28, two tables, three runs), so the test reads it again
-for up to ``AFTER_ACTIVE_S`` seconds.
+exist".
+
+The instant GetShardIterator moves from "Stream does not exist" to "Shard
+does not exist" varies. On 28 Dec 2026 (two tables, three runs) and on 31 Dec
+2026 (seven tables, polled every 0.1 s) it came 2 to 4 seconds after
+DescribeTable read ACTIVE, and the stream's own shard ids also got "Stream
+does not exist" until about then. On 29 Dec 2026 it came 1 to 3 seconds after
+CreateTable, while the table was still CREATING. Every run answered "Stream
+does not exist" in the first second after CreateTable, so the test sends that
+request first, and after ACTIVE it reads the request again for up to
+``AFTER_ACTIVE_S`` seconds.
 
 On ExtendDB the module holds the table CREATING for ``HELD_DELAY_S`` seconds
 through the control_plane_delay_seconds setting, which needs
@@ -109,8 +116,14 @@ def _while_creating(dynamodb_client, streams_client, name: str) -> dict:
             StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"},
         )
     arn = created["TableDescription"]["LatestStreamArn"]
+    iterator = _error(
+        lambda: streams_client.get_shard_iterator(
+            StreamArn=arn, ShardId=UNKNOWN_SHARD, ShardIteratorType="TRIM_HORIZON"
+        )
+    )
     return {
         "arn": arn,
+        "iterator": iterator,
         "plain": streams_client.describe_stream(StreamArn=arn)["StreamDescription"],
         "limit": streams_client.describe_stream(StreamArn=arn, Limit=1)["StreamDescription"],
         "limit 101": streams_client.describe_stream(StreamArn=arn, Limit=101)["StreamDescription"],
@@ -124,11 +137,6 @@ def _while_creating(dynamodb_client, streams_client, name: str) -> dict:
         "start": streams_client.describe_stream(
             StreamArn=arn, ExclusiveStartShardId=UNKNOWN_SHARD
         )["StreamDescription"],
-        "iterator": _error(
-            lambda: streams_client.get_shard_iterator(
-                StreamArn=arn, ShardId=UNKNOWN_SHARD, ShardIteratorType="TRIM_HORIZON"
-            )
-        ),
         "listed": [s["StreamArn"] for s in streams_client.list_streams(TableName=name)["Streams"]],
         "table": dynamodb_client.describe_table(TableName=name)["Table"]["TableStatus"],
     }

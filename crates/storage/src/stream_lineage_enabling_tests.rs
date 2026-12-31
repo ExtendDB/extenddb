@@ -8,8 +8,8 @@
 //! `ENABLED` with its shards.
 
 use super::*;
-use extenddb_core::types::StreamDescription;
 use crate::util::STREAM_DOES_NOT_EXIST;
+use extenddb_core::types::StreamDescription;
 
 const TID: &str = "0865b556-c8dd-433c-bb2a-f6a8fb6b6e65";
 const LABEL: &str = "2026-12-28T19:47:27.777";

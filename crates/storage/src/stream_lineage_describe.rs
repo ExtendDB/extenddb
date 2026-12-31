@@ -82,7 +82,9 @@ pub fn describe_stream(
 /// shard is not one of its own (measured 2026-10-24 for a shard of the table's
 /// other stream and for a well-formed shard id the account never had).
 /// An `ENABLING` stream gets [`crate::util::STREAM_DOES_NOT_EXIST`] for any
-/// shard id (measured in us-east-1 on 2026-12-28).
+/// shard id (measured in us-east-1 on 2026-12-28 and 2026-12-31, for the
+/// whole of `CREATING`; on 2026-12-29 the answer moved to
+/// [`crate::util::SHARD_DOES_NOT_EXIST`] 1 to 3 seconds after `CreateTable`).
 pub fn validate_shard(
     table: Option<&TableStreamRow>,
     label: &str,

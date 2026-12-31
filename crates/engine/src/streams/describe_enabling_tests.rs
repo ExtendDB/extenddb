@@ -23,6 +23,14 @@ const UNKNOWN_SHARD: &str = "shardId-00000001700000000000-00000000";
 /// `control_plane_delay_seconds`, so the table `Orders` stays `CREATING`.
 /// Returns the context and the table's stream ARN.
 async fn context_with_creating_stream() -> (OperationContext, String) {
+    let (ctx, arn, status) = context_with_stream("600").await;
+    assert_eq!(status, "CREATING");
+    (ctx, arn)
+}
+
+/// [`context_with_creating_stream`] with `delay` as
+/// `control_plane_delay_seconds`; also returns the created table's status.
+async fn context_with_stream(delay: &str) -> (OperationContext, String, Value) {
     let config = extenddb_storage_sqlite::SqliteConfig {
         path: ":memory:".to_owned(),
         pool_size: 1,
@@ -36,7 +44,7 @@ async fn context_with_creating_stream() -> (OperationContext, String) {
     .expect("an in-memory catalog opens");
     let catalog = components.catalog_store;
     catalog
-        .set_setting("control_plane_delay_seconds", "600")
+        .set_setting("control_plane_delay_seconds", delay)
         .await
         .expect("the delay is set");
     let account = catalog
@@ -57,12 +65,11 @@ async fn context_with_creating_stream() -> (OperationContext, String) {
     )
     .await
     .expect("the table is created");
-    assert_eq!(created["TableDescription"]["TableStatus"], "CREATING");
     let arn = created["TableDescription"]["LatestStreamArn"]
         .as_str()
         .expect("the table has a stream")
         .to_owned();
-    (ctx, arn)
+    (ctx, arn, created["TableDescription"]["TableStatus"].clone())
 }
 
 fn assert_enabling(answer: &Value, row: &str) {
@@ -96,4 +103,39 @@ async fn an_enabling_stream_serves_a_shard_filter_on_any_shard_id() {
         let answer = handle_describe_stream(body, &ctx).await.expect(&row);
         assert_enabling(&answer, &row);
     }
+}
+
+/// A `DISABLED` stream refuses both, as an `ENABLED` one does (measured in
+/// us-east-1 on 2026-12-31, two tables, two sends each, also on `DISABLING`).
+#[tokio::test]
+async fn a_disabled_stream_refuses_a_limit_above_100_and_an_unknown_parent() {
+    let (ctx, arn, status) = context_with_stream("0").await;
+    assert_eq!(status, "ACTIVE");
+    crate::handle_update_table(
+        json!({"TableName": "Orders", "StreamSpecification": {"StreamEnabled": false}}),
+        &ctx,
+    )
+    .await
+    .expect("the stream is disabled");
+    let status = handle_describe_stream(json!({"StreamArn": arn}), &ctx)
+        .await
+        .expect("plain");
+    assert_eq!(status["StreamDescription"]["StreamStatus"], "DISABLED");
+    let limit = handle_describe_stream(json!({"StreamArn": arn, "Limit": 101}), &ctx)
+        .await
+        .expect_err("Limit 101");
+    assert!(
+        limit
+            .to_string()
+            .contains("Limit cannot be greater than the maximum: 100"),
+        "{limit}"
+    );
+    let filter = json!({"Type": "CHILD_SHARDS", "ShardId": UNKNOWN_SHARD});
+    let unknown = handle_describe_stream(json!({"StreamArn": arn, "ShardFilter": filter}), &ctx)
+        .await
+        .expect_err("unknown parent");
+    assert!(
+        unknown.to_string().contains("Shard does not exist"),
+        "{unknown}"
+    );
 }
