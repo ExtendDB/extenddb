@@ -379,20 +379,31 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
 /// `ExpressionAttributeNames` entry, an empty `AttributeValue` or one with two
 /// types, and a `NULL` of false (measured 2026-12-24). A
 /// `SerializationException` stays first, and a fault in the
-/// `validation error detected` form stays as it is, because the service lists
-/// it beside the name fault in one message.
+/// `N validation error(s) detected:` form stays as it is, because the service
+/// lists it beside the name fault in one message. Only that prefix counts: a
+/// fault that quotes the phrase from the request does not (measured
+/// 2026-12-30).
 pub(crate) fn name_ahead_of_read_fault(
     fault: DynamoDbError,
     name_check: impl FnOnce() -> Result<(), DynamoDbError>,
 ) -> DynamoDbError {
     match fault {
-        DynamoDbError::ValidationException(ref msg)
-            if !msg.contains("validation error detected") =>
-        {
+        DynamoDbError::ValidationException(ref msg) if !is_fault_list(msg) => {
             name_check().err().unwrap_or(fault)
         }
         other => other,
     }
+}
+
+/// Whether `msg` is a list of constraint faults: it starts with `N validation
+/// error detected:` or `N validation errors detected:`.
+pub(crate) fn is_fault_list(msg: &str) -> bool {
+    msg.split_once(' ').is_some_and(|(count, rest)| {
+        !count.is_empty()
+            && count.bytes().all(|b| b.is_ascii_digit())
+            && (rest.starts_with("validation error detected:")
+                || rest.starts_with("validation errors detected:"))
+    })
 }
 
 /// `serde_json::from_value` of a request body, in one

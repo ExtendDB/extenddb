@@ -88,7 +88,12 @@ pub(crate) fn check_request(
     // The table and key counts: RequestItems not empty, at most 100 tables,
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
-    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
+    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body, limits);
+    // A value with no type or two types beside a name outside the member's
+    // bounds, or an empty `AttributesToGet`, gets the quoted form.
+    if let Some(fault) = request_limits::quoted_member_fault(&body, limits) {
+        return Err(fault);
+    }
     // Outside the counts, the answer of the server's check before
     // authorization, so a build without that check (developer mode, the
     // WebAssembly build) answers the same.
@@ -118,7 +123,11 @@ pub(crate) fn check_request(
         .map(|items| items.keys().cloned().collect())
         .unwrap_or_default();
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
+        Err(count) => {
+            request_limits::over_total("BatchGetItem", fault, &bounds, count, reread, || {
+                check_keys(&mut raw_keys.iter())
+            })
+        }
         Ok(()) => crate::name_ahead_of_read_fault(fault, || check_keys(&mut raw_keys.iter())),
     })?;
     bounds?;

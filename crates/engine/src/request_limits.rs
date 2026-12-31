@@ -49,8 +49,11 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
-    decode_padded_base64, is_base64_refusal, read_request,
+    BatchGetItemInput, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER,
+    decode_member, decode_padded_base64, is_base64_refusal, read_request,
+};
+use extenddb_core::validation::table_name_length::{
+    MAP_KEYS_MEMBER, member_clause, quoted_name_clauses,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -84,6 +87,115 @@ pub(crate) fn validation_refusal(mut parts: Vec<String>) -> DynamoDbError {
             parts.join("; ")
         ),
     })
+}
+
+/// A table of a `BatchGetItem` whose name or `AttributesToGet` the service
+/// refuses with the member's bounds, with the clause its name fails.
+pub(crate) struct BoundedTable<'a> {
+    table: &'a str,
+    name_bound: Option<&'static str>,
+    empty_attributes_to_get: bool,
+}
+
+/// The tables of a raw `BatchGetItem` body that fail a bound of the `TableName`
+/// member or hold an empty `AttributesToGet`, in name order (the service lists
+/// the tables of a body in an order of its own).
+pub(crate) fn batch_get_members<'a>(
+    body: &'a Value,
+    limits: &LimitsConfig,
+) -> Vec<BoundedTable<'a>> {
+    let mut members: Vec<BoundedTable<'a>> = body
+        .get("RequestItems")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(table, entry)| {
+            let member = BoundedTable {
+                table,
+                name_bound: member_clause(table, limits.max_table_name_length),
+                empty_attributes_to_get: entry
+                    .get("AttributesToGet")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty),
+            };
+            (member.name_bound.is_some() || member.empty_attributes_to_get).then_some(member)
+        })
+        .collect();
+    members.sort_unstable_by_key(|m| m.table);
+    members
+}
+
+/// Whether `fault`, a refusal of a read, is for a value with no type or with
+/// two types, which the service lists in the quoted form of its constraint
+/// messages (see [`quoted_member_fault`]).
+pub(crate) fn is_type_descriptor_fault(fault: &DynamoDbError) -> bool {
+    matches!(fault, DynamoDbError::ValidationException(text)
+        if [EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE].iter().any(|known| text.contains(known)))
+}
+
+/// The refusal of a `BatchGetItem` `body` that holds a value with no type or
+/// two types beside a table name outside the `TableName` member's bounds or an
+/// empty `AttributesToGet`. The service then lists those faults in the quoted
+/// form: the map-key constraint list of the member's bounds for the name, and
+/// `Value '[]' at 'requestItems.<table>.member.attributesToGet'`. A name of
+/// 1 to 2 or 256 to 1024 characters gets neither, so the `AttributesToGet`
+/// clause stands alone (measured 2026-12-30).
+pub(crate) fn quoted_member_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
+    let members = batch_get_members(body, limits);
+    if members.is_empty() {
+        return None;
+    }
+    let fault = read::<BatchGetItemInput>(Cow::Borrowed(body)).err()?;
+    if !is_type_descriptor_fault(&fault) {
+        return None;
+    }
+    let clauses = members.iter().flat_map(|m| {
+        let name = m.name_bound.map(|_| {
+            format!(
+                "Value '{}' at 'requestItems' failed to satisfy constraint: {MAP_KEYS_MEMBER}",
+                m.table
+            )
+        });
+        let projection = m.empty_attributes_to_get.then(|| {
+            format!(
+                "Value '[]' at 'requestItems.{}.member.attributesToGet' failed to satisfy \
+                 constraint: {AT_LEAST_ONE}",
+                m.table
+            )
+        });
+        [name, projection].into_iter().flatten()
+    });
+    Some(validation_refusal(clauses.collect()))
+}
+
+/// The clauses of a `GetItem` body that fails a bound of the `TableName`
+/// member or holds an empty `AttributesToGet`, or none. The service lists
+/// the `AttributesToGet` clause first, in the form of the member's bounds. With
+/// a value with no type or two types in the body (`quoted`) it lists the name
+/// clauses of [`quoted_name_clauses`] first and the `AttributesToGet` clause
+/// as `Value '[]' at 'attributesToGet'` (measured 2026-12-30).
+pub(crate) fn get_item_member_clauses(
+    name: Option<&str>,
+    empty_attributes_to_get: bool,
+    quoted: bool,
+    limits: &LimitsConfig,
+) -> Vec<String> {
+    if quoted {
+        let mut clauses = name.map_or_else(Vec::new, |n| quoted_name_clauses(n, limits));
+        if empty_attributes_to_get {
+            clauses.push(format!(
+                "Value '[]' at 'attributesToGet' failed to satisfy constraint: {AT_LEAST_ONE}"
+            ));
+        }
+        return clauses;
+    }
+    let projection = empty_attributes_to_get.then(|| {
+        format!("Value at 'AttributesToGet' failed to satisfy constraint: {AT_LEAST_ONE}")
+    });
+    let name = name
+        .and_then(|n| member_clause(n, limits.max_table_name_length))
+        .map(|bound| format!("Value at 'TableName' failed to satisfy constraint: {bound}"));
+    [projection, name].into_iter().flatten().collect()
 }
 
 /// The constraint a member the request does not carry fails.
@@ -256,6 +368,7 @@ fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> Dyn
 pub(crate) fn check_batch_counts(
     operation: &str,
     tables: &[(&str, Option<usize>)],
+    members: &[BoundedTable<'_>],
 ) -> Result<(), DynamoDbError> {
     let get = operation == "BatchGetItem";
     let limit = batch_limit(operation);
@@ -280,18 +393,31 @@ pub(crate) fn check_batch_counts(
         // the tables in a different order from one send to the next
         // (measured 2026-11-20). The cap also bounds the clauses this
         // formats for a request of many tables.
+        //
+        // A table name outside the `TableName` member's bounds and an empty
+        // `AttributesToGet` fail here too, each before the key count of the
+        // same table (measured 2026-12-30).
         let failed: Vec<String> = over
             .then(|| format!("Value at 'RequestItems' failed to satisfy constraint: {too_many}"))
             .into_iter()
-            .chain(tables.iter().filter_map(|&(t, count)| {
-                let bound = if outside(count)? == 0 {
-                    AT_LEAST_ONE
-                } else {
-                    &too_many
-                };
-                Some(format!(
-                    "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: {bound}"
-                ))
+            .chain(tables.iter().flat_map(|&(t, count)| {
+                let member = members.iter().find(|m| m.table == t);
+                let name = member.and_then(|m| m.name_bound).map(|bound| {
+                    format!("Value at 'RequestItems.{t}' failed to satisfy constraint: {bound}")
+                });
+                let projection = member.filter(|m| m.empty_attributes_to_get).map(|_| {
+                    format!(
+                        "Value at 'RequestItems.{t}.member.AttributesToGet' failed to satisfy \
+                         constraint: {AT_LEAST_ONE}"
+                    )
+                });
+                let keys = outside(count).map(|n| {
+                    let bound = if n == 0 { AT_LEAST_ONE } else { &too_many };
+                    format!(
+                        "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: {bound}"
+                    )
+                });
+                [name, projection, keys].into_iter().flatten()
             }))
             .take(MAX_PARTS)
             .collect();
@@ -384,7 +510,12 @@ pub fn check_request_item_counts(
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
-            let (bounds, total) = raw_checks(operation, body);
+            if operation == "BatchGetItem"
+                && let Some(fault) = quoted_member_fault(body, limits)
+            {
+                return Err(fault);
+            }
+            let (bounds, total) = raw_checks(operation, body, limits);
             bounds.map_err(|count| type_fault(operation, body).unwrap_or(count))?;
             if let Err(count) = total {
                 // The body is read in place, so no second copy of it is made
@@ -409,6 +540,7 @@ pub fn check_request_item_counts(
 pub(crate) fn raw_checks(
     operation: &str,
     body: &Value,
+    limits: &LimitsConfig,
 ) -> (Result<(), DynamoDbError>, Result<(), DynamoDbError>) {
     let Some(map) = body.get("RequestItems").and_then(Value::as_object) else {
         return (Ok(()), Ok(()));
@@ -428,7 +560,16 @@ pub(crate) fn raw_checks(
         })
         .collect();
     let total = check_batch_total(operation, tables.iter().filter_map(|t| t.1));
-    (check_batch_counts(operation, &tables), total)
+    // The service lists the tables in an order of its own, so they are listed
+    // sorted for a stable message.
+    let mut tables = tables;
+    tables.sort_unstable_by_key(|t| t.0);
+    let members = if operation == "BatchGetItem" {
+        batch_get_members(body, limits)
+    } else {
+        Vec::new()
+    };
+    (check_batch_counts(operation, &tables, &members), total)
 }
 
 /// `body` read as `T` in one [`read_request`], as `crate::read_body` reads
@@ -448,7 +589,8 @@ pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, Dynam
 /// service reads the values again in request order, and `reread` is the
 /// first fault of that read ([`reread_fault`]). That fault answers when it is
 /// a `B` text the service does not read, or when the deserializer refused a
-/// `B` text with no message. With no such fault, the bounds or the count
+/// `B` text with no message. A table name of a bad length answers ahead of
+/// any other fault of the read, as `name_ahead_of_read_fault` says. With no such fault, the bounds or the count
 /// answer a `B` text refused with no message, and two type descriptors in a
 /// `BatchWriteItem` (#2406). Any other fault keeps its text.
 pub(crate) fn over_total(
@@ -457,6 +599,7 @@ pub(crate) fn over_total(
     bounds: &Result<(), DynamoDbError>,
     count: &DynamoDbError,
     reread: Option<String>,
+    name_check: impl FnOnce() -> Result<(), DynamoDbError>,
 ) -> DynamoDbError {
     let no_message =
         matches!(&fault, DynamoDbError::SerializationException(text) if text.is_empty());
@@ -467,7 +610,7 @@ pub(crate) fn over_total(
             crate::serialization_exception(text)
         }
         _ if no_message || two_types => bounds.clone().err().unwrap_or_else(|| count.clone()),
-        _ => fault,
+        _ => crate::name_ahead_of_read_fault(fault, name_check),
     }
 }
 
@@ -1059,7 +1202,7 @@ mod tests {
         // The quoted map lists the tables in name order, whatever order they
         // come in.
         let (_, _, expected) = bw(&[("a", 1), ("b", 26)], &[MAP_VALUE]);
-        let got = check_batch_counts("BatchWriteItem", &[("b", Some(26)), ("a", Some(1))]);
+        let got = check_batch_counts("BatchWriteItem", &[("b", Some(26)), ("a", Some(1))], &[]);
         assert_eq!(message(got), expected);
     }
 

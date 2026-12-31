@@ -20,6 +20,7 @@ use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
+use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
@@ -49,11 +50,34 @@ pub async fn handle_get_item(
         .get("TableName")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // An empty `AttributesToGet`, and a name that is empty or over 1024
+    // characters, are refused ahead of every other fault of the body but a
+    // `SerializationException`, in a message that lists them together
+    // (measured 2026-12-30).
+    let empty_attributes = body
+        .get("AttributesToGet")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let member_refusal = |name: Option<&str>, quoted: bool| {
+        let clauses =
+            request_limits::get_item_member_clauses(name, empty_attributes, quoted, &ctx.limits);
+        (!clauses.is_empty()).then(|| request_limits::validation_refusal(clauses))
+    };
     let input: GetItemInput = crate::read_body(body).map_err(|e| {
-        crate::name_ahead_of_read_fault(crate::deserialize_error(e), || {
-            raw_name.as_deref().map_or(Ok(()), check_name)
-        })
+        let fault = crate::deserialize_error(e);
+        let quoted = request_limits::is_type_descriptor_fault(&fault);
+        let listed = matches!(&fault, DynamoDbError::ValidationException(msg)
+            if !crate::is_fault_list(msg));
+        match member_refusal(raw_name.as_deref(), quoted) {
+            Some(refusal) if quoted || listed => refusal,
+            _ => crate::name_ahead_of_read_fault(fault, || {
+                raw_name.as_deref().map_or(Ok(()), check_name)
+            }),
+        }
     })?;
+    if let Some(refusal) = member_refusal(Some(&input.table_name), false) {
+        return Err(refusal);
+    }
     check_name(&input.table_name)?;
 
     // A number the service cannot read in the key is reported ahead of the

@@ -10,13 +10,15 @@
 //! `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems` answered
 //! `SerializationException` for a short name beside a member of the wrong
 //! type (measured 2026-11-18). So the handlers run these checks after the
-//! request is read and before the first lookup. A name outside the pattern is
+//! request is read and before the first lookup, and `GetItem` and
+//! `BatchGetItem` also on the raw body when the read fails (see
+//! `name_ahead_of_read_fault` in the engine). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
 //!
 //! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! leave to the code after them, except in `GetItem`, `BatchGetItem` and `PutItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -82,7 +84,7 @@ pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to
 
 /// The constraint list of a `BatchWriteItem` `RequestItems` key over the
 /// member's bound (measured 2026-12-03).
-const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
+pub const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 1024, \
     Member must have length greater than or equal to 1]";
 
@@ -218,14 +220,49 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
 /// `ValidationException` for a name outside the member's bounds or one that
 /// [`validate_table_name`] refuses.
 pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
-    let constraint = if name.is_empty() {
-        MEMBER_TOO_SHORT
-    } else if over_member_bound(name, limits.max_table_name_length) {
-        MEMBER_TOO_LONG
+    match member_clause(name, limits.max_table_name_length) {
+        Some(constraint) => Err(member_error([("TableName".to_owned(), constraint)])),
+        None => validate_table_name(name, limits),
+    }
+}
+
+/// The clause of the `TableName` member's bounds that `name` fails, with `max`
+/// the deployment's maximum, or `None`. A table ARN passes.
+#[must_use]
+pub fn member_clause(name: &str, max: usize) -> Option<&'static str> {
+    if name.is_empty() {
+        Some(MEMBER_TOO_SHORT)
+    } else if over_member_bound(name, max) {
+        Some(MEMBER_TOO_LONG)
     } else {
-        return validate_table_name(name, limits);
+        None
+    }
+}
+
+/// The clauses of a name of a bad length in the form the service gives when
+/// the body also holds a value with no type or two types: `Value '<name>' at
+/// 'tableName'`, with the 3 to 255 clause, the pattern clause as well for an
+/// empty name, and the 1024 clause for a name over the member's bound
+/// (measured 2026-12-30). A table ARN and a name within the bounds give none.
+#[must_use]
+pub fn quoted_name_clauses(name: &str, limits: &LimitsConfig) -> Vec<String> {
+    let clause = |constraint: &str| {
+        format!("Value '{name}' at 'tableName' failed to satisfy constraint: {constraint}")
     };
-    Err(member_error([("TableName".to_owned(), constraint)]))
+    if over_member_bound(name, limits.max_table_name_length) {
+        return vec![clause(MEMBER_TOO_LONG)];
+    }
+    if name.starts_with("arn:") {
+        return Vec::new();
+    }
+    let mut clauses: Vec<String> = length_clause(name, table_name_bounds(limits))
+        .map(clause)
+        .into_iter()
+        .collect();
+    if name.is_empty() {
+        clauses.push(clause(PATTERN_CLAUSE));
+    }
+    clauses
 }
 
 /// A `RequestItems` key of a bad length in `operation`, `BatchGetItem` or
