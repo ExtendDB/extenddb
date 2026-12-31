@@ -622,6 +622,18 @@ async fn a_null_tag_is_refused_among_the_tag_checks() {
             create(json!({"TableClass": "BAD", "GlobalSecondaryIndexes": [null]})),
             class,
         ),
+        (
+            create(json!({"Tags": [{"Key": "k"}, null], "TableClass": "BAD"})),
+            "The Tag Value provided is invalid, Value: null",
+        ),
+        (
+            create(json!({"Tags": [{"Value": "v"}, null], "TableClass": "BAD"})),
+            "The Tag Key provided is invalid, Key: null",
+        ),
+        (
+            create(json!({"TableClass": "BAD", "Tags": [{"Key": "k"}]})),
+            "The Tag Value provided is invalid, Value: null",
+        ),
     ] {
         let (operation, body) = body;
         let shown = body.to_string();
@@ -652,6 +664,22 @@ async fn a_null_tag_is_refused_among_the_tag_checks() {
         matches!(answer, Err(DynamoDbError::SerializationException(_))),
         "{answer:?}"
     );
+    // A member the typed read skips, of the wrong JSON type, answers ahead of
+    // the null tag in either order (measured 2026-12-31).
+    for skipped in [
+        json!({"GlobalTableSettingsReplicationMode": 5, "Tags": [null]}),
+        json!({"Tags": [null], "GlobalTableSettingsReplicationMode": 5}),
+        json!({"SSESpecification": "x", "Tags": [null]}),
+    ] {
+        let (_, body) = create(skipped);
+        let answer = dispatch("CreateTable", body, &ctx, "")
+            .await
+            .map(|r| r.body);
+        assert!(
+            matches!(answer, Err(DynamoDbError::SerializationException(_))),
+            "{answer:?}"
+        );
+    }
     // TagResource answers it ahead of the table lookup.
     let missing = "arn:aws:dynamodb:us-east-1:000000000000:table/missing";
     for (tags, expected) in [
@@ -659,6 +687,14 @@ async fn a_null_tag_is_refused_among_the_tag_checks() {
         (
             json!([{"Key": "k!", "Value": "v"}, null]),
             "The Tag Key provided is invalid, Key: k!",
+        ),
+        (
+            json!([{"Key": "k"}]),
+            "The Tag Value provided is invalid, Value: null",
+        ),
+        (
+            json!([{"Value": "v"}]),
+            "The Tag Key provided is invalid, Key: null",
         ),
     ] {
         let body = json!({"ResourceArn": missing, "Tags": tags});

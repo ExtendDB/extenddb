@@ -454,6 +454,12 @@ fn scalar_text(value: &Value, target: &str) -> String {
     format!("{kind}_VALUE cannot be converted to {target}")
 }
 
+/// The `SerializationException` of the first member of the wrong JSON type in
+/// a `CreateTable` body, whether or not the typed read checks it.
+pub(crate) fn create_table_type_fault(body: &Value) -> Option<DynamoDbError> {
+    find_faults(body, &[TABLE, CREATE_TABLE]).first()
+}
+
 /// The [`Faults`] of `body` against `model`.
 fn find_faults(body: &Value, model: &[&[(&str, Shape)]]) -> Faults {
     let mut faults = Faults::default();

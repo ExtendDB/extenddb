@@ -157,11 +157,12 @@ def table(dynamodb_client):
 
 @pytest.mark.parametrize("exists", [True, False], ids=["existing", "missing"])
 @pytest.mark.parametrize("members,message", UPDATE)
-def test_update_table_refuses_ahead_of_the_table(dynamodb_client, table, exists, members, message):
-    name = table if exists else f"extenddb-test-{uuid.uuid4().hex[:12]}"
-    _refused(client_post(dynamodb_client, "UpdateTable", {"TableName": name, **members}), message)
-    if exists:
-        described = dynamodb_client.describe_table(TableName=table)["Table"]
+def test_update_table_refuses_ahead_of_the_table(dynamodb_client, exists, members, message):
+    # Each row gets its own table, so a row that writes cannot fail the rows after it.
+    with scoped_table(dynamodb_client) as existing:
+        name = existing if exists else f"extenddb-test-{uuid.uuid4().hex[:12]}"
+        _refused(client_post(dynamodb_client, "UpdateTable", {"TableName": name, **members}), message)
+        described = dynamodb_client.describe_table(TableName=existing)["Table"]
         assert described.get("BillingModeSummary", {}).get("BillingMode") == "PAY_PER_REQUEST", described
         assert "StreamSpecification" not in described, described
 
@@ -179,6 +180,16 @@ NULL_TAG = [
                  id="bad-key-then-null"),
     pytest.param([{"Key": "k", "Value": "v"}, {"Key": "k", "Value": "v"}, None],
                  "Duplicate Tag Keys provided as input: Duplicate Tag Key found k", id="repeated-key-then-null"),
+    pytest.param([{"Key": "k"}, None], "The Tag Value provided is invalid, Value: null", id="no-value-then-null"),
+    pytest.param([{"Value": "v"}, None], "The Tag Key provided is invalid, Key: null", id="no-key-then-null"),
+    pytest.param([{"Key": "k"}], "The Tag Value provided is invalid, Value: null", id="no-value"),
+    pytest.param([{"Key": "k", "Value": None}], "The Tag Value provided is invalid, Value: null", id="null-value"),
+    pytest.param([{}], "The Tag Key provided is invalid, Key: null", id="empty-tag"),
+    pytest.param([{"Key": "k!"}], "The Tag Key provided is invalid, Key: k!", id="bad-key-no-value"),
+    pytest.param([{"Key": "k", "Value": "v"}, {"Key": "k"}],
+                 "The Tag Value provided is invalid, Value: null", id="repeated-key-no-value"),
+    pytest.param([{"Key": "k", "Value": "v!"}, {"Value": "v"}],
+                 "The Tag Value provided is invalid, Value: v!", id="bad-value-then-no-key"),
 ]
 
 
@@ -201,6 +212,20 @@ def test_a_null_tag_is_refused_among_the_tag_checks(dynamodb_client, table, tags
     for resource in (arn, missing):
         _invalid(client_post(dynamodb_client, "TagResource", {"ResourceArn": resource, "Tags": tags}), message)
     assert dynamodb_client.list_tags_of_resource(ResourceArn=arn).get("Tags", []) == []
+
+
+@pytest.mark.parametrize("skipped", [
+    pytest.param({"GlobalTableSettingsReplicationMode": 5}, id="replication-mode-number"),
+    pytest.param({"SSESpecification": "x"}, id="sse-string"),
+])
+def test_a_skipped_member_of_the_wrong_type_answers_ahead_of_a_null_tag(dynamodb_client, skipped):
+    # Either order (measured 2026-12-31).
+    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    for members in ({**skipped, "Tags": [None]}, {"Tags": [None], **skipped}):
+        status, body = client_post(dynamodb_client, "CreateTable", _create(name, **members))
+        assert status == 400, body
+        assert body.get("__type", "").endswith("#SerializationException"), body
+    assert name not in dynamodb_client.list_tables()["TableNames"]
 
 
 def test_a_null_index_entry_leaves_the_table_class_answer(dynamodb_client):
@@ -304,3 +329,14 @@ def test_a_caller_with_no_policy_gets_the_read_refusal(denied_caller, operation,
     region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
     resp = signed_post(endpoint, access_key, secret_key, region, operation, body)
     _refused((resp.status_code, resp.json()), message)
+
+
+def test_a_lone_wrong_type_member_waits_for_authorization(denied_caller):
+    # Only a read-through member answers ahead of authorization. DynamoDB answers a
+    # lone BillingMode of 5 with SerializationException here too (#3126).
+    endpoint, (access_key, secret_key) = denied_caller
+    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    body = _create("extenddb-test-denied", BillingMode=5)
+    resp = signed_post(endpoint, access_key, secret_key, region, "CreateTable", body)
+    assert resp.status_code == 400, resp.text
+    assert resp.json().get("__type", "").endswith("#AccessDeniedException"), resp.text

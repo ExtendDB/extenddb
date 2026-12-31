@@ -313,13 +313,15 @@ pub async fn handle_tag_resource(
 ) -> Result<Value, DynamoDbError> {
     crate::check_read_through_members("TagResource", &body)?;
     // The tags in request order, a null entry included, which the typed read
-    // would refuse. The service answers them after the ARN shape and account
+    // would refuse, and an entry without a Key or Value. The service answers them after the ARN shape and account
     // and ahead of the table lookup (measured 2026-12-30).
     let tags_checked = validate_tags_member(&body);
     if tags_checked.is_err()
         && let Some(Value::Array(tags)) = body.get_mut("Tags")
     {
-        tags.retain(|tag| !tag.is_null());
+        tags.retain(|tag| {
+            <extenddb_core::types::Tag as serde::Deserialize>::deserialize(tag).is_ok()
+        });
     }
     let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 

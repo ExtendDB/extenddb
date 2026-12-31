@@ -64,10 +64,15 @@ pub async fn handle_create_table(
     // the null among the tag checks below, after a later member of the wrong
     // JSON type and a missing TableName (measured 2026-12-30).
     let tags_checked = validate_tags_member(&body);
-    if tags_checked.is_err()
-        && let Some(Value::Array(tags)) = body.get_mut("Tags")
-    {
-        tags.retain(|tag| !tag.is_null());
+    if tags_checked.is_err() {
+        // A member of the wrong JSON type that the typed read skips answers
+        // ahead of the tag, in either order (measured 2026-12-30).
+        if let Some(fault) = crate::nested_enums::create_table_type_fault(&body) {
+            return Err(fault);
+        }
+        if let Some(Value::Array(tags)) = body.get_mut("Tags") {
+            tags.retain(|tag| !tag.is_null());
+        }
     }
     let parsed = match CreateTableInput::deserialize(&body).map_err(input_error) {
         Err(DynamoDbError::SerializationException(msg)) if is_type_fault(&msg) => {
