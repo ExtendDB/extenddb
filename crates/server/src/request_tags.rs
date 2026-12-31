@@ -90,8 +90,19 @@ pub(crate) fn tag_condition_keys(
 ///
 /// `ValidationException` for the first key or value outside the grammar.
 pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
-    use serde::Deserialize;
     refuse_empty_tag_list(operation, input)?;
+    validate_tag_contents(operation, input)
+}
+
+/// [`validate_request_tags`] without the empty-list refusal, for an ARN of
+/// another account, which the service answers with `AccessDeniedException`
+/// before it reads the list.
+///
+/// # Errors
+///
+/// `ValidationException` for the first key or value outside the grammar.
+pub(crate) fn validate_tag_contents(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
+    use serde::Deserialize;
     match operation {
         "TagResource" => validate_tags_member(input),
         "UntagResource" => match input.get("TagKeys").map(Vec::<String>::deserialize) {

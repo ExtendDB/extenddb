@@ -159,7 +159,41 @@ def test_an_earlier_arn_check_comes_first(
     assert got == (400, kind, message.format(arn=value))
 
 
-def test_a_deleting_table_reports_the_empty_list(dynamodb_client):
+# Another account's ARN with a bad table segment or label: the service denies
+# access for every list form (measured 2026-12-27, each request twice). The
+# gate's earlier answers stand here until the account check comes first
+# (#2817), so ExtendDB keeps `Invalid TableArn` and `Invalid StreamArn`, never
+# the empty-list or null-list text.
+FOREIGN_BAD_ARNS = [
+    ("table", lambda t: with_field(t["arn"], 4, t["other_account"]).replace(t["name"], "a!b"),
+     "Invalid TableArn"),
+    ("stream-segment",
+     lambda t: with_field(t["arn"], 4, t["other_account"]).replace(t["name"], "a!b") + f"/stream/{LABEL}",
+     "Invalid StreamArn"),
+    ("stream-nul-label", lambda t: with_field(t["stream"], 4, t["other_account"]) + "\u0000",
+     "Invalid StreamArn"),
+    ("stream-segment-other-region",
+     lambda t: with_field(with_field(t["arn"], 4, t["other_account"]), 3, t["other_region"])
+     .replace(t["name"], "a!b") + f"/stream/{LABEL}", "Invalid StreamArn"),
+]
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("row,arn,extenddb", FOREIGN_BAD_ARNS, ids=[r[0] for r in FOREIGN_BAD_ARNS])
+def test_another_accounts_bad_arn_never_gets_the_empty_list_text(
+    dynamodb_client, table, operation, form, row, arn, extenddb
+):
+    status, kind, message = answer(dynamodb_client, operation, body(operation, arn(table), form))
+    assert status == 400
+    if _is_real_dynamodb():
+        assert (kind, message) == ("AccessDeniedException", "Access is denied")
+    else:
+        assert kind == "ValidationException"
+        assert message.startswith(extenddb)
+
+
+def test_a_just_deleted_table_reports_the_empty_list(dynamodb_client):
     name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
     dynamodb_client.create_table(
         TableName=name, BillingMode="PAY_PER_REQUEST",

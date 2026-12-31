@@ -591,4 +591,38 @@ mod tests {
         ));
         assert!(validate_arn_shape_and_account(stream, "444455556666", "us-east-1", None).is_ok());
     }
+
+    /// A table ARN with no tags is refused by the engine itself, ahead of the
+    /// table lookup (measured 2026-12-24), so the WebAssembly path answers it
+    /// without the server's check.
+    #[tokio::test]
+    async fn the_engine_refuses_a_table_arn_with_no_tags_ahead_of_the_lookup() {
+        use super::{handle_tag_resource, handle_untag_resource};
+        let ctx = crate::test_context::context_on(
+            crate::test_context::memory_engine().await,
+            "444455556666",
+        );
+        let arn = "arn:aws:dynamodb:us-east-1:444455556666:table/absent";
+        let refused = |r: Result<serde_json::Value, DynamoDbError>| match r {
+            Err(DynamoDbError::ValidationException(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        for body in [
+            serde_json::json!({ "ResourceArn": arn, "Tags": [] }),
+            serde_json::json!({ "ResourceArn": arn }),
+        ] {
+            let m = refused(handle_tag_resource(body, &ctx).await);
+            assert!(m.starts_with("Atleast one Tag needs"), "{m}");
+        }
+        let untag = serde_json::json!({ "ResourceArn": arn, "TagKeys": [] });
+        let m = refused(handle_untag_resource(untag, &ctx).await);
+        assert!(m.starts_with("Atleast one Tag Key needs"), "{m}");
+        let tagged =
+            serde_json::json!({ "ResourceArn": arn, "Tags": [{"Key": "k", "Value": "v"}] });
+        let r = handle_tag_resource(tagged, &ctx).await;
+        assert!(
+            !matches!(&r, Err(DynamoDbError::ValidationException(m)) if m.starts_with("Atleast")),
+            "{r:?}"
+        );
+    }
 }
