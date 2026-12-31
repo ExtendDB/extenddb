@@ -351,12 +351,16 @@ fn every_value_fault_beside_a_non_int32_limit_names_its_key_in_document_order() 
 #[test]
 fn a_start_key_number_beside_a_validator_form_limit_needs_no_value_map() {
     let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
-    let body = |limit: Value| {
-        json!({"KeyConditionExpression": "pk = :p", "Limit": limit, "ExclusiveStartKey": key})
+    let check = |limit: Value| {
+        let body = json!({
+            "TableName": "t", "KeyConditionExpression": "pk = :p",
+            "Limit": limit, "ExclusiveStartKey": key,
+        });
+        message(validate_query_request_body(&body))
     };
     assert_eq!(
-        checked(body(json!(1.5))).as_deref(),
+        check(json!(1.5)).as_deref(),
         Some("The parameter cannot be converted to a numeric value: bob")
     );
-    assert_eq!(checked(body(json!(1))), None);
+    assert_eq!(check(json!(1)), None);
 }
