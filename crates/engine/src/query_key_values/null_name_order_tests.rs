@@ -83,6 +83,24 @@ fn a_null_name_beside_key_conditions_and_values_answers_in_the_service_order() {
             ),
             START_KEY.to_owned(),
         ),
+        (
+            key_conditions(json!({
+                "ExpressionAttributeNames": {},
+                "ExpressionAttributeValues": {":v": null},
+            })),
+            "ExpressionAttributeNames can only be specified when using expressions".to_owned(),
+        ),
+        (
+            key_conditions(json!({
+                "AttributesToGet": ["a"],
+                "ProjectionExpression": "#a",
+                "ExpressionAttributeValues": {":v": {"S": "x"}},
+            })),
+            "Can not use both expression and non-expression parameters in the same request: \
+             Non-expression parameters: {AttributesToGet} Expression parameters: \
+             {ProjectionExpression}"
+                .to_owned(),
+        ),
     ];
     let failures: Vec<String> = rows
         .iter()

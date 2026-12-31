@@ -3,8 +3,8 @@
 //! `ExpressionAttributeValues` entries the service cannot read as one type: a
 //! null, no type descriptor it knows, more than one, one it does not know
 //! beside one it does, or one with a null payload, in the value or in any
-//! value an `L` or `M` holds. A `Query` with such an entry takes its own order
-//! of checks (see [`unreadable_value_checks`]), and the shape fault check reads
+//! value an `L` or `M` holds. A `Query` or `Scan` with such an entry takes its
+//! own order of checks (see [`unreadable_value_checks`]), and the shape fault check reads
 //! the entry with those parts replaced (see [`readable_for_shape_check`]). A
 //! null name in `ExpressionAttributeNames` takes the same order: the service
 //! reads it as an empty name and reports it last (see [`empty_name_fault`]).
@@ -129,18 +129,23 @@ fn null_value() -> Value {
 /// the service cannot read as one type. Measured 2026-11-11, the service then
 /// answers in this order:
 ///
-/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity` and a `Limit`
-///    below 1, reported together in that order, with the `Limit` text naming
-///    the value: `2 validation errors detected: Value 'bad' at
-///    'returnConsumedCapacity' failed to satisfy constraint: ...; Value '0' at
-///    'limit' failed to satisfy constraint: Member must have value greater
-///    than or equal to 1`;
-///    `range_violations` adds the operation's own range clauses between the
-///    enums and `Limit` (the `Scan` segment fields);
+/// 1. an invalid `Select`, `TotalSegments`, an invalid
+///    `ReturnConsumedCapacity`, `Segment` and a `Limit` below 1, reported
+///    together in that order, with the range texts naming the value: `2
+///    validation errors detected: Value 'bad' at 'returnConsumedCapacity'
+///    failed to satisfy constraint: ...; Value '0' at 'limit' failed to
+///    satisfy constraint: Member must have value greater than or equal to 1`;
+///    `range_violations` gives the `Scan` clauses for `TotalSegments`, which
+///    comes after `Select`, and for `Segment`, which comes after
+///    `ReturnConsumedCapacity`;
 /// 2. the checks `validate_parameter_mix` makes with the operation's members:
 ///    the length of the table name of a table ARN, then names without an
 ///    expression (see [`names_without_expression`]), then the expression and
-///    non-expression parameter mix;
+///    non-expression parameter mix, then values without an expression (see
+///    [`values_without_expression`]);
+/// 2a. a fault in `ExclusiveStartKey`, then the `Segment` and `TotalSegments`
+///    pairing (`validate_segment_pairing`), then an empty
+///    `ExpressionAttributeValues` map;
 /// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
@@ -184,8 +189,8 @@ fn null_value() -> Value {
 /// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
 /// name `:b`, where this order names `:z`.
 ///
-/// The `Scan` request-time checks call this too, after their range checks.
-/// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
+/// The `Scan` request-time checks call this ahead of `validate_ranges`, which
+/// they skip on this path. Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
 /// `ReturnConsumedCapacity` beside `{}` answer both clauses in one message,
 /// and a null, `{"L": [null]}` or `{"S": null}` beside an invalid `Select`
 /// answers the `Select` text. `:a` with `{}` beside `:n` with `{"N": "bob"}`
@@ -200,8 +205,7 @@ pub(crate) fn unreadable_value_checks(
     let (total_segments, segment) = range_violations(body);
     let limit = body
         .get("Limit")
-        .and_then(Value::as_i64)
-        .map(saturate_int32)
+        .and_then(int32_value)
         .filter(|limit| *limit < 1)
         .map(|limit| {
             format!(
@@ -290,9 +294,10 @@ pub(crate) fn unreadable_value_checks(
         return validate_names(body);
     }
     // An empty string as a name keeps the empty name text, as on `main`. A
-    // start key with an unknown type descriptor is left to the handler's
-    // deserializer, which answers its `SerializationException` as it did on
-    // `main` (not measured on DynamoDB).
+    // start key fault that is not a `ValidationException` (a wrong JSON type)
+    // is left to the handler's deserializer, which answers its
+    // `SerializationException` (an unknown descriptor such as `{"pk": {"X":
+    // "1"}}` is a `ValidationException` and answers above).
     match start_key {
         Some(_) => Ok(()),
         None => empty_name_fault(body),
@@ -300,12 +305,24 @@ pub(crate) fn unreadable_value_checks(
 }
 
 /// `value` read as the 32-bit integer the service reads a `Limit`, `Segment`
-/// or `TotalSegments` as: a value outside that range is echoed as its bound
-/// (measured 2026-12-25, each body twice beside `{"#a": null}`: `Segment`
-/// 99999999999 answers `Value '2147483647'`, `Limit` -3000000000 answers
-/// `Value '-2147483648'`).
-pub(crate) fn saturate_int32(value: i64) -> i64 {
-    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+/// or `TotalSegments` as: a number past that range is echoed as its bound, and
+/// one written with a fraction is truncated (measured 2026-12-25 and
+/// 2026-12-30, each body twice beside `{"#a": null}`: `Segment` 99999999999
+/// and 18446744073709551615 answer `Value '2147483647'`, `Limit` -3000000000
+/// and -9223372036854775809 answer `Value '-2147483648'`, `Limit` 0.0 answers
+/// `Value '0'` and -1.5 answers `Value '-1'`). `None` for a value that is not
+/// a number.
+pub(crate) fn int32_value(value: &Value) -> Option<i64> {
+    let number = value.as_number()?;
+    let wide = number
+        .as_i64()
+        .or_else(|| {
+            number
+                .as_u64()
+                .map(|big| i64::try_from(big).unwrap_or(i64::MAX))
+        })
+        .or_else(|| number.as_f64().map(|float| float as i64))?;
+    Some(wide.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
 }
 
 /// The deserializer's fault for the `ExclusiveStartKey` of
@@ -412,15 +429,22 @@ pub(crate) fn names_without_expression(
     body: &Value,
     expressions: &[&str],
 ) -> Result<(), DynamoDbError> {
-    let Some(names) = body.get("ExpressionAttributeNames") else {
+    let Some(names) = body
+        .get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+    else {
         return Ok(());
     };
-    let names: HashMap<String, String> = names
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(key, _)| (key.clone(), String::new()))
-        .collect();
+    // An empty object counts as a map: `validate_expression_param_usage`
+    // refuses only a non-empty one, so an empty one stands in as one entry.
+    let names: HashMap<String, String> = if names.is_empty() {
+        HashMap::from([(String::new(), String::new())])
+    } else {
+        names
+            .keys()
+            .map(|key| (key.clone(), String::new()))
+            .collect()
+    };
     let used = expressions
         .iter()
         .any(|member| super::present(body, member));
@@ -441,13 +465,21 @@ pub(crate) fn values_without_expression(
     body: &Value,
     expressions: &[ExpressionKind],
 ) -> Result<(), DynamoDbError> {
-    let values: HashMap<String, AttributeValue> = body
+    let Some(values) = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(key, _)| (key.clone(), AttributeValue::Null))
-        .collect();
+    else {
+        return Ok(());
+    };
+    // An empty object counts as a map; see `names_without_expression`.
+    let values: HashMap<String, AttributeValue> = if values.is_empty() {
+        HashMap::from([(String::new(), AttributeValue::Null)])
+    } else {
+        values
+            .keys()
+            .map(|key| (key.clone(), AttributeValue::Null))
+            .collect()
+    };
     let used = expressions
         .iter()
         .any(|kind| super::present(body, kind.as_str()));

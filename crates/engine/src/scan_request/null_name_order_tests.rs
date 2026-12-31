@@ -298,3 +298,116 @@ fn an_empty_values_map_comes_after_the_names_keys_and_ahead_of_the_empty_name() 
     ];
     assert_answers(&rows);
 }
+
+#[test]
+fn a_range_value_past_i64_or_with_a_fraction_is_read_as_the_service_reads_it() {
+    // Measured 2026-12-30, each body twice, beside `{"#a": null}` and a
+    // `ProjectionExpression`.
+    let members = |extra: Value| {
+        with(
+            json!({"FilterExpression": null, "ProjectionExpression": "#a"}),
+            &extra,
+        )
+    };
+    let clause = |value: &str, name: &str, bound: &str| {
+        errors(&[&format!(
+            "Value '{value}' at '{name}' failed to satisfy constraint: Member must have value {bound}"
+        )])
+    };
+    let big: Value = serde_json::from_str("18446744073709551615").expect("u64 max");
+    let below: Value = serde_json::from_str("-9223372036854775809").expect("below i64");
+    let rows = [
+        (
+            body(
+                NULL,
+                None,
+                &members(json!({"Segment": big.clone(), "TotalSegments": 2})),
+            ),
+            clause("2147483647", "segment", "less than or equal to 999999"),
+        ),
+        (
+            body(
+                NULL,
+                None,
+                &members(json!({"Segment": 0, "TotalSegments": big})),
+            ),
+            clause(
+                "2147483647",
+                "totalSegments",
+                "less than or equal to 1000000",
+            ),
+        ),
+        (
+            body(NULL, None, &members(json!({"Limit": below}))),
+            clause("-2147483648", "limit", "greater than or equal to 1"),
+        ),
+        (
+            body(NULL, None, &members(json!({"Limit": 0.0}))),
+            clause("0", "limit", "greater than or equal to 1"),
+        ),
+        (
+            body(NULL, None, &members(json!({"Limit": -1.5}))),
+            clause("-1", "limit", "greater than or equal to 1"),
+        ),
+        (
+            body(NULL, None, &members(json!({"Segment": 1.0}))),
+            NO_TOTAL.to_owned(),
+        ),
+        (
+            body(NULL, None, &members(json!({"TotalSegments": 2.5}))),
+            NO_SEGMENT.to_owned(),
+        ),
+        (
+            body(
+                NULL,
+                None,
+                &members(json!({"Segment": 2.0, "TotalSegments": 2})),
+            ),
+            not_below(2, 2),
+        ),
+    ];
+    assert_answers(&rows);
+}
+
+#[test]
+fn an_empty_names_or_values_object_counts_as_a_map_with_no_expression() {
+    // Measured 2026-12-30, each body twice.
+    let no_filter = json!({"FilterExpression": null});
+    let projection = json!({"FilterExpression": null, "ProjectionExpression": "#a"});
+    let names_text = "ExpressionAttributeNames can only be specified when using expressions";
+    let rows = [
+        (
+            body("{}", Some(r#"{":v": null}"#), &no_filter),
+            names_text.to_owned(),
+        ),
+        (
+            body(NULL, Some("{}"), &projection),
+            VALUES_NO_EXPRESSION.to_owned(),
+        ),
+        (
+            body(
+                NULL,
+                Some("{}"),
+                &with(
+                    projection.clone(),
+                    &json!({"ExclusiveStartKey": {"pk": {}}}),
+                ),
+            ),
+            VALUES_NO_EXPRESSION.to_owned(),
+        ),
+        (
+            body(
+                NULL,
+                Some("{}"),
+                &with(projection.clone(), &json!({"Segment": 0})),
+            ),
+            VALUES_NO_EXPRESSION.to_owned(),
+        ),
+        (
+            body(BAD_KEY, Some("{}"), &projection),
+            VALUES_NO_EXPRESSION.to_owned(),
+        ),
+        (body(NULL, Some("{}"), &json!({})), EMPTY_VALUES.to_owned()),
+    ];
+    assert_answers(&rows);
+}

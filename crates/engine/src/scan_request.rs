@@ -33,11 +33,14 @@
 //! A body whose `ExpressionAttributeValues` holds a value the service cannot
 //! read as one type (a null, no type descriptor, an unknown one, more than
 //! one, a null payload), or whose `ExpressionAttributeNames` holds a null
-//! name, takes another order on the service. An invalid `Select` and
-//! `ReturnConsumedCapacity` and the range faults are reported together, each
-//! naming its value, then the table ARN, names without an expression, the
-//! mix, the names keys, the values and last the null name as an empty name;
-//! see `unreadable_value_checks`.
+//! name, takes another order on the service. An invalid `Select`,
+//! `TotalSegments`, `ReturnConsumedCapacity`, `Segment` and `Limit` are
+//! reported together, each naming its value, ahead of `validate_ranges`, which
+//! this path skips. Then come the table ARN, names without an expression, the
+//! mix, values without an expression, an invalid `ExclusiveStartKey`, the
+//! `Segment` and `TotalSegments` pairing, the names keys, an empty values map,
+//! the values and last the null name as an empty name; see
+//! `unreadable_value_checks`.
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -59,7 +62,7 @@ use serde_json::{Map, Value};
 use crate::query_key_values::{
     LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, has_null_name, non_empty, present,
     readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
-    unreadable::{names_without_expression, saturate_int32, values_without_expression},
+    unreadable::{int32_value, names_without_expression, values_without_expression},
     unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
 };
 
@@ -170,7 +173,7 @@ fn validate_table_arn_names_and_parameter_mix(body: &Value) -> Result<(), Dynamo
 /// '-1' at 'segment' ...`, and `Segment` -1 beside `Limit` 0 lists the
 /// segment clause first).
 fn segment_violations(body: &Value) -> (Option<String>, Option<String>) {
-    let get = |field: &str| body.get(field).and_then(Value::as_i64).map(saturate_int32);
+    let get = |field: &str| body.get(field).and_then(int32_value);
     let clause = |value: i64, name: &str, bound: &str| {
         format!(
             "Value '{value}' at '{name}' failed to satisfy constraint: Member must have value {bound}"
@@ -194,11 +197,11 @@ fn segment_violations(body: &Value) -> (Option<String>, Option<String>) {
 }
 
 /// [`validate_segment_pairing`] on the raw body, a null member read as an
-/// absent one. A member that is not an integer is left to the handler.
+/// absent one. A member that is not a number is left to the handler.
 fn validate_body_segment_pairing(body: &Value) -> Result<(), DynamoDbError> {
     let read = |field: &str| match body.get(field) {
         None | Some(Value::Null) => Some(None),
-        Some(value) => value.as_i64().map(Some),
+        Some(value) => int32_value(value).map(Some),
     };
     match (read("Segment"), read("TotalSegments")) {
         (Some(segment), Some(total_segments)) => validate_segment_pairing(segment, total_segments),
