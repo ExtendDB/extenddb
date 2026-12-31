@@ -10,13 +10,17 @@
 //! `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems` answered
 //! `SerializationException` for a short name beside a member of the wrong
 //! type (measured 2026-11-18). So the handlers run these checks after the
-//! request is read and before the first lookup. A name outside the pattern is
+//! request is read and before the first lookup. `GetItem`, `PutItem`,
+//! `UpdateItem` and `DeleteItem` run them after a walk of the body for a value
+//! of the wrong JSON type and before the rest of their checks (measured
+//! 2026-12-24). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
 //!
 //! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! leave to the code after them, except in `GetItem`, `PutItem`, `UpdateItem`
+//! and `DeleteItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -25,7 +29,9 @@
 //! `TransactItems.<n>.member.<Op>.TableName` with `n` counted from 0.
 //! `BatchWriteItem` gives the map-key sentence with the member's list. The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
-//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
+//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03), except
+//! in the older form of a body, where it is listed with the enum faults
+//! (measured 2026-12-31). These
 //! checks give it to a name that does not start with `arn:`. A deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
@@ -207,10 +213,11 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
     DynamoDbError::ValidationException(validation_errors_detected(&clauses))
 }
 
-/// The table name check `GetItem` and `PutItem` run before the lookup. The
-/// service answers an empty name and a name over 1024 characters in both
-/// with `Value at 'TableName'` and the member's bound (measured 2026-11-18
-/// and 2026-12-03). Any other name gets the answer of
+/// The table name check `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
+/// run before the lookup. The service answers an empty name and a name over
+/// 1024 characters in each with `Value at 'TableName'` and the member's bound
+/// (measured 2026-11-18, 2026-12-03 and 2026-12-31), unless it reads the body
+/// in its older form. Any other name gets the answer of
 /// [`validate_table_name`].
 ///
 /// # Errors
