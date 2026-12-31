@@ -428,6 +428,22 @@ def test_the_older_form_reads_the_key_one_attribute_at_a_time(dynamodb_client, o
 
 
 @pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ({LONG: in_maps(33)}, NEST),
+        ({"x": in_maps(33), LONG: {"S": "x"}}, NEST),
+        ({"pk": {"S": "a"}, LONG: {"S": "x"}}, TOO_LARGE),
+    ],
+)
+@pytest.mark.parametrize("operation", ["DeleteItem", "UpdateItem"])
+def test_the_older_form_reads_the_key_in_order_beside_a_deep_expected_value(
+    dynamodb_client, operation, key, message
+):
+    body = {"TableName": missing(), "Key": key, "Expected": {"e": {"Value": in_maps(62)}}}
+    assert answer(dynamodb_client, operation, body) == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize(
     ("item", "message"),
     [
         ({"pk": {"S": "a"}, LONG: in_maps(63)}, NEST),
