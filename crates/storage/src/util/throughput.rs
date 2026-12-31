@@ -86,11 +86,21 @@ impl TableThroughputRecord {
         let stamp = Some((now * 1000.0).round() / 1000.0);
         let (last_increase_date_time, reported_until, settled_at) = match (raises, was_provisioned)
         {
-            (false, _) => (
-                before.last_increase_date_time,
-                before.reported_until,
-                before.settled_at,
-            ),
+            // A window that has ended is folded into the instant, so the
+            // UPDATING answer of a new window reports the instant the table
+            // reported before the request.
+            (false, _) => match (before.last_increase_date_time, before.settled_at) {
+                (Some(at), Some(settled)) if settled <= now => (
+                    Some((settled.max(at) * 1000.0).round() / 1000.0),
+                    before.reported_until,
+                    None,
+                ),
+                _ => (
+                    before.last_increase_date_time,
+                    before.reported_until,
+                    before.settled_at,
+                ),
+            },
             (true, true) => (stamp, None, updating_until),
             (true, false) => (stamp, Some(updating_until.unwrap_or(now)), None),
         };
@@ -167,18 +177,19 @@ mod tests {
 
     /// After a raise to 9/11, and after a switch from `PAY_PER_REQUEST` to
     /// 9/11: a request that lowers a unit and raises none keeps the instant
-    /// and the end of its window, as the stored units do.
+    /// and the end of its window (still open here), as the stored units do.
     #[test]
     fn a_lowering_after_a_raise_keeps_the_instant() {
+        let now = epoch_seconds_now();
         let raised = TableThroughputRecord {
             read_capacity_units: 9,
             write_capacity_units: 11,
-            last_increase_date_time: Some(1_794_674_043.024),
+            last_increase_date_time: Some(now),
             reported_until: None,
-            settled_at: Some(1_794_674_044.024),
+            settled_at: Some(now + 3600.0),
         };
         let switched = TableThroughputRecord {
-            reported_until: Some(1_794_674_044.024),
+            reported_until: Some(now + 3600.0),
             settled_at: None,
             ..raised
         };
@@ -189,13 +200,7 @@ mod tests {
                     write_capacity_units: units.1,
                 };
                 assert_eq!(
-                    TableThroughputRecord::for_update(
-                        Some(stored),
-                        true,
-                        &requested,
-                        epoch_seconds_now(),
-                        None,
-                    ),
+                    TableThroughputRecord::for_update(Some(stored), true, &requested, now, None,),
                     TableThroughputRecord {
                         read_capacity_units: units.0,
                         write_capacity_units: units.1,
@@ -253,6 +258,30 @@ mod tests {
         assert_eq!(reported(until - 0.5, later), Some(stamp));
         assert_eq!(reported(until + 1.0, later), Some(stamp));
         assert!(reported(now, None) > Some(stamp));
+    }
+
+    /// A lowering after the raise's window has ended keeps the instant the
+    /// table reported, in the UPDATING answer of its own window too.
+    #[test]
+    fn a_lowering_after_the_window_keeps_the_settled_instant() {
+        let now = epoch_seconds_now();
+        let raised = raise(None, (9, 11), now - 10.0, now - 8.0);
+        let lowered = TableThroughputRecord::for_update(
+            Some(raised),
+            true,
+            &ProvisionedThroughput {
+                read_capacity_units: 4,
+                write_capacity_units: 6,
+            },
+            now,
+            Some(now + 2.0),
+        );
+        assert_eq!(
+            lowered
+                .description(now, Some(now + 2.0))
+                .last_increase_date_time,
+            Some(((now - 8.0) * 1000.0).round() / 1000.0)
+        );
     }
 
     /// A window end before the request instant (the database clock behind
