@@ -11,7 +11,8 @@
 //! JSON type, in body order, answers with the text below. Measured
 //! 2026-12-30 in us-east-1, each body twice, beside a count fault (101
 //! actions, the odd one first and last), a token of 37 characters and an
-//! empty name.
+//! empty name. `TransactGetItems` reads its body the same way (measured
+//! 2026-12-31, 35 bodies beside a name outside the pattern and 101 Gets).
 //!
 //! The walk reads the body by reference and keeps its own stack, so it
 //! allocates nothing per action and does not recurse.
@@ -46,12 +47,16 @@ enum Fields {
     Update,
     KeyOp,
     Attribute,
+    GetBody,
+    GetAction,
+    Get,
 }
 
 /// What a list holds.
 #[derive(Clone, Copy)]
 enum Element {
     Actions,
+    GetActions,
     Texts,
     Bytes,
     Attributes,
@@ -86,6 +91,12 @@ fn member(fields: Fields, name: &str) -> Option<Shape> {
             "ExpressionAttributeValues" => Values,
             _ => return None,
         },
+        (Fields::GetBody, "TransactItems") => Shape::List(Element::GetActions),
+        (Fields::GetBody, "ReturnConsumedCapacity") => Text,
+        (Fields::GetAction, "Get") => Struct(Fields::Get),
+        (Fields::Get, "TableName" | "ProjectionExpression") => Text,
+        (Fields::Get, "Key") => Values,
+        (Fields::Get, "ExpressionAttributeNames") => Names,
         (Fields::Attribute, "S" | "N") => Text,
         (Fields::Attribute, "B") => Bytes,
         (Fields::Attribute, "BOOL" | "NULL") => Flag,
@@ -97,10 +108,21 @@ fn member(fields: Fields, name: &str) -> Option<Shape> {
     })
 }
 
-/// The `SerializationException` text of the first member of `body` whose
-/// JSON type is not the one the service reads, or `None`.
+/// The `SerializationException` text of the first member of the
+/// `TransactWriteItems` `body` whose JSON type is not the one the service
+/// reads, or `None`.
 pub(super) fn shape_fault(body: &Value) -> Option<String> {
-    let mut stack = vec![(body, Shape::Struct(Fields::Body), Place::Member)];
+    walk(body, Fields::Body)
+}
+
+/// [`shape_fault`] for a `TransactGetItems` `body`.
+pub(crate) fn get_shape_fault(body: &Value) -> Option<String> {
+    walk(body, Fields::GetBody)
+}
+
+/// The first fault of `body` read as `root`.
+fn walk(body: &Value, root: Fields) -> Option<String> {
+    let mut stack = vec![(body, Shape::Struct(root), Place::Member)];
     while let Some((value, shape, place)) = stack.pop() {
         if let Some(text) = fault(value, shape, place) {
             return Some(text);
@@ -128,6 +150,7 @@ pub(super) fn shape_fault(body: &Value) -> Option<String> {
             (Shape::List(element), Value::Array(values)) => {
                 let shape = match element {
                     Element::Actions => Shape::Struct(Fields::Action),
+                    Element::GetActions => Shape::Struct(Fields::GetAction),
                     Element::Texts => Shape::Text,
                     Element::Bytes => Shape::Bytes,
                     Element::Attributes => Shape::Struct(Fields::Attribute),
@@ -172,7 +195,8 @@ fn fault(value: &Value, shape: Shape, place: Place) -> Option<String> {
         (Shape::Text, _) => scalar("String")?,
         (Shape::Flag, _) => scalar("Boolean")?,
         (Shape::List(_), Value::Array(_)) | (_, Value::Object(_)) => return None,
-        // An action that is an empty list is read as no action.
+        // An action that is an empty list is read as no action, though not on
+        // `TransactGetItems` (measured 2026-12-31).
         (Shape::Struct(Fields::Action), Value::Array(a)) if a.is_empty() => return None,
         (_, Value::Array(_)) => String::new(),
         (_, _) => match place {

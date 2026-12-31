@@ -357,10 +357,12 @@ pub(crate) fn check_batch_total(
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A `TransactGetItems` body that reads
-/// then gets the handler's table name length check, which the service
-/// answers ahead of the single-account rule and the IAM decision (measured
-/// 2026-12-30); a body that does not read is left to the handler. A batch
+/// handlers run on the parsed request. A `TransactGetItems` body with a
+/// value of another JSON type gets its `SerializationException` first, ahead
+/// of the count (measured 2026-12-31). A body that reads then gets the
+/// handler's table name length check. The service answers both ahead of the
+/// single-account rule and the IAM decision (measured 2026-12-30); a body
+/// that does not read for another reason is left to the handler. A batch
 /// outside the counts of
 /// [`check_batch_counts`] that holds a value of another JSON type or a `B`
 /// text the service does not decode gets a `SerializationException` instead,
@@ -382,6 +384,11 @@ pub fn check_request_item_counts(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
+            if operation == "TransactGetItems"
+                && let Some(text) = crate::transact_write_members::shape::get_shape_fault(body)
+            {
+                return Err(DynamoDbError::SerializationException(text));
+            }
             if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
                 check_transact_count(items.len())?;
             }

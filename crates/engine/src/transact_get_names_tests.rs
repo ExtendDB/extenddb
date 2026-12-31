@@ -55,11 +55,32 @@ fn a_name_of_a_bad_length_is_refused_before_authorization() {
         )
     );
     assert_eq!(check(&body(&[get("abc"), get(OTHER)])), None);
-    // A value of another JSON type is left to the handler's read.
+}
+
+#[test]
+fn a_value_of_another_json_type_is_refused_first_before_authorization() {
+    let limits = LimitsConfig::default();
+    let check = |b: &Value| check_request_item_counts("TransactGetItems", b, &limits);
     let projection = json!({ "Get": {
         "TableName": "ab", "Key": { "pk": { "S": "a" } }, "ProjectionExpression": 5,
     } });
-    assert_eq!(check(&body(&[projection])), None);
+    let number = json!({ "Get": { "TableName": 5, "Key": {} } });
+    let mut over = vec![get("abc"); 100];
+    over.push(number.clone());
+    let null = json!({ "Get": { "TableName": "abc", "Key": { "pk": { "S": null } } } });
+    for b in [
+        body(&[projection]),
+        body(&[get("ab"), get(OTHER), number.clone()]),
+        body(&[get("bad name"), json!({ "Get": { "Key": {} } }), number]),
+        body(&over),
+    ] {
+        assert!(
+            matches!(&check(&b), Err(DynamoDbError::SerializationException(m))
+                if m == "NUMBER_VALUE cannot be converted to String"),
+            "{b}"
+        );
+    }
+    assert!(check(&body(&[get("bad name"), null])).is_ok());
 }
 
 #[test]

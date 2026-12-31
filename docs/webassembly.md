@@ -322,7 +322,8 @@ first, then the count, then each such name as "Value at
 Member must have length greater than or equal to 1" or "... less than or equal
 to 1024", with `<n>` counted from 0 and `<Op>` written as the request writes
 it, at most ten clauses. A member of another JSON type in that request gets
-`SerializationException` instead. On `TransactGetItems`, when a Get's value is a name outside the pattern or an ARN that the **table ARNs**
+`SerializationException` instead. On `TransactGetItems`, when a Get's value
+is a name outside the pattern or an ARN that the **table ARNs**
 check refuses, the server's answer lists every Get's fault in Get order: for
 a name its pattern clause and then its length clause, and for an ARN its
 **table ARNs** reason. An empty name, or a name or ARN over 1024 characters,
@@ -330,7 +331,8 @@ changes that answer: it lists the first 10 such Gets alone, as "Value at
 'TransactItems.&lt;n&gt;.member.Get.TableName' failed to satisfy constraint:
 Member must have length greater than or equal to 1" (or "… less than or equal
 to 1024"), with `<n>` counted from 0. A body with a value of another JSON type
-gets the handler's `SerializationException` instead.
+gets `SerializationException` instead, ahead of the count, and a null value is
+not such a value.
 Three rows read a placeholder from elsewhere:
 the `ListBackups` row of **table ARNs** takes `<name>` from the ARN's
 `table/<name>` resource, **GetRecords iterator scope** takes `<value>` from the

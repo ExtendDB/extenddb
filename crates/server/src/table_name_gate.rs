@@ -631,7 +631,8 @@ fn check_transact_get_items(input: &Value) -> Result<(), DynamoDbError> {
     }
     // A value of another JSON type anywhere in the body answers
     // `SerializationException` ahead of every name fault (measured
-    // 2026-12-30), which the engine gives when it reads the body.
+    // 2026-12-30), which `check_request_item_counts` gives before
+    // authorization.
     if !refused || extenddb_engine::is_serialization_fault("TransactGetItems", input) {
         return Ok(());
     }

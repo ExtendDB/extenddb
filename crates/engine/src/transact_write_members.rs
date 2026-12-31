@@ -97,7 +97,7 @@ pub fn check_transact_write_members(
     ))
 }
 
-mod shape;
+pub(crate) mod shape;
 
 #[cfg(test)]
 #[path = "transact_write_members/tests.rs"]

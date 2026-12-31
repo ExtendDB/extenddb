@@ -13,9 +13,11 @@ alone, ahead of every other fault, in the older form with the index counted
 from 0, and only the first 10 of them. The name faults come ahead of the
 projection and key checks and the single-account rule, and the count of
 Gets comes ahead of them all. A value of another JSON type answers
-SerializationException ahead of every name fault (measured 30 December 2026).
+SerializationException ahead of every name fault and the count, and a null
+value does not (measured 30 and 31 December 2026).
 """
 
+import json
 import os
 
 import pytest
@@ -145,21 +147,60 @@ def test_the_count_of_gets_comes_first(raw_client):
     assert message.endswith("failed to satisfy constraint: Member must have length less than or equal to 100"), message
 
 
+def refused_raw(raw_client, request_):
+    """TransactGetItems with `request_` sent as written. botocore drops a null
+    member, so the request's JSON is put in place before it is signed."""
+    payload = json.dumps(request_).encode()
+
+    def swap(params, **_kwargs):
+        params["body"] = payload
+
+    event = "before-call.dynamodb.TransactGetItems"
+    raw_client.meta.events.register(event, swap, unique_id="transact-get-raw-body")
+    try:
+        return refused(raw_client, [])
+    finally:
+        raw_client.meta.events.unregister(event, unique_id="transact-get-raw-body")
+
+
+NUMBER = "NUMBER_VALUE cannot be converted to String"
+
+
 @pytest.mark.parametrize(
-    "items",
+    "items, text",
     [
-        [get(""), get("bad name"), get(5)],
-        [get("a" * 1025), get("bad name"), get(5)],
-        [get("bad name"), get(5)],
-        [get("ab"), get(5)],
-        [get("ab", ProjectionExpression=5)],
+        ([get(""), get("bad name"), get(5)], NUMBER),
+        ([get("a" * 1025), get("bad name"), get(5)], NUMBER),
+        ([get("bad name"), get(5)], NUMBER),
+        ([get("ab"), get(5)], NUMBER),
+        ([get("ab", ProjectionExpression=5)], NUMBER),
+        ([get("bad name"), {"Get": {"Key": KEY}}, get(5)], NUMBER),
+        ([get("abc")] * 100 + [get(5)], NUMBER),
+        ([get("bad name"), get(5.5)], "DECIMAL_VALUE cannot be converted to String"),
+        ([get("bad name"), get(True)], "TRUE_VALUE cannot be converted to String"),
+        ([get("bad name"), {"Get": {"TableName": "abc", "Key": "x"}}], "Unexpected field type"),
     ],
-    ids=["empty", "over_1024", "pattern", "short", "projection"],
+    ids=["empty", "over_1024", "pattern", "short", "projection", "missing_ahead", "count",
+         "decimal", "true", "key"],
 )
-def test_a_value_of_another_json_type_comes_first(raw_client, items):
-    # Measured 2026-12-30.
-    exc = refused(raw_client, items)
-    assert exc.value.response["Error"]["Code"] == "SerializationException"
+def test_a_value_of_another_json_type_comes_first(raw_client, items, text):
+    # Measured 2026-12-30 and 2026-12-31.
+    exc = refused_raw(raw_client, {"TransactItems": items})
+    error = exc.value.response["Error"]
+    assert (error["Code"], error["Message"]) == ("SerializationException", text)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"S": None}, {"N": None}, {"BOOL": None}, {"M": {"x": {"S": None}}}, {"SS": [None]}],
+    ids=["s", "n", "bool", "nested", "set_member"],
+)
+def test_a_null_value_is_no_type_fault(raw_client, value):
+    # Measured 2026-12-31.
+    odd = {"Get": {"TableName": "abc", "Key": {"pk": value}}}
+    for items, n in (([get("bad name"), odd], 1), ([odd, get("bad name")], 2)):
+        exc = refused_raw(raw_client, {"TransactItems": items})
+        assert_validation(exc.value, detected(at("bad name", n, PATTERN)))
 
 
 @pytest.mark.parametrize(

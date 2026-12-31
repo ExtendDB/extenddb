@@ -188,3 +188,23 @@ fn a_value_of_another_json_type_leaves_the_names_to_the_engine() {
         assert!(m.is_ok(), "{input} {m:?}");
     }
 }
+
+#[test]
+fn a_null_value_does_not_pass_a_name_outside_the_pattern() {
+    // Measured on 2026-12-31: each answers the pattern clause.
+    for value in [
+        json!({ "S": null }),
+        json!({ "N": null }),
+        json!({ "M": { "x": { "S": null } } }),
+    ] {
+        let odd = json!({ "Get": { "TableName": "abc", "Key": { "pk": value } } });
+        let input = json!({ "TransactItems": [
+            { "Get": { "TableName": "bad name", "Key": {} } }, odd,
+        ] });
+        let m = check_table_name_chars("TransactGetItems", &input, "123456789012", "us-east-1");
+        assert!(
+            matches!(&m, Err(DynamoDbError::ValidationException(t)) if t.contains("pattern")),
+            "{input} {m:?}"
+        );
+    }
+}

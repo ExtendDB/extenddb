@@ -6,31 +6,17 @@
 //! name fault (measured 2026-12-30). The server's table name gate asks this
 //! before it refuses a name, since it reads the raw body.
 
-use std::borrow::Cow;
-
 use serde_json::Value;
 
-use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::TransactGetItemsInput;
-
-use crate::request_limits::read;
-
-/// `true` when the handler of `operation` (`TransactGetItems`) refuses `body`
-/// with `SerializationException` for a value of another JSON type when it
-/// reads it. Any other operation, a read that fails with another error (an
-/// enum value outside its set), and a missing or null member, which the
-/// service answers with its null constraint (#2742), get `false`.
+/// `true` when the service refuses the `TransactGetItems` `body` with
+/// `SerializationException` for a value of another JSON type, by the walk of
+/// `transact_write_members::shape`. A null, a missing member and a member
+/// the service does not read are no such value. Any other operation gets
+/// `false`.
 #[must_use]
 pub fn is_serialization_fault(operation: &str, body: &Value) -> bool {
-    let body = Cow::Borrowed(body);
-    let fault = match operation {
-        "TransactGetItems" => read::<TransactGetItemsInput>(body).err(),
-        _ => None,
-    };
-    // shortcut: the read stops at its first fault, so a missing member ahead
-    // of a value of another type hides that value; revisit with #2742.
-    matches!(fault, Some(DynamoDbError::SerializationException(m))
-        if !m.contains("missing field") && !m.contains("invalid type: null"))
+    operation == "TransactGetItems"
+        && crate::transact_write_members::shape::get_shape_fault(body).is_some()
 }
 
 #[cfg(test)]
@@ -38,40 +24,96 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::is_serialization_fault;
+    use crate::transact_write_members::shape::get_shape_fault;
 
+    /// Each body beside a Get named `bad name`, with the text the service
+    /// answers, or `None` where it answers the pattern clause (measured
+    /// 2026-12-31 in us-east-1, each body twice).
     #[test]
-    fn a_value_of_another_json_type_is_a_serialization_fault_and_an_enum_is_not() {
-        let get = |t: Value| json!({ "Get": { "TableName": t, "Key": { "pk": { "S": "a" } } } });
-        let rows = [
+    fn a_transact_get_body_answers_the_service_text_for_its_first_type_fault() {
+        let bad = json!({ "Get": { "TableName": "bad name", "Key": { "pk": { "S": "a" } } } });
+        let get = |t: Value, key: Value| json!({ "Get": { "TableName": t, "Key": key } });
+        let at = |pk: Value| get(json!("abc"), json!({ "pk": pk }));
+        let number = Some("NUMBER_VALUE cannot be converted to String");
+        let field = Some("Unexpected field type");
+        let payload = Some("Unexpected value type in payload");
+        let rows: Vec<(Value, Option<&str>)> = vec![
+            (at(json!({ "S": null })), None),
+            (at(json!({ "N": null })), None),
+            (at(json!({ "BOOL": null })), None),
+            (at(json!({ "M": { "x": { "S": null } } })), None),
+            (at(json!({ "SS": [null] })), None),
+            (at(json!({ "BOOL": "true" })), None),
+            (at(json!({ "X": 5 })), None),
+            (json!({ "Get": { "TableName": "abc", "Foo": 5 } }), None),
+            (json!({ "Get": { "TableName": "abc" }, "Foo": 5 }), None),
             (
-                json!({ "TransactItems": [get(json!("")), get(json!(5))] }),
-                true,
+                json!({ "Get": { "TableName": "abc", "ExpressionAttributeNames": { "#a": null } } }),
+                None,
+            ),
+            (Value::Null, None),
+            (get(json!(5), json!({})), number),
+            (
+                get(json!(true), json!({})),
+                Some("TRUE_VALUE cannot be converted to String"),
             ),
             (
-                json!({ "TransactItems": [{ "Get": { "TableName": "ab", "Key": { "pk": { "S": "a" } }, "ProjectionExpression": 5 } }] }),
-                true,
+                get(json!(5.5), json!({})),
+                Some("DECIMAL_VALUE cannot be converted to String"),
             ),
             (
-                json!({ "TransactItems": [get(json!("ab"))], "ReturnConsumedCapacity": "BAD" }),
-                false,
+                get(json!({}), json!({})),
+                Some("Start of structure or map found where not expected"),
             ),
-            (json!({ "TransactItems": [get(json!("bad name"))] }), false),
+            (get(json!("abc"), json!("x")), field),
+            (get(json!("abc"), json!(5)), field),
+            (get(json!("abc"), json!([])), Some("")),
+            (json!("x"), payload),
+            (json!(5), payload),
+            (json!([]), Some("")),
+            (json!([1]), Some("")),
+            (json!({ "Get": "x" }), field),
+            (json!({ "Get": [] }), Some("")),
             (
-                json!({ "TransactItems": [get(json!("bad name")), { "Get": { "Key": {} } }] }),
-                false,
+                json!({ "Get": { "TableName": "abc", "ProjectionExpression": [] } }),
+                Some(""),
             ),
             (
-                json!({ "TransactItems": [get(json!("bad name")), get(Value::Null)] }),
-                false,
+                json!({ "Get": { "TableName": "abc", "ExpressionAttributeNames": { "#a": 5 } } }),
+                number,
+            ),
+            (
+                at(json!({ "B": "!!" })),
+                Some("Base64 encoded length is expected a multiple of 4 bytes but found: 2"),
+            ),
+            (at(json!({ "SS": [5] })), number),
+            (at(json!({ "L": [{ "S": 5 }] })), number),
+            (at(json!({ "M": "x" })), field),
+            (
+                at(json!({ "BOOL": 1 })),
+                Some("NUMBER_VALUE cannot be converted to Boolean"),
             ),
         ];
-        for (body, want) in rows {
+        for (item, want) in rows {
+            let body = json!({ "TransactItems": [bad.clone(), item] });
+            assert_eq!(get_shape_fault(&body).as_deref(), want, "{body}");
             assert_eq!(
                 is_serialization_fault("TransactGetItems", &body),
-                want,
-                "{body}"
+                want.is_some()
             );
         }
+        // A missing member ahead of the value of another type does not hide it.
+        let body = json!({ "TransactItems": [bad.clone(), { "Get": { "Key": {} } }, get(json!(5), json!({}))] });
+        assert_eq!(get_shape_fault(&body).as_deref(), number);
+        let body = json!({ "TransactItems": [bad.clone()], "ReturnConsumedCapacity": 5 });
+        assert_eq!(get_shape_fault(&body).as_deref(), number);
+        let body =
+            json!({ "TransactItems": [bad.clone()], "ReturnConsumedCapacity": "BAD", "Foo": 5 });
+        assert_eq!(get_shape_fault(&body), None);
+        assert_eq!(
+            get_shape_fault(&json!({ "TransactItems": "x" })).as_deref(),
+            field
+        );
         assert!(!is_serialization_fault(
             "GetItem",
             &json!({ "TableName": 5 })
