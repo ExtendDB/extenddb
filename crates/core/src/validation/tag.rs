@@ -203,10 +203,15 @@ pub fn validate_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbErr
     };
     let mut tags = Vec::with_capacity(entries.len());
     for entry in entries.iter().filter(|entry| !entry.is_null()) {
-        // A sequence also reads as a tag; only an object is one (measured 2026-12-28).
+        // A sequence also reads as a tag; only an object is one (measured
+        // 2026-12-28). Such a body gets main's check of the typed tags, which
+        // refuses a repeated key.
         match RequestTag::deserialize(entry) {
             Ok(tag) if entry.is_object() => tags.push(tag),
-            _ => return Ok(()),
+            _ => {
+                return Vec::<Tag>::deserialize(&input["Tags"])
+                    .map_or(Ok(()), |tags| validate_tags(&tags));
+            }
         }
     }
     let before_null = entries.iter().take_while(|entry| !entry.is_null()).count();
@@ -241,13 +246,17 @@ fn names_a_stream(arn: &str) -> bool {
 
 /// Validate the `Tags` member of a raw `TagResource` body that names a stream
 /// of a table. The service refuses a tag with an absent or null `Key` or
-/// `Value` there with its model constraint, naming the 1-based position of the
-/// tag, ahead of the stream ARN checks (measured 2026-12-28). A body that does
-/// not name a stream, or holds no such tag, passes.
+/// `Value` there with its model constraint, ahead of the stream ARN checks. It
+/// lists one clause per absent member over every tag, the `value` clause of a
+/// tag before its `key` clause, names each tag by its 1-based position with
+/// null tags counted, and lists the first 10 (measured 2026-12-28 and
+/// 2026-12-31). A body that does not name a stream, holds no such tag, or
+/// holds a tag or member of the wrong JSON type anywhere, passes: the request
+/// read answers it.
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` for the first absent or null member.
+/// Returns `ValidationException` listing the absent or null members.
 pub fn validate_stream_tags_member(input: &serde_json::Value) -> Result<(), DynamoDbError> {
     let named_by_stream = input
         .get("ResourceArn")
@@ -256,35 +265,36 @@ pub fn validate_stream_tags_member(input: &serde_json::Value) -> Result<(), Dyna
     let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
         return Ok(());
     };
-    // A tag of the wrong JSON type anywhere is the request read's error, as on a table ARN.
-    if !named_by_stream || validate_tags_member(input).is_ok() {
+    if !named_by_stream {
         return Ok(());
     }
-    let present = |entry: &serde_json::Value, member: &str| {
-        entry.get(member).is_some_and(serde_json::Value::is_string)
-    };
-    for (index, entry) in entries
-        .iter()
-        .take_while(|entry| !entry.is_null())
-        .enumerate()
-    {
+    let mut clauses = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_null() {
+            continue;
+        }
         if !entry.is_object() {
             return Ok(());
         }
-        for (member, name) in [("Key", "key"), ("Value", "value")] {
-            if entry.get(member).is_none_or(serde_json::Value::is_null) {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value null at 'tags.{}.member.{name}' \
-                     failed to satisfy constraint: Member must not be null",
+        for (member, name) in [("Value", "value"), ("Key", "key")] {
+            match entry.get(member) {
+                None | Some(serde_json::Value::Null) => clauses.push(format!(
+                    "Value null at 'tags.{}.member.{name}' failed to satisfy constraint: \
+                     Member must not be null",
                     index + 1
-                )));
-            }
-            if !present(entry, member) {
-                return Ok(());
+                )),
+                Some(serde_json::Value::String(_)) => {}
+                Some(_) => return Ok(()),
             }
         }
     }
-    Ok(())
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    clauses.truncate(super::CLAUSE_LIMIT);
+    Err(DynamoDbError::ValidationException(
+        crate::error::validation_errors_detected(&clauses),
+    ))
 }
 
 /// Validate the `TagKeys` member of a raw `UntagResource` request body, where

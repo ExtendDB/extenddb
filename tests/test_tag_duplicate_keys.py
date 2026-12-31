@@ -11,7 +11,8 @@ ahead of any fault after it. The repeat comes after the ARN prefix, resource
 kind and account checks, and ahead of the ARN region, the table lookup, a key
 that reads ``aws:`` once U+017F is read as ``s``, and every CreateTable check
 after the table name. Every expected response in this file was measured
-against DynamoDB in us-east-1 on 2026-12-24, each request twice.
+against DynamoDB in us-east-1 on 2026-12-24, each request twice, and the
+rows with a tag written as an array on 2026-12-31.
 
 REQ-TEST-001
 """
@@ -25,6 +26,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 from test_tag_validation import assert_create_table_refused, assert_error, assert_validation
 
 
@@ -250,3 +252,29 @@ def test_create_table_checks_the_table_name_before_the_repeat(dynamodb_client_no
     request.update(params)
     request = {k: v for k, v in request.items() if v is not None}
     assert_validation(lambda: dynamodb_client_no_validation.create_table(**request), expected)
+
+
+M0 = {"Key": "m0", "Value": "v"}
+
+
+@pytest.mark.parametrize(
+    "tag_list",
+    [[M0, M0, ["k", "v"]], [["m0", "v"], M0], [M0, ["m0", "v"]], [["k", "v"], M0, M0]],
+    ids=["array-after-the-repeat", "array-first", "array-repeats-an-object", "array-before-the-repeat"],
+)
+def test_create_table_with_a_tag_written_as_an_array_refuses_the_repeat(dynamodb_client_no_validation, tag_list):
+    # DynamoDB answers SerializationException for the array; the repeat is refused
+    # either way, and no table is made.
+    client = dynamodb_client_no_validation
+    name = f"oracle-2831-array-{uuid.uuid4().hex[:8]}"
+    status, answer = client_post(client, "CreateTable", {
+        "TableName": name,
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "Tags": tag_list,
+    })
+    assert status == 400, answer
+    with pytest.raises(ClientError) as e:
+        client.describe_table(TableName=name)
+    assert e.value.response["Error"]["Code"] == "ResourceNotFoundException"

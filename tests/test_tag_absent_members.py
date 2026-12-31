@@ -13,7 +13,7 @@ request on CreateTable. A member of the wrong JSON type anywhere in the body
 is answered first, with SerializationException, and so is a null tag written
 before the absent member. Every expected response in this file was measured
 against DynamoDB in us-east-1 on 2026-12-24, each request twice, and the
-malformed stream ARN rows on 2026-12-31.
+malformed stream ARN rows and the stream clause lists on 2026-12-31.
 
 The bodies are sent as written, since a client library leaves out a null
 member.
@@ -80,6 +80,30 @@ TAG_CASES = [
     ("no-value-after-a-first-key", [{"Key": "m0"}, {"Key": "m0", "Value": "v"}], VALUE_NULL),
 ]
 
+# On a stream ARN each absent or null member is one clause: tags by position,
+# null tags counted, the value before the key, the first 10 listed.
+STREAM_CASES = [
+    ("no-value", [{"Key": "k"}], ["1.member.value"]),
+    ("no-key", [{"Value": "v"}], ["1.member.key"]),
+    ("second-null-value", [{"Key": "a", "Value": "v"}, {"Key": "k", "Value": None}], ["2.member.value"]),
+    ("empty-tag", [{}], ["1.member.value", "1.member.key"]),
+    ("two-empty-tags", [{}, {}], ["1.member.value", "1.member.key", "2.member.value", "2.member.key"]),
+    ("no-value-then-no-key", [{"Value": "v"}, {"Key": "k"}], ["1.member.key", "2.member.value"]),
+    ("null-tag-first", [None, {"Key": "k"}], ["2.member.value"]),
+    ("null-tag-between", [{"Key": "k"}, None, {"Value": "v"}], ["1.member.value", "3.member.key"]),
+    ("twelve-empty-tags", [{}] * 12, [f"{i}.member.{m}" for i in range(1, 6) for m in ("value", "key")]),
+    ("repeated-key-then-no-value", [{"Key": "m0", "Value": "v"}, {"Key": "m0", "Value": "v"}, {"Key": "k"}],
+     ["3.member.value"]),
+]
+
+
+def not_null(members: list[str]) -> str:
+    clauses = "; ".join(
+        f"Value null at 'tags.{m}' failed to satisfy constraint: Member must not be null" for m in members)
+    count = f"{len(members)} validation error{'' if len(members) == 1 else 's'} detected"
+    return f"{count}: {clauses}"
+
+
 # A tag written as an array is not a tag: SerializationException.
 ARRAY_TAGS = [
     ("array-null-value", [["k", None]]),
@@ -94,21 +118,22 @@ class TestTagResource:
         got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": tag_table, "Tags": tags}))
         assert got[:2] == (400, "SerializationException"), got
 
-    @pytest.mark.parametrize(
-        "tags,member",
-        [
-            ([{"Key": "k"}], "tags.1.member.value"),
-            ([{"Value": "v"}], "tags.1.member.key"),
-            ([{"Key": "a", "Value": "v"}, {"Key": "k", "Value": None}], "tags.2.member.value"),
-        ],
-        ids=["no-value", "no-key", "second-null-value"],
-    )
-    def test_on_a_stream_arn(self, dynamodb_client, tag_table, tags, member):
+    @pytest.mark.parametrize("tags,members", [c[1:] for c in STREAM_CASES], ids=[c[0] for c in STREAM_CASES])
+    def test_on_a_stream_arn(self, dynamodb_client, tag_table, tags, members):
         stream = f"{tag_table}/stream/2020-01-01T00:00:00.000"
         got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": stream, "Tags": tags}))
-        assert got == validation(
-            f"1 validation error detected: Value null at '{member}' failed to satisfy constraint: "
-            "Member must not be null")
+        assert got == validation(not_null(members))
+
+    @pytest.mark.parametrize("field,value", [(1, "aws-cn"), (2, "s3"), (3, "us-west-2")],
+                             ids=["aws-cn", "s3-vendor", "other-region"])
+    @pytest.mark.parametrize("tags,members", [([{"Key": "k"}], ["1.member.value"]),
+                                              ([{}], ["1.member.value", "1.member.key"])],
+                             ids=["no-value", "empty-tag"])
+    def test_on_an_own_stream_arn_out_of_scope(self, dynamodb_client, tag_table, field, value, tags, members):
+        parts = f"{tag_table}/stream/2020-01-01T00:00:00.000".split(":")
+        parts[field] = value
+        got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": ":".join(parts), "Tags": tags}))
+        assert got == validation(not_null(members))
 
     @pytest.mark.parametrize("stream", ["{t}/stream/2026\u0000", "{p}a!b/stream/2026-01-01T00:00:00.000"],
                              ids=["nul-label", "bad-table-segment"])

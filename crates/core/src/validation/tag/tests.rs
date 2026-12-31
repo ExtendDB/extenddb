@@ -462,3 +462,75 @@ fn a_stream_arn_leaves_a_wrong_typed_tag_to_the_request_read() {
     );
     assert!(m.contains("tags.1.member.value"), "{m}");
 }
+
+#[test]
+fn a_repeated_key_beside_a_tag_written_as_an_array_is_refused() {
+    use serde_json::json;
+    let m0 = json!({"Key": "m0", "Value": "v"});
+    let dup = "Duplicate Tag Keys provided as input: Duplicate Tag Key found m0";
+    for tags in [
+        json!([m0, m0, ["k", "v"]]),
+        json!([["m0", "v"], m0]),
+        json!([m0, ["m0", "v"]]),
+        json!([["k", "v"], m0, m0]),
+    ] {
+        assert_eq!(
+            message(validate_tags_member(&json!({"Tags": tags})).expect_err("refused")),
+            dup,
+            "tags {tags}"
+        );
+    }
+}
+
+#[test]
+fn a_stream_arn_lists_every_absent_member() {
+    use serde_json::json;
+    let arn = "arn:aws:dynamodb:us-west-2:123456789012:table/t/stream/2026-01-01T00:00:00.000";
+    let clause = |at: &str| {
+        format!("Value null at 'tags.{at}' failed to satisfy constraint: Member must not be null")
+    };
+    let refusal = |tags| {
+        message(
+            validate_stream_tags_member(&json!({"ResourceArn": arn, "Tags": tags})).unwrap_err(),
+        )
+    };
+    assert_eq!(
+        refusal(json!([{}])),
+        format!(
+            "2 validation errors detected: {}; {}",
+            clause("1.member.value"),
+            clause("1.member.key")
+        )
+    );
+    assert_eq!(
+        refusal(json!([{"Value": "v"}, {"Key": "k"}])),
+        format!(
+            "2 validation errors detected: {}; {}",
+            clause("1.member.key"),
+            clause("2.member.value")
+        )
+    );
+    assert_eq!(
+        refusal(json!([null, {"Key": "k"}])),
+        format!("1 validation error detected: {}", clause("2.member.value"))
+    );
+    assert_eq!(
+        refusal(json!([{"Key": "k"}, null, {"Value": "v", "Key": null}])),
+        format!(
+            "2 validation errors detected: {}; {}",
+            clause("1.member.value"),
+            clause("3.member.key")
+        )
+    );
+    let many = refusal(json!(vec![json!({}); 12]));
+    assert!(
+        many.starts_with("10 validation errors detected: "),
+        "{many}"
+    );
+    assert_eq!(
+        many.matches("Member must not be null").count(),
+        10,
+        "{many}"
+    );
+    assert!(many.ends_with(&clause("5.member.key")), "{many}");
+}
