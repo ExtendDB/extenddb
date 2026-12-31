@@ -257,7 +257,14 @@ def test_get_item_refuses_an_empty_attributes_to_get(dynamodb_client, table):
 
 def test_get_item_empty_attributes_to_get_comes_before_the_deserializer(dynamodb_client, table):
     key = {"pk": {"S": "p0"}, "sk": {"S": "s1"}}
-    for extra in ({"ReturnConsumedCapacity": "NOPE"}, {"TableName": table + "-missing"}):
+    for extra in (
+        {"ReturnConsumedCapacity": "NOPE"},
+        {"TableName": table + "-missing"},
+        {"TableName": "a"},
+        {"TableName": "ab"},
+        {"TableName": "a b c"},
+        {"TableName": "a" * 256},
+    ):
         refused(
             client_post(dynamodb_client, "GetItem",
                         {"TableName": table, "Key": key, "AttributesToGet": [], **extra}),
