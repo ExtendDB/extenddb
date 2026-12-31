@@ -552,9 +552,9 @@ mod vector_create_order_tests;
 /// The table's key definitions, then the faults of the local secondary
 /// indexes in the order the service reports them before a provisioned GSI
 /// with no throughput (`gsi_throughput`): their key schema, their count, a
-/// table without a range key, an undefined key, and their projection. The
-/// service also reports the count, the range key, an undefined key and the
-/// projection before an empty `GlobalSecondaryIndexes` list.
+/// table without a range key, then each LSI in turn, its undefined key and
+/// its projection. The service also reports the count, the range key and
+/// each LSI in turn before an empty `GlobalSecondaryIndexes` list.
 fn validate_local_index_faults(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -571,16 +571,18 @@ fn validate_local_index_faults(
     )?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
-    for lsi in lsis {
-        validate_index_key_definitions(&lsi.key_schema, &input.attribute_definitions, recorded)?;
-    }
-    // A null or missing ProjectionType is the first fault of its projection
-    // (measured 2026-12-28 beside an empty `GlobalSecondaryIndexes` list).
-    lsis.iter().enumerate().try_for_each(|(position, lsi)| {
-        null_fault(null_projections, IndexList::Local, position)?;
-        check_projection(&lsi.projection)
-    })
+    // The projection of an earlier LSI, its null ProjectionType first,
+    // answers before an undefined key of a later one (measured 2026-12-28
+    // and 2026-12-31 beside an empty `GlobalSecondaryIndexes` list and
+    // beside a GSI with no throughput).
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    key_definitions::validate_earlier_indexes(
+        input,
+        IndexList::Local,
+        null_projections,
+        recorded,
+        lsis.map(|l| (&l.key_schema, &l.projection)),
+    )
 }
 
 /// Most attributes a table may project across all of its indexes: the

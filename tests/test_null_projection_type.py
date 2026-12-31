@@ -63,6 +63,17 @@ UNDEFINED_ZZ = (
 )
 
 
+THROUGHPUT = {"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}
+PROVISIONED = {"BillingMode": "PROVISIONED", **THROUGHPUT}
+GSI_ON_G_TWICE = {"IndexName": "gsi2", "Projection": ALL,
+                  "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"},
+                                {"AttributeName": "g", "KeyType": "RANGE"}]}
+
+
+def two_lsis(first: dict) -> list:
+    return [lsi(first), lsi(ALL, "lsi2", "zz")]
+
+
 def create_table(**members) -> dict:
     defs = [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk", "g", "l")]
     return {"TableName": f"null-pt-{uuid.uuid4().hex[:10]}", "BillingMode": "PAY_PER_REQUEST",
@@ -225,12 +236,61 @@ CREATE = [
     ("null-with-a-null-attribute-name",
      {"GlobalSecondaryIndexes": [gsi({"ProjectionType": None, "NonKeyAttributes": [None]})]},
      UNKNOWN),
+    # Measured 2026-12-31: beside an empty GSI list or a GSI with no
+    # throughput, each LSI answers its key definitions, then its projection;
+    # the LSI rules come before a null; a null answers before a GSI with no
+    # throughput and before a HASH and RANGE on one name.
+    ("lsi-null-before-a-later-lsi-undefined-key-beside-an-empty-gsi-list",
+     {"LocalSecondaryIndexes": two_lsis(NULL), "GlobalSecondaryIndexes": []}, UNKNOWN),
+    ("lsi-null-before-a-later-lsi-undefined-key-beside-a-gsi-without-throughput",
+     {**PROVISIONED, "LocalSecondaryIndexes": two_lsis(NULL), "GlobalSecondaryIndexes": [gsi(ALL)]},
+     UNKNOWN),
+    ("lsi-projection-before-a-later-lsi-undefined-key-beside-an-empty-gsi-list",
+     {"LocalSecondaryIndexes": two_lsis(KEYS_ATTRS), "GlobalSecondaryIndexes": []},
+     KEYS_ONLY_ATTRS),
+    ("lsi-projection-before-a-later-lsi-undefined-key-beside-a-gsi-without-throughput",
+     {**PROVISIONED, "LocalSecondaryIndexes": two_lsis(KEYS_ATTRS),
+      "GlobalSecondaryIndexes": [gsi(ALL)]},
+     KEYS_ONLY_ATTRS),
+    ("range-key-before-an-lsi-null",
+     {"KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+      "AttributeDefinitions": [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "g", "l")],
+      "LocalSecondaryIndexes": [lsi(NULL)], "GlobalSecondaryIndexes": [gsi(ALL, key="zz")]},
+     INVALID + "Table KeySchema does not have a range key, which is required when specifying a "
+     "LocalSecondaryIndex"),
+    ("gsi-null-before-a-gsi-without-throughput",
+     {**PROVISIONED, "GlobalSecondaryIndexes": [{**gsi(NULL), **THROUGHPUT}, gsi(ALL, "gsi2")]},
+     UNKNOWN),
+    ("lsi-null-before-a-gsi-without-throughput",
+     {**PROVISIONED, "LocalSecondaryIndexes": [lsi(NULL)], "GlobalSecondaryIndexes": [gsi(ALL)]},
+     UNKNOWN),
+    ("lsi-null-before-a-gsi-hash-and-range-on-one-name",
+     {"LocalSecondaryIndexes": [lsi(NULL)], "GlobalSecondaryIndexes": [GSI_ON_G_TWICE]}, UNKNOWN),
+    ("gsi-null-before-a-gsi-hash-and-range-on-one-name",
+     {"GlobalSecondaryIndexes": [gsi(NULL), GSI_ON_G_TWICE]}, UNKNOWN),
+    ("gsi-null-beside-an-lsi-before-a-gsi-hash-and-range-on-one-name",
+     {"LocalSecondaryIndexes": [lsi(ALL)], "GlobalSecondaryIndexes": [gsi(NULL), GSI_ON_G_TWICE]},
+     UNKNOWN),
+    ("lsi-null-before-an-lsi-hash-and-range-on-one-name",
+     {"LocalSecondaryIndexes": [lsi(NULL), lsi(ALL, "lsi2", "pk")]}, UNKNOWN),
 ]
 
 
 @pytest.mark.parametrize(("members", "message"), [r[1:] for r in CREATE], ids=[r[0] for r in CREATE])
 def test_create_table(dynamodb_client, members, message):
     assert answer("CreateTable", create_table(**members)) == (400, ("ValidationException", message))
+
+
+def test_the_lsi_count_answers_before_an_lsi_null(dynamodb_client):
+    """Measured 2026-12-31: `Number of LocalSecondaryIndexes exceeds per-table
+    limit of 5`. ExtendDB words the count its own way (#1041), so the row
+    checks the fault, not the text."""
+    members = {"LocalSecondaryIndexes": [lsi(NULL)] + [lsi(ALL, f"lsi{n}") for n in range(2, 7)],
+               "GlobalSecondaryIndexes": [gsi(ALL, key="zz")]}
+    status, (error, message) = answer("CreateTable", create_table(**members))
+    assert (status, error) == (400, "ValidationException")
+    assert message.startswith(INVALID), message
+    assert "LocalSecondaryIndexes" in message and "limit of 5" in message, message
 
 
 def index_create(projection: dict, key: str = "g", **extra) -> dict:
