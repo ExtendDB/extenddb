@@ -36,7 +36,8 @@ LS = "l" * 20
 KEY = {"pk": {"S": PK}, "sk": {"S": SK}}
 
 # MongoDB applies no item-size limit on updates and Cassandra sizes an item
-# alone with the put wording; see docs/differences-from-dynamodb.md.
+# alone with the put wording, and with its local index entries with the update
+# wording; see docs/differences-from-dynamodb.md.
 on_default_backends_only = pytest.mark.skipif(
     os.environ.get("EXTENDDB_TEST_BACKEND", "") in {"mongodb", "cassandra"},
     reason="update sizing differs on MongoDB and Cassandra",
