@@ -22,6 +22,10 @@ const LIMIT: &str = "1 validation error detected: Value at 'Limit' failed to sat
                      constraint: Member must have value greater than or equal to 1";
 const UNUSED_VALUES: &str =
     "ExpressionAttributeValues can only be specified when using expressions";
+/// Part of the duplicates text; ExtendDB leaves out the quotes (#1360).
+const DUPLICATES: &str = "contains duplicates";
+const EMPTY_SET: &str =
+    "One or more parameter values were invalid: An string set  may not be empty";
 const VALUES_SIZE: &str = "ExpressionAttributeValues exceeds max size";
 /// The `Select` clause, as the service writes it beside another clause.
 const SELECT_CLAUSE: &str = "Value 'BOGUS' at 'select' failed to satisfy constraint: ";
@@ -462,6 +466,66 @@ async fn usage_then_value_then_select() {
             None,
             json!({"ConditionalOperator": "XOR", "Filter": two_with(contains(json!({"SS": ["a", "a"]}))), "Select": "BOGUS"}),
             xor(),
+        ),
+        // A set in `ExpressionAttributeValues` comes before the operator's
+        // checks (measured 2026-12-31).
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq("x")}, "ExpressionAttributeValues": {":v": {"SS": ["a", "a"]}}}),
+            Lists(DUPLICATES.to_owned()),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq("x")}, "ExpressionAttributeValues": {":v": {"SS": []}}}),
+            Text(EMPTY_SET),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": two_with(eq("x")), "Select": "BOGUS", "ExpressionAttributeValues": {":v": {"SS": ["a", "a"]}}}),
+            Lists(DUPLICATES.to_owned()),
+        ),
+        // A set in a filter comes after a later null or empty value, wherever
+        // it sits (measured 2026-12-31), and after a later wrong JSON type
+        // inside a filter or a start key.
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": contains(json!({"SS": ["a", "a"]}))}, "ExclusiveStartKey": {"pk": {}}}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq_empty()}, "ExclusiveStartKey": {"pk": {"SS": ["a", "a"]}, "sk": {"S": "x"}}}),
+            Lists(value_clause("XOR")),
+        ),
+        // The members the operator was removed from keep their order.
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": eq_empty()}, "ExclusiveStartKey": {"pk": {"SS": ["a", "a"]}}, "ConsistentRead": true}),
+            Lists(value_clause("XOR")),
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": null, "b": {"ComparisonOperator": "EQ", "AttributeValueList": "x"}}}),
+            Serialization,
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": null, "b": "x"}}),
+            Serialization,
+        ),
+        (
+            both,
+            None,
+            json!({"ConditionalOperator": "XOR", "Filter": {"a": null}, "ExclusiveStartKey": {"pk": "x"}}),
+            Serialization,
         ),
         // A null entry or an empty value comes after the operator's value,
         // which the service lists beside the `Select` clause.

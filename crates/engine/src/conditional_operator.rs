@@ -3,14 +3,17 @@
 
 //! The value check of the legacy `ConditionalOperator` on `Query` and `Scan`.
 //!
-//! The service checks how the operator is used before its value: a request
-//! with no filter, an empty one or a filter of one entry answers the usage
-//! text, whatever the value. The value comes next, ahead of `Select`,
-//! `IndexName`, `ExclusiveStartKey`, the `Segment` pairing, the legacy filter
-//! and key conditions and the table lookup. A `ConditionalOperator`, or any
-//! other member, that is not null and of the wrong JSON type answers
-//! `SerializationException` ahead of all of these (measured 2026-12-24,
-//! us-east-1, each request twice).
+//! The service reads the body first: a member of the wrong JSON type, and a
+//! `Limit`, `ReturnConsumedCapacity`, parameter mix, size of the values,
+//! unused names or values map, and an empty or duplicate set in
+//! `ExpressionAttributeValues`, answer ahead of the operator. Then it checks
+//! how the operator is used: a request with no filter, an empty one or a
+//! filter of one entry answers the usage text, whatever the value. The value
+//! comes next, ahead of `Select`, `IndexName`, `ExclusiveStartKey`, the
+//! `Segment` pairing, the legacy filter and key conditions and the table
+//! lookup. A null or missing member, an empty or duplicate set in a filter
+//! and a value the read refuses (an empty `AttributeValue`) come after these
+//! (measured 2026-12-24 and 2026-12-31, us-east-1, each request twice).
 
 use std::collections::HashMap;
 
@@ -85,30 +88,84 @@ pub(crate) fn conditional_operator_checks(
 }
 
 /// Whether `fault`, from the read of a body, is an empty set or a set with a
-/// duplicate member. The service checks sets after the operator (measured
-/// 2026-12-31, us-east-1, each request twice: `XOR` with one entry holding
-/// such a set answers the usage text, and beside an unused values map the
-/// unused text).
+/// duplicate member. The service checks sets in a filter after the operator
+/// (measured 2026-12-31, us-east-1, each request twice: `XOR` with one entry
+/// holding such a set answers the usage text, and beside an unused values map
+/// the unused text).
 pub(crate) fn is_set_fault(fault: &DynamoDbError) -> bool {
     matches!(fault, DynamoDbError::ValidationException(text)
         if text.contains("contains duplicates")
             || (text.contains(" set ") && text.contains("may not be empty")))
 }
 
+/// Replaces each empty set and each set with a duplicate member in `value`
+/// with one the read accepts, so a read of the body stops at a fault that is
+/// not a set fault, if there is one.
+fn without_set_faults(value: &mut Value) {
+    match value {
+        Value::Object(members) => {
+            for (key, payload) in members.iter_mut() {
+                let placeholder = match key.as_str() {
+                    "SS" => "a",
+                    "NS" => "1",
+                    "BS" => "AA==",
+                    _ => {
+                        without_set_faults(payload);
+                        continue;
+                    }
+                };
+                let one = Value::Object(Map::from_iter([(key.clone(), payload.clone())]));
+                if AttributeValue::deserialize(&one)
+                    .map_err(crate::deserialize_error)
+                    .is_err_and(|fault| is_set_fault(&fault))
+                    && let Value::Array(set) = payload
+                {
+                    set.truncate(1);
+                    if set.is_empty() {
+                        set.push(Value::String(placeholder.to_owned()));
+                    }
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_set_faults),
+        _ => {}
+    }
+}
+
+/// The first set fault in `ExpressionAttributeValues`, in placeholder order.
+/// The service answers it ahead of the operator's checks (measured
+/// 2026-12-31, us-east-1, each request twice, on `Query` and `Scan`).
+fn values_set_fault(body: &Value) -> Option<DynamoDbError> {
+    let values = body.get("ExpressionAttributeValues")?.as_object()?;
+    let mut entries: Vec<_> = values.iter().collect();
+    entries.sort_by_key(|(name, _)| name.as_str());
+    entries.into_iter().find_map(|(_, value)| {
+        AttributeValue::deserialize(value)
+            .map_err(crate::deserialize_error)
+            .err()
+            .filter(is_set_fault)
+    })
+}
+
 /// The answer to a body whose read failed with `read`, when the body as sent,
 /// `sent`, holds a `ConditionalOperator` string outside `[AND, OR]`. A
-/// member of the wrong JSON type, wherever it sits, comes first. After an
-/// empty or duplicate set the checks of [`conditional_operator_checks`]
-/// come next. A null or missing member, such as a null filter entry or no
-/// `TableName`, and a value the read refuses as a `ValidationException` (an
-/// empty `AttributeValue`, one with two types) come after the operator's
-/// value (measured 2026-12-24 and 2026-12-31, us-east-1, each request twice:
-/// beside `XOR` and one or two filter entries, the service answers the `XOR`
-/// clause for each of these, and `SerializationException` when a later
-/// member, such as `"ConsistentRead": "x"`, is of the wrong JSON type). The
-/// null payload of an `AttributeValue`, such as `{"S": null}`, is not
-/// covered: the read gives it the text of a payload of the wrong JSON type,
-/// so it answers `SerializationException` first (#2773).
+/// member of the wrong JSON type, wherever it sits, comes first. A null or
+/// missing member, such as a null filter entry or no `TableName`, and a value
+/// the read refuses as a `ValidationException` (an empty `AttributeValue`,
+/// one with two types) come after the operator's value (measured 2026-12-24
+/// and 2026-12-31, us-east-1, each request twice: beside `XOR` and one or two
+/// filter entries, the service answers the `XOR` clause for each of these,
+/// and `SerializationException` when a later member, such as
+/// `"ConsistentRead": "x"`, is of the wrong JSON type). The null payload of
+/// an `AttributeValue`, such as `{"S": null}`, is not covered: the read gives
+/// it the text of a payload of the wrong JSON type, so it answers
+/// `SerializationException` first (#2773).
+///
+/// An empty set or a set with a duplicate member answers after those faults,
+/// wherever it sits in the body: the read is repeated with such sets made
+/// valid, and a fault it finds is handled as above. A set in
+/// `ExpressionAttributeValues` is answered first. Otherwise the checks of
+/// [`conditional_operator_checks`] come next.
 pub(crate) fn read_fault_or_deferred<T: DeserializeOwned>(
     read: DynamoDbError,
     sent: Option<Value>,
@@ -118,13 +175,38 @@ pub(crate) fn read_fault_or_deferred<T: DeserializeOwned>(
     let Some(sent) = sent else {
         return read;
     };
-    let deferred = match &read {
-        DynamoDbError::SerializationException(text) if !null_or_missing(text) => return read,
-        fault if is_set_fault(fault) => conditional_operator_checks(&sent, filter, limits),
-        _ => conditional_operator_value(&sent),
-    };
-    match deferred {
-        Err(fault) => wrong_type_fault_first::<T>(&readable_for_shape_check(&sent), fault),
+    if is_set_fault(&read) {
+        let mut rest = sent.clone();
+        if let Some(fields) = rest.as_object_mut() {
+            fields.shift_remove("ConditionalOperator");
+        }
+        without_set_faults(&mut rest);
+        if let Err(other) = crate::read_body::<T>(rest).map_err(crate::deserialize_error)
+            && !is_set_fault(&other)
+        {
+            return defer_to_operator::<T>(other, &sent, |_| conditional_operator_value(&sent));
+        }
+        if let Some(fault) = values_set_fault(&sent) {
+            return fault;
+        }
+        return defer_to_operator::<T>(read, &sent, |sent| {
+            conditional_operator_checks(sent, filter, limits)
+        });
+    }
+    defer_to_operator::<T>(read, &sent, conditional_operator_value)
+}
+
+/// `read` unless it is a wrong JSON type or `checks` refuses `sent`.
+fn defer_to_operator<T: DeserializeOwned>(
+    read: DynamoDbError,
+    sent: &Value,
+    checks: impl FnOnce(&Value) -> Result<(), DynamoDbError>,
+) -> DynamoDbError {
+    if matches!(&read, DynamoDbError::SerializationException(text) if !null_or_missing(text)) {
+        return read;
+    }
+    match checks(sent) {
+        Err(fault) => wrong_type_fault_first::<T>(&readable_for_shape_check(sent), fault),
         Ok(()) => read,
     }
 }

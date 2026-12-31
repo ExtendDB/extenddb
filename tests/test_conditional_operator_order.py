@@ -43,6 +43,9 @@ LIMIT = (
 )
 UNUSED_VALUES = "ExpressionAttributeValues can only be specified when using expressions"
 UNUSED_NAMES = "ExpressionAttributeNames can only be specified when using expressions"
+# ExtendDB leaves out the quotes around the members (#1360).
+DUPLICATES = "contains duplicates"
+EMPTY_SET = "One or more parameter values were invalid: An string set  may not be empty"
 PREFIX = "1 validation error detected: "
 
 
@@ -215,6 +218,48 @@ ROWS = [
     ),
     ("xor-one-duplicate-set-bad-select", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": DUP_SET}, "Select": "BOGUS"}, ("exact", ONE_ENTRY)),
     ("xor-two-duplicate-set-bad-select", "QS", {"ConditionalOperator": "XOR", "Filter": _two_with(DUP_SET), "Select": "BOGUS"}, XOR),
+    # A set in ExpressionAttributeValues comes before the operator's checks
+    # (measured 2026-12-31).
+    (
+        "xor-one-values-duplicate-set",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": _eq("x")}, "ExpressionAttributeValues": {":v": {"SS": ["a", "a"]}}},
+        ("holds", DUPLICATES),
+    ),
+    (
+        "xor-one-values-empty-set",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": _eq("x")}, "ExpressionAttributeValues": {":v": {"SS": []}}},
+        ("exact", EMPTY_SET),
+    ),
+    (
+        "xor-two-values-duplicate-set-bad-select",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": TWO, "Select": "BOGUS", "ExpressionAttributeValues": {":v": {"SS": ["a", "a"]}}},
+        ("holds", DUPLICATES),
+    ),
+    # A set in a filter comes after a later null or empty value, wherever it
+    # sits, and after a later wrong JSON type inside a filter or a start key.
+    ("xor-one-duplicate-set-start-key-empty", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": DUP_SET}, "ExclusiveStartKey": {"pk": {}}}, XOR_LISTED),
+    (
+        "xor-one-empty-value-start-key-duplicate-set",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": EQ_EMPTY}, "ExclusiveStartKey": {"pk": {"SS": ["a", "a"]}, "sk": {"S": "x"}}},
+        XOR_LISTED,
+    ),
+    (
+        "xor-null-entry-then-wrong-type-entry",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": "null", "b": {"ComparisonOperator": "EQ", "AttributeValueList": "x"}}},
+        ("serialization", ""),
+    ),
+    ("xor-null-entry-then-string-entry", "QS", {"ConditionalOperator": "XOR", "Filter": {"a": "null", "b": "x"}}, ("serialization", "")),
+    (
+        "xor-null-entry-start-key-wrong-type",
+        "QS",
+        {"ConditionalOperator": "XOR", "Filter": {"a": "null"}, "ExclusiveStartKey": {"pk": "x"}},
+        ("serialization", ""),
+    ),
     # The size of the values comes first.
     (
         "and-two-bad-select-values-over-size",
