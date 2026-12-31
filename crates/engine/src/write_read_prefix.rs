@@ -16,8 +16,8 @@
 //! not define, such as a `Key` in `PutItem`, is not read. A JSON null as the
 //! `Value` of an `Expected` entry or an `AttributeUpdates` action does not
 //! count, but a JSON null as the entry itself does. In the later pass the
-//! fault of `ExpressionAttributeValues`, keyed, comes ahead of an empty name. `GetItem`, `Query`, `Scan`, the batches and
-//! the transactions send all of these bare.
+//! fault of `ExpressionAttributeValues`, keyed, comes ahead of an empty name. `GetItem`, `Query`, `Scan`, the
+//! batches and the transactions send all of these bare.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::map_order::hash_map_order;

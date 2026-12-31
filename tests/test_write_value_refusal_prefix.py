@@ -9,14 +9,15 @@ empty ExpressionAttributeNames name too. They send both bare, in a later
 pass, when a member of the operation holds a value the service cannot read
 as one type (an empty value, a JSON null, a null payload, two descriptors,
 another member beside one, a null set member), when an Expected or
-AttributeUpdates entry is a JSON null, or when a name is null. Each row here
-with a null name also has an empty name; a null name alone is #1662. In that pass an ExpressionAttributeValues fault is named
-with its key, ahead of an empty name, and the key named is the first one
-with a fault in the order the service visits the map, whatever the kind of
-fault. The reads, the batches and the transactions keep the bare texts.
+UpdateItem AttributeUpdates entry is a JSON null (PutItem and DeleteItem do
+not read AttributeUpdates, so the prefix stays), or when a name is null. Each
+row here with a null name also has an empty name; a null name alone is #1662.
+In that pass an ExpressionAttributeValues fault is named with its key,
+ahead of an empty name, and the key named is the first one with a fault in
+the order the service visits the map, whatever the kind of fault. The reads, the batches and the transactions keep the bare texts.
 
-Measured on Amazon DynamoDB in us-east-1 on 2026-12-24, each body sent twice
-with the same answer. Dual-target.
+Measured on Amazon DynamoDB in us-east-1 on 2026-12-24 and 2026-12-30, each
+body sent twice with the same answer. Dual-target.
 """
 
 from __future__ import annotations
