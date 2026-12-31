@@ -16,7 +16,7 @@ use super::*;
 const ARN: &str = "arn:aws:dynamodb:us-east-1:000000000000:table/far";
 
 fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
-    check_mixed_account_item_counts(operation, body, &LimitsConfig::default())
+    check_mixed_account_item_counts(operation, body, &LimitsConfig::default(), "123456789012")
 }
 
 fn put(item: Value) -> Value {
@@ -45,14 +45,21 @@ fn a_batch_over_its_total_passes_to_the_single_account_text() {
     let clean = json!({"pk": {"S": "a"}});
     assert!(check("BatchWriteItem", &write_over_total(clean)).is_ok());
     assert!(check("BatchGetItem", &get_over_total()).is_ok());
+    for key in [json!({"pk": {}}), json!({"pk": {"S": "a", "N": "1"}})] {
+        let mut body = get_over_total();
+        body["RequestItems"]["tbl"]["Keys"][0] = key.clone();
+        let result = check("BatchGetItem", &body);
+        assert!(result.is_ok());
+    }
     for item in [
         json!({"pk": {"S": ""}}),
         json!({"v": {"S": "a"}}),
         json!({"pk": {"S": "a", "N": "1"}}),
         json!({"pk": {"S": "a"}, "v": {"B": "YQ"}}),
+        json!({"pk": {"S": "a"}, "v": {}}),
     ] {
         let result = check("BatchWriteItem", &write_over_total(item.clone()));
-        assert!(result.is_ok(), "{item}: {result:?}");
+        assert!(result.is_ok());
     }
 }
 
@@ -73,8 +80,8 @@ fn a_body_fault_keeps_its_answer() {
         ),
     ] {
         match check("BatchWriteItem", &write_over_total(item.clone())) {
-            Err(DynamoDbError::ValidationException(m)) => assert!(m.contains(text), "{item}: {m}"),
-            other => panic!("{item}: expected the body fault, got {other:?}"),
+            Err(DynamoDbError::ValidationException(m)) => assert!(m.contains(text)),
+            _ => panic!("expected the body fault"),
         }
     }
     let mut body = write_over_total(json!({"pk": {"S": "a"}}));
@@ -83,9 +90,9 @@ fn a_body_fault_keeps_its_answer() {
     body["RequestItems"].as_object_mut().unwrap().remove("tbl");
     match check("BatchWriteItem", &body) {
         Err(DynamoDbError::ValidationException(m)) => {
-            assert!(m.contains("Value 'ab' at 'requestItems'"), "{m}");
+            assert!(m.contains("Value 'ab' at 'requestItems'"));
         }
-        other => panic!("expected the table name fault, got {other:?}"),
+        _ => panic!("expected the table name fault"),
     }
 }
 
@@ -100,10 +107,9 @@ fn a_type_or_enum_fault_comes_ahead_of_the_single_account_text() {
     body["ReturnConsumedCapacity"] = json!("BAD");
     match check("BatchGetItem", &body) {
         Err(DynamoDbError::ValidationException(m)) => assert!(
-            m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'"),
-            "{m}"
+            m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'")
         ),
-        other => panic!("expected the enum fault, got {other:?}"),
+        _ => panic!("expected the enum fault"),
     }
 }
 
@@ -117,26 +123,59 @@ fn the_other_counts_keep_their_refusal() {
     tables.insert(ARN.to_owned(), json!(one));
     let m = match check("BatchWriteItem", &json!({"RequestItems": tables})) {
         Err(DynamoDbError::ValidationException(m)) => m,
-        other => panic!("expected the table count, got {other:?}"),
+        _ => panic!("expected the table count"),
     };
-    assert!(
-        m.contains("Member must have length less than or equal to 25"),
-        "{m}"
-    );
+    assert!(m.contains("Member must have length less than or equal to 25"));
     // With a table of no requests too, both count faults are listed.
     tables.insert("tbl05".to_owned(), json!([]));
     match check("BatchWriteItem", &json!({"RequestItems": tables})) {
         Err(DynamoDbError::ValidationException(m)) => {
-            assert!(m.starts_with("2 validation errors detected"), "{m}");
+            assert!(m.starts_with("2 validation errors detected"));
         }
-        other => panic!("expected both count faults, got {other:?}"),
+        _ => panic!("expected both count faults"),
     }
     let many = vec![put(json!({"pk": {"S": "a"}})); 26];
     let body = json!({"RequestItems": {"tbl": many, ARN: one}});
-    assert!(check("BatchWriteItem", &body).is_err());
+    assert!(matches!(
+        check("BatchWriteItem", &body),
+        Err(DynamoDbError::ValidationException(m)) if m.contains("Member must have length")
+    ));
     let items = vec![json!({"Get": {"TableName": ARN, "Key": {"pk": {"S": "a"}}}}); 101];
-    assert!(check("TransactGetItems", &json!({"TransactItems": items})).is_err());
+    assert!(matches!(
+        check("TransactGetItems", &json!({"TransactItems": items})),
+        Err(DynamoDbError::ValidationException(m)) if m.contains("Member must have length")
+    ));
     // Within the counts the single account text comes next.
     let body = json!({"RequestItems": {"tbl": one, ARN: one}});
     assert!(check("BatchWriteItem", &body).is_ok());
+}
+
+#[test]
+fn one_account_over_the_total_keeps_the_total() {
+    let one = put(json!({"pk": {"S": "a"}}));
+    let tables = |own: usize, far: usize| {
+        let mut tables = serde_json::Map::new();
+        for i in 0..own {
+            tables.insert(format!("tbl{i:02}"), json!(vec![one.clone(); 13]));
+        }
+        tables.insert(ARN.to_owned(), json!(vec![one.clone(); far]));
+        json!({"RequestItems": tables})
+    };
+    // 26 own puts pass the total of 25 alone.
+    match check("BatchWriteItem", &tables(2, 1)) {
+        Err(DynamoDbError::ValidationException(m)) => {
+            assert!(m.contains("Too many items requested"));
+        }
+        _ => panic!("expected the total"),
+    }
+    // 13 own and 13 in another account: no account passes it.
+    assert!(check("BatchWriteItem", &tables(1, 13)).is_ok());
+    let mut body = get_over_total();
+    let keys = body["RequestItems"]["tbl"]["Keys"].clone();
+    body["RequestItems"]["tbl2"] = json!({"Keys": keys});
+    body["RequestItems"]["tbl2"]["Keys"][0] = json!({"pk": {"S": "z"}});
+    assert!(matches!(
+        check("BatchGetItem", &body),
+        Err(DynamoDbError::ValidationException(m)) if m.contains("Too many items")
+    ));
 }

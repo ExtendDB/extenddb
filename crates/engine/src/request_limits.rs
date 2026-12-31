@@ -49,8 +49,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
-    is_base64_refusal, read_request,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
+    decode_padded_base64, is_base64_refusal, read_request,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -354,8 +354,9 @@ pub(crate) fn check_batch_total(
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
 /// handlers run on the parsed request. A batch outside the counts of
-/// [`check_batch_counts`] that holds a value of another JSON type gets a
-/// `SerializationException` instead, as `type_fault` says. A batch within
+/// [`check_batch_counts`] that holds a value of another JSON type or a `B`
+/// text the service does not decode gets a `SerializationException` instead,
+/// as `type_fault` says. A batch within
 /// those counts and over its total gets the handler's request checks, which
 /// end with [`check_batch_total`], so it is refused with the first fault the
 /// handler finds in the body. A body whose top-level container is missing or
@@ -406,12 +407,14 @@ pub fn check_request_item_counts(
 ///
 /// A batch within the counts of [`check_batch_counts`] and over its total
 /// gets that text where it would get the total, "Too many items requested for
-/// the <operation> call". Every other fault keeps its answer. For an empty key
-/// value, an item without its key, two type descriptors and a `B` value
-/// without its padding, the service also answers the single account text, and
-/// these faults reach the total here. For other faults of the body, such as an
-/// empty set or a number it cannot read, the service answers the fault in some
-/// requests and the single account text in others (measured 2026-12-25).
+/// the <operation> call", unless the tables of one account (a bare name is in
+/// `account_id`) pass the total by themselves, which keeps the total. For an
+/// empty key value, an item without its key, two type descriptors and a `B`
+/// value without its padding, the service also answers the single account
+/// text, and these faults reach the total here. This holds in both batch
+/// operations. For other faults of the body, such as an empty set or a number
+/// it cannot read, the service answers the fault in some requests and the
+/// single account text in others (measured 2026-12-25).
 ///
 /// # Errors
 ///
@@ -420,15 +423,44 @@ pub fn check_mixed_account_item_counts(
     operation: &str,
     body: &Value,
     limits: &LimitsConfig,
+    account_id: &str,
 ) -> Result<(), DynamoDbError> {
+    let checked = check_request_item_counts(operation, body, limits);
+    let Err(DynamoDbError::ValidationException(fault)) = &checked else {
+        return checked;
+    };
     let (_, total) = raw_checks(operation, body);
-    match (check_request_item_counts(operation, body, limits), total) {
-        (
-            Err(DynamoDbError::ValidationException(fault)),
-            Err(DynamoDbError::ValidationException(count)),
-        ) if fault == count => Ok(()),
-        (checked, _) => checked,
+    let Err(DynamoDbError::ValidationException(count)) = total else {
+        return checked;
+    };
+    if one_account_passes_total(operation, body, account_id) {
+        return checked;
     }
+    let passes = fault == &count
+        || [EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE]
+            .iter()
+            .any(|known| fault.contains(known));
+    if passes { Ok(()) } else { checked }
+}
+
+/// Whether the tables of one account together pass the total of a batch
+/// `body`, a bare table name counting for `account_id`.
+fn one_account_passes_total(operation: &str, body: &Value, account_id: &str) -> bool {
+    let Some(map) = body.get("RequestItems").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut sums: HashMap<String, usize> = HashMap::new();
+    for (table, entry) in map {
+        let items = if operation == "BatchGetItem" {
+            entry.get("Keys")
+        } else {
+            Some(entry)
+        };
+        let account =
+            extenddb_core::arn::parse(table).map_or_else(|| account_id.to_owned(), |r| r.account);
+        *sums.entry(account).or_default() += items.and_then(Value::as_array).map_or(0, Vec::len);
+    }
+    sums.values().any(|&n| n > batch_limit(operation))
 }
 
 /// [`check_batch_counts`] and [`check_batch_total`] of a raw batch `body`,
@@ -554,6 +586,8 @@ pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -
 enum Member {
     /// A string.
     Text,
+    /// A `B` text or a `BS` member: a string that [`decode_member`] reads.
+    Binary,
     /// A boolean.
     Flag,
     /// An array of the inner member.
@@ -586,15 +620,19 @@ struct Seen {
     /// members with a value other than null, or a string where a boolean
     /// goes.
     refused: bool,
+    /// A `Binary` text ahead of the first `empty_request` that is read
+    /// without its padding and refused with it, whose refusal
+    /// [`decode_member`] keeps for a later refused text.
+    noted: bool,
 }
 
 static ATTRIBUTE_VALUE: Member = Member::Union(&[
     ("S", Member::Text),
     ("N", Member::Text),
-    ("B", Member::Text),
+    ("B", Member::Binary),
     ("SS", Member::List(&Member::Text)),
     ("NS", Member::List(&Member::Text)),
-    ("BS", Member::List(&Member::Text)),
+    ("BS", Member::List(&Member::Binary)),
     ("M", Member::Map(&ATTRIBUTE_VALUE)),
     ("L", Member::List(&ATTRIBUTE_VALUE)),
     ("NULL", Member::Flag),
@@ -634,14 +672,28 @@ static BATCH_WRITE: Member = Member::Struct(&[
 ]);
 
 /// serde's error for the first value in `value` of another JSON type than
-/// `member`, in the order the body holds its members. A null is an absent
-/// member, and a string that [`reads_as_boolean`] is a boolean. With no such
-/// error, `seen` holds what the body holds of [`Seen`].
-fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_json::Error> {
+/// `member`, or the refusal of [`decode_member`] for a `Binary` text, in the
+/// order the body holds its members. A null is an absent member, and a string
+/// that [`reads_as_boolean`] is a boolean. With no such error, `seen` holds
+/// what the body holds of [`Seen`]. A refused text after a write request
+/// written as `[]` or as one or two nulls has no message, unless a text
+/// ahead of that request was noted (measured 2026-12-25, each body twice).
+/// A write request written as `{}` or `{"PutRequest": null}` keeps the text.
+fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<String> {
     match (member, value) {
         (_, Value::Null) | (Member::Text, Value::String(_)) | (Member::Flag, Value::Bool(_)) => {
             None
         }
+        (Member::Binary, Value::String(text)) => match decode_member(text) {
+            Ok(_) => {
+                // A text the unpadded decoder reads is refused padded only when its
+                // length is not a multiple of 4.
+                seen.noted |= !seen.empty_request && text.len() % 4 != 0;
+                None
+            }
+            Err(_) if seen.empty_request && !seen.noted => Some(String::new()),
+            Err(refusal) => Some(refusal),
+        },
         (Member::Flag, Value::String(text)) if reads_as_boolean(text) => {
             seen.refused = true;
             None
@@ -681,11 +733,17 @@ fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_j
                 .iter()
                 .find_map(|(name, v)| other_type(v, named(name)?, seen))
         }
-        (Member::Text, _) => String::deserialize(value).err(),
-        (Member::Flag, _) => bool::deserialize(value).err(),
-        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
+        (Member::Text | Member::Binary, _) => {
+            String::deserialize(value).err().map(|e| e.to_string())
+        }
+        (Member::Flag, _) => bool::deserialize(value).err().map(|e| e.to_string()),
+        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value)
+            .err()
+            .map(|e| e.to_string()),
         (Member::Map(_) | Member::Struct(_) | Member::Union(_) | Member::Request(_), _) => {
-            HashMap::<String, IgnoredAny>::deserialize(value).err()
+            HashMap::<String, IgnoredAny>::deserialize(value)
+                .err()
+                .map(|e| e.to_string())
         }
     }
 }
@@ -716,6 +774,13 @@ fn other_type(value: &Value, member: &Member, seen: &mut Seen) -> Option<serde_j
 /// It is not read for the phrases of [`crate::deserialize_error`]: the
 /// service answers a `SerializationException` to a string such as
 /// `"may not be empty"` where a boolean goes (measured 2026-12-19).
+///
+/// The service decodes each `B` text and `BS` member while it reads the
+/// body, so a text it refuses is answered ahead of the counts too, in the
+/// body's order with the values of another type, as [`read_request`] reads
+/// them: `!` gets `Buffer is too short for base64 encoding`, and `YQ` is read,
+/// unless a later text is refused, which then gets the length text of `YQ`
+/// (measured 2026-12-25, each body twice).
 fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     let request = if operation == "BatchGetItem" {
         &BATCH_GET
@@ -723,8 +788,8 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
         &BATCH_WRITE
     };
     let mut seen = Seen::default();
-    if let Some(fault) = other_type(body, request, &mut seen) {
-        return Some(crate::serialization_exception(fault.to_string()));
+    if let Some(fault) = read_request(|| other_type(body, request, &mut seen)) {
+        return Some(crate::serialization_exception(fault));
     }
     (seen.empty_request && seen.refused)
         .then_some(DynamoDbError::SerializationException(String::new()))
@@ -733,6 +798,10 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
 #[cfg(test)]
 #[path = "request_limits_mixed_tests.rs"]
 mod mixed_tests;
+
+#[cfg(test)]
+#[path = "request_limits_binary_tests.rs"]
+mod binary_tests;
 
 #[cfg(test)]
 mod tests {
