@@ -464,7 +464,9 @@ fn with_empty_attributes_to_get(
         .filter(|(_, entry)| empty_list(entry, "AttributesToGet"))
         .map(|(table, _)| table)
         .collect();
-    if empty.is_empty() {
+    // Beside an empty table name and no count fault, the member bound check
+    // of `batch_get_item` lists that name with each empty list.
+    if empty.is_empty() || (counts.is_ok() && map.contains_key("")) {
         return counts;
     }
     empty.sort();
