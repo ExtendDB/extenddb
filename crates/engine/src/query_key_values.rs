@@ -41,6 +41,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 mod condition_values;
+mod member_fault;
 mod typed_read;
 pub(crate) mod unreadable;
 

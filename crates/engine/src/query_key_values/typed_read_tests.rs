@@ -132,9 +132,9 @@ fn a_table_name_fault_is_answered_in_written_order() {
 }
 
 /// A null inside `KeyConditions`, `QueryFilter`, `ScanFilter` or
-/// `ExclusiveStartKey` is read as one inside `ExpressionAttributeValues`:
-/// it is no shape fault, and a value fault after it is the answer
-/// (measured 2026-12-30, each body twice).
+/// `ExclusiveStartKey` is no shape fault, and a value fault in a filter is the
+/// answer ahead of a null in `KeyConditions` (measured 2026-12-30, each body
+/// twice).
 #[test]
 fn a_null_in_a_condition_member_is_no_shape_fault() {
     let nulls = [
@@ -178,5 +178,72 @@ fn an_unreadable_key_or_filter_value_stays_the_answer_ahead_of_a_later_value_fau
     assert_eq!(
         format!("{:?}", scan(&scan_both)),
         format!("{:?}", scan(&scan_alone))
+    );
+}
+
+/// The service picks the value fault by member, whatever the written order
+/// (measured 2026-12-31 on Query and Scan, each body twice in both orders).
+#[test]
+fn the_value_fault_is_chosen_by_member() {
+    let condition =
+        |value: Value| json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [value]}});
+    let start_key_empty = "The provided starting key is invalid: Supplied AttributeValue is empty, \
+                           must contain exactly one of the supported datatypes";
+    for (body, text) in [
+        (
+            json!({"TableName": "t", "ExclusiveStartKey": {"a": null},
+                   "QueryFilter": condition(json!({"NS": []}))}),
+            EMPTY_NS,
+        ),
+        (
+            json!({"TableName": "t", "QueryFilter": condition(Value::Null),
+                   "KeyConditions": condition(json!({"NS": []}))}),
+            "The supplied Item contains a null AttributeValue",
+        ),
+        (
+            json!({"TableName": "t", "KeyConditions": condition(json!({"NS": []})),
+                   "ExclusiveStartKey": {"a": {"X": "1"}}}),
+            start_key_empty,
+        ),
+        (
+            json!({"TableName": "t", "KeyConditions": condition(Value::Null),
+                   "ExclusiveStartKey": {"a": {"NS": []}}}),
+            EMPTY_NS,
+        ),
+        (
+            json!({"TableName": "t", "ExclusiveStartKey": {"a": null},
+                   "KeyConditions": condition(json!({"NS": []}))}),
+            "The provided starting key is invalid: The supplied Item contains a null \
+             AttributeValue: a is null",
+        ),
+    ] {
+        assert!(
+            matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == text),
+            "{body}"
+        );
+    }
+    let body = json!({"TableName": "t", "ExclusiveStartKey": {"a": {"NS": []}},
+        "KeyConditions": condition(json!({"SS": ["a", "a"]}))});
+    assert!(
+        matches!(query(&body), DynamoDbError::ValidationException(msg) if msg.contains("contains duplicates")),
+        "{body}"
+    );
+    let body = json!({"TableName": "t", "ExclusiveStartKey": {"a": {"X": "1"}},
+        "ScanFilter": condition(json!({"SS": ["a", "a"]}))});
+    assert!(
+        matches!(scan(&body), DynamoDbError::ValidationException(msg) if msg.contains("contains duplicates")),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_value_fault_in_expression_attribute_values_beats_one_in_a_filter() {
+    let filter =
+        json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"SS": ["a", "a"]}]}});
+    let body = json!({"TableName": "t", "ExpressionAttributeValues": {":a": {"NS": []}},
+        "QueryFilter": filter});
+    assert!(
+        matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
+        "{body}"
     );
 }

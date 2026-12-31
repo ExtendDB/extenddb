@@ -62,11 +62,9 @@ pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
     readable_members(body, &SHAPE_MEMBERS)
 }
 
-/// `body` for the error of the typed read: only `ExpressionAttributeValues`
-/// and `KeyConditions` are rewritten, so an unreadable `ExclusiveStartKey`,
-/// `QueryFilter` or `ScanFilter` value keeps its own error ahead of a later
-/// value fault (measured 2026-12-31: `{"S": null}` in `ExclusiveStartKey`
-/// ahead of an empty `NS` answers `The provided starting key is invalid`).
+/// `body` for the error of the typed read when no member holds a value fault
+/// (see `member_fault`): `ExpressionAttributeValues` and `KeyConditions`
+/// rewritten.
 pub(crate) fn readable_for_read_error(body: &Value) -> Cow<'_, Value> {
     readable_members(body, &ERROR_MEMBERS)
 }
@@ -87,9 +85,7 @@ fn readable_members<'a>(body: &'a Value, names: &[&str]) -> Cow<'a, Value> {
 /// The members of a `Query` or `Scan` body that hold AttributeValues: the
 /// `ExpressionAttributeValues` entries, the `ExclusiveStartKey` values and the
 /// `AttributeValueList` items of each `KeyConditions`, `QueryFilter` and
-/// `ScanFilter` entry. The service reads a null in each as it does in
-/// `ExpressionAttributeValues` (see [`attribute_values_mut`] for the mutable
-/// twin).
+/// `ScanFilter` entry (see [`attribute_values_mut`] for the mutable twin).
 fn attribute_values<'a>(body: &'a Value, names: &[&str]) -> Vec<&'a Value> {
     let mut out: Vec<&Value> = Vec::new();
     for name in names

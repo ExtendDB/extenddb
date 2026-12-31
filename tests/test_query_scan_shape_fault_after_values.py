@@ -223,3 +223,35 @@ def test_limit_below_one_beside_an_unreadable_value_names_it(dynamodb_client, ss
         assert status == 400, payload
         assert payload.get("__type", "").endswith("ValidationException"), payload
         assert message(payload) == LIMIT_LOW, payload
+
+
+NULL_TEXT = "The supplied Item contains a null AttributeValue"
+EMPTY_TEXT = "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
+START_KEY = "The provided starting key is invalid: "
+# Two members with a fault, the answer the service gives in both written
+# orders (measured 2026-12-31, each body twice in each order).
+MEMBER_ROWS = [
+    ("Query", "filter null beside key condition empty NS",
+     ("QueryFilter", condition(None)), ("KeyConditions", condition(NS0)), NULL_TEXT),
+    ("Query", "filter empty NS beside start key null",
+     ("QueryFilter", condition(NS0)), ("ExclusiveStartKey", {"b": None}), EMPTY_NS),
+    ("Query", "start key unknown type beside key condition empty NS",
+     ("ExclusiveStartKey", {"b": {"X": "1"}}), ("KeyConditions", condition(NS0)),
+     START_KEY + EMPTY_TEXT),
+    ("Query", "start key null beside key condition null",
+     ("ExclusiveStartKey", {"b": None}), ("KeyConditions", condition(None)),
+     START_KEY + NULL_TEXT + ": b is null"),
+    ("Query", "start key empty NS beside key condition null",
+     ("ExclusiveStartKey", {"b": NS0}), ("KeyConditions", condition(None)), EMPTY_NS),
+    ("Scan", "filter unknown type beside start key empty NS",
+     ("ScanFilter", condition({"X": "1"})), ("ExclusiveStartKey", {"b": NS0}), EMPTY_TEXT),
+]
+
+
+@pytest.mark.parametrize("op,row,first,second,msg", MEMBER_ROWS, ids=[r[1] for r in MEMBER_ROWS])
+def test_the_fault_is_chosen_by_member(dynamodb_client, ss_table, op, row, first, second, msg):
+    for members in ((first, second), (second, first)):
+        status, payload = client_post(dynamodb_client, op, {"TableName": ss_table, **dict(members)})
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("ValidationException"), payload
+        assert message(payload) == msg, payload
