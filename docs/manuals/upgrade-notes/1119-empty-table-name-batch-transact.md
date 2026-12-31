@@ -5,9 +5,9 @@
 **Where it still differs.** A value that the handler's typed read refuses gets `SerializationException` first. That set is not the service's:
 
 - A set element of another JSON type (`"SS": [5]`) gets the empty name text here, where the service answers `SerializationException` (#3124).
-- A `BOOL` or `NULL` written as a string, an `S` of null, an unknown type descriptor and `ConsistentRead` written as a string get `SerializationException` here, where the service answers the empty name (#1424, #1102, #629, #1689).
+- A `BOOL` or `NULL` written as a string, an `S` of null, an unknown type descriptor and `ConsistentRead` written as a string get `SerializationException` here, where the service answers its map key sentence at `'requestItems'` (#1424, #1102, #629, #984).
 - A missing or null required member gets `SerializationException` here, where the service lists both faults (#2775).
 - An attribute value with two type descriptors, with none, or a set with a null element gets the new text here, where the service answers its map key sentence at `'requestItems'` (#3124).
-- An empty key beside a `Keys` count fault is answered alone (#2741).
+- An empty key beside a count fault is answered alone, where the service lists both: a `Keys` count, a `RequestItems` count over 100 in `BatchGetItem` or over 25 in `BatchWriteItem`, and a write request count of 26 or 0 (#2741).
 
 **Who is affected.** Clients and tests that send an empty table name in these operations. No catalog migration or configuration change is required.

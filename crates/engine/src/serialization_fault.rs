@@ -8,11 +8,11 @@
 //! shortcut: the typed read is not the service's rule, which differs both
 //! ways (measured 2026-12-24). The service answers `SerializationException`
 //! for a set element of another type, which this read takes (#3124). It
-//! answers the empty name for a `BOOL` or `NULL` written as a string, an `S`
-//! of null, an unknown type descriptor and `ConsistentRead` written as a
-//! string, which this read refuses (#1424, #1102, #629, #1689), and for a
-//! missing or null required member (#2775), and its map key sentence for a
-//! value with two type descriptors or none (#3124). Revisit when those issues
+//! answers its map key sentence for a `BOOL` or `NULL` written as a string,
+//! an `S` of null, an unknown type descriptor and `ConsistentRead` written as
+//! a string, which this read refuses (#1424, #1102, #629, #984), and for a
+//! value with two type descriptors or none (#3124). It lists both faults for
+//! a missing or null required member (#2775). Revisit when those issues
 //! land.
 
 use std::borrow::Cow;

@@ -225,8 +225,8 @@ fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static st
     }
 }
 
-/// The most member bound clauses one message lists. The service lists the
-/// first 10 in request order and counts only those: 11 empty names, and an
+/// The most member bound clauses one message lists. The service lists 10,
+/// in an order that varies, and counts only those: 11 empty names, and an
 /// empty name beside 11 names over 1024 characters, each got `10 validation
 /// errors detected` (measured 2026-12-24).
 const MAX_MEMBER_CLAUSES: usize = 10;
