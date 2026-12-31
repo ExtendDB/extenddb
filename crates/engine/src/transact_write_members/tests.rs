@@ -195,7 +195,8 @@ fn beside_the_count(odd: &Value) -> [Value; 2] {
     ]
 }
 
-/// Measured on DynamoDB on 2026-12-30, each body twice (see `shape`).
+/// Measured on DynamoDB on 2026-12-30 and 2026-12-31, each body twice (see
+/// `shape`).
 #[test]
 fn only_a_known_member_of_another_json_type_answers_serialization() {
     let with = |v: Value| json!({"Put": {"TableName": "t", "Item": {"pk": v}}});
@@ -223,6 +224,10 @@ fn only_a_known_member_of_another_json_type_answers_serialization() {
         with(json!({"BOOL": true})),
         with(json!({"NULL": false})),
         with(json!({"NULL": "true"})),
+        with(json!({"BOOL": "yes"})),
+        with(json!({"BOOL": "tRuE"})),
+        with(json!({"BOOL": "0"})),
+        with(json!({"NULL": "N"})),
         with(json!({"SS": []})),
         with(json!({"SS": [null]})),
         with(json!({"L": []})),
@@ -336,6 +341,18 @@ fn only_a_known_member_of_another_json_type_answers_serialization() {
         ),
         (
             with(json!({"BOOL": "x"})),
+            "Unexpected token received from parser",
+        ),
+        (
+            with(json!({"BOOL": "on"})),
+            "Unexpected token received from parser",
+        ),
+        (
+            with(json!({"NULL": "00"})),
+            "Unexpected token received from parser",
+        ),
+        (
+            with(json!({"BOOL": " true"})),
             "Unexpected token received from parser",
         ),
         (with(json!({"NULL": {}})), start),

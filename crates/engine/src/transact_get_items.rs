@@ -38,6 +38,11 @@ pub async fn handle_transact_get_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // The server checks this before authorization; a dev-mode server and the
+    // WebAssembly build reach it only here.
+    if let Some(text) = crate::transact_write_members::shape::get_shape_fault(&body) {
+        return Err(DynamoDbError::SerializationException(text));
+    }
     transact_get(body, ctx, &[]).await
 }
 
@@ -57,6 +62,16 @@ pub(crate) async fn transact_get(
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
     request_limits::check_transact_count(input.transact_items.len())?;
+
+    // A table name of a bad length comes ahead of the projection and key
+    // checks (measured 2026-12-24). The PartiQL form reaches this with the
+    // names of tables it has already found.
+    let names: Vec<&str> = input
+        .transact_items
+        .iter()
+        .map(|tgi| tgi.get.table_name.as_str())
+        .collect();
+    validation::table_name_length::validate_transact_get_names(&names, &ctx.limits)?;
 
     // Validation runs in the order the service applies it, each phase over
     // every item before the next phase starts: projection grammar, alias

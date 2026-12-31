@@ -216,6 +216,9 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 mod index_name_tests;
 
 #[cfg(test)]
+mod transact_get_names_tests;
+
+#[cfg(test)]
 mod index_key_arithmetic_tests;
 
 /// The length bounds of an attribute name in a `KeySchema` or

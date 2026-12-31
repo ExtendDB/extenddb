@@ -49,9 +49,10 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_member,
-    decode_padded_base64, is_base64_refusal, read_request,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, TransactGetItemsInput,
+    decode_member, decode_padded_base64, is_base64_refusal, read_request,
 };
+use extenddb_core::validation;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::de::IgnoredAny;
@@ -66,7 +67,7 @@ pub(crate) const MAX_BATCH_GET_KEYS: usize = 100;
 /// and the maximum number of tables in its `RequestItems`.
 pub(crate) const MAX_BATCH_WRITE_ITEMS: usize = 25;
 /// Maximum number of items in one `TransactGetItems` or `TransactWriteItems`.
-pub(crate) const MAX_TRANSACT_ITEMS: usize = 100;
+pub const MAX_TRANSACT_ITEMS: usize = 100;
 /// The most failed constraints one refusal lists; its count then says 10 too
 /// (measured 2026-11-02).
 pub(crate) const MAX_PARTS: usize = 10;
@@ -356,7 +357,13 @@ pub(crate) fn check_batch_total(
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A batch outside the counts of
+/// handlers run on the parsed request. A `TransactGetItems` body with a
+/// value of another JSON type gets its `SerializationException` first, ahead
+/// of the count (measured 2026-12-31). A body that reads then gets the
+/// handler's table name length check. The service answers both ahead of the
+/// single-account rule and the IAM decision (measured 2026-12-30); a body
+/// that does not read for another reason is left to the handler. A batch
+/// outside the counts of
 /// [`check_batch_counts`] that holds a value of another JSON type or a `B`
 /// text the service does not decode gets a `SerializationException` instead,
 /// as `type_fault` says. A batch within
@@ -377,8 +384,23 @@ pub fn check_request_item_counts(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
+            if operation == "TransactGetItems"
+                && let Some(text) = crate::transact_write_members::shape::get_shape_fault(body)
+            {
+                return Err(DynamoDbError::SerializationException(text));
+            }
             if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
                 check_transact_count(items.len())?;
+            }
+            if operation == "TransactGetItems"
+                && let Ok(input) = read::<TransactGetItemsInput>(Cow::Borrowed(body))
+            {
+                let names: Vec<&str> = input
+                    .transact_items
+                    .iter()
+                    .map(|tgi| tgi.get.table_name.as_str())
+                    .collect();
+                validation::table_name_length::validate_transact_get_names(&names, limits)?;
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
@@ -754,7 +776,7 @@ mod tests {
 
     fn transact(op: &str, n: usize) -> Value {
         let entry = if op == "TransactGetItems" {
-            json!({"Get": {"TableName": "t", "Key": {"pk": {"S": "a"}}}})
+            json!({"Get": {"TableName": "tgi", "Key": {"pk": {"S": "a"}}}})
         } else {
             json!({"ConditionCheck": {"TableName": "t", "Key": {"pk": {"S": "a"}},
                    "ConditionExpression": "attribute_exists(pk)"}})
