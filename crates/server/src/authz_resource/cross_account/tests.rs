@@ -194,11 +194,6 @@ fn own_account_names_and_name_fields_are_not_refused() {
             None,
             "{value}"
         );
-        assert_eq!(
-            find("TagResource", &json!({ "ResourceArn": value }), A),
-            None,
-            "{value}"
-        );
     }
     assert_eq!(
         find("ListStreams", &json!({ "TableName": FOREIGN }), A),
@@ -209,6 +204,50 @@ fn own_account_names_and_name_fields_are_not_refused() {
     let input = json!({ "TableCreationParameters": { "TableName": FOREIGN } });
     assert_eq!(find("ImportTable", &input, A), None);
     assert_eq!(find("ListTables", &json!({}), A), None);
+}
+
+/// A tag operation's account is read from the ARN's fourth field whatever the
+/// service and resource parts hold, so another account's shapes are refused
+/// before any resource shape check (measured 2026-12-28, #1243); the caller's own
+/// shapes, and a string with fewer than five fields, are not.
+#[test]
+fn a_tag_arn_is_read_for_its_account_first() {
+    for arn in [
+        "arn:aws:dynamodb:us-east-1:111122223333:table/t/",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/bad!name",
+        "arn:aws:dynamodb:us-east-1:111122223333:banana/x",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/t/stream/",
+        "arn:aws:s3:us-east-1:111122223333:x",
+        "arn:aws:s3:::bucket",
+        "arn:aws:dynamodb:us-east-1:abc:table/t",
+    ] {
+        let account = arn.split(':').nth(4).unwrap();
+        for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            assert_eq!(
+                find(op, &json!({ "ResourceArn": arn }), A),
+                Some(OtherAccount::Resource {
+                    action: op.to_owned(),
+                    resource: arn.to_owned(),
+                    account: account.to_owned(),
+                }),
+                "{op} {arn}"
+            );
+        }
+    }
+    for arn in [
+        OWN,
+        "arn:aws:s3:us-east-1:444455556666:x",
+        "arn:aws:dynamodb:us-east-1:444455556666:banana/x",
+        "arn:aws:dynamodb:us-east-1:table/t",
+        "t",
+        "",
+    ] {
+        assert_eq!(
+            find("TagResource", &json!({ "ResourceArn": arn }), A),
+            None,
+            "{arn}"
+        );
+    }
 }
 
 /// Tables in more than one account, the caller's bare name included, are
@@ -521,6 +560,44 @@ fn a_respelled_stream_arn_in_another_account_is_answered_as_measured() {
         let unknown = answer(op, &input, op, &empty_region, false, p, R);
         assert_eq!(message(&unknown), access, "{op} {empty_region}");
     }
+}
+
+/// In an account the catalog holds, a tag fault is answered after the ARN
+/// shape and before the policy denial; in one it does not hold the refusal
+/// comes first (measured 2026-12-31, #1243).
+#[test]
+fn a_tag_fault_in_a_known_account_comes_after_the_shape_before_the_denial() {
+    let p = "arn:aws:iam::444455556666:user/u";
+    let bad = "arn:aws:dynamodb:us-east-1:111122223333:table/bad!name";
+    let backup = "arn:aws:dynamodb:us-east-1:111122223333:table/t/backup/01-ab";
+    let tag = |k: &str| json!({ "ResourceArn": bad, "Tags": [{ "Key": k, "Value": "v" }] });
+    for (op, input) in [
+        ("TagResource", tag("")),
+        ("TagResource", tag("a!b")),
+        (
+            "UntagResource",
+            json!({ "ResourceArn": bad, "TagKeys": [""] }),
+        ),
+    ] {
+        let e = answer(op, &input, op, bad, true, p, R);
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if m.starts_with("The Tag Key provided is invalid")),
+            "{op} {e:?}"
+        );
+        let e = answer(op, &input, op, bad, false, p, R);
+        assert_eq!(
+            message(&e),
+            ("AccessDeniedException", "Access is denied".to_owned())
+        );
+    }
+    let input = json!({ "ResourceArn": backup, "Tags": [{ "Key": "a!b", "Value": "v" }] });
+    let e = answer("TagResource", &input, "TagResource", backup, true, p, R);
+    assert!(
+        matches!(&e, DynamoDbError::ValidationException(m) if m.contains("not a DynamoDB resource arn"))
+    );
+    let ok = json!({ "ResourceArn": bad, "Tags": [{ "Key": "k", "Value": "v" }] });
+    let e = answer("TagResource", &ok, "TagResource", bad, true, p, R);
+    assert_eq!(message(&e).1, resource_policy_denial(p, "TagResource", bad));
 }
 
 /// The service writes the apostrophe in "owner's" as U+2019, and the mixed

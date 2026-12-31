@@ -125,7 +125,17 @@ pub(crate) fn find(operation: &str, input: &Value, account_id: &str) -> Option<O
     };
     let named = |key: &str| field(key).and_then(|v| other(v, v.to_owned()));
     match operation {
-        "TagResource" | "UntagResource" | "ListTagsOfResource" => named("ResourceArn"),
+        // The service reads the account of a tag operation's ARN first, whatever
+        // the service and resource parts hold (measured 2026-12-28, #1243).
+        "TagResource" | "UntagResource" | "ListTagsOfResource" => {
+            let arn = field("ResourceArn")?;
+            let account = extenddb_core::arn::fields(arn)?.account;
+            (account != account_id).then(|| OtherAccount::Resource {
+                action: operation.to_owned(),
+                resource: arn.to_owned(),
+                account: account.to_owned(),
+            })
+        }
         "DescribeStream" | "GetShardIterator" => named("StreamArn"),
         // A shard iterator names its stream in its first `|` segment. The
         // service refuses a well-formed stream ARN of another account there
@@ -293,7 +303,8 @@ pub(crate) fn principal_arn(identity: &AuthIdentity) -> String {
 }
 
 /// The error for `operation` naming `resource` in another account. For an
-/// account that exists ExtendDB's ARN shape checks run first, and one that
+/// account that exists ExtendDB's ARN shape checks run first (for the tag
+/// operations the request's tags are checked after the shape), and one that
 /// does not is refused before them, as on the service (measured 2026-11-03
 /// with an index or backup ARN in `ResourceArn`, and 2026-11-05 with a
 /// `StreamArn` in another partition, service or region, an empty region
@@ -320,6 +331,7 @@ fn answer(
         let shape = match operation {
             "TagResource" | "UntagResource" | "ListTagsOfResource" => {
                 super::validate_tag_resource_arn_shape(resource)
+                    .and_then(|()| crate::request_tags::validate_tag_contents(operation, input))
             }
             "GetRecords" => {
                 super::stream_scope::check_stream_arn_scope(resource, region).map_err(|_| {

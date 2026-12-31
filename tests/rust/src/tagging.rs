@@ -393,7 +393,7 @@ async fn tag_non_table_dynamodb_arn_is_a_validation_error() {
 }
 
 #[tokio::test]
-async fn tag_arn_for_another_service_is_denied() {
+async fn tag_arn_without_an_account_is_denied() {
     let c = client();
     let err = c
         .tag_resource()
@@ -405,6 +405,6 @@ async fn tag_arn_for_another_service_is_denied() {
     assert_eq!(
         err_code(&err),
         Some("AccessDeniedException"),
-        "an ARN for another service is denied, not reported as malformed"
+        "an ARN with an empty account is denied, not reported as malformed"
     );
 }

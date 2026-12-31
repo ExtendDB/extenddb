@@ -6066,7 +6066,7 @@
       ]
     },
     {
-      "name": "accounts: TagResource on a backup ARN of another account answers that it is not a DynamoDB resource ARN",
+      "name": "accounts: TagResource on a backup ARN of another account answers Access is denied",
       "op": "TagResource",
       "body": {
         "ResourceArn": "arn:aws:dynamodb:us-east-1:111111111111:table/Products/backup/01791976431438-73d8d5bc",
@@ -6077,25 +6077,25 @@
           }
         ]
       },
-      "error": "ValidationException",
+      "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
-          "equals": "One or more parameter values were invalid: Provided Arn is not a DynamoDB resource arn: arn:aws:dynamodb:us-east-1:111111111111:table/Products/backup/01791976431438-73d8d5bc"
+          "path": "/Message",
+          "equals": "Access is denied"
         }
       ]
     },
     {
-      "name": "accounts: ListTagsOfResource on an index ARN of another account answers that only a table or stream is accepted",
+      "name": "accounts: ListTagsOfResource on an index ARN of another account answers Access is denied",
       "op": "ListTagsOfResource",
       "body": {
         "ResourceArn": "arn:aws:dynamodb:us-east-1:111111111111:table/Gsi/index/byGsiKey"
       },
-      "error": "ValidationException",
+      "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
-          "equals": "One or more parameter values were invalid: Invalid resource arn provided, only table or stream is accepted. Provided resource arn: arn:aws:dynamodb:us-east-1:111111111111:table/Gsi/index/byGsiKey"
+          "path": "/Message",
+          "equals": "Access is denied"
         }
       ]
     },
@@ -6524,16 +6524,16 @@
       ]
     },
     {
-      "name": "tag ResourceArn kind: ListTagsOfResource on a table ARN with an unknown sub-resource in another account answers that only a table or stream is accepted",
+      "name": "tag ResourceArn kind: ListTagsOfResource on a table ARN with an unknown sub-resource in another account answers Access is denied",
       "op": "ListTagsOfResource",
       "body": {
         "ResourceArn": "arn:aws:dynamodb:us-east-1:111111111111:table/Products/foo/x"
       },
-      "error": "ValidationException",
+      "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
-          "equals": "One or more parameter values were invalid: Invalid resource arn provided, only table or stream is accepted. Provided resource arn: arn:aws:dynamodb:us-east-1:111111111111:table/Products/foo/x"
+          "path": "/Message",
+          "equals": "Access is denied"
         }
       ]
     },

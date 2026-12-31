@@ -152,11 +152,10 @@ async fn refuse_while_deleting(
 /// | Input | Result |
 /// |---|---|
 /// | Does not start with `arn:` | `ValidationException` (ARNs must start with `arn:`) |
-/// | `DynamoDB` ARN whose resource is not a table | `ValidationException` (not a `DynamoDB` resource arn) |
-/// | Non-`DynamoDB`-service ARN whose resource is not a table | `AccessDeniedException` |
+/// | Account differs from the caller's, whatever else the ARN holds | `AccessDeniedException` (`Access is denied`) |
+/// | ARN of any service whose resource is not a table | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Table ARN naming a backup, export, or import | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Table ARN naming an index or other sub-resource | `ValidationException` (only table or stream is accepted) |
-/// | Account differs from the caller's | `AccessDeniedException` |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
@@ -211,20 +210,21 @@ fn validate_arn_shape_and_account<'a>(
     };
     let resource = fields.resource;
 
-    if !resource.starts_with("table/") {
-        // A DynamoDB ARN whose resource is not a table (a bare index, an
-        // export, and so on) is reported as not a DynamoDB resource. An ARN for
-        // another service is denied rather than reported as malformed, as the
-        // service does.
-        if fields.service == "dynamodb" {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: \
-                 Provided Arn is not a DynamoDB resource arn: {arn}"
-            )));
-        }
+    // The account comes first, whatever the service and resource parts hold
+    // (measured 2026-12-28, #1243).
+    if fields.account != account_id {
         return Err(DynamoDbError::AccessDeniedException(
             "Access is denied".to_owned(),
         ));
+    }
+
+    if !resource.starts_with("table/") {
+        // A resource that is not a table is not a DynamoDB resource, whatever
+        // the service field says.
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: \
+             Provided Arn is not a DynamoDB resource arn: {arn}"
+        )));
     }
 
     if tag_subresource_not_dynamodb_resource(resource) {
@@ -241,12 +241,6 @@ fn validate_arn_shape_and_account<'a>(
             "One or more parameter values were invalid: Invalid resource arn \
              provided, only table or stream is accepted. Provided resource arn: {arn}"
         )));
-    }
-
-    if fields.account != account_id {
-        return Err(DynamoDbError::AccessDeniedException(
-            "Access is denied".to_owned(),
-        ));
     }
 
     if tag_subresource_is_stream(resource) {
@@ -569,6 +563,39 @@ mod tests {
                     Some(_) => panic!("{arn}: expected ValidationException"),
                 }
             }
+        }
+    }
+
+    /// The account is checked before the resource kind, and a resource that is
+    /// not a table is not a DynamoDB resource for any service (measured
+    /// 2026-12-28, #1243).
+    #[test]
+    fn account_comes_before_the_resource_kind() {
+        fn check(arn: &str) -> Result<(), DynamoDbError> {
+            validate_arn_shape_and_account(arn, "444455556666", "us-east-1", None).map(|_| ())
+        }
+        for arn in [
+            "arn:aws:s3:us-east-1:111122223333:x",
+            "arn:aws:dynamodb:us-east-1:111122223333:banana/x",
+            "arn:aws:dynamodb:us-east-1:111122223333:table/t/index/g",
+            "arn:aws:dynamodb:us-east-1:111122223333:table/t/backup/01-ab",
+            "arn:aws:dynamodb:us-east-1::table/t",
+        ] {
+            assert!(
+                matches!(check(arn), Err(DynamoDbError::AccessDeniedException(_))),
+                "{arn}"
+            );
+        }
+        for arn in [
+            "arn:aws:s3:us-east-1:444455556666:x",
+            "arn:aws:sns:us-east-1:444455556666:topic",
+            "arn:aws:dynamodb:us-east-1:444455556666:banana/x",
+        ] {
+            assert!(
+                matches!(check(arn), Err(DynamoDbError::ValidationException(m))
+                    if m.ends_with(&format!("Provided Arn is not a DynamoDB resource arn: {arn}"))),
+                "{arn}"
+            );
         }
     }
 

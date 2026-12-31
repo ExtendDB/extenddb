@@ -188,20 +188,18 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // Another account's ARN is refused for its account first, before
+                // its segments or the tags are read (#1243).
+                if extenddb_core::arn::fields(arn).is_some_and(|f| f.account != account_id) {
+                    return Ok(());
+                }
                 // An absent or null list comes ahead of a bad stream ARN
                 // (measured 2026-12-24).
-                // An ARN of another account keeps its earlier answer; the
-                // service denies access before it reads the list (#2817).
-                let foreign = cross_account::find(operation, input, account_id).is_some();
-                if !foreign && arn_gate::check_stream_arn(arn).is_err() {
+                if arn_gate::check_stream_arn(arn).is_err() {
                     crate::request_tags::refuse_null_tag_list(operation, input)?;
                 }
                 arn_gate::check_tag_resource_arn(arn, || {
-                    if foreign {
-                        crate::request_tags::validate_tag_contents(operation, input)
-                    } else {
-                        crate::request_tags::validate_request_tags(operation, input)
-                    }
+                    crate::request_tags::validate_request_tags(operation, input)
                 })
             })
         }
@@ -1109,10 +1107,16 @@ mod tests {
             }
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+            // Another account's ARN is left to the account refusal, which
+            // runs first on the service (measured 2026-12-28, #1243).
+            let foreign = ARN.replace("123456789012", "111111111111");
+            assert!(message(op, json!({ "ResourceArn": foreign })).is_none());
+            let foreign = stream.replace("123456789012", "111111111111");
+            assert!(message(op, json!({ "ResourceArn": foreign })).is_none());
         }
     }
 
-    /// Another account's ARN keeps the gate's earlier answer for every list
+    /// Another account's ARN is left to the account refusal for every list
     /// form (measured 2026-12-27: the service denies access first).
     #[test]
     fn a_tag_list_refusal_is_skipped_for_another_accounts_arn() {
@@ -1131,8 +1135,8 @@ mod tests {
                     table[member] = l.clone();
                     strm[member] = l;
                 }
-                assert!(message(op, table).unwrap().starts_with("Invalid TableArn"));
-                assert_eq!(message(op, strm).unwrap(), "Invalid StreamArn");
+                assert!(message(op, table).is_none());
+                assert!(message(op, strm).is_none());
             }
         }
     }

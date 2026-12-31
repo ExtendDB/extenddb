@@ -341,6 +341,68 @@ def test_shape_checks_run_before_a_known_accounts_denial(env, table):
     assert _error(lambda: streams.describe_stream(StreamArn=unknown)) == INVALID_STREAM_ARN
 
 
+@pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
+@pytest.mark.parametrize("shape", [
+    "table/x/", "table/bad!name", "banana/x", "table/x/stream/",
+    "table/a/stream/table/b", "table/t/backup/01-ab",
+])
+def test_tag_arn_shapes_in_another_account(env, known, shape):
+    """Measured 2026-12-28 on an account that exists (each request twice, all
+    three operations): a table segment outside the name pattern gets the
+    resource-based-policy denial (request id 1J85UHBKKG51E91LVE4ECD139NVV4KQNSO5AEMVJF66Q9ASUAAJG);
+    every other shape here, and another service's ARN, gets "Provided Arn is
+    not a DynamoDB resource arn". An account that does not exist gets "Access
+    is denied" for all of them."""
+    clients = _principal(env, NO_POLICY)
+    account = env["known"] if known else env["unknown"]
+    arns = [f"arn:aws:dynamodb:{env['region']}:{account}:{shape}"]
+    if shape == "banana/x":
+        arns.append(f"arn:aws:s3:{env['region']}:{account}:x")
+    for arn in arns:
+        for op, call in _tag_calls(clients, arn).items():
+            code, msg = _error(call)
+            where = (arn, op, code, msg)
+            if not known:
+                assert (code, msg) == ACCESS_IS_DENIED, where
+            elif shape == "table/bad!name":
+                assert code == "AccessDeniedException", where
+                assert msg.endswith(
+                    f" is not authorized to perform: dynamodb:{op} on resource: {arn} "
+                    f"because no resource-based policy allows the dynamodb:{op} action"
+                ), where
+            else:
+                assert (code, msg) == (
+                    "ValidationException",
+                    "One or more parameter values were invalid: "
+                    f"Provided Arn is not a DynamoDB resource arn: {arn}",
+                ), where
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
+@pytest.mark.parametrize("fault", ["long-key", "bad-chars", "aws-prefix"])
+@pytest.mark.parametrize("shape", ["table/bad!name", "table/x", "table/t/backup/01-ab"])
+def test_tag_fault_in_another_account(env, known, fault, shape):
+    """Measured 2026-12-31 (each request twice): in an account that exists, a
+    tag fault is answered after the ARN shape and before the denial; in one that
+    does not exist, "Access is denied" comes first."""
+    d = _principal(env, NO_POLICY)["dynamodb"]
+    key = {"long-key": "k" * 129, "bad-chars": "k#!", "aws-prefix": "aws:x"}[fault]
+    account = env["known"] if known else env["unknown"]
+    arn = f"arn:aws:dynamodb:{env['region']}:{account}:{shape}"
+    calls = {
+        "TagResource": lambda: d.tag_resource(ResourceArn=arn, Tags=[{"Key": key, "Value": "v"}]),
+        "UntagResource": lambda: d.untag_resource(ResourceArn=arn, TagKeys=[key]),
+    }
+    for op, call in calls.items():
+        code, msg = _error(call)
+        if not known:
+            assert (code, msg) == ACCESS_IS_DENIED, (arn, op, code, msg)
+        elif shape == "table/t/backup/01-ab":
+            assert code == "ValidationException" and "not a DynamoDB resource arn" in msg, (arn, op, msg)
+        else:
+            assert code == "ValidationException" and "Tag Key" in msg, (arn, op, msg)
+
+
 def _stream_arn(env: dict, account: str, table: dict) -> str:
     return (f"arn:aws:dynamodb:{env['region']}:{account}:table/{table['name']}"
             f"/stream/{table['stream_label']}")
