@@ -28,9 +28,7 @@ async fn set_delay(engine: &SqliteEngine, ms: &str) {
     .expect("set delay");
 }
 
-#[tokio::test]
-async fn a_switch_to_zero_queues_behind_rows_already_queued_for_the_key() {
-    let _serial = crate::workers::DRAIN_TEST_LOCK.lock().await;
+async fn engine_with_gsi() -> SqliteEngine {
     let engine = SqliteEngine::new(":memory:", 2, "us-east-1", 409_600)
         .await
         .expect("engine");
@@ -62,6 +60,13 @@ async fn a_switch_to_zero_queues_behind_rows_already_queued_for_the_key() {
         .create_table_impl(ACCOUNT, input, false)
         .await
         .expect("create table");
+    engine
+}
+
+#[tokio::test]
+async fn a_switch_to_zero_queues_behind_rows_already_queued_for_the_key() {
+    let _serial = crate::workers::DRAIN_TEST_LOCK.lock().await;
+    let engine = engine_with_gsi().await;
     let key_info = engine.table_key_info(ACCOUNT, "t").await.expect("key info");
     let maps = ExpressionMaps::default();
 
@@ -122,4 +127,57 @@ async fn a_switch_to_zero_queues_behind_rows_already_queued_for_the_key() {
     .await
     .expect("index rows");
     assert_eq!(rows, 0, "the index must hold no row for either key");
+}
+
+#[tokio::test]
+async fn a_switch_to_zero_applies_other_keys_inline() {
+    let _serial = crate::workers::DRAIN_TEST_LOCK.lock().await;
+    let engine = engine_with_gsi().await;
+    let key_info = engine.table_key_info(ACCOUNT, "t").await.expect("key info");
+    let maps = ExpressionMaps::default();
+
+    set_delay(&engine, "6000").await;
+    engine
+        .put_item(
+            &key_info,
+            item(r#"{"pk":{"S":"a"},"g":{"S":"old"}}"#),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await
+        .expect("queued put");
+
+    set_delay(&engine, "0").await;
+    // 64 other keys cover every one of the 16 partitions, so one shares key a's.
+    for i in 0..64 {
+        let put = item(&format!(r#"{{"pk":{{"S":"x{i}"}},"g":{{"S":"new"}}}}"#));
+        engine
+            .put_item(&key_info, put, false, None, &maps, None)
+            .await
+            .expect("put at zero");
+    }
+    let (queued,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM gsi_pending")
+        .fetch_one(&engine.pool)
+        .await
+        .expect("queued");
+    assert_eq!(queued, 1, "writes to other keys must not queue");
+
+    engine
+        .put_item(
+            &key_info,
+            item(r#"{"pk":{"S":"a"},"g":{"S":"new"}}"#),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await
+        .expect("put key a at zero");
+    let (queued,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM gsi_pending")
+        .fetch_one(&engine.pool)
+        .await
+        .expect("queued");
+    assert_eq!(queued, 2, "a write to the queued key must queue behind it");
 }

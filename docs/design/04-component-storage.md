@@ -695,16 +695,14 @@ delay. LSI updates are always synchronous.
 - LSIs are always synchronous (delay is ignored) to match DynamoDB behavior
 
 **Rationale:**
-- **Matches DynamoDB semantics**: Real DynamoDB GSIs are eventually consistent
-  with propagation delays typically in the range of milliseconds to seconds
-- **Surfaces real bugs**: Applications that incorrectly assume immediate GSI
-  consistency will fail in ExtendDB just as they would in production DynamoDB
-- **Configurable**: A positive delay gives eventually consistent GSIs; 0 applies
-  them in the write
+- **Matches DynamoDB reads**: The service found the item in the first read for
+  most writes (514 of 550 and 385 of 400 in two runs), and a positive delay of
+  1 ms matched that less often (55 to 58 percent), so 0 is the closest setting
+- **Configurable**: A positive delay gives eventually consistent GSIs for tests
+  that need the window; 0 applies the rows in the write
 
-**Trade-off:** Asynchronous GSI updates add complexity (queue, workers, delay
-tracking) but provide higher fidelity to DynamoDB behavior. The synchronous
-mode (delay=0) is available for applications that need it.
+**Trade-off:** The queue, workers and delay tracking stay for positive delays
+and per-GSI overrides. The default of 0 avoids them on the common path.
 
 ### 6.1 Table Status Enforcement
 

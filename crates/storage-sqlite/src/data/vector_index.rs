@@ -172,8 +172,15 @@ pub(crate) async fn maintain_vector_indexes(
         return Ok(0);
     }
     let key_cols = base_key_columns(base_key_schema, attr_defs);
-    let delay_ms =
-        super::index::delay_behind_queue(tx, base_key_schema, old_item, new_item, delay_ms).await?;
+    let delay_ms = super::index::delay_behind_queue(
+        tx,
+        table_id,
+        base_key_schema,
+        old_item,
+        new_item,
+        delay_ms,
+    )
+    .await?;
 
     if delay_ms == 0 {
         for meta in &metas {

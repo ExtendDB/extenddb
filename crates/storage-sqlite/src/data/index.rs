@@ -44,11 +44,17 @@ fn partition_for(base_pk_text: &str) -> i64 {
 
 /// The delay a write must use for its base item. At a system delay of 0 a write
 /// applies index rows inline, which would run ahead of rows an earlier positive
-/// delay queued for the same partition, and the worker would later apply the older
-/// image over the newer one. While the partition has queued rows, answer 1 so the
-/// write queues behind them (the monotonic `ready_at` clamp keeps the order).
+/// delay queued for the same base item, and the worker would later apply the older
+/// image over the newer one. While the table has a queued row for the same base
+/// key, answer 1 so the write queues behind it (the monotonic `ready_at` clamp
+/// keeps the order). Rows for other keys and other tables do not matter.
+// shortcut: compares keys in Rust over the rows of one partition, so the cost is
+// the queue length of that partition, only while the delay is 0 and rows remain.
+// Revisit with a base-key column on `gsi_pending` if switches to 0 with a large
+// queue turn out to be common.
 pub(crate) async fn delay_behind_queue(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    table_id: &str,
     base_key_schema: &[KeySchemaElement],
     old_item: Option<&Item>,
     new_item: Option<&Item>,
@@ -61,13 +67,25 @@ pub(crate) async fn delay_behind_queue(
         return Ok(system_delay);
     }
     let partition = partition_for(&composite_pk_to_text(item, base_key_schema)?);
-    let queued: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM gsi_pending WHERE worker_partition = ? LIMIT 1")
-            .bind(partition)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(crate::sqlite_util::map_sqlx_err)?;
-    Ok(u64::from(queued.is_some()))
+    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT old_item, new_item FROM gsi_pending WHERE table_id = ? AND worker_partition = ?",
+    )
+    .bind(table_id)
+    .bind(partition)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(crate::sqlite_util::map_sqlx_err)?;
+    for json in rows.iter().filter_map(|(o, n)| n.as_ref().or(o.as_ref())) {
+        let queued: Item =
+            serde_json::from_str(json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        if base_key_schema
+            .iter()
+            .all(|ks| queued.get(&ks.attribute_name) == item.get(&ks.attribute_name))
+        {
+            return Ok(1);
+        }
+    }
+    Ok(0)
 }
 
 /// Jittered propagation delay (ms), uniform in `[delay_ms / 2, delay_ms]`.
@@ -254,6 +272,7 @@ pub(crate) async fn enqueue_async_indexes(
 ) -> Result<usize, StorageError> {
     let system_default_delay = delay_behind_queue(
         tx,
+        &key_info.table_id,
         &key_info.key_schema,
         old_item,
         new_item,
@@ -416,14 +435,26 @@ pub(crate) async fn sync_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<(), StorageError> {
-    let system_default_delay = delay_behind_queue(
-        tx,
-        base_key_schema,
-        old_item,
-        new_item,
-        system_default_delay,
-    )
-    .await?;
+    let system_default_delay = match indexes.first() {
+        Some(idx) => {
+            let table_id: String =
+                sqlx::query_scalar("SELECT table_id FROM indexes WHERE index_id = ?")
+                    .bind(&idx.index_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(crate::sqlite_util::map_sqlx_err)?;
+            delay_behind_queue(
+                tx,
+                &table_id,
+                base_key_schema,
+                old_item,
+                new_item,
+                system_default_delay,
+            )
+            .await?
+        }
+        None => system_default_delay,
+    };
     let base_sks = all_sort_key_info(base_key_schema, attr_defs);
     for idx in indexes {
         if idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0 {
