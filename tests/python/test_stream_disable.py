@@ -99,6 +99,9 @@ def _closed_shard_page_ends(page: dict) -> None:
     MongoDB and Cassandra keep it, because a closed shard may still grow there.
     """
     if os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() in ("mongodb", "cassandra"):
+        assert "NextShardIterator" in page["response"], (
+            f"NextShardIterator missing on a closed shard that may still grow: {page}"
+        )
         return
     assert "NextShardIterator" not in page["response"], (
         f"NextShardIterator present on a closed shard's final page: {page}"

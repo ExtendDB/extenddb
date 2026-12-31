@@ -1014,3 +1014,6 @@ mod missing_member_tests;
 
 #[cfg(test)]
 mod closed_shard_tests;
+
+#[cfg(test)]
+mod closed_shard_handler_tests;

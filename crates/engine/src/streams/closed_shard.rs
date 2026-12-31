@@ -6,8 +6,8 @@
 use extenddb_storage::StreamEngine;
 
 /// The smallest `Limit` at which a page that reaches the end of a closed shard
-/// leaves `NextShardIterator` out. The service keeps it on empty and short
-/// pages at a smaller `Limit`, by no rule of `Limit` alone (measured
+/// leaves `NextShardIterator` out. At a smaller `Limit` the service may keep
+/// it on empty and short pages, by no rule of `Limit` alone (measured
 /// 2026-12-24 to 2026-12-26: `Limit` 100, 200, 999, 1000 and absent agree on
 /// every shape; 50 and 60 do not).
 const MIN_LIMIT: i64 = 100;

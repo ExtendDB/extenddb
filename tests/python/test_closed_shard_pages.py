@@ -9,8 +9,9 @@ holds Limit records carries NextShardIterator, a TRIM_HORIZON read with Limit
 100 or 1000 returns every record of the shard in one page with no
 NextShardIterator, and an iterator past the shard's last record gets an empty
 page with no NextShardIterator at those Limits. At a smaller Limit the service
-also keeps the member on empty pages and on short pages with records, by no
-rule of Limit alone, so no test pins those pages. MongoDB and Cassandra keep
+may also keep the member on empty pages and on short pages with records, by no
+rule of Limit alone, so no test pins those pages; a chain at such a Limit
+still reads every record of the shard. MongoDB and Cassandra keep
 the member on every page of a closed shard, so the file skips there.
 """
 
@@ -72,19 +73,26 @@ def _close(dynamodb_client, streams, name: str, arn: str) -> dict:
     return desc
 
 
-def _small_pages(streams, arn: str, shard: str, limit: int, held: int) -> list[dict]:
-    """The first ceil(held / limit) pages of a read at a Limit below 100."""
+def _small_chain(streams, arn: str, shard: str, limit: int, held: int) -> int:
+    """Records read at a Limit below 100, following the chain until it ends.
+
+    The service may start such a chain with empty pages, and ExtendDB keeps
+    NextShardIterator on every page, so the read also stops once it holds
+    every record of the shard or after 80 pages.
+    """
     it = streams.get_shard_iterator(
         StreamArn=arn, ShardId=shard, ShardIteratorType="TRIM_HORIZON"
     )["ShardIterator"]
-    pages = []
-    for _ in range(-(-held // limit)):
+    got = 0
+    for _ in range(80):
         page = streams.get_records(ShardIterator=it, Limit=limit)
-        pages.append(page)
+        got += len(page["Records"])
         if len(page["Records"]) == limit:
             assert "NextShardIterator" in page, (shard, limit, page)
         it = page.get("NextShardIterator")
-    return pages
+        if not it or got >= held:
+            break
+    return got
 
 
 def _check_closed_stream(streams, arn: str, desc: dict, total: int, limits) -> int:
@@ -100,14 +108,13 @@ def _check_closed_stream(streams, arn: str, desc: dict, total: int, limits) -> i
         hundred = _chain(streams, arn, sid, 100)
         assert len(hundred) == 1 and len(hundred[0]["Records"]) == held, (sid, hundred)
         for limit in limits:
-            pages = _small_pages(streams, arn, sid, limit, held)
-            assert sum(len(p["Records"]) for p in pages) == held, (sid, limit, pages)
+            assert _small_chain(streams, arn, sid, limit, held) == held, (sid, limit)
         seen += held
     assert seen == total
     return biggest
 
 
-def test_a_small_limit_keeps_its_iterator_and_a_large_limit_ends_the_shard(
+def test_a_small_limit_reads_every_record_and_a_large_limit_ends_the_shard(
     table_factory, dynamodb_client, raw_streams_client
 ):
     name, arn = _stream_table(table_factory, dynamodb_client, 6)
