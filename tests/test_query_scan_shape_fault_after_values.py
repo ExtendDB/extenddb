@@ -180,8 +180,7 @@ def test_a_limit_fault_ahead_of_a_table_name_fault(dynamodb_client, op, row, mem
 
 
 # A null inside KeyConditions, QueryFilter, ScanFilter or ExclusiveStartKey is
-# no shape fault, as in ExpressionAttributeValues (measured 2026-12-30, each
-# body twice): a value fault after it is the answer, and a Limit or Select of
+# no shape fault (measured 2026-12-30, each body twice): a Limit or Select of
 # the wrong JSON type beside it is the shape fault.
 NULLS = [None, {"S": None}, {"M": {"a": None}}, {"L": [None]}]
 LIMIT_LOW = (
@@ -252,6 +251,36 @@ MEMBER_ROWS = [
 def test_the_fault_is_chosen_by_member(dynamodb_client, ss_table, op, row, first, second, msg):
     for members in ((first, second), (second, first)):
         status, payload = client_post(dynamodb_client, op, {"TableName": ss_table, **dict(members)})
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("ValidationException"), payload
+        assert message(payload) == msg, payload
+
+
+# Inside one member the service visits the keys in Java HashMap order: sk
+# ahead of pk, a ahead of b, whatever the written order (measured 2026-12-31,
+# each body twice in both orders).
+KEY_ROWS = [
+    ("Query", "KeyConditions", ("pk", None), ("sk", NS0), EMPTY_NS),
+    ("Query", "KeyConditions", ("a", None), ("b", NS0), NULL_TEXT),
+    ("Query", "ExclusiveStartKey", ("pk", None), ("sk", NS0), EMPTY_NS),
+    ("Query", "ExclusiveStartKey", ("a", None), ("b", NS0), START_KEY + NULL_TEXT + ": a is null"),
+    ("Scan", "ScanFilter", ("pk", None), ("sk", NS0), EMPTY_NS),
+    ("Scan", "ScanFilter", ("a", None), ("b", NS0), NULL_TEXT),
+]
+
+
+@pytest.mark.parametrize("op,member,first,second,msg", KEY_ROWS, ids=[f"{r[1]}-{r[2][0]}" for r in KEY_ROWS])
+def test_the_fault_inside_a_member_is_chosen_in_hash_map_order(
+    dynamodb_client, ss_table, op, member, first, second, msg
+):
+    def wrap(value):
+        if member == "ExclusiveStartKey":
+            return value
+        return {"ComparisonOperator": "EQ", "AttributeValueList": [value]}
+
+    for pairs in ((first, second), (second, first)):
+        body = {"TableName": ss_table, member: {name: wrap(value) for name, value in pairs}}
+        status, payload = client_post(dynamodb_client, op, body)
         assert status == 400, payload
         assert payload.get("__type", "").endswith("ValidationException"), payload
         assert message(payload) == msg, payload

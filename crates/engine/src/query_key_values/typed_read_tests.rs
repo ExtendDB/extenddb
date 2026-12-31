@@ -6,7 +6,7 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{QueryInput, ScanInput};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::read_input;
 
@@ -246,4 +246,53 @@ fn a_value_fault_in_expression_attribute_values_beats_one_in_a_filter() {
         matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
         "{body}"
     );
+}
+
+/// Inside one member the service visits the keys in Java `HashMap` order:
+/// `sk` ahead of `pk`, `a` ahead of `b`, whatever the written order
+/// (measured 2026-12-31, each body twice in both orders).
+#[test]
+fn the_value_fault_inside_a_member_is_chosen_in_hash_map_order() {
+    let condition =
+        |value: Value| json!({"ComparisonOperator": "EQ", "AttributeValueList": [value]});
+    let null = "The supplied Item contains a null AttributeValue";
+    for (first, second, text) in [
+        (("pk", Value::Null), ("sk", json!({"NS": []})), EMPTY_NS),
+        (("a", Value::Null), ("b", json!({"NS": []})), null),
+    ] {
+        for (x, y) in [(&first, &second), (&second, &first)] {
+            let pairs = |wrap: &dyn Fn(Value) -> Value| {
+                Value::Object(Map::from_iter([
+                    (x.0.to_owned(), wrap(x.1.clone())),
+                    (y.0.to_owned(), wrap(y.1.clone())),
+                ]))
+            };
+            let start_key = format!("The provided starting key is invalid: {text}");
+            let start_key = if text == null {
+                format!("{start_key}: {} is null", first.0)
+            } else {
+                text.to_owned()
+            };
+            for (body, want) in [
+                (
+                    json!({"TableName": "t", "KeyConditions": pairs(&condition)}),
+                    text.to_owned(),
+                ),
+                (
+                    json!({"TableName": "t", "ExclusiveStartKey": pairs(&|v| v)}),
+                    start_key,
+                ),
+            ] {
+                assert!(
+                    matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == want),
+                    "{body}"
+                );
+            }
+            let body = json!({"TableName": "t", "ScanFilter": pairs(&condition)});
+            assert!(
+                matches!(scan(&body), DynamoDbError::ValidationException(msg) if msg == text),
+                "{body}"
+            );
+        }
+    }
 }
