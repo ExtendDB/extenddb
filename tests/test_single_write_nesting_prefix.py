@@ -6,16 +6,18 @@
 An item, a key or a legacy AttributeUpdates value with 32 maps around its leaf
 is refused with the prefix ``1 validation error detected: ``, ahead of
 the table lookup, so a table that does not exist gets the same answer. From
-63 maps (128 JSON levels of the request) the text has no prefix, with or
-without ExpressionAttributeValues in the request. 31 maps are accepted.
-The parameter usage checks, an Action outside its value set and an empty key
-name come first. An AttributeUpdates ADD or DELETE of 33 maps answers the
-nesting text ahead of the action's type check.
+128 JSON levels of the request (63 maps in an item or key, 62 in an
+AttributeUpdates value) the text has no prefix; there the parameter usage
+checks answer first for a body with ExpressionAttributeValues and no
+expression. 31 maps are accepted. The parameter usage checks, an Action
+outside its value set and an empty key name come first. An AttributeUpdates
+ADD or DELETE of 33 maps answers the nesting text ahead of the action's type
+check, and one of 32 maps after it, except at 128 levels.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
-assertions. Every expected value was measured on the service (2026-12-18,
-us-east-1, each request twice).
+assertions. Every expected value was measured on the service (2026-12-18 and
+2026-12-30, us-east-1, each request twice).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import uuid
 
 import pytest
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 from raw_signed_request import client_post
 
 NEST = (
@@ -38,6 +40,13 @@ def in_maps(levels: int) -> dict:
     value: dict = {"S": "leaf"}
     for _ in range(levels):
         value = {"M": {"n": value}}
+    return value
+
+
+def in_lists(levels: int) -> dict:
+    value: dict = {"S": "leaf"}
+    for _ in range(levels):
+        value = {"L": [value]}
     return value
 
 
@@ -230,3 +239,113 @@ def test_an_action_outside_its_value_set_comes_before_the_nesting(dynamodb_clien
 def test_an_empty_key_name_of_the_older_form_goes_without_the_prefix(dynamodb_client, operation):
     body = {"TableName": missing(), "Key": {"": in_maps(63)}}
     assert answer(dynamodb_client, operation, body) == (400, "ValidationException", "Empty attribute name")
+
+
+def test_an_item_of_32_lists_is_refused_with_the_prefix(dynamodb_client):
+    body = {"TableName": missing(), "Item": {"pk": {"S": "a"}, "x": in_lists(32)}}
+    assert answer(dynamodb_client, "PutItem", body) == (400, "ValidationException", PREFIXED)
+
+
+def test_a_key_of_an_empty_name_alone_answers_the_empty_name(dynamodb_client):
+    body = {"TableName": missing(), "Key": {"": in_maps(33)}}
+    expected = (400, "ValidationException", "1 validation error detected: Empty attribute name")
+    assert answer(dynamodb_client, "DeleteItem", body) == expected
+
+
+INVALID = "1 validation error detected: One or more parameter values were invalid: "
+TYPE_S = {
+    "ADD": INVALID + "ADD action is not supported for the type S",
+    "DELETE": INVALID + "DELETE action with value is not supported for the type S",
+}
+NO_VALUE = INVALID + "Only DELETE action is allowed when no attribute value is specified"
+
+
+@pytest.mark.parametrize("action", TYPE_S)
+@pytest.mark.parametrize("exists", [True, False])
+def test_a_put_with_no_value_comes_after_the_type_check(dynamodb_client, table, action, exists):
+    # The service answers either text from one send to the next.
+    body = {
+        "TableName": table if exists else missing(),
+        "Key": {"pk": {"S": "a"}},
+        "AttributeUpdates": {"a": {"Action": action, "Value": {"S": "s"}}, "b": {"Action": "PUT"}},
+    }
+    status, kind, message = answer(dynamodb_client, "UpdateItem", body)
+    assert (status, kind) == (400, "ValidationException")
+    assert message in (TYPE_S[action], NO_VALUE)
+    if not _is_real_dynamodb():
+        assert message == TYPE_S[action]
+
+
+NAMES = "ExpressionAttributeNames can only be specified when using expressions"
+
+
+@pytest.mark.parametrize(
+    ("action", "extra", "message"),
+    [
+        ("ADD", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE),
+        ("DELETE", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE),
+        ("ADD", {"ExpressionAttributeNames": {"#a": "a"}}, "1 validation error detected: " + NAMES),
+        ("ADD", {"AttributeUpdates": {"a": {"Action": "ADD", "Value": {"S": "s"}},
+                                      "b": {"Action": "PUT", "Value": {"N": "x"}}}}, TYPE_S["ADD"]),
+    ],
+)
+@pytest.mark.parametrize("exists", [True, False])
+def test_the_type_check_comes_after_the_usage_checks_and_before_the_numbers(
+    dynamodb_client, table, action, extra, message, exists
+):
+    body = {
+        "TableName": table if exists else missing(),
+        "Key": {"pk": {"S": "a"}},
+        "AttributeUpdates": {"a": {"Action": action, "Value": {"S": "s"}}},
+        **extra,
+    }
+    assert answer(dynamodb_client, "UpdateItem", body) == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ExpressionAttributeValues": "x"},
+        {"ExpressionAttributeValues": []},
+        {"ExpressionAttributeNames": 5},
+        {"Expected": "x", "ConditionExpression": "attribute_exists(zz)"},
+        {"Expected": {}, "ConditionExpression": 5},
+    ],
+)
+def test_an_older_form_member_of_the_wrong_type_is_a_serialization_fault(dynamodb_client, extra):
+    body = {"TableName": missing(), "Item": {"pk": {"S": "a"}, "x": in_maps(63)}, **extra}
+    assert answer(dynamodb_client, "PutItem", body)[:2] == (400, "SerializationException")
+
+
+@pytest.mark.parametrize("action", ["ADD", "DELETE"])
+@pytest.mark.parametrize("nest", [in_maps, in_lists])
+@pytest.mark.parametrize("member", ["Value", "AttributeValueList"])
+def test_at_128_levels_an_add_or_delete_of_32_answers_the_nesting_first(dynamodb_client, action, nest, member):
+    def body(expected_levels: int) -> dict:
+        if member == "Value":
+            condition = {"Value": in_maps(expected_levels)}
+        else:
+            condition = {"ComparisonOperator": "EQ", "AttributeValueList": [in_maps(expected_levels)]}
+        return {
+            "TableName": missing(),
+            "Key": {"pk": {"S": "a"}},
+            "AttributeUpdates": {"a": {"Action": action, "Value": nest(32)}},
+            "Expected": {"e": condition},
+        }
+
+    assert answer(dynamodb_client, "UpdateItem", body(62)) == (400, "ValidationException", NEST)
+    # The service takes an ADD of a list, so that row has no type text here.
+    if action == "DELETE" or nest is in_maps:
+        type_text = TYPE_TEXT[action][:-1] + ("M" if nest is in_maps else "L")
+        assert answer(dynamodb_client, "UpdateItem", body(61)) == (400, "ValidationException", type_text)
+
+
+@pytest.mark.parametrize("levels", [32, 33])
+@pytest.mark.parametrize("operation", ["DeleteItem", "UpdateItem"])
+def test_a_key_name_too_large_beside_a_deep_key_value(dynamodb_client, operation, levels):
+    # The service answers either text from one send to the next.
+    body = {"TableName": missing(), "Key": {"pk": in_maps(levels), "n" * 65536: {"S": "x"}}}
+    status, kind, message = answer(dynamodb_client, operation, body)
+    assert (status, kind) == (400, "ValidationException")
+    too_large = "1 validation error detected: Attribute name is too large, must be less than 65536 bytes"
+    assert message in (PREFIXED, too_large)

@@ -27,8 +27,10 @@ use serde_json::{Map, Value};
 
 use crate::request_limits::Found;
 
+mod attribute_updates;
 mod expressions;
 
+pub use attribute_updates::check_older_form_attribute_updates;
 pub use expressions::check_older_form_expressions;
 
 /// A member that the older form checks, or the members of the entries of a

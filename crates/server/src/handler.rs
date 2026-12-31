@@ -545,10 +545,10 @@ async fn serve_request(
     };
 
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
-    // form gets the member checks, then the parameter checks, of that form
-    // ahead of the table name gate in `authorize_request` (see
-    // `extenddb_engine::check_older_form_members` and
-    // `check_older_form_expressions`).
+    // form gets the member checks, the parameter checks, then the
+    // `AttributeUpdates` nesting check of that form ahead of the table name
+    // gate in `authorize_request` (see `extenddb_engine::check_older_form_members`,
+    // `check_older_form_expressions` and `check_older_form_attribute_updates`).
     // A request that `cross_account::find` names another account's table in
     // skips them, so `authorize_request` answers it as main does: with the
     // cross-account refusal when the ARN passes the table name gate. The
@@ -560,6 +560,10 @@ async fn serve_request(
         && crate::authz_resource::cross_account::find(operation, &input, &account_id).is_none()
         && let Err(e) = extenddb_engine::check_older_form_members(operation, &input, &state.limits)
             .and_then(|()| extenddb_engine::check_older_form_expressions(operation, &input))
+            .and_then(|()| {
+                extenddb_engine::check_older_form_attribute_updates(operation, &input)
+                    .map_err(bare_nesting_text)
+            })
     {
         record_refused_request(&state.metrics, &e, &account_id, operation);
         return Err(Refused {

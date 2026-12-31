@@ -9,8 +9,11 @@ use serde_json::Value;
 /// The parameter checks of a `PutItem`, `UpdateItem` or `DeleteItem` that the
 /// service reads in its older form, made after [`super::check_older_form_members`]
 /// and ahead of the item, key and `AttributeUpdates` checks, with no
-/// `1 validation error detected: `. A member counts when it is present and
-/// not null, an empty map included. The service answers, in this order:
+/// `1 validation error detected: `. A map member counts when it is a JSON
+/// object, an empty one included, and an expression or `ConditionalOperator`
+/// when it is a string; a member of another type is left to the
+/// deserializer, which answers `SerializationException` as the service does
+/// (measured 2026-12-30). The service answers, in this order:
 /// expression and non-expression parameters in one request, then
 /// `ExpressionAttributeNames` with no expression, then
 /// `ExpressionAttributeValues` with no expression, naming the expressions
@@ -22,15 +25,16 @@ use serde_json::Value;
 ///
 /// `ValidationException` with the text of the first check that fails.
 pub fn check_older_form_expressions(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
-    let present = |member: &str| body.get(member).is_some_and(|value| !value.is_null());
+    let map = |member: &str| body.get(member).is_some_and(Value::is_object);
+    let text = |member: &str| body.get(member).is_some_and(Value::is_string);
     let update = operation == "UpdateItem";
-    let update_expression = update && present("UpdateExpression");
-    let condition = present("ConditionExpression");
+    let update_expression = update && text("UpdateExpression");
+    let condition = text("ConditionExpression");
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
-            ("AttributeUpdates", update && present("AttributeUpdates")),
-            ("Expected", present("Expected")),
-            ("ConditionalOperator", present("ConditionalOperator")),
+            ("AttributeUpdates", update && map("AttributeUpdates")),
+            ("Expected", map("Expected")),
+            ("ConditionalOperator", text("ConditionalOperator")),
         ],
         &[
             ("UpdateExpression", update_expression),
@@ -40,12 +44,12 @@ pub fn check_older_form_expressions(operation: &str, body: &Value) -> Result<(),
     if update_expression || condition {
         return Ok(());
     }
-    if present("ExpressionAttributeNames") {
+    if map("ExpressionAttributeNames") {
         return Err(DynamoDbError::ValidationException(
             "ExpressionAttributeNames can only be specified when using expressions".to_owned(),
         ));
     }
-    if present("ExpressionAttributeValues") {
+    if map("ExpressionAttributeValues") {
         let null = if update {
             "UpdateExpression and ConditionExpression are null"
         } else {
@@ -120,6 +124,21 @@ mod tests {
             (
                 "PutItem",
                 json!({"ConditionExpression": "c", "ExpressionAttributeValues": eav}),
+                None,
+            ),
+            // A member of the wrong JSON type is left to the deserializer
+            // (measured 2026-12-30, SerializationException on the service).
+            ("PutItem", json!({"ExpressionAttributeValues": "x"}), None),
+            ("PutItem", json!({"ExpressionAttributeValues": []}), None),
+            ("PutItem", json!({"ExpressionAttributeNames": 5}), None),
+            (
+                "PutItem",
+                json!({"Expected": "x", "ConditionExpression": "c"}),
+                None,
+            ),
+            (
+                "PutItem",
+                json!({"Expected": {}, "ConditionExpression": 5}),
                 None,
             ),
         ];

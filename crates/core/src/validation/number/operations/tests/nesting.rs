@@ -66,7 +66,7 @@ fn an_empty_key_name_comes_before_the_key_nesting() {
 }
 
 #[test]
-fn an_attribute_updates_value_of_32_maps_fails_after_the_action_check() {
+fn an_attribute_updates_value_of_32_maps_fails_the_item_nesting_check_only() {
     for nest in [deep, lists] {
         attribute_updates_nesting(&legacy("PUT", nest(31))).unwrap();
         assert_eq!(

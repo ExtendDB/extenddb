@@ -162,14 +162,15 @@ pub(crate) async fn handle_update_item_with(
     // AttributeUpdates value of 33 wrappers or more comes after the usage
     // checks and an Action outside its value set, and ahead of the action's
     // type check; one of 32 comes after that check. Both come ahead of the
-    // table lookup (measured 2026-12-18).
+    // table lookup (measured 2026-12-18). A PUT or ADD with no Value comes
+    // after the type check (measured 2026-12-30).
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
         if let Some(attr_updates) = &input.attribute_updates {
-            let desugared = desugar_attribute_updates(attr_updates)?;
+            crate::attribute_updates::validate_actions(attr_updates)?;
             extenddb_core::validation::number::operations::attribute_updates_wrappers(&input)?;
             crate::attribute_updates::validate_action_value_types(attr_updates)?;
             extenddb_core::validation::number::operations::attribute_updates_nesting(&input)?;
-            desugared
+            desugar_attribute_updates(attr_updates)?
         } else {
             (
                 input.update_expression.clone(),
@@ -637,13 +638,7 @@ fn desugar_attribute_updates(
                 add_clauses.push(format!("{name_placeholder} {val_placeholder}"));
                 expr_values.insert(val_placeholder, value);
             }
-            other => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: {}",
-                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
-                )));
-            }
+            other => return Err(crate::attribute_updates::action_refusal(attr_name, other)),
         }
     }
 
