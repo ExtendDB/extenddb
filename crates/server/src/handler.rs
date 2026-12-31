@@ -134,7 +134,7 @@ pub(crate) async fn handle_request(
     // `authenticate` (#1416). The test counts the heap of the calling thread
     // only, so a tree built on another thread (`std::thread::scope` in the
     // check, `spawn_blocking` above it) is not seen by it.
-    let depth = crate::request_parse::nesting_depth(&body);
+    let (depth, first_value_depth) = crate::request_parse::nesting_depths(&body);
     let pre_auth_check =
         crate::request_parse::check_before_authentication_for_operation(&body, depth, &operation);
     if let Err(e) = pre_auth_check {
@@ -197,7 +197,7 @@ pub(crate) async fn handle_request(
             &request_id,
             &operation,
             known_operation,
-            depth,
+            first_value_depth,
         ),
     )
     .await;
