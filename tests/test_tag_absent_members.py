@@ -192,6 +192,7 @@ UNTAG_CASES = [
     ("null-key", [None], KEY_NULL),
     ("key-then-null", ["ok", None], KEY_NULL),
     ("bad-key-then-null", ["k!", None], "The Tag Key provided is invalid, Key: k!"),
+    ("repeated-key-then-null", ["a", "a", None], "Duplicate Tag Keys provided as input: Duplicate Tag Key found, Key: a"),
 ]
 
 
