@@ -25,8 +25,9 @@ from botocore.credentials import Credentials
 def client_post(client, operation: str, body: Any) -> tuple[int, dict]:
     """POST ``body`` to ``operation`` as written, signed with ``client``'s
     credentials, and return the status and the decoded answer. ``bytes`` are
-    sent as they are, so a body can repeat a member."""
-    data = body if isinstance(body, bytes) else json.dumps(body)
+    sent as they are, so a body can repeat a member, and a ``str`` body is
+    sent as its text, so a number keeps every digit written."""
+    data = body if isinstance(body, (bytes, str)) else json.dumps(body)
     req = AWSRequest(method="POST", url=client.meta.endpoint_url, data=data,
                      headers={"Content-Type": "application/x-amz-json-1.0",
                               "X-Amz-Target": f"DynamoDB_20120810.{operation}"})

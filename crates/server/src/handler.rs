@@ -16,7 +16,7 @@ use serde_json::Value;
 use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
 use crate::AppState;
 use crate::request_helpers::{
-    authorize_request, extract_operation, extract_table_name, metric_table_name,
+    acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
 use crate::response::{
     error_response, record_error_metrics, record_refused_request, success_response,
@@ -115,7 +115,8 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither builds a tree; the first holds at most about six
+    // recurse, and so does a shallower one the parser refuses for an invalid
+    // UTF-8 byte or a lone surrogate escape in a string. Neither builds a tree; the first holds at most about six
     // copies of the body besides the caller's (the retry's copy and the
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
@@ -517,9 +518,9 @@ async fn serve_request(
                 });
             }
         };
-    if operation == "ExecuteStatement" {
-        crate::request_parse::mark_integer_members(body, &mut input);
-    }
+    crate::request_parse::mark_integer_members(operation, body, &mut input);
+    crate::int32_text::truncate_int32_members(operation, body, &mut input);
+    crate::request_figures::mark_capacity_figures(operation, body, &mut input);
     // The service reads an UpdateContinuousBackups body in written order and
     // answers its first member of another JSON type, or a repeated member,
     // ahead of every check after the body parse (see
@@ -583,36 +584,34 @@ async fn serve_request(
     }
 
     // A SearchVectors request is checked before it is authorized, as far as
-    // the checks need no table: the body, IndexName, SearchVector, TopK, the
-    // expression maps, the projection and the search condition. They run once
-    // the table name passes `check_table_name_chars`, or at once for a body
-    // that lacks a required member, which the service names before it refuses
-    // a name. Otherwise a table name outside its pattern answers first, from
-    // `authorize_request`, and no length check applies to the table name here
-    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
-    // answers ahead of that pattern check, as the gate passes it on to these
-    // checks. The checked request goes to the engine at dispatch, so the
-    // checks run once. A failure is recorded in the request metrics as an
-    // engine error is: the error, the request count and the latency segments,
-    // the checks' time as the dispatch segment.
+    // the checks need no table: the body, the member bounds, the table and
+    // index names, TopK, the expression maps, the projection and the search
+    // condition. A table ARN gets the gate's ARN rules among the name checks,
+    // as one clause with no count in front, as the service answers it. The
+    // checked request goes to the engine at dispatch, so the checks run once.
+    // A failure is recorded in the request metrics as an engine error is: the
+    // error, the request count and the latency segments, the checks' time as
+    // the dispatch segment.
     let mut checked_search = None;
-    if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(
-            operation,
-            &input,
-            &account_id,
-            &state.region,
-        )
-        .is_ok()
-            || extenddb_engine::search_vectors_lacks_required_member(&input))
-    {
+    if operation == "SearchVectors" {
         let check_start = std::time::Instant::now();
+        let table_arn = |arn: &str| {
+            crate::arn_gate::check_table_name_arn(operation, arn, &account_id, &state.region)
+                .map_err(|e| match e {
+                    DynamoDbError::ValidationException(m) => DynamoDbError::ValidationException(
+                        m.strip_prefix("1 validation error detected: ")
+                            .map_or(m.clone(), str::to_owned),
+                    ),
+                    other => other,
+                })
+        };
         match extenddb_engine::check_search_vectors_request(
             &input,
             body,
             &state.storage,
             &account_id,
             &state.limits,
+            &table_arn,
         )
         .await
         {
@@ -675,8 +674,13 @@ async fn serve_request(
                 // A request refused here (a table name or ARN that breaks the
                 // rules, a batch outside its count limits, an IAM denial)
                 // records UserErrors and RequestCount, as a request the engine
-                // refuses does. A storage fault of the key info lookup records
-                // SystemErrors in place of UserErrors.
+                // refuses does. A single-item request with a value of the
+                // wrong JSON type gets that fault first, as the service reads
+                // the body before it checks anything, and it records
+                // UserErrors. A name refused beside a body of the older form
+                // gets that form's answer. Otherwise a storage fault of the
+                // key info lookup records SystemErrors in place of UserErrors.
+                let e = extenddb_engine::single_item_refusal(operation, &input, &state.limits, e);
                 record_refused_request(&state.metrics, &e, &account_id, operation);
                 return Err(Refused {
                     error: e,
@@ -714,7 +718,10 @@ async fn serve_request(
         item_authorizer: Some(item_authorizer),
     };
 
-    let table_name = extract_table_name(&input);
+    // The table the throttle checks and charges: the request's `TableName`
+    // only when the operation acts on the table it names. A stray member in a
+    // batch, transaction or PartiQL request names no table (#1536, #1688).
+    let table_name = extract_table_name(&input).filter(|_| acts_on_table_name(operation));
     // The table the metrics are recorded under: the request's `TableName` only
     // when the operation acts on the table it names and the name passes the
     // table name rules, with a table ARN reduced to its name. See
@@ -1000,6 +1007,8 @@ mod request_scope_tests;
 #[cfg(test)]
 mod start_server_tests;
 #[cfg(test)]
+mod stray_table_name_tests;
+#[cfg(test)]
 mod throttle_wire_tests;
 
 #[cfg(test)]
@@ -1008,3 +1017,6 @@ mod member_order_tests;
 
 #[cfg(test)]
 mod failed_condition_tests;
+
+#[cfg(test)]
+mod search_vectors_name_tests;
