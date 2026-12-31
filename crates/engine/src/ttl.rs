@@ -5,9 +5,9 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TableStatus, TimeToLiveDescription,
-    TimeToLiveSpecification, TimeToLiveSpecificationOutput, TimeToLiveStatus,
-    UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
+    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TableDescription, TableStatus,
+    TimeToLiveDescription, TimeToLiveSpecification, TimeToLiveSpecificationOutput,
+    TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput, epoch_seconds_now,
 };
 use extenddb_core::validation::validate_table_name;
 use extenddb_storage::error::StorageError;
@@ -129,7 +129,9 @@ fn check_ttl_transition(
 /// Returns `ValidationException` if the attribute name is empty, if TTL is
 /// already in the requested state (idempotency check), or if TTL is enabled
 /// on an attribute other than the one the request names.
-/// Returns `ResourceNotFoundException` if the table does not exist.
+/// Returns `ResourceNotFoundException` if the table does not exist or is
+/// `CREATING` and less than 2 s old, and `ResourceInUseException` on an older
+/// `CREATING` table or a restore target (see [`refusal_for_status`]).
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
     body: Value,
@@ -147,7 +149,9 @@ pub async fn handle_update_time_to_live(
         .await
         .map_err(storage_to_dynamo)?;
 
-    check_ttl_transition(&current, &input.time_to_live_specification)?;
+    if let Err(refusal) = check_ttl_transition(&current, &input.time_to_live_specification) {
+        return Err(refusal_by_status(&input.table_name, ctx, refusal, false).await);
+    }
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.
@@ -159,7 +163,8 @@ pub async fn handle_update_time_to_live(
         None
     };
 
-    ctx.storage
+    match ctx
+        .storage
         .update_ttl(
             &ctx.account_id,
             &input.table_name,
@@ -167,7 +172,15 @@ pub async fn handle_update_time_to_live(
             input.time_to_live_specification.enabled,
         )
         .await
-        .map_err(storage_to_dynamo)?;
+    {
+        Ok(()) => {}
+        Err(e @ StorageError::TableNotActive(_)) => {
+            return Err(
+                refusal_by_status(&input.table_name, ctx, storage_to_dynamo(e), true).await,
+            );
+        }
+        Err(e) => return Err(storage_to_dynamo(e)),
+    }
 
     // The status decides whether the index work below runs at all. It is read
     // after the write, so a delete that marked the row at any point before
@@ -273,6 +286,66 @@ pub async fn handle_update_time_to_live(
     serialize_output(&output)
 }
 
+/// The answer to an `UpdateTimeToLive` that a TTL state check (`write`
+/// false) or the storage write (`write` true) refused: the one
+/// [`refusal_for_status`] gives for the table's status, or `refusal`. The
+/// status is read only on these paths, so a served request reads it once,
+/// after its write, as before.
+async fn refusal_by_status(
+    table_name: &str,
+    ctx: &OperationContext,
+    refusal: DynamoDbError,
+    write: bool,
+) -> DynamoDbError {
+    let read = crate::table_lifecycle::read_table_description(table_name, ctx).await;
+    if let Err(e) = &read
+        && !matches!(e, StorageError::TableNotFound(_))
+    {
+        tracing::warn!("status read for a refused UpdateTimeToLive on {table_name}: {e}");
+    }
+    refusal_for_status(table_name, &read, epoch_seconds_now(), write).unwrap_or(refusal)
+}
+
+/// The service's answer to a refused `UpdateTimeToLive` on the table `read`
+/// describes at `now`, or `None` to keep the refusal. Measured 2026-12-25 and
+/// 2026-12-30, two tables each:
+///
+/// - A table `CreateTable` is creating answers both forms as missing for its
+///   first 1.4 to 2.9 s, the window a `CreateTable` of its name gets `Table is
+///   being created` ([`crate::table_limits::being_created_at`]). After that an
+///   enable gets `ResourceInUseException` `Attempt to change a resource which
+///   is still in use: Table <name> is being created` and a disable keeps its
+///   TTL state refusal.
+/// - A restore target answers both forms `ResourceInUseException` `Attempt to
+///   change a resource which is still in use`. shortcut: the service answers
+///   it as missing for its first 15 to 35 s; model that with #2157.
+/// - A table that is gone answers as missing.
+///
+/// shortcut: the service serves an enable in the last seconds of `CREATING`,
+/// a restore target's too; not modelled, since the end of the window is not
+/// known ahead.
+fn refusal_for_status(
+    table_name: &str,
+    read: &Result<TableDescription, StorageError>,
+    now: f64,
+    write: bool,
+) -> Option<DynamoDbError> {
+    let missing = || storage_to_dynamo(StorageError::TableNotFound(table_name.to_owned()));
+    match read {
+        Err(StorageError::TableNotFound(_)) => Some(missing()),
+        Ok(desc) if desc.table_status != TableStatus::Creating => None,
+        Ok(desc) if desc.restore_summary.is_some() => Some(DynamoDbError::ResourceInUseException(
+            "Attempt to change a resource which is still in use".to_owned(),
+        )),
+        Ok(desc) if crate::table_limits::being_created_at(desc, now) => Some(missing()),
+        Ok(_) if write => Some(DynamoDbError::ResourceInUseException(format!(
+            "Attempt to change a resource which is still in use: Table {table_name} is being \
+             created"
+        ))),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 /// Validate a TTL attribute name.
 ///
 /// Real `DynamoDB` allows any UTF-8 (1–255 bytes). However, the TTL attribute
@@ -376,6 +449,93 @@ mod tests {
                 check_describe_status(status).is_ok(),
                 "{status:?} must be served"
             );
+        }
+    }
+
+    /// A refused `UpdateTimeToLive` gets the answer of the table's status.
+    #[test]
+    fn a_refusal_gets_the_answer_of_the_table_status() {
+        use extenddb_core::types::RestoreSummary;
+        let table = |status, created: f64, restored: bool| -> Result<_, StorageError> {
+            Ok(TableDescription {
+                table_status: status,
+                creation_date_time: Some(created),
+                restore_summary: restored.then_some(RestoreSummary {
+                    source_backup_arn: None,
+                    source_table_arn: None,
+                    restore_date_time: created,
+                    restore_in_progress: true,
+                }),
+                ..TableDescription::default()
+            })
+        };
+        let missing = "ResourceNotFoundException";
+        let in_use = "ResourceInUseException";
+        let created =
+            "Attempt to change a resource which is still in use: Table t is being created";
+        let restoring = "Attempt to change a resource which is still in use";
+        let now = 1000.0;
+        // (read, write refused, answer class and text; None keeps the refusal)
+        let rows = [
+            (
+                table(TableStatus::Creating, now - 1.0, false),
+                true,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                table(TableStatus::Creating, now - 1.0, false),
+                false,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                table(TableStatus::Creating, now - 3.0, false),
+                true,
+                Some((in_use, created)),
+            ),
+            (table(TableStatus::Creating, now - 3.0, false), false, None),
+            (
+                table(TableStatus::Creating, now - 1.0, true),
+                true,
+                Some((in_use, restoring)),
+            ),
+            (
+                table(TableStatus::Creating, now - 1.0, true),
+                false,
+                Some((in_use, restoring)),
+            ),
+            (
+                table(TableStatus::Creating, now - 60.0, true),
+                false,
+                Some((in_use, restoring)),
+            ),
+            (
+                Err(StorageError::TableNotFound("t".to_owned())),
+                true,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                Err(StorageError::TableNotFound("t".to_owned())),
+                false,
+                Some((missing, "Requested resource not found")),
+            ),
+            (table(TableStatus::Active, now - 1.0, false), true, None),
+            (table(TableStatus::Active, now - 1.0, false), false, None),
+            (table(TableStatus::Updating, now - 1.0, false), true, None),
+            (table(TableStatus::Deleting, now - 1.0, false), false, None),
+            (
+                Err(StorageError::Internal("read failed".to_owned())),
+                true,
+                None,
+            ),
+        ];
+        for (read, write, want) in rows {
+            let got = refusal_for_status("t", &read, now, write).map(|e| match e {
+                DynamoDbError::ResourceNotFoundException(m) => (missing, m),
+                DynamoDbError::ResourceInUseException(m) => (in_use, m),
+                other => panic!("{other:?}"),
+            });
+            let want = want.map(|(class, text)| (class, text.to_owned()));
+            assert_eq!(got, want, "{read:?} write {write}");
         }
     }
 

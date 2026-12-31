@@ -38,7 +38,9 @@ use extenddb_core::partiql::params::{
 use extenddb_core::partiql::parser::{
     MAX_STATEMENT_LENGTH, PARAMETER_COUNT_MISMATCH, parse_for_execute_statement, too_many_operators,
 };
-use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
+use extenddb_core::partiql::values::{
+    check_condition_values_in, check_written_values, repeated_first_operand,
+};
 use extenddb_core::partiql::{Statement, statement_refusal, table_name_refusal};
 use extenddb_core::types::AttributeValue;
 
@@ -525,7 +527,9 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// `set_delete` whose first argument is not its target (see the parser's
 /// `walk`), the values an INSERT or an UPDATE writes (the same literal
 /// checks, and the calls of a SET value), update paths that overlap or
-/// conflict, then the operator count of the SET values, which a `?` with no
+/// conflict, an `if_not_exists` whose second operand repeats its first (see
+/// [`repeated_first_operand`]), then the operator count of the SET values,
+/// which a `?` with no
 /// parameter comes ahead of. `source` is the statement's text.
 /// The first three come in that order on all three operations (measured
 /// 2026-11-02), except that `ExecuteStatement` reports a projected call once
@@ -561,6 +565,10 @@ pub(crate) fn check_statement(
         return Ok(());
     };
     write::check_overlapping_paths(update)?;
+    if let Some(refusal) = repeated_first_operand(update, params) {
+        check_parameter_count(stmt, params.len())?;
+        return Err(refusal);
+    }
     if update.operator_count_refused {
         check_parameter_count(stmt, params.len())?;
         return Err(too_many_operators());

@@ -212,56 +212,13 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 #[cfg(test)]
 mod index_name_tests;
 
-/// The length bounds of an attribute name in a `KeySchema` or
-/// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
+#[cfg(test)]
+mod index_key_arithmetic_tests;
 
-/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
-/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
-/// `DynamoDB` lists them: the key schema of each global secondary index, the
-/// table's key schema, the attribute definitions, then the key schema of
-/// each local secondary index. These members have no pattern. The length is
-/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
-/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
-/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
-///
-/// Only `CreateTable` calls this. A restore does not, so that the backup of
-/// a table that an earlier release created with a longer name still
-/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
-/// it either, although `DynamoDB` refuses such a name in both (#2271).
-///
-/// # Errors
-///
-/// `ValidationException` with one clause per name outside the bounds, up to
-/// 10 (`CLAUSE_LIMIT`).
-pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    fn push_keys<'a>(
-        members: &mut Vec<(&'a str, String)>,
-        prefix: &str,
-        schema: &'a [KeySchemaElement],
-    ) {
-        members.extend(schema.iter().enumerate().map(|(n, key)| {
-            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
-            (key.attribute_name.as_str(), path)
-        }));
-    }
-    let mut members = Vec::new();
-    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &gsi.key_schema);
-    }
-    push_keys(&mut members, "", &input.key_schema);
-    for (n, definition) in input.attribute_definitions.iter().enumerate() {
-        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
-        members.push((definition.attribute_name.as_str(), path));
-    }
-    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &lsi.key_schema);
-    }
-    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
-}
+/// The length bounds of an attribute name in a `KeySchema` or
+/// `AttributeDefinitions` member, in characters. `CreateTable` checks them
+/// with its other member constraints, in the engine.
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 #[cfg(test)]
 mod key_attribute_name_length_tests;
@@ -283,14 +240,16 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except five, which
+/// It applies the rules of [`validate_create_table`] except six, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
 /// restore: the projection limit of a vector index (`CreateTable` and
 /// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
 /// it), the one that refuses a key schema naming an attribute twice
 /// (1.0.0's `CreateTable` accepted three such global secondary index rows
 /// and an `UpdateTable` index `Create` accepted them too; the table's own
-/// repeated-name rule is skipped as well), a name defined twice in
+/// repeated-name rule is skipped as well), the one that
+/// refuses an index key schema whose HASH and RANGE elements name one
+/// attribute (#1073), a name defined twice in
 /// `AttributeDefinitions`, a key schema with more keys than there are
 /// definitions, and the count of its vector indexes in the budget of
 /// projected attributes and in the count of global secondary indexes, which
@@ -409,7 +368,8 @@ fn validate_create_table_definition_with(
     // before its own shape checks. A GSI runs its billing checks first, then
     // the table's key definitions, then the rule. An LSI runs no billing
     // check: it runs the table's key definitions, then the rule. GSIs are
-    // checked before LSIs, as on main. A provisioned GSI with no throughput
+    // checked before LSIs, as on main, except that an LSI rule answers
+    // ahead of the GSI key schema faults (`validate_lsi_rule_before_gsis`). A provisioned GSI with no throughput
     // (`gsi_throughput`, measured 2026-12-09) answers before its own repeated
     // name, as it does before that index's other faults; the rule of an
     // earlier GSI or of an LSI still answers first. The other definition
@@ -420,9 +380,10 @@ fn validate_create_table_definition_with(
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_index_lists_not_empty(input, limits, !recorded)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    validate_gsi_key_schemas(input, !recorded)?;
-    validate_lsi_key_schemas(input, !recorded)?;
-    validate_gsi_provisioned_throughput(input)?;
+    validate_lsi_rule_before_gsis(input, limits, !recorded)?;
+    validate_gsi_key_schemas(input, limits, !recorded)?;
+    validate_lsi_key_schemas(input, limits, !recorded)?;
+    validate_gsi_provisioned_throughput(input, usize::MAX)?;
     validate_attribute_definitions(input, recorded)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -536,6 +497,8 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 #[cfg(test)]
 mod empty_index_list_tests;
 #[cfg(test)]
+mod hash_and_range_tests;
+#[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
@@ -551,7 +514,7 @@ fn validate_local_index_faults(
 ) -> Result<(), DynamoDbError> {
     validate_table_key_definitions(input)?;
     let recorded = !refuse_repeated_key_attribute;
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(input, limits, refuse_repeated_key_attribute)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
@@ -1428,7 +1391,7 @@ fn validate_key_schema(
     {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         return Err(DynamoDbError::ValidationException(
-            "Second KeySchemaElement is not a RANGE type".to_owned(),
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
         ));
     }
     Ok(())
@@ -1484,14 +1447,38 @@ fn validate_multipart_key_schema(
     Ok(())
 }
 
+/// An LSI whose HASH and RANGE elements name one attribute answers ahead of
+/// the GSI key schema faults measured on 2026-12-24 (2 of 2 each), so its
+/// LSI checks run before [`validate_gsi_key_schemas`]. An empty GSI key
+/// schema still answers this rule where the service answers its length
+/// constraint (#1109). When no LSI repeats a name, the LSI faults keep their
+/// place after the GSIs (#1493).
+fn validate_lsi_rule_before_gsis(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let repeats = input
+        .local_secondary_indexes
+        .iter()
+        .flatten()
+        .any(|lsi| validate_hash_and_range_differ(&lsi.key_schema).is_err());
+    if refuse_repeated_key_attribute && repeats {
+        validate_lsi_key_schemas(input, limits, true)?;
+    }
+    Ok(())
+}
+
 /// Validate GSI key schemas: 1–4 HASH elements followed by 0–4 RANGE elements.
 /// Multi-part keys are always allowed on GSIs.
 fn validate_gsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     validate_gsi_key_schema_list(
         input,
+        limits,
         input
             .global_secondary_indexes
             .as_deref()
@@ -1503,15 +1490,34 @@ fn validate_gsi_key_schemas(
 /// [`validate_gsi_key_schemas`] for the given indexes of `input`.
 fn validate_gsi_key_schema_list(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     gsis: &[crate::types::GsiInput],
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    for gsi in gsis {
+    for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
-            validate_gsi_provisioned_throughput(input)?;
+            validate_gsi_provisioned_throughput(input, usize::MAX)?;
             validate_table_key_definitions(input)?;
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the faults of the
+        // LSIs, the GSI billing checks, and the key definitions and
+        // projection of each earlier GSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
+        {
+            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            key_definitions::validate_unique_lsi_names(input)?;
+            validate_gsi_provisioned_throughput(input, position + 1)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                gsis[..position]
+                    .iter()
+                    .map(|g| (&g.key_schema, &g.projection)),
+            )?;
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            return Err(refusal);
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
@@ -1534,16 +1540,34 @@ fn validate_gsi_key_schema_list(
 /// LSIs do not support multi-part keys (same as real `DynamoDB`).
 fn validate_lsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
+    for (position, lsi) in lsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
             validate_table_key_definitions(input)?;
             validate_distinct_key_attributes(&lsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the LSI count, a
+        // table with no range key, and the key definitions and projection of
+        // each earlier LSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
+        {
+            validate_table_key_definitions(input)?;
+            validate_lsi_count(input, limits)?;
+            validate_lsi_requires_range_key(input)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                lsis[..position]
+                    .iter()
+                    .map(|l| (&l.key_schema, &l.projection)),
+            )?;
+            return Err(refusal);
         }
         match lsi.key_schema.as_slice() {
             [hash, range] => {
@@ -1694,13 +1718,16 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
 /// Real `DynamoDB` returns: "One or more parameter values were invalid:
 /// `ProvisionedThroughput` should not be specified for index: <name> when
 /// `BillingMode` is `PAY_PER_REQUEST`"
-fn validate_gsi_provisioned_throughput(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+fn validate_gsi_provisioned_throughput(
+    input: &CreateTableInput,
+    through: usize,
+) -> Result<(), DynamoDbError> {
     let billing = input.billing_mode.unwrap_or(BillingMode::Provisioned);
     if billing != BillingMode::PayPerRequest {
         return Ok(());
     }
     if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
+        for gsi in gsis.iter().take(through) {
             if gsi.provisioned_throughput.is_some() {
                 return Err(DynamoDbError::ValidationException(format!(
                     "One or more parameter values were invalid: \
@@ -2548,25 +2575,82 @@ fn literal_operand_type(
 /// `ADD` of a number onto a number key keeps the key's type and passes. `ADD`
 /// or `DELETE` of a set onto any index key, and `ADD` of a number onto a
 /// string or binary key, are type mismatches, because the result cannot be a
-/// scalar of the declared type. Indexes are checked in name order and actions
-/// in statement order.
+/// scalar of the declared type. The indexes are walked in byte order of their
+/// names and each index's key attributes in key schema order, whatever the
+/// order of the actions.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the index-key type
 /// mismatch wording naming the attribute, the expected and actual types and
-/// the alphabetically-first index that keys the attribute.
+/// the first index in that walk that keys the attribute.
 pub fn validate_index_key_literal_operands(
     actions: &[crate::expression::UpdateAction],
     indexes: &[IndexKeyRef<'_>],
     attr_defs: &[AttributeDefinition],
     maps: &crate::expression::ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    use crate::expression::{PathElement, UpdateAction};
+    let dialect = if maps.finished_item_sizing {
+        IndexKeyDialect::ExecuteStatement
+    } else {
+        IndexKeyDialect::UpdateExpression
+    };
+    validate_index_key_literal_operands_as(actions, indexes, attr_defs, maps, dialect)
+}
+
+/// The API a statement came in by, which decides the `Actual` text of an
+/// arithmetic value and the order in which the faults of several index keys
+/// are reported (measured 2026-12-18; the order of the names inside the
+/// braces varies on the service, so tests compare them as a set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyDialect {
+    /// `UpdateItem` and `TransactWriteItems`: `{N,HD,DOUBLE,FLOAT}`. The
+    /// indexes are walked in name order, each one's key attributes in key
+    /// schema order, whatever the order of the actions.
+    UpdateExpression,
+    /// `ExecuteStatement`: five names, no `DECIMAL`. The service names five or
+    /// six by table, whichever way a GSI was made; ExtendDB names five.
+    ExecuteStatement,
+    /// `ExecuteTransaction` and `BatchExecuteStatement`: six names.
+    PartiqlWrite,
+}
+
+impl IndexKeyDialect {
+    fn arithmetic_types(self) -> &'static str {
+        match self {
+            Self::UpdateExpression => "{N,HD,DOUBLE,FLOAT}",
+            Self::ExecuteStatement => "{HD, N, FLOAT, DOUBLE, INT}",
+            Self::PartiqlWrite => PARTIQL_WRITE_ARITHMETIC_TYPES,
+        }
+    }
+}
+
+/// The `Actual` text of an arithmetic value in `ExecuteTransaction` and
+/// `BatchExecuteStatement`.
+pub const PARTIQL_WRITE_ARITHMETIC_TYPES: &str = "{HD, DECIMAL, N, FLOAT, DOUBLE, INT}";
+
+/// [`validate_index_key_literal_operands`] for the dialect of the caller. A
+/// `PartiQL` statement walks its assignments in the order written, and for
+/// each one the indexes in name order, as `UpdateItem` did before. The order
+/// in which the service walks the indexes of a `PartiQL` statement is a
+/// function of the index names that is not their order (measured 2026-12-18),
+/// and is not copied.
+///
+/// # Errors
+///
+/// As [`validate_index_key_literal_operands`].
+pub fn validate_index_key_literal_operands_as(
+    actions: &[crate::expression::UpdateAction],
+    indexes: &[IndexKeyRef<'_>],
+    attr_defs: &[AttributeDefinition],
+    maps: &crate::expression::ExpressionMaps,
+    dialect: IndexKeyDialect,
+) -> Result<(), DynamoDbError> {
+    use crate::expression::{Expr, PathElement, UpdateAction};
     if indexes.is_empty() {
         return Ok(());
     }
-    let ordered = ordered_indexes(indexes);
+    let mut assigned = Vec::new();
     for action in actions {
         let (path, operand, is_set) = match action {
             UpdateAction::Set { path, value } => (path, value, true),
@@ -2589,42 +2673,70 @@ pub fn validate_index_key_literal_operands(
         let Some(actual) = literal_operand_type(operand, maps) else {
             continue;
         };
+        let arithmetic = is_set && matches!(operand, Expr::Arithmetic { .. });
+        assigned.push((attr, actual, is_set, arithmetic));
+    }
+    let ordered = ordered_indexes(indexes);
+    let fault_of = |idx: &IndexKeyRef<'_>, ks: &KeySchemaElement, assigned_one: usize| {
+        let (attr, actual, is_set, arithmetic) = assigned[assigned_one];
+        if ks.attribute_name != attr {
+            return None;
+        }
+        let expected = attr_defs
+            .iter()
+            .find(|ad| ad.attribute_name == attr)
+            .map(|ad| ad.attribute_type)?;
+        // SET must supply the declared type. ADD of a number onto a number
+        // key keeps the type and passes here (a string operand to ADD is an
+        // expression-level error the parser reports); ADD or DELETE of a
+        // set, or ADD of a number onto a string or binary key, cannot leave
+        // a scalar of the declared type.
+        let ok = if is_set {
+            scalar_type_tag(expected) == actual
+        } else {
+            match actual {
+                "N" => expected == ScalarAttributeType::N,
+                "SS" | "NS" | "BS" => false,
+                // Any other operand type is an expression-level operand
+                // error the evaluator reports.
+                _ => true,
+            }
+        };
+        let actual = if arithmetic {
+            dialect.arithmetic_types()
+        } else {
+            actual
+        };
+        (!ok).then(|| {
+            DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
+                attr,
+                scalar_type_tag(expected),
+                actual,
+                idx.index_name
+            ))
+        })
+    };
+    if dialect == IndexKeyDialect::UpdateExpression {
+        // The first fault by index, then by key schema order within the
+        // index, whatever the order of the actions and the kind of operand
+        // (measured 2026-12-18).
         for idx in &ordered {
             for ks in idx.key_schema {
-                if ks.attribute_name != attr {
-                    continue;
-                }
-                let Some(expected) = attr_defs
-                    .iter()
-                    .find(|ad| ad.attribute_name == attr)
-                    .map(|ad| ad.attribute_type)
-                else {
-                    continue;
-                };
-                // SET must supply the declared type. ADD of a number onto a
-                // number key keeps the type and passes here (a string operand
-                // to ADD is an expression-level error the parser reports);
-                // ADD or DELETE of a set, or ADD of a number onto a string or
-                // binary key, cannot leave a scalar of the declared type.
-                let ok = if is_set {
-                    scalar_type_tag(expected) == actual
-                } else {
-                    match actual {
-                        "N" => expected == ScalarAttributeType::N,
-                        "SS" | "NS" | "BS" => false,
-                        // Any other operand type is an expression-level
-                        // operand error the evaluator reports.
-                        _ => true,
+                for n in 0..assigned.len() {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
                     }
-                };
-                if !ok {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
-                        attr,
-                        scalar_type_tag(expected),
-                        actual,
-                        idx.index_name
-                    )));
+                }
+            }
+        }
+    } else {
+        for n in 0..assigned.len() {
+            for idx in &ordered {
+                for ks in idx.key_schema {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
+                    }
                 }
             }
         }
