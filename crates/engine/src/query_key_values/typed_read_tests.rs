@@ -350,5 +350,5 @@ fn a_long_list_beside_a_non_string_operator_is_read_in_linear_time() {
     let started = std::time::Instant::now();
     let _ = query(&body);
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
 }
