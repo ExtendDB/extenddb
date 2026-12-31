@@ -3,13 +3,14 @@
 
 """Value and name refusals of the request read, by operation.
 
-PutItem, UpdateItem and DeleteItem send a NULL of false, an empty set and a
-set with duplicates after ``1 validation error detected: `` wherever the
-value sits, and an empty ExpressionAttributeNames name too. They send both
-bare, in a later pass, when a member of the operation holds a value the
-service cannot read as one type (an empty value, a JSON null, a null
-payload, two descriptors, another member beside one, a null set member) or
-a name is null. In that pass an ExpressionAttributeValues fault is named
+PutItem, UpdateItem and DeleteItem send a NULL of false and an empty set
+after ``1 validation error detected: `` wherever the value sits, and an
+empty ExpressionAttributeNames name too. They send both bare, in a later
+pass, when a member of the operation holds a value the service cannot read
+as one type (an empty value, a JSON null, a null payload, two descriptors,
+another member beside one, a null set member), when an Expected or
+AttributeUpdates entry is a JSON null, or when a name is null. Each row here
+with a null name also has an empty name; a null name alone is #1662. In that pass an ExpressionAttributeValues fault is named
 with its key, ahead of an empty name, and the key named is the first one
 with a fault in the order the service visits the map, whatever the kind of
 fault. The reads, the batches and the transactions keep the bare texts.
@@ -269,3 +270,51 @@ def test_an_item_fault_written_after_an_empty_value_is_named(
 ):
     body = {"Item": {**K, "b": {}, "a": fault}}
     assert send(dynamodb_client_no_validation, table, "PutItem", body) == text
+
+
+@pytest.mark.parametrize(
+    "op,body,expected",
+    [
+        ("PutItem", {"Item": {**K, "a": NF}, "Expected": {"e": None}}, NULL),
+        ("PutItem", {"Item": {**K, "a": {"SS": []}}, "Expected": {"e": None}}, SS_EMPTY),
+        ("DeleteItem", {"Key": {"pk": NF}, "Expected": {"e": None}}, NULL),
+        ("UpdateItem", {"Key": {"pk": NF}, "Expected": {"e": None}}, NULL),
+        ("UpdateItem", {"Key": {"pk": NF}, "AttributeUpdates": {"c": None}}, NULL),
+        ("PutItem", {"Item": {**K, "a": NF}, "AttributeUpdates": {"c": None}}, PREFIX + NULL),
+    ],
+)
+def test_a_null_entry_takes_the_value_prefix_off(
+    dynamodb_client_no_validation, table, op, body, expected
+):
+    assert send(dynamodb_client_no_validation, table, op, body) == expected
+
+
+EXPECTED_ORDER = {
+    "a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"NS": [None]}]},
+    "zz": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]},
+    "u": {"Value": {"S": None}},
+}
+
+
+def test_the_later_pass_takes_expected_in_the_order_the_service_visits_it(
+    dynamodb_client_no_validation, table
+):
+    body = {"Key": K, "Expected": EXPECTED_ORDER}
+    assert send(dynamodb_client_no_validation, table, "DeleteItem", body) == EMPTY
+
+
+@pytest.mark.parametrize("values", [{":a": {"SS": []}, ":c": NF}, {":c": NF, ":a": {"SS": []}}])
+def test_the_later_pass_takes_the_values_in_the_order_the_service_visits_them(
+    dynamodb_client_no_validation, table, values
+):
+    body = {"Key": K, "UpdateExpression": "SET x = :a, y = :c",
+            "ExpressionAttributeNames": {"#c": "", "#d": None},
+            "ExpressionAttributeValues": values}
+    assert send(dynamodb_client_no_validation, table, "UpdateItem", body) == keyed(NULL, ":c")
+
+
+def test_a_value_of_the_wrong_json_type_is_not_the_later_pass_fault(
+    dynamodb_client_no_validation, table
+):
+    body = {"Item": {**K, "y": {}, "x": {"BOOL": "yes"}}}
+    assert send(dynamodb_client_no_validation, table, "PutItem", body) == EMPTY

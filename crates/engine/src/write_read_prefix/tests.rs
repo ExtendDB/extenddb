@@ -17,8 +17,10 @@ const DELETE: &[&str] = &["Key"];
 fn answer(body: &Value, text: &str) -> String {
     let items = if body.get("Item").is_some() {
         PUT
-    } else {
+    } else if body.get("AttributeUpdates").is_some() {
         UPDATE
+    } else {
+        DELETE
     };
     answer_for(body, items, text)
 }
@@ -211,4 +213,79 @@ fn the_later_pass_sends_both_refusals_bare_and_keys_the_value_first() {
     });
     assert_eq!(answer_for(&body, UPDATE, EMPTY_NAME), keyed(NULL, ":v"));
     assert_eq!(answer_for(&body, UPDATE, NULL), keyed(NULL, ":v"));
+}
+
+/// A JSON null as an `Expected` entry, or as an `AttributeUpdates` entry of
+/// `UpdateItem`, starts the later pass (us-east-1, 2026-12-30, each sent
+/// twice).
+#[test]
+fn a_null_entry_starts_the_later_pass() {
+    let nf = json!({"NULL": false});
+    for (body, items) in [
+        (
+            json!({"Item": {"pk": {"S": "k"}, "a": nf}, "Expected": {"e": null}}),
+            PUT,
+        ),
+        (json!({"Key": {"pk": nf}, "Expected": {"e": null}}), DELETE),
+        (json!({"Key": {"pk": nf}, "Expected": {"e": null}}), UPDATE),
+        (
+            json!({"Key": {"pk": nf}, "AttributeUpdates": {"c": null}}),
+            UPDATE,
+        ),
+    ] {
+        assert_eq!(answer_for(&body, items, NULL), NULL, "{body}");
+    }
+    let body = json!({"Item": {"pk": {"S": "k"}, "a": nf}, "AttributeUpdates": {"c": null}});
+    assert_eq!(answer_for(&body, PUT, NULL), prefixed(NULL));
+}
+
+/// The `Expected` entries are taken in the order the service visits them
+/// (us-east-1, 2026-12-30, each sent twice).
+#[test]
+fn the_later_pass_takes_expected_in_the_order_the_service_visits_it() {
+    let body = json!({"Key": {"pk": {"S": "k"}}, "Expected": {
+        "a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"NS": [null]}]},
+        "zz": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]},
+        "u": {"Value": {"S": null}},
+    }});
+    let empty =
+        "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
+    let ns_null = "One or more parameter values were invalid: Numeric sets may not contain null";
+    assert_eq!(answer_for(&body, DELETE, ns_null), empty);
+}
+
+/// `ExpressionAttributeValues` is taken in the order the service visits it
+/// (us-east-1, 2026-12-30, each sent twice).
+#[test]
+fn the_later_pass_takes_the_values_in_the_order_the_service_visits_them() {
+    let body = json!({
+        "Key": {"pk": {"S": "k"}},
+        "ExpressionAttributeNames": {"#c": "", "#d": null},
+        "ExpressionAttributeValues": {":a": {"SS": []}, ":c": {"NULL": false}},
+    });
+    let ss_empty = "One or more parameter values were invalid: An string set  may not be empty";
+    for text in [EMPTY_NAME, ss_empty] {
+        assert_eq!(answer_for(&body, UPDATE, text), keyed(NULL, ":c"));
+    }
+}
+
+/// A value of the wrong JSON type is not a fault of the later pass
+/// (us-east-1, 2026-12-30, each sent twice).
+#[test]
+fn a_value_of_the_wrong_json_type_is_not_the_later_pass_fault() {
+    let empty =
+        "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
+    let body = json!({"Item": {"pk": {"S": "k"}, "y": {}, "x": {"BOOL": "yes"}}});
+    assert_eq!(answer_for(&body, PUT, empty), empty);
+    for value in [json!({"BOOL": "yes"}), json!({"S": 5}), json!({"B": "@@@"})] {
+        let body = json!({
+            "Item": {"pk": {"S": "k"}, "x": value},
+            "ExpressionAttributeValues": {":a": {}},
+        });
+        assert_eq!(
+            answer_for(&body, PUT, &keyed(empty, ":a")),
+            keyed(empty, ":a"),
+            "{body}"
+        );
+    }
 }

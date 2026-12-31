@@ -214,3 +214,47 @@ fn unreadable_values_are_found_at_any_depth() {
         assert_eq!(super::holds_unreadable_value(&value), expected, "{value}");
     }
 }
+
+/// A chain of values with two descriptors is read in place: 500 levels of
+/// `{"S": "x", "M": {"a": <next>, ...}}` around 20,000 members. A copy of the
+/// rest of the chain at each level takes minutes here.
+#[test]
+fn a_deep_chain_of_two_descriptors_is_not_copied_at_each_level() {
+    let run = || {
+        let mut value = serde_json::json!({"NULL": false});
+        for _ in 0..500 {
+            let mut members: serde_json::Map<String, serde_json::Value> = (0..40)
+                .map(|i| (format!("f{i}"), serde_json::json!({"S": "v"})))
+                .collect();
+            members.insert("a".to_owned(), value);
+            value = serde_json::json!({"S": "x", "M": members});
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(super::fault(&value).as_deref(), Some(NULL));
+        start.elapsed()
+    };
+    // The 500 levels need more than the default stack of a test thread.
+    let elapsed = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// A payload of the wrong JSON type is not a fault of the later pass; a fault
+/// of the content is (us-east-1, 2026-12-30, each sent twice).
+#[test]
+fn a_payload_of_the_wrong_json_type_is_not_a_fault() {
+    for value in [
+        r#"{"BOOL":"yes"}"#,
+        r#"{"S":5}"#,
+        r#"{"N":5}"#,
+        r#"{"B":"@@@"}"#,
+        r#"{"L":{}}"#,
+    ] {
+        let value: serde_json::Value = serde_json::from_str(value).unwrap();
+        assert_eq!(super::fault(&value), None, "{value}");
+    }
+}

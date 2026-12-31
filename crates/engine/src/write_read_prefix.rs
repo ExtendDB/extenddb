@@ -13,10 +13,10 @@
 //! operation holds a value of
 //! [`extenddb_core::value_faults::holds_unreadable_value`] or
 //! `ExpressionAttributeNames` holds a null name. A member the operation does
-//! not define, such as a `Key` in `PutItem`, is not read, and a JSON null as
-//! the `Value` of an `Expected` entry or an `AttributeUpdates` action does not
-//! count. In the later pass the fault of `ExpressionAttributeValues`, keyed,
-//! comes ahead of an empty name. `GetItem`, `Query`, `Scan`, the batches and
+//! not define, such as a `Key` in `PutItem`, is not read. A JSON null as the
+//! `Value` of an `Expected` entry or an `AttributeUpdates` action does not
+//! count, but a JSON null as the entry itself does. In the later pass the
+//! fault of `ExpressionAttributeValues`, keyed, comes ahead of an empty name. `GetItem`, `Query`, `Scan`, the batches and
 //! the transactions send all of these bare.
 
 use extenddb_core::error::DynamoDbError;
@@ -64,15 +64,24 @@ impl WriteReadPrefix {
                 }
             })
         });
+        // The service visits the `Expected` entries as it visits the item.
         let expected = || {
-            entries("Expected").flat_map(|entry| {
-                let list = entry.get("AttributeValueList").and_then(Value::as_array);
-                set_value(entry)
-                    .into_iter()
-                    .chain(list.into_iter().flatten())
-            })
+            map("Expected")
+                .into_iter()
+                .flat_map(|entries| hash_map_order(entries).into_iter().map(|(_, entry)| entry))
+                .flat_map(|entry| {
+                    let list = entry.get("AttributeValueList").and_then(Value::as_array);
+                    set_value(entry)
+                        .into_iter()
+                        .chain(list.into_iter().flatten())
+                })
         };
-        let later_pass = entries("ExpressionAttributeNames").any(Value::is_null)
+        // A JSON null entry of `Expected` or `AttributeUpdates` counts too.
+        let null_entry = std::iter::once("Expected")
+            .chain(items.iter().copied().filter(|&m| m == "AttributeUpdates"))
+            .any(|member| entries(member).any(Value::is_null));
+        let later_pass = null_entry
+            || entries("ExpressionAttributeNames").any(Value::is_null)
             || item_values
                 .chain(expected())
                 .chain(entries("ExpressionAttributeValues"))

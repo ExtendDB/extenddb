@@ -18,6 +18,7 @@
 //! an `M` in the same way and the elements of an `L` in order.
 
 use serde::Deserialize as _;
+use serde::de::value::MapDeserializer;
 use serde_json::Value;
 
 use crate::map_order::hash_map_order;
@@ -94,33 +95,44 @@ pub fn fault(value: &Value) -> Option<String> {
     let mut typed = typed_members(members);
     match (typed.next(), typed.next()) {
         (None, _) => Some(EMPTY_ATTRIBUTE_VALUE.to_owned()),
-        (Some(("M", Value::Object(entries))), None) => hash_map_order(entries)
-            .into_iter()
-            .find_map(|(name, member)| match member {
-                Value::Null => Some(format!("{NULL_VALUE}: {name} is null")),
-                member => fault(member),
-            }),
-        (Some(("L", Value::Array(items))), None) => items.iter().find_map(fault),
-        (Some(("NS", Value::Array(items))), None) if items.iter().any(Value::is_null) => Some(
+        // A member that is not a descriptor, and a null payload, are not read.
+        (Some((tag, payload)), None) => payload_fault(tag, payload),
+        // With several descriptors, a fault in a payload comes first.
+        (Some(_), Some(_)) => typed_members(members)
+            .find_map(|(tag, payload)| payload_fault(tag, payload))
+            .or_else(|| Some(MULTI_ATTRIBUTE_VALUE.to_owned())),
+    }
+}
+
+/// The fault of one type descriptor and its payload. The payload is read in
+/// place, so a deep value is not copied at each level.
+fn payload_fault(tag: &str, payload: &Value) -> Option<String> {
+    match (tag, payload) {
+        ("M", Value::Object(entries)) => {
+            hash_map_order(entries)
+                .into_iter()
+                .find_map(|(name, member)| match member {
+                    Value::Null => Some(format!("{NULL_VALUE}: {name} is null")),
+                    member => fault(member),
+                })
+        }
+        ("L", Value::Array(items)) => items.iter().find_map(fault),
+        ("NS", Value::Array(items)) if items.iter().any(Value::is_null) => Some(
             "One or more parameter values were invalid: Numeric sets may not contain null"
                 .to_owned(),
         ),
-        (Some(("BS", Value::Array(items))), None) if items.iter().any(Value::is_null) => Some(
+        ("BS", Value::Array(items)) if items.iter().any(Value::is_null) => Some(
             "One or more parameter values were invalid: Binary sets may not contain null or \
              empty values"
                 .to_owned(),
         ),
-        // With several descriptors, a fault in a payload comes first.
-        (Some(_), Some(_)) => typed_members(members)
-            .find_map(|(tag, payload)| fault(&serde_json::json!({ tag: payload })))
-            .or_else(|| Some(MULTI_ATTRIBUTE_VALUE.to_owned())),
-        // A member that is not a descriptor, and a null payload, are not read.
-        _ => match AttributeValue::deserialize(Value::Object(
-            typed_members(members)
-                .map(|(tag, payload)| (tag.to_owned(), payload.clone()))
-                .collect(),
+        _ => match AttributeValue::deserialize(MapDeserializer::<_, serde_json::Error>::new(
+            std::iter::once((tag, payload)),
         )) {
-            Err(e) => Some(e.to_string()),
+            // A payload of the wrong JSON type is not a fault of this pass;
+            // only a fault of the content is (measured 2026-12-30:
+            // `{"BOOL": "yes"}` beside `{}` names the `{}`).
+            Err(e) => Some(e.to_string()).filter(|text| text.starts_with(CONTENT_FAULT)),
             // The model keeps a malformed number as written; it is refused later.
             Ok(AttributeValue::N(n)) => number_fault(&n),
             Ok(AttributeValue::NS(set)) => set.iter().find_map(|n| number_fault(n)),
@@ -128,6 +140,9 @@ pub fn fault(value: &Value) -> Option<String> {
         },
     }
 }
+
+/// The start of a refusal of a value for its content.
+const CONTENT_FAULT: &str = "One or more parameter values were invalid";
 
 /// The refusal of a malformed number.
 fn number_fault(n: &str) -> Option<String> {
