@@ -3,8 +3,6 @@
 
 //! The item size refusal of one `ExpressionAttributeValues` value.
 
-use std::collections::HashMap;
-
 use super::check_expression_value_item_sizes;
 use crate::limits::LimitsConfig;
 use crate::types::AttributeValue;
@@ -96,11 +94,9 @@ fn a_list_of_many_small_members_counts_one_byte_each() {
 #[test]
 fn of_two_refused_values_the_first_in_the_values_order_is_named() {
     let big = map(vec![("x", s(409_600))]);
-    let values: HashMap<String, AttributeValue> = [":aa", ":b"]
-        .iter()
-        .map(|k| ((*k).to_owned(), big.clone()))
-        .collect();
-    let err = check_expression_value_item_sizes(&values, &LimitsConfig::default()).unwrap_err();
+    // In this input order, `:aa` comes first unless `hash_map_order` runs.
+    let values = [(":aa", &big), (":b", &big)];
+    let err = check_expression_value_item_sizes(values, &LimitsConfig::default()).unwrap_err();
     assert!(err.to_string().ends_with("key :b"));
 }
 

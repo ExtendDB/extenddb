@@ -221,6 +221,8 @@ pub(crate) async fn handle_put_item_with(
         &ctx.limits,
         &key_info.key_schema,
         &key_info.attribute_definitions,
+        // Only a PartiQL INSERT passes `strict_vector_bound` false.
+        !strict_vector_bound,
     )?;
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;

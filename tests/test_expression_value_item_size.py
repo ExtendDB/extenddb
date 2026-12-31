@@ -557,13 +557,18 @@ class TestTransactItemOrder:
         assert got[1].startswith("Invalid ConditionExpression: Syntax error")
 
     def test_an_earlier_index_key_fault_comes_ahead_of_a_later_value(self, dynamodb_client, table):
+        # The first transaction on a new table answers the later item's fault
+        # instead, and every later send the cancellation, so the first answer
+        # is not checked (measured 2026-12-31 on five new tables).
         bad_index_key = self._put(table, {"pk": {"S": "n1"}, "gk": {"N": "1"}})
-        got = self._tx(dynamodb_client, bad_index_key, self._check(table, {":a": BIG}))
-        assert got[0] == "TransactionCanceledException"
-        assert got[1].endswith("[ValidationError, None]")
         empty_index_key = self._put(table, {"pk": {"S": "n1"}, "gk": {"S": ""}})
-        got = self._tx(dynamodb_client, empty_index_key, self._check(table, {":a": BIG}))
-        assert "A value specified for a secondary index key" in got[1]
+        self._tx(dynamodb_client, bad_index_key, self._check(table, {":a": BIG}))
+        for later in (self._check(table, {":a": BIG}), self._put(table, OVER_ITEM)):
+            got = self._tx(dynamodb_client, bad_index_key, later)
+            assert got[0] == "TransactionCanceledException"
+            assert got[1].endswith("[ValidationError, None]")
+            got = self._tx(dynamodb_client, empty_index_key, later)
+            assert "A value specified for a secondary index key" in got[1]
 
     def test_an_items_own_index_key_fault_comes_after_its_value(self, dynamodb_client, table):
         item = self._put(table, {"pk": {"S": "n1"}, "gk": {"N": "1"}}, {":a": BIG})
@@ -591,10 +596,34 @@ class TestTransactItemOrder:
         )
         assert got[0] == NOT_FOUND
 
+    def test_a_put_over_the_item_size_is_left_out_of_the_request_total(
+        self, dynamodb_client, table
+    ):
+        def puts(n, size):
+            return [self._put(table, {"pk": {"S": f"t{i}"}, "c": _s(size)}) for i in range(n)]
+
+        over = self._put(table, OVER_ITEM)
+        assert self._tx(dynamodb_client, *puts(10, 400_000), over) == ITEM_SIZE
+        assert self._tx(dynamodb_client, over, *puts(10, 400_000)) == ITEM_SIZE
+        got = self._tx(dynamodb_client, *puts(11, 390_000), over)
+        assert got[0] == "ValidationException" and "4" in got[1] and "MB" in got[1]
+
     def test_an_item_size_comes_ahead_of_its_key_faults(self, dynamodb_client, table):
         for item in ({"pk": {"N": "1"}}, {"pk": _s(2049)}, {"pk": {"S": "n"}, "gk": {"N": "1"}}):
             put = self._put(table, {**item, "c": _s(409_700)}, {":a": {"S": "u"}})
             assert self._tx(dynamodb_client, put) == ITEM_SIZE
+
+
+class TestPartiqlInsertOrder:
+    def test_the_item_size_comes_ahead_of_the_key_size(self, dynamodb_client, table):
+        statement = f'INSERT INTO "{table}" VALUE {{\'pk\': ?, \'c\': ?}}'
+        params = [_s(2049), _s(409_700)]
+        got = _answer(dynamodb_client, "execute_statement", Statement=statement, Parameters=params)
+        assert got == ITEM_SIZE
+        resp = dynamodb_client.batch_execute_statement(
+            Statements=[{"Statement": statement, "Parameters": params}]
+        )
+        assert resp["Responses"][0]["Error"]["Message"] == ITEM_SIZE[1]
 
 
 class TestPlaceholderLength:

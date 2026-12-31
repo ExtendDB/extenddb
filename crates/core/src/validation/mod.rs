@@ -1789,11 +1789,15 @@ fn validate_lsi_count(
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` for invalid input.
+///
+/// `item_size_before_key_sizes` is set for a PartiQL `INSERT`, which answers
+/// the item size ahead of the key sizes.
 pub fn validate_put_item(
     input: &PutItemInput,
     limits: &LimitsConfig,
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
+    item_size_before_key_sizes: bool,
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
 
@@ -1810,6 +1814,12 @@ pub fn validate_put_item(
     // The attribute-name size check is not here: the service reports it
     // ahead of the table lookup, so the handler runs it before this.
     validate_item_keys(&input.item, key_schema, attr_defs)?;
+    // A PartiQL INSERT answers the item size ahead of the key sizes
+    // (measured 2026-12-31: ExecuteStatement and BatchExecuteStatement with a
+    // key of 2049 bytes and an item over the limit answer the item size).
+    if item_size_before_key_sizes {
+        validate_item_size(&input.item, limits.max_item_size_bytes)?;
+    }
     validate_key_sizes(&input.item, key_schema, limits)?;
 
     // A map or list value over the item size limit comes after the key

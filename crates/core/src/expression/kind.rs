@@ -155,8 +155,9 @@ pub fn check_expression_values_size(
 ///
 /// Of several refused values the service named `:b` for `:aa` and `:b`
 /// twice, `:a` for `:z` and `:a` twice, and either of `:a` and `:bz` from one
-/// send to the next (2026-12-24). This names the first in the order the
-/// service checks the values in elsewhere.
+/// send to the next (2026-12-24), and `:v1` once and `:v2` five times for
+/// `:v1` and `:v2` (2026-12-29). The service's choice is not fixed, so this
+/// names one of its answers: the first in `hash_map_order`.
 ///
 /// # Errors
 ///
