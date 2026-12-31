@@ -1461,8 +1461,9 @@ pub struct TimeToLiveSpecificationOutput {
 pub struct TagResourceInput {
     #[serde(rename = "ResourceArn")]
     pub resource_arn: String,
+    /// `None` when absent or null.
     #[serde(rename = "Tags")]
-    pub tags: Vec<Tag>,
+    pub tags: Option<Vec<Tag>>,
 }
 
 /// `UntagResource` request body.
@@ -1470,8 +1471,9 @@ pub struct TagResourceInput {
 pub struct UntagResourceInput {
     #[serde(rename = "ResourceArn")]
     pub resource_arn: String,
+    /// `None` when absent or null.
     #[serde(rename = "TagKeys")]
-    pub tag_keys: Vec<String>,
+    pub tag_keys: Option<Vec<String>>,
 }
 
 /// `ListTagsOfResource` request body.
