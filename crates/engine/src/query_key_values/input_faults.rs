@@ -183,12 +183,12 @@ pub(super) fn value_fault(value: &Value, depth: usize) -> Option<String> {
     });
     let children: Vec<&Value> = match only {
         Some(("L", Value::Array(items))) => items.iter().collect(),
-        Some(("M", Value::Object(members))) => extenddb_core::map_order::hash_map_order(
-            members.iter().map(|(name, value)| (name, value)),
-        )
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect(),
+        Some(("M", Value::Object(members))) => {
+            extenddb_core::map_order::hash_map_order(members.iter())
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect()
+        }
         Some(("NULL", Value::Bool(false))) => return Some(NULL_FALSE.to_owned()),
         _ => {
             return first_fault(value, None, true).map(|fault| match fault {
