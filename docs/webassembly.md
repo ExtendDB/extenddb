@@ -309,11 +309,16 @@ check refuses, the answer is for the first of them in that order. On
 **table names** answer also lists every other member's name outside the
 pattern and every member's name shorter than 3 or longer than 255
 characters, all in that order, up to the first ARN that the **table ARNs**
-check refuses. A member's name over 1024 characters changes that answer on
-both builds: it lists each such name alone, as "Value at
+check refuses. On both builds a `TransactWriteItems` with a
+`ClientRequestToken` outside 1 to 36 characters, a count of `TransactItems`
+outside 1 to 100, or a member's name that is empty or over 1024 characters
+gets another answer instead: one message that lists those faults, the token
+first, then the count, then each such name as "Value at
 'TransactItems.&lt;n&gt;.member.&lt;Op&gt;.TableName' failed to satisfy constraint:
-Member must have length less than or equal to 1024", with `<n>` counted from 0
-and `<Op>` written as the request writes it.
+Member must have length greater than or equal to 1" or "... less than or equal
+to 1024", with `<n>` counted from 0 and `<Op>` written as the request writes
+it, at most ten clauses. A member of another JSON type in that request gets
+`SerializationException` instead.
 Three rows read a placeholder from elsewhere:
 the `ListBackups` row of **table ARNs** takes `<name>` from the ARN's
 `table/<name>` resource, **GetRecords iterator scope** takes `<value>` from the
