@@ -133,6 +133,9 @@ def run(endpoint_url):
         rows["describe_short_start"] = _call(
             streams.describe_stream, StreamArn=arn, ExclusiveStartShardId="short"
         )
+        rows["describe_long_start"] = _call(
+            streams.describe_stream, StreamArn=arn, ExclusiveStartShardId="shardId-" + "0" * 58
+        )
         rows["list_limit_0"] = _call(streams.list_streams, TableName=on, Limit=0)
         rows["list_short_start"] = _call(
             streams.list_streams, TableName=on, ExclusiveStartStreamArn="arn:aws:dynamodb:x"
@@ -248,6 +251,15 @@ def test_describe_stream_with_a_short_exclusive_start_shard_id_is_refused(run):
         "ValidationException",
         VALIDATION + "at 'exclusiveStartShardId' failed to satisfy constraint: "
         "Member must have length greater than or equal to 28",
+    )
+
+
+def test_describe_stream_with_a_long_exclusive_start_shard_id_is_refused(run):
+    _refused(
+        run["describe_long_start"],
+        "ValidationException",
+        VALIDATION + "at 'exclusiveStartShardId' failed to satisfy constraint: "
+        "Member must have length less than or equal to 65",
     )
 
 

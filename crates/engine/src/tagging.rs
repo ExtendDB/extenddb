@@ -8,7 +8,9 @@ use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
     UntagResourceInput,
 };
-use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_core::validation::{
+    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_keys, validate_tags,
+};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -87,7 +89,8 @@ fn table_name_of(resource: &str) -> &str {
 enum WhileDeleting {
     /// `ListTagsOfResource`: the table is listed until it is gone.
     Serve,
-    /// `TagResource` and `UntagResource`: refused as a table still in use.
+    /// `TagResource` and `UntagResource`: refused as a table still in use, unless
+    /// the handler then finds the call changes no tag and serves it.
     Refuse,
 }
 
@@ -157,7 +160,7 @@ async fn refuse_while_deleting(
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
-/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`) |
+/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`), unless the write changes no tag: the handlers read the tags and serve it (#1457, measured on 2026-11-20 and 2026-12-24) |
 /// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
 /// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
 ///
@@ -178,18 +181,20 @@ async fn validate_resource_arn(
     ctx: &OperationContext,
     while_deleting: WhileDeleting,
 ) -> Result<(), DynamoDbError> {
-    let fields = validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)?;
+    let fields = validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region, None)?;
     validate_arn_region_and_table(fields, arn, ctx, while_deleting).await
 }
 
 /// First half of [`validate_resource_arn`]: the ARN prefix, its resource kind,
 /// the account, and the deployment scope of a stream ARN. Returns the parsed
 /// fields, whose resource is `table/<name>` or `table/<name>/stream/<label>`,
-/// for the second half.
+/// for the second half. `null_list` is returned for a stream ARN of the
+/// caller's account ahead of its scope check.
 fn validate_arn_shape_and_account<'a>(
     arn: &'a str,
     account_id: &str,
     region: &str,
+    null_list: Option<DynamoDbError>,
 ) -> Result<extenddb_core::arn::ArnFields<'a>, DynamoDbError> {
     if !arn.starts_with("arn:") {
         return Err(DynamoDbError::ValidationException(format!(
@@ -244,10 +249,13 @@ fn validate_arn_shape_and_account<'a>(
         ));
     }
 
-    if tag_subresource_is_stream(resource)
-        && let Some(err) = deployment_scope_error(&fields, arn, region)
-    {
-        return Err(err);
+    if tag_subresource_is_stream(resource) {
+        if let Some(err) = null_list {
+            return Err(err);
+        }
+        if let Some(err) = deployment_scope_error(&fields, arn, region) {
+            return Err(err);
+        }
     }
 
     Ok(fields)
@@ -301,9 +309,10 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
-/// Returns `ValidationException` if the resource ARN is empty or a tag key or
-/// value is outside the grammar the service accepts.
+/// deleted and the request changes a tag. A request that changes no tag is
+/// served on such a table.
+/// Returns `ValidationException` if the resource ARN is empty, `Tags` holds no
+/// tag, or a tag key or value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -317,8 +326,18 @@ pub async fn handle_tag_resource(
         ));
     }
 
-    let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
-    validate_tags(&input.tags)?;
+    let null_list = input.tags.is_none().then(|| null_tag_list(false));
+    let fields = validate_arn_shape_and_account(
+        &input.resource_arn,
+        &ctx.account_id,
+        &ctx.region,
+        null_list,
+    )?;
+    let tags = input.tags.unwrap_or_default();
+    if tags.is_empty() {
+        return Err(empty_tag_list(false));
+    }
+    validate_tags(&tags)?;
     // The service refuses a key that folds to `aws:` ahead of a DELETING
     // table's ResourceInUseException (measured 2026-12-08, three runs), and an
     // absent table ahead of the key. The refusal of a DELETING table is the
@@ -332,13 +351,25 @@ pub async fn handle_tag_resource(
         Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
         Err(other) => return Err(other),
     };
-    validate_folded_tag_prefix(&input.tags)?;
+    validate_folded_tag_prefix(&tags)?;
     if let Some(refusal) = deleting {
-        return Err(refusal);
+        // The service serves a tag write that changes no tag on a DELETING table.
+        let held = ctx
+            .storage
+            .list_tags(&input.resource_arn)
+            .await
+            .map_err(sanitize_storage_error)?;
+        let changes = tags
+            .iter()
+            .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
+        if changes {
+            return Err(refusal);
+        }
+        return Ok(Value::Object(serde_json::Map::new()));
     }
 
     ctx.storage
-        .tag_resource(&input.resource_arn, &input.tags)
+        .tag_resource(&input.resource_arn, &tags)
         .await
         .map_err(sanitize_storage_error)?;
 
@@ -358,9 +389,10 @@ pub async fn handle_tag_resource(
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
-/// Returns `ValidationException` if the resource ARN is empty or a tag key is
-/// outside the grammar the service accepts.
+/// deleted and the request removes a tag. A request that removes no tag is
+/// served on such a table.
+/// Returns `ValidationException` if the resource ARN is empty, `TagKeys` holds
+/// no key, or a tag key is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_untag_resource(
     body: Value,
@@ -375,12 +407,41 @@ pub async fn handle_untag_resource(
         ));
     }
 
-    let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
-    validate_tag_keys(&input.tag_keys)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
+    let null_list = input.tag_keys.is_none().then(|| null_tag_list(true));
+    let fields = validate_arn_shape_and_account(
+        &input.resource_arn,
+        &ctx.account_id,
+        &ctx.region,
+        null_list,
+    )?;
+    let tag_keys = input.tag_keys.unwrap_or_default();
+    if tag_keys.is_empty() {
+        return Err(empty_tag_list(true));
+    }
+    validate_tag_keys(&tag_keys)?;
+    match validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse)
+        .await
+    {
+        Ok(()) => {}
+        // The DELETING refusal is the only ResourceInUseException this check
+        // returns; a new in-use refusal there needs its own arm.
+        Err(refusal @ DynamoDbError::ResourceInUseException(_)) => {
+            // The service serves an untag that removes no tag on a DELETING table.
+            let held = ctx
+                .storage
+                .list_tags(&input.resource_arn)
+                .await
+                .map_err(sanitize_storage_error)?;
+            if tag_keys.iter().any(|k| held.iter().any(|h| &h.key == k)) {
+                return Err(refusal);
+            }
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
+        Err(other) => return Err(other),
+    }
 
     ctx.storage
-        .untag_resource(&input.resource_arn, &input.tag_keys)
+        .untag_resource(&input.resource_arn, &tag_keys)
         .await
         .map_err(sanitize_storage_error)?;
 
@@ -462,7 +523,7 @@ mod tests {
                 "Provided Arn is not a DynamoDB resource arn",
             ),
         ] {
-            match validate_arn_shape_and_account(&arn, "444455556666", "us-east-1") {
+            match validate_arn_shape_and_account(&arn, "444455556666", "us-east-1", None) {
                 Err(DynamoDbError::ValidationException(m)) => assert_eq!(
                     m,
                     format!("One or more parameter values were invalid: {reason}: {arn}")
@@ -533,4 +594,73 @@ mod tests {
             "table/t/stream/2026-10-20T16:17:40.188"
         ));
     }
+
+    /// The refusal of an absent or null tag list is returned for a stream ARN
+    /// of the caller's account ahead of its region check, and not for a table
+    /// ARN or another account's stream ARN (measured 2026-12-24).
+    #[test]
+    fn the_null_list_refusal_is_a_stream_arns_after_the_account() {
+        let null = || Some(DynamoDbError::ValidationException("null".to_owned()));
+        let stream =
+            "arn:aws:dynamodb:us-east-1:444455556666:table/T/stream/2020-01-01T00:00:00.000";
+        let shape = |arn: &str, region: &str| {
+            validate_arn_shape_and_account(arn, "444455556666", region, null()).map(|_| ())
+        };
+        for region in ["us-east-1", "eu-west-1"] {
+            match shape(stream, region) {
+                Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, "null", "{region}"),
+                other => panic!("{region}: {other:?}"),
+            }
+        }
+        assert!(
+            shape(
+                "arn:aws:dynamodb:us-east-1:444455556666:table/T",
+                "us-east-1"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            shape(&stream.replace("444455556666", "111111111111"), "us-east-1"),
+            Err(DynamoDbError::AccessDeniedException(_))
+        ));
+        assert!(validate_arn_shape_and_account(stream, "444455556666", "us-east-1", None).is_ok());
+    }
+
+    /// A table ARN with no tags is refused by the engine itself, ahead of the
+    /// table lookup (measured 2026-12-24), so the WebAssembly path answers it
+    /// without the server's check.
+    #[tokio::test]
+    async fn the_engine_refuses_a_table_arn_with_no_tags_ahead_of_the_lookup() {
+        use super::{handle_tag_resource, handle_untag_resource};
+        let ctx = crate::test_context::context_on(
+            crate::test_context::memory_engine().await,
+            "444455556666",
+        );
+        let arn = "arn:aws:dynamodb:us-east-1:444455556666:table/absent";
+        let refused = |r: Result<serde_json::Value, DynamoDbError>| match r {
+            Err(DynamoDbError::ValidationException(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        for body in [
+            serde_json::json!({ "ResourceArn": arn, "Tags": [] }),
+            serde_json::json!({ "ResourceArn": arn }),
+        ] {
+            let m = refused(handle_tag_resource(body, &ctx).await);
+            assert!(m.starts_with("Atleast one Tag needs"), "{m}");
+        }
+        let untag = serde_json::json!({ "ResourceArn": arn, "TagKeys": [] });
+        let m = refused(handle_untag_resource(untag, &ctx).await);
+        assert!(m.starts_with("Atleast one Tag Key needs"), "{m}");
+        let tagged =
+            serde_json::json!({ "ResourceArn": arn, "Tags": [{"Key": "k", "Value": "v"}] });
+        let r = handle_tag_resource(tagged, &ctx).await;
+        assert!(
+            !matches!(&r, Err(DynamoDbError::ValidationException(m)) if m.starts_with("Atleast")),
+            "{r:?}"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "tagging_deleting_tests.rs"]
+mod deleting_tests;
