@@ -70,35 +70,31 @@ fn the_units_of_a_create_table_wrap_past_i64_max() {
     }
 }
 
-/// Read units wrap like write units. A `CreateTable` of a table at 5 and 5,
-/// with indexes `by-label`, `by-1` and `by-2` at these read and write
-/// figures, on an account that held 136 read and 130 write units. Each row
-/// got the per-index sentence for a read figure of 2^62 in us-east-1 on
-/// 2026-12-28, each row twice. The service named either index over the
-/// maximum; these rows expect the first.
+/// Read units do not wrap. A `CreateTable` of a table at 5 and 5, with
+/// indexes `by-label`, `by-1` and `by-2` at these read figures and 5 write
+/// units, on an account that held 406 read units. Each row got the account
+/// sentence for read units in us-east-1 on 2026-12-29 and 2026-12-31, each
+/// row twice, with `Requested: 376627963145224192` and
+/// `Requested: 176627963145224192`. These rows pin the sentence only: the
+/// figure the service names is #2948.
 #[test]
-fn read_units_of_a_create_table_wrap_past_i64_max() {
-    const QUARTER: i64 = 4_611_686_018_427_387_904;
-    let per_index = format!(
-        "The requested ReadCapacityUnits for index by-label, {QUARTER}, is above the per index \
-         maximum for the account in us-east-1. Per table maximum: 40000. Refer to the Amazon \
-         DynamoDB Developer Guide for current limits and how to request higher limits."
-    );
-    let rows: [&[(i64, i64)]; 3] = [
-        &[(QUARTER, 5), (QUARTER, 5)],
-        &[(QUARTER, 5), (QUARTER, 5), (20_000, 5)],
-        &[(QUARTER, i64::MAX), (QUARTER, i64::MAX)],
-    ];
-    for figures in rows {
-        let indexes: Vec<_> = figures
+fn read_units_of_a_create_table_do_not_wrap_past_i64_max() {
+    let account = "This request would have caused the ReadCapacityUnits limit to be exceeded \
+                   for the account in us-east-1. Current ReadCapacityUnits reserved by the \
+                   account: 406. Limit: 80000. Requested: ";
+    let big = 3_200_000_000_000_000_000;
+    let rows: [&[i64]; 2] = [&[big, big, big], &[big, big, 3_000_000_000_000_000_000]];
+    for reads in rows {
+        let indexes: Vec<_> = reads
             .iter()
             .zip(["by-label", "by-1", "by-2"])
-            .map(|(&(r, w), n)| (n, r, w))
+            .map(|(&r, n)| (n, r, 5))
             .collect();
         let input = provisioned_table((5, 5), &indexes);
         let check =
-            check_create_table_capacity(&input, units(136, 130), &LimitsConfig::default(), REGION);
-        assert_eq!(refusal(check), per_index, "{indexes:?}");
+            check_create_table_capacity(&input, units(406, 130), &LimitsConfig::default(), REGION);
+        let got = refusal(check);
+        assert!(got.starts_with(account), "{indexes:?}: {got}");
     }
 }
 
