@@ -91,6 +91,97 @@ pub(crate) fn decimal_to_value(n: &bigdecimal::BigDecimal) -> cdrs_tokio::types:
     cdrs_tokio::types::value::Value::from(bigdecimal_to_cql_decimal(n))
 }
 
+impl crate::CassandraEngine {
+    /// `result`, or `TableNotFound` when it failed because `DeleteTable`
+    /// dropped the data table of one of `tables` under the request.
+    ///
+    /// `DeleteTable` drops the base data table, then each index table, and
+    /// removes the catalog rows last. A request that read the table's key
+    /// info before then meets the drop: Cassandra fails the statement ("table
+    /// ... does not exist", "Unknown CF", a write timeout), or the index
+    /// lookup finds no row. The service answers ResourceNotFoundException for
+    /// that part of the DELETING window (measured 2026-12-18; a few samples also
+    /// answered 500).
+    /// An error that may be the drop is checked against the schema: when the
+    /// base data table is gone the request answers not found, else the error
+    /// stands. Errors that are answers (a failed condition, a validation)
+    /// pass unchecked.
+    pub(crate) async fn table_gone<T>(
+        &self,
+        tables: &[&extenddb_core::types::TableKeyInfo],
+        result: Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let Err(error) = result else {
+            return result;
+        };
+        if !may_be_dropped(&error) {
+            return Err(error);
+        }
+        let mut checked: Vec<&str> = Vec::new();
+        for key_info in tables {
+            if checked.contains(&key_info.table_id.as_str()) {
+                continue;
+            }
+            checked.push(&key_info.table_id);
+            if !self.data_table_exists(key_info).await {
+                return Err(StorageError::TableNotFound(key_info.table_name.clone()));
+            }
+        }
+        Err(error)
+    }
+
+    /// Whether every live node's schema still holds `key_info`'s base data
+    /// table. A node that does not answer counts as holding it, so the caller
+    /// keeps its own error.
+    async fn data_table_exists(&self, key_info: &extenddb_core::types::TableKeyInfo) -> bool {
+        crate::migrations::table_listed_on_every_node(
+            &self.session_arc(),
+            &self.account_keyspace(&key_info.account_id),
+            &ddl::data_table_name(&key_info.table_id),
+        )
+        .await
+    }
+}
+
+/// Whether `error` can be the failure of a statement on a dropped table: a
+/// driver failure, a missing index, or a transaction cancelled with an
+/// internal reason.
+fn may_be_dropped(error: &StorageError) -> bool {
+    match error {
+        StorageError::Internal(_) | StorageError::Transient(_) | StorageError::IndexNotFound(_) => {
+            true
+        }
+        StorageError::TransactionCanceled(reasons) => reasons
+            .iter()
+            .any(|reason| reason.code == "ValidationError"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod may_be_dropped_tests {
+    use super::*;
+    use extenddb_core::types::CancellationReason;
+
+    // The Transient arm is pinned by this unit test only. No drop was shown to
+    // produce it (stress and the direct test pass without it).
+    #[test]
+    fn only_failures_that_a_drop_can_cause_are_checked() {
+        assert!(may_be_dropped(&StorageError::Internal(String::new())));
+        assert!(may_be_dropped(&StorageError::Transient(String::new())));
+        assert!(may_be_dropped(&StorageError::IndexNotFound(String::new())));
+        assert!(may_be_dropped(&StorageError::TransactionCanceled(vec![
+            CancellationReason::validation_error("Database error".to_owned())
+        ])));
+        assert!(!may_be_dropped(&StorageError::TransactionCanceled(vec![
+            CancellationReason::none()
+        ])));
+        assert!(!may_be_dropped(&StorageError::ConditionFailed(None)));
+        assert!(!may_be_dropped(&StorageError::Validation(String::new())));
+        assert!(!may_be_dropped(&StorageError::TableNotFound(String::new())));
+    }
+}
+
 /// Run `query` with `values` as a statement of `kind`, at the level the
 /// consistency policy gives that kind ([`crate::cassandra_util::params`]).
 async fn run(
