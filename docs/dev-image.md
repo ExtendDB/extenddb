@@ -114,8 +114,8 @@ the loopback publish.
 
 ### Test suites that freeze time
 
-SigV4 rejects a request whose `X-Amz-Date` is more than 15 minutes from the
-server's clock, so tests that freeze or travel time (`freezegun`,
+SigV4 rejects a request whose `X-Amz-Date` is more than 15 minutes (5 minutes
+for an item operation) from the server's clock, so tests that freeze or travel time (`freezegun`,
 `time_machine`) fail with a signature error. Pass
 `-e EXTENDDB_DEV_IGNORE_CLOCK_SKEW=1` to skip that check. The signature is
 still verified and `X-Amz-Date` must still be in a form the server reads.
@@ -125,7 +125,7 @@ off. The switch is read by images released after 1.1.0; releases through
 1.1.0 ignore it and keep the check on.
 
 With the check off, anyone who captures a signed request can replay it at any
-later time, not only within 15 minutes. Use it only on a server published on
+later time, not only within that window. Use it only on a server published on
 loopback, as above.
 
 ## Browser requests
