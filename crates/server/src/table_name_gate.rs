@@ -498,10 +498,23 @@ fn check_request_items_keys(
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
     };
+    // An empty key comes ahead of every other key fault, the enum members and
+    // the projections, with the service's bounds, but after a value the
+    // handler's typed read refuses (measured 2026-12-24). Each empty
+    // BatchGetItem AttributesToGet is listed with it (measured 2026-12-31).
+    if map.contains_key("") && !extenddb_engine::is_serialization_fault(operation, input) {
+        extenddb_core::validation::table_name_length::check_request_items_member_bound(
+            map.iter().map(|(key, entry)| {
+                let list = entry.get("AttributesToGet").and_then(Value::as_array);
+                (
+                    key,
+                    operation == "BatchGetItem" && list.is_some_and(Vec::is_empty),
+                )
+            }),
+            NAME_BOUNDS.1,
+        )?;
+    }
     for key in map.keys() {
-        if key.is_empty() {
-            continue;
-        }
         if key.starts_with("arn:") {
             if arn_gate::length_left_to_engine(key, account_id) {
                 continue;
@@ -603,27 +616,42 @@ fn check_transact_items(
     Ok(())
 }
 
-/// The names over 1024 characters in the `TransactItems` members `subs`. The
-/// service answers them alone, ahead of a name outside the pattern and an ARN
-/// that the ARN rules refuse (measured 2026-12-03), so they replace the
+/// The names that are empty or over 1024 characters in the `TransactItems`
+/// members `subs`. The service answers them alone, ahead of a name outside the
+/// pattern and an ARN that the ARN rules refuse (measured 2026-12-03 and
+/// 2026-12-24), so they replace the
 /// answer of [`check_transact_items`] when it refuses the request. As there,
 /// the bounds are the service's.
 fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbError> {
-    let items = input.get("TransactItems").and_then(Value::as_array);
     extenddb_core::validation::table_name_length::check_transact_member_bound(
-        items
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .flat_map(|(i, item)| {
-                subs.iter().filter_map(move |sub| {
-                    let name = item.get(sub)?.get("TableName")?.as_str()?;
-                    Some((i, *sub, name))
-                })
-            }),
+        transact_names(input, subs),
         NAME_BOUNDS.1,
     )
 }
+
+/// Each string `TableName` of the `TransactItems` members `subs`, as
+/// `(action index, member, name)`, in action order and then in the order of
+/// `subs`.
+fn transact_names<'a>(
+    input: &'a Value,
+    subs: &'a [&'a str],
+) -> impl Iterator<Item = (usize, &'a str, &'a str)> + 'a {
+    let items = input.get("TransactItems").and_then(Value::as_array);
+    items
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .flat_map(move |(i, item)| {
+            subs.iter().filter_map(move |sub| {
+                let name = item.get(sub)?.get("TableName")?.as_str()?;
+                Some((i, *sub, name))
+            })
+        })
+}
+
+#[cfg(test)]
+#[path = "table_name_gate_empty_tests.rs"]
+mod empty_tests;
 
 #[cfg(test)]
 mod tests {
