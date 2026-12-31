@@ -126,7 +126,48 @@ fn spells(quoted: Option<&[u8]>, name: &[u8]) -> bool {
     if !raw.contains(&b'\\') {
         return raw == name;
     }
-    serde_json::from_slice::<String>(quoted).is_ok_and(|text| text.as_bytes() == name)
+    unescaped_is(raw, name)
+}
+
+/// Whether the JSON string body `raw` (between the quotes, with a backslash in
+/// it) spells the ASCII `name`. Only the escapes JSON allows are read; a
+/// surrogate pair or a malformed escape spells no ASCII name.
+fn unescaped_is(raw: &[u8], name: &[u8]) -> bool {
+    let mut want = name.iter();
+    let mut i = 0;
+    while i < raw.len() {
+        let byte = if raw[i] == b'\\' {
+            i += 1;
+            match raw.get(i) {
+                Some(b'u') => {
+                    let hex = raw
+                        .get(i + 1..i + 5)
+                        .and_then(|h| std::str::from_utf8(h).ok());
+                    let Some(code) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+                        return false;
+                    };
+                    i += 4;
+                    code
+                }
+                Some(b'"') => b'"',
+                Some(b'\\') => b'\\',
+                Some(b'/') => b'/',
+                Some(b'b') => 8,
+                Some(b'f') => 12,
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                Some(b't') => b'\t',
+                _ => return false,
+            }
+        } else {
+            raw[i]
+        };
+        if want.next() != Some(&byte) {
+            return false;
+        }
+        i += 1;
+    }
+    want.next().is_none()
 }
 
 /// The number the JSON number `text` spells, truncated toward zero, as a
@@ -229,6 +270,11 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(read(r#"{"Limit":1.5,"\u004cimit":0.5}"#), Some(0.0));
+        // Escapes that spell other names, or none, do not match.
+        assert_eq!(read(r#"{"Li\u006d":1.5,"Limit":2.5}"#), Some(2.0));
+        assert_eq!(read(r#"{"Limit\u0000":1.5,"Limit":2.5}"#), Some(2.0));
+        assert_eq!(read(r#"{"Limi\t":1.5,"Limit":2.5}"#), Some(2.0));
+        assert_eq!(read(r#"{"Li\u006dit":1.5,"Limit":2.5}"#), Some(2.0));
         let int: Value = serde_json::from_str(r#"{"Limit":7}"#).unwrap();
         let mut kept = int.clone();
         truncate_limit(br#"{"Limit":7}"#, &mut kept).unwrap();

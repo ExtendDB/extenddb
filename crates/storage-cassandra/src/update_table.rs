@@ -135,6 +135,10 @@ impl CassandraEngine {
         // class changes sent at the same moment no more than the limit apply,
         // and none is left uncounted.
         let class_read: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
+        // The stored units text a request that sets units reads. Its write is
+        // conditional on it, so of decreases sent at the same moment with no
+        // window (a delay of 0) each one counts.
+        let units_read: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
         let updating = if input.table_class.is_some()
             && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
         {
@@ -164,6 +168,7 @@ impl CassandraEngine {
                         None,
                         None,
                         Some(class_read.as_deref()),
+                        None,
                     )
                     .await?;
                 }
@@ -213,10 +218,10 @@ impl CassandraEngine {
         };
 
         if let Some(pt) = &input.provisioned_throughput {
-            let stored_pt: Option<String> =
-                row.get_by_name("provisioned_throughput").ok().flatten();
             let record = TableThroughputRecord::for_update(
-                stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
+                units_read
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
                 stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
                 updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
@@ -536,6 +541,10 @@ impl CassandraEngine {
                 pending_stream,
                 capacity_change.then_some(transition_at),
                 input.table_class.is_some().then_some(class_read.as_deref()),
+                input
+                    .provisioned_throughput
+                    .is_some()
+                    .then_some(units_read.as_deref()),
                 &table_id,
                 &gsi_creates,
                 &gsi_deletes,
@@ -587,6 +596,7 @@ impl CassandraEngine {
         pending_stream: Option<crate::stream_lifecycle::PendingStream>,
         transition_read: Option<Option<i64>>,
         class_read: Option<Option<&str>>,
+        units_read: Option<Option<&str>>,
         table_id: &str,
         gsi_creates: &[(String, String)],
         gsi_deletes: &[String],
@@ -656,6 +666,7 @@ impl CassandraEngine {
                             .map(|p| (p.read_specification.as_deref(), p.read_label.as_deref())),
                         transition_read,
                         class_read,
+                        units_read,
                     )
                     .await
                     .inspect_err(|_e| {
@@ -678,13 +689,14 @@ impl CassandraEngine {
                 if written {
                     break Ok(true);
                 }
-                if let Some(read) = transition_read
+                if (transition_read.is_some() || units_read.is_some())
                     && let Err(e) = self
                         .refuse_capacity_change_in_window(
                             account_id,
                             &input.table_name,
                             table_id,
-                            read,
+                            transition_read,
+                            units_read,
                         )
                         .await
                 {
@@ -987,6 +999,7 @@ impl CassandraEngine {
         stream_read: Option<(Option<&str>, Option<&str>)>,
         transition_read: Option<Option<i64>>,
         class_read: Option<Option<&str>>,
+        units_read: Option<Option<&str>>,
     ) -> Result<bool, StorageError> {
         let set_clause = set
             .iter()
@@ -1000,6 +1013,7 @@ impl CassandraEngine {
             stream_read,
             transition_read,
             class_read,
+            units_read,
         );
         let cql = format!(
             "UPDATE {}.tables SET {set_clause} \
@@ -1035,20 +1049,22 @@ impl CassandraEngine {
 
     /// The refusal of a capacity change whose conditional write of the
     /// `tables` row did not apply because another change opened an UPDATING
-    /// window after this request read `read` from the row. `Ok` when the row
-    /// of table `table_id` still holds `read`.
+    /// window, or changed the units, after this request read `window_read` and
+    /// `units_read` from the row. `Ok` when the row of table `table_id` still
+    /// holds them.
     async fn refuse_capacity_change_in_window(
         &self,
         account_id: &str,
         table_name: &str,
         table_id: &str,
-        read: Option<i64>,
+        window_read: Option<Option<i64>>,
+        units_read: Option<Option<&str>>,
     ) -> Result<(), StorageError> {
         let catalog_ks = self.catalog_keyspace();
         let row = crate::cassandra_util::query_rows_serial::<StorageError>(
             &self.session_arc(),
             &format!(
-                "SELECT table_id, status_transition_at FROM {catalog_ks}.tables \
+                "SELECT table_id, status_transition_at, provisioned_throughput FROM {catalog_ks}.tables \
                  WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, table_name),
@@ -1062,7 +1078,11 @@ impl CassandraEngine {
         };
         let id: Option<String> = row.get_by_name("table_id").ok().flatten();
         let at: Option<i64> = row.get_by_name("status_transition_at").ok().flatten();
-        if id.as_deref() == Some(table_id) && at.is_some() && at != read {
+        let units: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
+        if id.as_deref() == Some(table_id)
+            && (window_read.is_some_and(|read| at.is_some() && at != read)
+                || units_read.is_some_and(|read| units.as_deref() != read))
+        {
             return Err(capacity_change_in_window(table_name));
         }
         Ok(())
@@ -1184,6 +1204,7 @@ fn tables_write_condition(
     stream_read: Option<(Option<&str>, Option<&str>)>,
     transition_read: Option<Option<i64>>,
     class_read: Option<Option<&str>>,
+    units_read: Option<Option<&str>>,
 ) -> (String, Vec<Value>) {
     let mut parts = vec!["table_id = ?", "table_status != 'DELETING'"];
     let mut values = vec![Value::from(table_id)];
@@ -1208,6 +1229,10 @@ fn tables_write_condition(
     if let Some(read) = class_read {
         parts.push("table_class_updates = ?");
         values.push(Value::from(read));
+    }
+    if let Some(read) = units_read {
+        parts.push("provisioned_throughput = ?");
+        values.push(crate::warm_throughput::condition_value(read));
     }
     (format!("IF {}", parts.join(" AND ")), values)
 }
@@ -1241,6 +1266,7 @@ mod tests {
             on_demand_read,
             stream_read,
             transition_read,
+            None,
             None,
         );
         assert_eq!(text.matches('?').count(), values.len(), "{text}");
@@ -1354,8 +1380,18 @@ mod tests {
             "IF table_id = ? AND table_status != 'DELETING' AND table_class_updates = ?".to_owned();
         for read in [None, Some("[1797000000]")] {
             assert_eq!(
-                tables_write_condition(TID, None, None, None, None, Some(read)),
+                tables_write_condition(TID, None, None, None, None, Some(read), None),
                 (class.clone(), vec![Value::from(TID), Value::from(read)])
+            );
+        }
+
+        // A request that sets units binds the `provisioned_throughput` it
+        // read: null on a table with no stored units.
+        let units = "IF table_id = ? AND table_status != 'DELETING' AND provisioned_throughput = ?";
+        for read in [None, Some(r#"{"ReadCapacityUnits":5}"#)] {
+            assert_eq!(
+                tables_write_condition(TID, None, None, None, None, None, Some(read)),
+                (units.to_owned(), vec![Value::from(TID), Value::from(read)])
             );
         }
     }

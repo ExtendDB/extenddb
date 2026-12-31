@@ -364,3 +364,69 @@ fn a_start_key_number_beside_a_validator_form_limit_needs_no_value_map() {
     );
     assert_eq!(check(json!(1)), None);
 }
+
+#[test]
+fn a_start_key_number_beside_a_validator_form_limit_comes_ahead_of_the_names_checks() {
+    let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+    let check = |limit: Value, names: Value| {
+        let body = json!({
+            "TableName": "t", "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "x"}},
+            "ExpressionAttributeNames": names,
+            "Limit": limit, "ExclusiveStartKey": key,
+        });
+        message(validate_query_request_body(&body))
+    };
+    let bob = Some("The parameter cannot be converted to a numeric value: bob");
+    for names in [
+        json!({}),
+        json!({"a": "x"}),
+        json!({"#a": ""}),
+        json!({"#": "x"}),
+    ] {
+        assert_eq!(check(json!(1.5), names.clone()).as_deref(), bob);
+        assert_ne!(check(json!(1), names).as_deref(), bob);
+    }
+}
+
+#[test]
+fn names_or_values_with_no_expression_come_ahead_of_a_start_key_number_beside_a_validator_form_limit()
+ {
+    let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+    let check = |limit: Value, values: Option<Value>, names: Option<Value>| {
+        let mut body = json!({"TableName": "t", "Limit": limit, "ExclusiveStartKey": key});
+        let map = body.as_object_mut().unwrap();
+        if let Some(values) = values {
+            map.insert("ExpressionAttributeValues".to_owned(), values);
+        }
+        if let Some(names) = names {
+            map.insert("ExpressionAttributeNames".to_owned(), names);
+        }
+        message(validate_query_request_body(&body))
+    };
+    let values_text = "ExpressionAttributeValues can only be specified when using expressions: \
+                       FilterExpression and KeyConditionExpression are null";
+    let names_text = "ExpressionAttributeNames can only be specified when using expressions";
+    let values = Some(json!({":p": {"S": "x"}}));
+    let names = Some(json!({"#a": "x"}));
+    assert_eq!(
+        check(json!(1.5), values.clone(), None).as_deref(),
+        Some(values_text)
+    );
+    assert_eq!(
+        check(json!(1.5), Some(json!({})), None).as_deref(),
+        Some(values_text)
+    );
+    assert_eq!(
+        check(json!(3_000_000_000_i64), values.clone(), None).as_deref(),
+        Some(values_text)
+    );
+    assert_eq!(
+        check(json!(1.5), values, names).as_deref(),
+        Some(names_text)
+    );
+    assert_eq!(
+        check(json!(1.5), None, Some(json!({}))).as_deref(),
+        Some(names_text)
+    );
+}

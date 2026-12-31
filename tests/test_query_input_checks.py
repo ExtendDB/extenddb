@@ -561,3 +561,20 @@ def test_scan_refuses_a_value_nested_33_levels(dynamodb_client, table):
     refused(scan(33), NESTING)
     status, body = scan(32)
     assert status == 200, body
+
+
+def test_start_key_number_beside_a_validator_limit_comes_ahead_of_the_names_checks(dynamodb_client, table):
+    key = {"pk": {"S": "p0"}, "sk": {"N": "bob"}}
+    for names in ({}, {"a": "x"}, {"#a": ""}, {"#": "x"}):
+        refused(start_key(dynamodb_client, table, key, Limit=1.5, ExpressionAttributeNames=names),
+                NOT_A_NUMBER + "bob")
+
+
+def test_values_with_no_expression_come_ahead_of_a_start_key_number_beside_a_validator_limit(dynamodb_client, table):
+    key = {"pk": {"S": "p0"}, "sk": {"N": "bob"}}
+    text = ("ExpressionAttributeValues can only be specified when using expressions: "
+            "FilterExpression and KeyConditionExpression are null")
+    for limit in (1.5, 3000000000):
+        refused(client_post(dynamodb_client, "Query", {
+            "TableName": table, "Limit": limit, "ExclusiveStartKey": key,
+            "ExpressionAttributeValues": {":p": {"S": "p0"}}}), text)

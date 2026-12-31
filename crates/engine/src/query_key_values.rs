@@ -353,15 +353,36 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     )?;
 
     validate_no_parameter_mix(body)?;
-    validate_names(body)?;
 
     let per_key = input_faults::validator_form(body);
     // Beside such a `Limit`, a bad start key number comes ahead of every
     // expression check and of a value fault, whether or not the request holds
-    // `ExpressionAttributeValues` (measured 2026-12-31, twice each).
+    // `ExpressionAttributeValues`, and ahead of the names checks. Names or
+    // values with no expression to use them come first, and the values text
+    // carries the validator form's suffix (measured 2026-12-31, twice each).
     if per_key {
+        let no_filter =
+            !present(body, "KeyConditionExpression") && !present(body, "FilterExpression");
+        if body
+            .get("ExpressionAttributeNames")
+            .is_some_and(Value::is_object)
+            && no_filter
+            && !present(body, "ProjectionExpression")
+        {
+            return Err(DynamoDbError::ValidationException(
+                "ExpressionAttributeNames can only be specified when using expressions".to_owned(),
+            ));
+        }
+        if values.is_some() && no_filter {
+            return Err(DynamoDbError::ValidationException(
+                "ExpressionAttributeValues can only be specified when using expressions: \
+                 FilterExpression and KeyConditionExpression are null"
+                    .to_owned(),
+            ));
+        }
         input_faults::start_key_numbers(body.get("ExclusiveStartKey"))?;
     }
+    validate_names(body)?;
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values, per_key)?;
     }
