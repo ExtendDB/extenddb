@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A global secondary index (GSI) of a PROVISIONED `CreateTable` that carries
-//! no `ProvisionedThroughput`.
+//! no `ProvisionedThroughput`, and a GSI of a PAY_PER_REQUEST one that carries
+//! a `ProvisionedThroughput` (the last paragraphs).
 //!
 //! DynamoDB refuses it with `ValidationException` `One or more parameter
 //! values were invalid: ProvisionedThroughput is not specified for index:
@@ -63,20 +64,51 @@
 //! all, so ExtendDB answers this sentence for them: a table
 //! `OnDemandThroughput` on a PROVISIONED table, a `ResourcePolicy` that is
 //! not JSON, and more than 20 `NonKeyAttributes` on one index.
+//!
+//! A GSI of a `PAY_PER_REQUEST` `CreateTable` that carries a
+//! `ProvisionedThroughput` gets `ProvisionedThroughput should not be
+//! specified for index: <name> when BillingMode is PAY_PER_REQUEST` at the
+//! same place (measured in us-east-1 on 2026-12-28, each request twice):
+//! after an undefined table key, the faults of the local secondary indexes
+//! (their key schema, a repeated key name, a table without a range key, an
+//! undefined key, their projection), and the shape, an undefined key, a
+//! repeated key name and the projection of each GSI listed before it. It
+//! answers before the shape, an undefined key and a repeated key name of the
+//! index it names, before that index's projection, and before the stream
+//! specification. A GSI listed after it with a shape fault does not answer
+//! first. A repeated key name of an LSI or of an earlier GSI answers first
+//! when the two elements have one key type. A HASH and a RANGE of one name
+//! answer "Both the Hash Key and the Range Key element in the KeySchema have
+//! the same name" first on DynamoDB, and ExtendDB answers the PAY_PER_REQUEST
+//! sentence instead (#1073, #1596).
+//! Two local secondary indexes of one name answer "Duplicate index name"
+//! first on DynamoDB (measured 2026-12-28, 2 of 2), and ExtendDB does not
+//! (#2976). An LSI that carries the name of an earlier GSI answers
+//! "Duplicate index name" first on both billing modes, and ExtendDB does not
+//! (#2976). Repeated `NonKeyAttributes` on an earlier GSI answer first on
+//! DynamoDB (#3026), and on PROVISIONED so does an `OnDemandThroughput` on an
+//! earlier GSI (#1824); ExtendDB answers neither first. An empty key schema of
+//! a GSI is a member constraint on DynamoDB that ExtendDB lacks (#1109,
+//! #2814). With one on the request, the key schema checks run as before this
+//! rule and check the throughput of their own index only.
+//! The place against the vector index member constraints is not measured. An
+//! empty `NonKeyAttributes`, more than 20 of them, and on PROVISIONED a
+//! throughput below 1 on an earlier GSI are member constraints on DynamoDB
+//! (#2916, #2953, #1109).
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, validate_gsi_key_schema_list, validate_index_key_definitions,
-    validate_local_index_faults,
+    check_projection, validate_gsi_billing, validate_gsi_key_schema_list,
+    validate_index_key_definitions, validate_local_index_faults,
 };
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
 use crate::types::{BillingMode, CreateTableInput};
 
 /// Refuse a PROVISIONED `CreateTable` whose GSI has no
-/// `ProvisionedThroughput`, after the checks the service makes first (see the
-/// module documentation). A request whose GSIs all carry one, or an
-/// on-demand request, passes unchanged.
+/// `ProvisionedThroughput`, or a `PAY_PER_REQUEST` one whose GSI has one,
+/// after the checks the service makes first (see the module documentation).
+/// Any other request passes unchanged.
 ///
 /// # Errors
 ///
@@ -86,14 +118,15 @@ pub(super) fn validate_gsi_throughput_specified(
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::Provisioned {
-        return Ok(());
-    }
+    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
     let gsis = input
         .global_secondary_indexes
         .as_deref()
         .unwrap_or_default();
-    let Some(position) = gsis.iter().position(|g| g.provisioned_throughput.is_none()) else {
+    let Some(position) = gsis
+        .iter()
+        .position(|g| g.provisioned_throughput.is_some() == on_demand)
+    else {
         return Ok(());
     };
     // An empty GSI key schema is a member constraint the service reports
@@ -120,6 +153,9 @@ pub(super) fn validate_gsi_throughput_specified(
         check_projection(&gsi.projection)?;
     }
 
+    if on_demand {
+        return validate_gsi_billing(&gsis[position], BillingMode::PayPerRequest);
+    }
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: ProvisionedThroughput is not specified \
          for index: {}",
@@ -128,314 +164,4 @@ pub(super) fn validate_gsi_throughput_specified(
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use crate::error::DynamoDbError;
-    use crate::limits::LimitsConfig;
-    use crate::validation::{DUPLICATE_KEY_ATTRIBUTE, validate_create_table};
-
-    const MISSING: &str = "One or more parameter values were invalid: ProvisionedThroughput is not specified for index: ";
-
-    fn gsi(name: &str, keys: Value, throughput: bool) -> Value {
-        let mut index = json!({
-            "IndexName": name,
-            "KeySchema": keys,
-            "Projection": { "ProjectionType": "KEYS_ONLY" },
-        });
-        if throughput {
-            index["ProvisionedThroughput"] =
-                json!({ "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 });
-        }
-        index
-    }
-
-    fn hash(name: &str) -> Value {
-        json!([{ "AttributeName": name, "KeyType": "HASH" }])
-    }
-
-    fn table(gsis: Value) -> Value {
-        json!({
-            "TableName": "t1692",
-            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
-            "AttributeDefinitions": [
-                { "AttributeName": "pk", "AttributeType": "S" },
-                { "AttributeName": "g", "AttributeType": "S" },
-                { "AttributeName": "h", "AttributeType": "S" },
-            ],
-            "BillingMode": "PROVISIONED",
-            "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
-            "GlobalSecondaryIndexes": gsis,
-        })
-    }
-
-    fn message(body: Value) -> String {
-        match validate_create_table(
-            &serde_json::from_value(body).unwrap(),
-            &LimitsConfig::default(),
-        ) {
-            Err(DynamoDbError::ValidationException(m)) => m,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_first_gsi_without_throughput_is_named() {
-        let both = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", hash("h"), false)
-        ]));
-        assert_eq!(message(both), format!("{MISSING}gsi1"));
-        let second = table(json!([
-            gsi("gsi1", hash("g"), true),
-            gsi("gsi2", hash("h"), false)
-        ]));
-        assert_eq!(message(second), format!("{MISSING}gsi2"));
-    }
-
-    #[test]
-    fn billing_mode_absent_is_provisioned() {
-        let mut body = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", hash("h"), true)
-        ]));
-        body.as_object_mut().unwrap().remove("BillingMode");
-        assert_eq!(message(body), format!("{MISSING}gsi1"));
-    }
-
-    #[test]
-    fn an_on_demand_gsi_without_throughput_is_accepted() {
-        let mut body = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", hash("h"), false)
-        ]));
-        body["BillingMode"] = json!("PAY_PER_REQUEST");
-        body.as_object_mut()
-            .unwrap()
-            .remove("ProvisionedThroughput");
-        validate_create_table(
-            &serde_json::from_value(body).unwrap(),
-            &LimitsConfig::default(),
-        )
-        .unwrap();
-    }
-
-    fn repeated(name: &str) -> Value {
-        json!([
-            { "AttributeName": name, "KeyType": "HASH" },
-            { "AttributeName": name, "KeyType": "HASH" },
-        ])
-    }
-
-    #[test]
-    fn the_index_s_own_faults_come_after() {
-        let range_only = json!([{ "AttributeName": "g", "KeyType": "RANGE" }]);
-        for (what, keys) in [
-            ("range only", range_only),
-            ("undefined", hash("q")),
-            ("repeated", repeated("g")),
-        ] {
-            let body = table(json!([
-                gsi("gsi1", keys, false),
-                gsi("gsi2", hash("h"), true)
-            ]));
-            assert_eq!(message(body), format!("{MISSING}gsi1"), "{what}");
-        }
-    }
-
-    // The first three rows were measured on DynamoDB in us-east-1 on
-    // 2026-12-10, twice each, and are recorded in
-    // `tests/test_provisioned_gsi_throughput.py`. An index that names an
-    // attribute twice answers its own sentence when it comes before the GSI
-    // without throughput, and so does an LSI that does. The GSI that repeats a
-    // name in the two GSI rows has two HASH elements of one name, a valid GSI
-    // key shape, so those rows place the repeat against the throughput
-    // sentence only. The LSI row, `[pk HASH, pk HASH]`, breaks the LSI key
-    // schema rule too, because its second element is not RANGE, so that row
-    // also places the repeat before that rule (2 of 2 on 2026-12-16). When the
-    // GSI without throughput comes first and the repeat is in `gsi2`, the
-    // throughput sentence answers (`the_index_s_own_faults_come_after` covers
-    // the repeat in the GSI without throughput itself). The last row has no
-    // GSI without throughput, and `h` is defined but not used: the
-    // repeated-name sentence answers (measured on 2026-12-13, twice).
-    #[test]
-    fn a_repeated_name_is_answered_by_its_place_in_the_order() {
-        let mut lsi = table(json!([gsi("gsi1", hash("g"), false)]));
-        lsi["KeySchema"] = json!([
-            { "AttributeName": "pk", "KeyType": "HASH" },
-            { "AttributeName": "h", "KeyType": "RANGE" },
-        ]);
-        lsi["LocalSecondaryIndexes"] = json!([{
-            "IndexName": "lsi1",
-            "KeySchema": repeated("pk"),
-            "Projection": { "ProjectionType": "KEYS_ONLY" },
-        }]);
-        let rows = [
-            (
-                "a repeat in an earlier GSI",
-                table(json!([
-                    gsi("gsi1", repeated("g"), true),
-                    gsi("gsi2", hash("h"), false)
-                ])),
-                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
-            ),
-            (
-                "a repeat in a later GSI",
-                table(json!([
-                    gsi("gsi1", hash("g"), false),
-                    gsi("gsi2", repeated("h"), true)
-                ])),
-                format!("{MISSING}gsi1"),
-            ),
-            (
-                "a repeat in an LSI",
-                lsi,
-                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
-            ),
-            (
-                "a GSI with throughput that names an attribute twice",
-                table(json!([gsi("gsi1", repeated("g"), true)])),
-                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
-            ),
-        ];
-        for (what, body, expected) in rows {
-            assert_eq!(message(body), expected, "{what}");
-        }
-    }
-
-    #[test]
-    fn an_earlier_gsi_s_faults_come_first() {
-        let range_only = json!([{ "AttributeName": "g", "KeyType": "RANGE" }]);
-        let shape = message(table(json!([
-            gsi("gsi1", range_only, true),
-            gsi("gsi2", hash("h"), false)
-        ])));
-        assert!(shape.contains("KeySchema"), "{shape}");
-        let undefined = message(table(json!([
-            gsi("gsi1", hash("q"), true),
-            gsi("gsi2", hash("h"), false)
-        ])));
-        assert!(undefined.contains("Keys: [q]"), "{undefined}");
-    }
-
-    #[test]
-    fn the_table_key_and_local_index_faults_come_first() {
-        let mut undefined = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", hash("h"), true)
-        ]));
-        undefined["KeySchema"] = hash("zz");
-        assert!(message(undefined).contains("Keys: [zz]"));
-
-        let mut no_range = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", hash("h"), true)
-        ]));
-        no_range["LocalSecondaryIndexes"] = json!([{
-            "IndexName": "lsi1",
-            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }, { "AttributeName": "g", "KeyType": "RANGE" }],
-            "Projection": { "ProjectionType": "INCLUDE" },
-        }]);
-        assert!(message(no_range.clone()).contains("does not have a range key"));
-
-        no_range["KeySchema"] = json!([
-            { "AttributeName": "pk", "KeyType": "HASH" },
-            { "AttributeName": "h", "KeyType": "RANGE" },
-        ]);
-        assert!(message(no_range).contains("ProjectionType is INCLUDE"));
-    }
-
-    #[test]
-    fn an_empty_gsi_key_schema_keeps_its_answer() {
-        let body = table(json!([
-            gsi("gsi1", json!([]), false),
-            gsi("gsi2", hash("h"), true)
-        ]));
-        assert!(message(body).contains("No defined key schema for index: gsi1"));
-        // The empty key schema on another index than the one without throughput.
-        let body = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", json!([]), true)
-        ]));
-        assert!(message(body).contains("No defined key schema for index: gsi2"));
-    }
-
-    fn with_vector(vector: Value) -> Value {
-        let mut body = table(json!([gsi("gsi1", hash("g"), false)]));
-        body["VectorIndexes"] = json!([vector]);
-        body
-    }
-
-    fn vector() -> Value {
-        json!({
-            "IndexName": "vidx",
-            "Dimensions": 4,
-            "DistanceFunction": "COSINE",
-            "VectorAttribute": { "AttributeName": "emb" },
-            "Projection": { "ProjectionType": "ALL" },
-        })
-    }
-
-    #[test]
-    fn vector_index_member_constraints_come_first() {
-        let mut zero = vector();
-        zero["Dimensions"] = json!(0);
-        assert!(message(with_vector(zero)).contains("'vectorIndexes.1.member.dimensions'"));
-        let mut short = vector();
-        short["IndexName"] = json!("ab");
-        assert!(message(with_vector(short)).contains("'vectorIndexes.1.member.indexName'"));
-        let mut bare = vector();
-        bare.as_object_mut().unwrap().remove("Projection");
-        assert!(message(with_vector(bare)).contains("'vectorIndexes.1.member.projection'"));
-    }
-
-    #[test]
-    fn an_empty_vector_attribute_name_comes_first() {
-        let mut nameless = vector();
-        nameless["VectorAttribute"] = json!({ "AttributeName": "" });
-        assert_eq!(
-            message(with_vector(nameless)),
-            "VectorAttribute.AttributeName must not be empty"
-        );
-    }
-
-    #[test]
-    fn an_earlier_gsi_s_projection_comes_first() {
-        let mut include = gsi("gsi1", hash("g"), true);
-        include["Projection"] = json!({ "ProjectionType": "INCLUDE" });
-        let body = table(json!([include, gsi("gsi2", hash("h"), false)]));
-        assert_eq!(
-            message(body),
-            "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
-             NonKeyAttributes is not specified"
-        );
-    }
-
-    #[test]
-    fn an_undefined_table_key_comes_before_the_local_index_faults() {
-        let mut body = table(json!([gsi("gsi1", hash("g"), false)]));
-        body["KeySchema"] = json!([
-            { "AttributeName": "pk", "KeyType": "HASH" },
-            { "AttributeName": "sk", "KeyType": "RANGE" },
-        ]);
-        body["AttributeDefinitions"] = json!([
-            { "AttributeName": "sk", "AttributeType": "S" },
-            { "AttributeName": "g", "AttributeType": "S" },
-            { "AttributeName": "l", "AttributeType": "S" },
-        ]);
-        body["LocalSecondaryIndexes"] = json!([{
-            "IndexName": "lsi1",
-            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }, { "AttributeName": "l", "KeyType": "RANGE" }],
-            "Projection": { "ProjectionType": "INCLUDE" },
-        }]);
-        assert!(message(body).contains("Keys: [sk, pk]"));
-    }
-
-    #[test]
-    fn the_other_vector_index_rules_come_after() {
-        let mut wide = vector();
-        wide["Dimensions"] = json!(4097);
-        assert_eq!(message(with_vector(wide)), format!("{MISSING}gsi1"));
-        assert_eq!(message(with_vector(vector())), format!("{MISSING}gsi1"));
-    }
-}
+mod tests;

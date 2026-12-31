@@ -1499,7 +1499,7 @@ fn validate_gsi_key_schema_list(
 ) -> Result<(), DynamoDbError> {
     for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
-            validate_gsi_provisioned_throughput(input, usize::MAX)?;
+            validate_gsi_billing(gsi, input.billing_mode.unwrap_or(BillingMode::Provisioned))?;
             validate_table_key_definitions(input)?;
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
@@ -1729,17 +1729,29 @@ fn validate_gsi_provisioned_throughput(
     if billing != BillingMode::PayPerRequest {
         return Ok(());
     }
-    if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis.iter().take(through) {
-            if gsi.provisioned_throughput.is_some() {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: \
-                     ProvisionedThroughput should not be specified for index: {} \
-                     when BillingMode is PAY_PER_REQUEST",
-                    gsi.index_name
-                )));
-            }
-        }
+    for gsi in input
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .take(through)
+    {
+        validate_gsi_billing(gsi, billing)?;
+    }
+    Ok(())
+}
+
+/// The rule of [`validate_gsi_provisioned_throughput`] for one index.
+fn validate_gsi_billing(
+    gsi: &crate::types::GsiInput,
+    billing: BillingMode,
+) -> Result<(), DynamoDbError> {
+    if billing == BillingMode::PayPerRequest && gsi.provisioned_throughput.is_some() {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: \
+             ProvisionedThroughput should not be specified for index: {} \
+             when BillingMode is PAY_PER_REQUEST",
+            gsi.index_name
+        )));
     }
     Ok(())
 }
