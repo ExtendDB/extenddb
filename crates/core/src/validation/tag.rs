@@ -141,10 +141,12 @@ pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
 /// after the key and value grammar and the `aws:` prefix, and ahead of the
 /// table lookup, the `U+017F` prefix fold and CreateTable's other checks
 /// (measured 2026-12-24). The service counts the request's keys ahead of
-/// authorization and the stored keys after it.
+/// authorization and the stored keys after it. A repeated key and a table name
+/// fault in the ARN are answered before the count (see [`validate_tags`]).
 ///
-/// shortcut: the engine runs the request count after authorization, like the
-/// key checks; revisit with #2801.
+/// shortcut: for an ARN with a valid table name the engine runs the request
+/// count after authorization, like the key checks; revisit with #2801. The
+/// ARN gate runs it ahead of authorization when the table name is bad.
 ///
 /// # Errors
 ///

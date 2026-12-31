@@ -177,11 +177,11 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Batch Operations | 4 | 0 | 1 | 0 |
 | Transactions | 4 | 0 | 1 | 0 |
 | Streams | 3 | 0 | 1 | 0 |
-| API-Level | 3 | 0 | 1 | 1 |
+| API-Level | 4 | 0 | 0 | 1 |
 | Import/Export/Backup | 2 | 2 | 0 | 7 |
 | Global Tables | 0 | 0 | 0 | 2 |
 | Contributor Insights | 0 | 0 | 0 | 1 |
-| **Total** | **38** | **2** | **11** | **13** |
+| **Total** | **39** | **2** | **10** | **13** |
 
 ### Unenforced Limits Requiring Tracking
 

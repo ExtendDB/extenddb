@@ -297,6 +297,9 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
     }
 }
 
+/// Serialises the stored-tag count and the write of TagResource.
+static TAG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Handle `TagResource` — add or overwrite tags on a resource.
 ///
 /// # Errors
@@ -337,10 +340,12 @@ pub async fn handle_tag_resource(
     };
     // The service counts the stored keys of a DELETING table too, ahead of
     // its ResourceInUseException (measured 2026-12-24).
-    // shortcut: the stored tags are read before the write, so concurrent
-    // TagResource calls can together pass 50. The service refuses the second
-    // of two close tag writes with LimitExceededException (#608); revisit the
-    // count when #608 lands.
+    // The count and the write run under one process-wide lock, so concurrent
+    // TagResource calls cannot each pass 50 against the same stored set.
+    // shortcut: the lock covers one server process; several servers on one
+    // shared PostgreSQL or MongoDB database can still overshoot. Revisit with
+    // a count inside the storage write.
+    let _tag_write = TAG_WRITE.lock().await;
     let stored = ctx
         .storage
         .list_tags(&input.resource_arn)

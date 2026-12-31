@@ -11,6 +11,8 @@ after the key and value grammar and the `aws:` prefix check, and ahead of the
 table lookup and of CreateTable's other checks. Keys count case sensitively.
 """
 
+import time
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -31,6 +33,21 @@ def create_args(name, **extra):
         "BillingMode": "PAY_PER_REQUEST",
         **extra,
     }
+
+
+def tag_and_wait(client, arn, new_tags):
+    """TagResource, then wait until ListTagsOfResource shows the tags: the service lists
+    the old tags for 1 to 2 s after a 200 and refuses a DeleteTable for about 4 s
+    (measured 2026-12-24)."""
+    client.tag_resource(ResourceArn=arn, Tags=new_tags)
+    want = {t["Key"]: t["Value"] for t in new_tags}
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        listed = {t["Key"]: t["Value"] for t in client.list_tags_of_resource(ResourceArn=arn)["Tags"]}
+        if all(listed.get(k) == v for k, v in want.items()):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"tags not listed within 30 s: {want}")
 
 
 class TestTagCount:
@@ -105,7 +122,7 @@ class TestTagCount:
         assert_validation(exc.value, LIMIT)
         # A key the table holds changes its value and counts once. The write
         # comes last: the service refuses a tag write that follows another.
-        dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k00", "Value": "moved"}])
+        tag_and_wait(dynamodb_client, arn, [{"Key": "k00", "Value": "moved"}])
         listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
         assert len(listed) == 50 and "new" not in {t["Key"] for t in listed}
 
@@ -126,7 +143,7 @@ class TestTagCount:
         assert_validation(exc.value, LIMIT)
         assert len(dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]) == 30
         # 10 keys the table holds and 20 new keys leave it with 50.
-        dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags("held", 10) + tags("more", 20))
+        tag_and_wait(dynamodb_client, arn, tags("held", 10) + tags("more", 20))
         assert len(dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]) == 50
 
     def test_tag_resource_counts_before_the_table_lookup(self, table_factory, dynamodb_client):
