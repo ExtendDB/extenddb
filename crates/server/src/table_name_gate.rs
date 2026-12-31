@@ -188,9 +188,15 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // On the caller's own stream ARN the service answers a tag it
+                // cannot read after the IAM decision, ahead of the stream
+                // checks, so the engine answers it (measured 2026-12-31).
                 // Other accounts and malformed ARNs get their own answers first.
-                if operation == "TagResource" && arn_gate::is_stream_of(arn, account_id) {
-                    extenddb_core::validation::tag::validate_stream_tags_member(input)?;
+                if operation == "TagResource"
+                    && arn_gate::is_stream_of(arn, account_id)
+                    && extenddb_core::validation::tag::validate_stream_tags_member(input).is_err()
+                {
+                    return Ok(());
                 }
                 arn_gate::check_tag_resource_arn(arn, account_id, || {
                     crate::request_tags::validate_request_tags(operation, input)
@@ -1054,12 +1060,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_with_an_absent_member_gets_the_stream_text_only_in_the_callers_account() {
+    fn a_tag_with_an_absent_member_on_the_callers_own_stream_is_left_to_the_engine() {
         let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/stream/2026\u{0}";
         let other = own.replace("123456789012", "210987654321");
         let tags = json!([{ "Key": "k" }]);
-        let own_text = message("TagResource", json!({ "ResourceArn": own, "Tags": tags }));
-        assert!(own_text.unwrap().contains("tags.1.member.value"));
+        // The IAM decision comes first, so the gate lets it through.
+        assert_eq!(
+            message("TagResource", json!({ "ResourceArn": own, "Tags": tags })),
+            None
+        );
+        // A tag it can read keeps the stream ARN check.
+        let full = json!([{ "Key": "k", "Value": "v" }]);
+        let own_full = message("TagResource", json!({ "ResourceArn": own, "Tags": full }));
+        assert_eq!(own_full.as_deref(), Some("Invalid StreamArn"));
         for arn in [
             other.as_str(),
             "arn:aws:dynamodb:us-east-1::table/t/stream/x",

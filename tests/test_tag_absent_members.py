@@ -12,7 +12,8 @@ after a missing or bad TableName and before the rest of the
 request on CreateTable. A member of the wrong JSON type anywhere in the body
 is answered first, with SerializationException, and so is a null tag written
 before the absent member. Every expected response in this file was measured
-against DynamoDB in us-east-1 on 2026-12-24, each request twice.
+against DynamoDB in us-east-1 on 2026-12-24, each request twice, and the
+malformed stream ARN rows on 2026-12-31.
 
 The bodies are sent as written, since a client library leaves out a null
 member.
@@ -107,6 +108,15 @@ class TestTagResource:
         got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": stream, "Tags": tags}))
         assert got == validation(
             f"1 validation error detected: Value null at '{member}' failed to satisfy constraint: "
+            "Member must not be null")
+
+    @pytest.mark.parametrize("stream", ["{t}/stream/2026\u0000", "{p}a!b/stream/2026-01-01T00:00:00.000"],
+                             ids=["nul-label", "bad-table-segment"])
+    def test_on_a_malformed_stream_arn(self, dynamodb_client, tag_table, stream):
+        arn = stream.format(t=tag_table, p=tag_table.split("table/")[0] + "table/")
+        got = refusal(*client_post(dynamodb_client, "TagResource", {"ResourceArn": arn, "Tags": [{"Key": "k"}]}))
+        assert got == validation(
+            "1 validation error detected: Value null at 'tags.1.member.value' failed to satisfy constraint: "
             "Member must not be null")
 
     def test_untag_on_a_stream_arn_keeps_the_key_text(self, dynamodb_client, tag_table):
