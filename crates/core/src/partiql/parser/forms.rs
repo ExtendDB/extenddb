@@ -67,6 +67,7 @@ impl Parser {
             returning,
             operator_count_refused: false,
             set_call_refusal: None,
+            sets_within_operator_limit: 0,
         })
     }
 
@@ -125,6 +126,9 @@ impl Parser {
                 self.defer("IS operator is not supported in update expressions");
             }
             clauses.sets.push(SetAction { path, value });
+            if self.value_operators <= super::limits::MAX_OPERATORS {
+                self.sets_within_operator_limit = clauses.sets.len();
+            }
         }
         Ok(())
     }
