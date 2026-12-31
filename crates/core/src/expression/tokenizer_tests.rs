@@ -318,6 +318,9 @@ fn tokenize_for_multibyte_utf8_does_not_panic() {
 const UNKNOWN_CHARACTER_ROWS: &[(&str, &str, &str)] = &[
     ("#v = ééé", "é", "= éé"),
     ("#v = é", "é", "= é"),
+    // Measured 2026-12-24 (us-east-1): the window ends at the end of the next
+    // token, which is the `0` of `01`.
+    ("a = :v $ 01", "$", ":v $ 0"),
     ("é = :v", "é", "é ="),
     ("#v = :v AND é", "é", "AND é"),
     ("#v = é #v", "é", "= é #v"),
