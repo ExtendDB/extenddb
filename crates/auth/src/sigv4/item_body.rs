@@ -24,6 +24,7 @@
 
 #![allow(dead_code)] // The members are read to check their type and never used.
 
+use std::collections::HashSet;
 use std::marker::PhantomData;
 
 use base64::Engine;
@@ -143,21 +144,39 @@ impl<'de> Deserialize<'de> for Bytes {
     }
 }
 
-/// A map from strings to `V`, read entry by entry and dropped.
-struct Map<V>(PhantomData<V>);
+/// A map from strings to `V`, read entry by entry and dropped. With `UNIQUE`,
+/// a repeated name (compared after unescaping) does not read.
+///
+/// Measured 2026-12-31, 360 s from the clock, each body twice: a repeated name
+/// in `Item`, `Key`, `ExclusiveStartKey`, `ExpressionAttributeNames`,
+/// `ExpressionAttributeValues`, `RequestItems`, `Expected`, `AttributeUpdates`,
+/// `KeyConditions`, `QueryFilter` or `ScanFilter` keeps 15 minutes and answers
+/// `Duplicate key found in payload`. A repeated name in an `M` value or in an
+/// element of a `BatchGetItem` `Keys` list gets 5 minutes.
+struct Map<V, const UNIQUE: bool = true>(PhantomData<V>);
 
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for Map<V> {
+impl<'de, V: Deserialize<'de>, const UNIQUE: bool> Deserialize<'de> for Map<V, UNIQUE> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MapVisitor<V>(PhantomData<V>);
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
-            type Value = Map<V>;
+        struct MapVisitor<V, const UNIQUE: bool>(PhantomData<V>);
+        impl<'de, V: Deserialize<'de>, const UNIQUE: bool> Visitor<'de> for MapVisitor<V, UNIQUE> {
+            type Value = Map<V, UNIQUE>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a map")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Map<V>, A::Error> {
-                while map.next_key::<Str>()?.is_some() {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Map<V, UNIQUE>, A::Error> {
+                if !UNIQUE {
+                    while map.next_key::<Str>()?.is_some() {
+                        map.next_value::<V>()?;
+                    }
+                    return Ok(Map(PhantomData));
+                }
+                let mut names = HashSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if !names.insert(name) {
+                        return Err(serde::de::Error::custom("duplicate name"));
+                    }
                     map.next_value::<V>()?;
                 }
                 Ok(Map(PhantomData))
@@ -221,7 +240,7 @@ impl<'de> Deserialize<'de> for Av {
                         map.next_value::<List<Bytes>>()?;
                     }
                     "M" => {
-                        map.next_value::<Map<Av>>()?;
+                        map.next_value::<Map<Av, false>>()?;
                     }
                     "L" => {
                         map.next_value::<List<Av>>()?;
@@ -379,12 +398,13 @@ struct KeysAndAttributes {
     expression_attribute_names: Option<Map<Str>>,
 }
 
-/// One key of a `BatchGetItem` table, read as the map it is.
+/// One key of a `BatchGetItem` table, read as the map it is. The service lets
+/// a repeated name in it through to the 5 minute window.
 struct KeyHolder;
 
 impl<'de> Deserialize<'de> for KeyHolder {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Key::deserialize(deserializer).map(|_| KeyHolder)
+        Map::<Av, false>::deserialize(deserializer).map(|_| KeyHolder)
     }
 }
 
@@ -667,6 +687,50 @@ mod tests {
                 !reads_as_input(operation, untyped.as_bytes()),
                 "{operation} {untyped}"
             );
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_does_not_read_except_in_a_map_value_and_a_batch_key() {
+        let d = r#"{"pk":{"S":"x"},"p\u006b":{"S":"y"}}"#;
+        for (operation, body) in [
+            ("GetItem", format!(r#"{{"TableName":"t","Key":{d}}}"#)),
+            ("PutItem", format!(r#"{{"TableName":"t","Item":{d}}}"#)),
+            (
+                "Query",
+                r#"{"TableName":"t","ExpressionAttributeValues":{":v":{"S":"x"},":v":{"S":"y"}}}"#
+                    .to_owned(),
+            ),
+            (
+                "Scan",
+                r##"{"TableName":"t","ExpressionAttributeNames":{"#a":"a","#a":"b"}}"##.to_owned(),
+            ),
+            (
+                "BatchGetItem",
+                r#"{"RequestItems":{"t":{"Keys":[]},"t":{"Keys":[]}}}"#.to_owned(),
+            ),
+            (
+                "TransactWriteItems",
+                format!(r#"{{"TransactItems":[{{"Put":{{"TableName":"t","Item":{d}}}}}]}}"#),
+            ),
+        ] {
+            assert!(!reads_as_input(operation, body.as_bytes()), "{body}");
+        }
+        for (operation, body) in [
+            (
+                "PutItem",
+                r#"{"TableName":"t","Item":{"m":{"M":{"a":{"S":"1"},"a":{"S":"2"}}}}}"#.to_owned(),
+            ),
+            (
+                "BatchGetItem",
+                format!(r#"{{"RequestItems":{{"t":{{"Keys":[{d}]}}}}}}"#),
+            ),
+            (
+                "GetItem",
+                r#"{"TableName":"t","Key":{},"Zz":1,"Zz":1}"#.to_owned(),
+            ),
+        ] {
+            assert!(reads_as_input(operation, body.as_bytes()), "{body}");
         }
     }
 

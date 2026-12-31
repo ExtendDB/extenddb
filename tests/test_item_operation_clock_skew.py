@@ -46,6 +46,9 @@ from botocore.credentials import Credentials
 from test_sigv4_scope_date import auth_env, known_key  # noqa: F401  (fixtures)
 
 _X = {"pk": {"S": "x"}}
+# Raw JSON for bodies that repeat a name, which a dict cannot hold.
+_S = '{"S":"x"}'
+_XS = '{"pk":{"S":"x"}}'
 _T = "no-such-table"
 _ITEM_BODIES = {
     "PutItem": {"TableName": _T, "Item": _X},
@@ -87,6 +90,21 @@ _UNTYPED_BODIES = {
     ),
     "empty batch write": ("BatchWriteItem", {}),
     "float limit": ("Query", {"TableName": _T, "Limit": 1.5}),
+    # A repeated name, measured 2026-12-31: `Duplicate key found in payload`.
+    "repeated key name": ("GetItem", f'{{"TableName":"{_T}","Key":{{"pk":{_S},"pk":{_S}}}}}'),
+    "repeated item name": ("PutItem", f'{{"TableName":"{_T}","Item":{{"pk":{_S},"pk":{_S}}}}}'),
+    "repeated value name": (
+        "Query",
+        f'{{"TableName":"{_T}","ExpressionAttributeValues":{{":v":{_S},":v":{_S}}}}}',
+    ),
+    "repeated name name": (
+        "GetItem",
+        f'{{"TableName":"{_T}","Key":{_XS},"ExpressionAttributeNames":{{"#a":"a","#a":"b"}}}}',
+    ),
+    "repeated table name": (
+        "BatchGetItem",
+        f'{{"RequestItems":{{"{_T}":{{"Keys":[{_XS}]}},"{_T}":{{"Keys":[{_XS}]}}}}}}',
+    ),
 }
 # Bodies that read and fail a later check: 5 minutes.
 _TYPED_BODIES = {
@@ -95,6 +113,14 @@ _TYPED_BODIES = {
     "empty key": ("GetItem", {"TableName": _T, "Key": {}}),
     "zero limit": ("Query", {"TableName": _T, "Limit": 0}),
     "empty request items": ("BatchGetItem", {"RequestItems": {}}),
+    "repeated name in a map value": (
+        "PutItem",
+        f'{{"TableName":"{_T}","Item":{{"pk":{_S},"m":{{"M":{{"a":{_S},"a":{_S}}}}}}}}}',
+    ),
+    "repeated name in a batch key": (
+        "BatchGetItem",
+        f'{{"RequestItems":{{"{_T}":{{"Keys":[{{"pk":{_S},"pk":{_S}}}]}}}}}}',
+    ),
 }
 
 
@@ -119,14 +145,14 @@ def _message(answer: dict) -> str:
     return str(answer.get("message") or answer.get("Message") or "")
 
 
-def _send(known_key, operation: str, body: dict, offset_secs: int) -> tuple[int, dict]:
+def _send(known_key, operation: str, body: dict | str, offset_secs: int) -> tuple[int, dict]:
     endpoint = os.environ["EXTENDDB_TEST_ENDPOINT"]
     access_key, secret = known_key
     region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
     request = AWSRequest(
         method="POST",
         url=endpoint,
-        data=json.dumps(body),
+        data=body if isinstance(body, str) else json.dumps(body),
         headers={
             "X-Amz-Target": f"DynamoDB_20120810.{operation}",
             "Content-Type": "application/x-amz-json-1.0",
