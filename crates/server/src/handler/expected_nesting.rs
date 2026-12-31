@@ -7,11 +7,13 @@
 //! `Expected` value and the texts of an `AttributeValueList` beside a `Value`
 //! or with no `ComparisonOperator`, without `1 validation error detected: `.
 
+use extenddb_core::arn::fields;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::params::NESTING_MESSAGE;
 use extenddb_engine::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 use serde_json::Value;
 
+use crate::AppState;
 use crate::request_parse::nesting_depth;
 
 /// Whether the service reads this request in its older form: a `PutItem`,
@@ -26,6 +28,39 @@ pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
     depth >= 128
         && matches!(operation, "PutItem" | "UpdateItem" | "DeleteItem")
         && read_levels(operation, input) >= 128
+}
+
+/// The member checks of a request in the [`older_form`]
+/// (`extenddb_engine::check_older_form_members`), with [`older_form_table_arn`]
+/// for a `TableName` that starts with `arn:`, called from `account_id`.
+pub(super) fn check_older_form(
+    operation: &str,
+    input: &Value,
+    state: &AppState,
+    account_id: &str,
+) -> Result<(), DynamoDbError> {
+    extenddb_engine::check_older_form_members(operation, input, &state.limits, |arn| {
+        older_form_table_arn(arn, account_id, &state.region)
+    })
+}
+
+/// The faults of a `TableName` ARN in the caller's account that the service
+/// reads in its older form, for a server in `region`. The service words them
+/// as `DescribeTable` does: `Invalid resource type in '<arn>'`, `Invalid AWS
+/// region in '<arn>'` and `Invalid vendor code in '<arn>'` with no location,
+/// and it counts the table segment's length in UTF-16 code units. Measured
+/// 2026-12-18, us-east-1, each request twice: `PutItem`, `UpdateItem` and
+/// `DeleteItem` at 204 JSON levels gave the answer of `DescribeTable` for each
+/// of 30 ARNs. This check returns `Ok` for an ARN whose account segment is
+/// not the caller's, the empty one included, and the table name gate then
+/// answers it as it answers a shallower request. The service refuses those
+/// ARNs in the older form with `AccessDeniedException` (`Access is denied`);
+/// #2444 tracks that answer.
+fn older_form_table_arn(arn: &str, account_id: &str, region: &str) -> Result<(), DynamoDbError> {
+    if fields(arn).is_some_and(|f| f.account != account_id) {
+        return Ok(());
+    }
+    crate::arn_gate::check_table_name_arn("DescribeTable", arn, account_id, region)
 }
 
 /// Whether the texts of [`bare_nesting_text`] go without
@@ -114,7 +149,7 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
 
 #[cfg(test)]
 mod tests {
-    use super::{bare_nesting_text, expected_nesting_is_bare, older_form};
+    use super::{bare_nesting_text, expected_nesting_is_bare, older_form, older_form_table_arn};
     use crate::request_parse::nesting_depth;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -267,5 +302,97 @@ mod tests {
             ))),
             other
         );
+    }
+
+    #[test]
+    fn an_older_form_table_arn_is_worded_as_describe_table_words_it() {
+        // `TableName` ARNs, and the service's answer to a `PutItem`,
+        // `UpdateItem` and `DeleteItem` at 204 JSON levels and to a
+        // `DescribeTable` (measured 2026-12-18, us-east-1, each request
+        // twice). `None` is a valid ARN in the caller's account.
+        let acct = "123456789012";
+        let base = format!("arn:aws:dynamodb:us-east-1:{acct}:");
+        let named = |segment: &str, arn: &str| {
+            Some(format!(
+                "1 validation error detected: Invalid {segment} in '{arn}'"
+            ))
+        };
+        let at = |arn: &str, clause: &str| {
+            Some(format!(
+                "1 validation error detected: Value '{arn}' at 'tableName' failed to satisfy \
+                 constraint: {clause}"
+            ))
+        };
+        let frame = "Valid ARN format is \
+            'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
+            where Resource name must have length less than or equal to 255, \
+            Resource name must have length greater than or equal to 3, \
+            Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+        let pattern = "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+        let short = "Table name of ARN must have length greater than or equal to 3";
+        let mut rows: Vec<(String, Option<String>)> = Vec::new();
+        for kind in ["tabl", "backup", "stream", "Table", "import"] {
+            let arn = format!("{base}{kind}/fix1876");
+            rows.push((arn.clone(), named("resource type", &arn)));
+        }
+        for arn in [
+            format!("arn:aws:dynamodb::{acct}:global-table/fix1876"),
+            format!("arn:aws:dynamodb:US_east:{acct}:backup/fix1876"),
+            format!("arn:aws:dynamodb:US_east:{acct}:table/fix1876"),
+        ] {
+            rows.push((arn.clone(), named("AWS region", &arn)));
+        }
+        let vendor = format!("arn:aws:s3:us-east-1:{acct}:table/fix1876");
+        rows.push((vendor.clone(), named("vendor code", &vendor)));
+        for arn in [
+            format!("{base}table/fix1876/index/i1"),
+            format!("{base}table"),
+            "arn:aws:dynamodb".to_owned(),
+            format!("{base}backup/fix1876/x"),
+            format!("arn::dynamodb:us-east-1:{acct}:backup/fix1876"),
+        ] {
+            rows.push((arn.clone(), at(&arn, frame)));
+        }
+        for (segment, clause) in [
+            ("ab".to_owned(), short.to_owned()),
+            (
+                "a".repeat(256),
+                "Table name of ARN must have length less than or equal to 255".to_owned(),
+            ),
+            ("a!b".to_owned(), pattern.to_owned()),
+            // 2 UTF-16 code units in 4 bytes, and 200 in 400.
+            ("\u{e9}\u{e9}".to_owned(), short.to_owned()),
+            ("\u{e9}".repeat(200), pattern.to_owned()),
+        ] {
+            let arn = format!("{base}table/{segment}");
+            rows.push((arn.clone(), at(&arn, &clause)));
+        }
+        rows.push((format!("{base}table/fix1876"), None));
+        for (arn, answer) in rows {
+            let got = match older_form_table_arn(&arn, acct, "us-east-1") {
+                Ok(()) => None,
+                Err(DynamoDbError::ValidationException(message)) => Some(message),
+                Err(other) => panic!("{arn}: {other:?}"),
+            };
+            assert_eq!(got, answer, "{arn}");
+        }
+    }
+
+    #[test]
+    fn an_older_form_arn_of_another_account_is_left_to_the_table_name_gate() {
+        // Routing only: this check returns `Ok` for an account segment other
+        // than the caller's, the empty one included. #2444 tracks the
+        // service's answer to these ARNs in the older form.
+        for arn in [
+            "arn:aws:dynamodb:us-east-1:999999999999:backup/fix1876",
+            "arn:aws:dynamodb:us-east-1:12345678901:table/fix1876",
+            "arn:aws:dynamodb:us-east-1::backup/fix1876",
+            "arn:aws:dynamodb:::backup/fix1876",
+        ] {
+            assert!(
+                older_form_table_arn(arn, "123456789012", "us-east-1").is_ok(),
+                "{arn}"
+            );
+        }
     }
 }

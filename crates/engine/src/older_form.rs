@@ -25,6 +25,7 @@ use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::query_key_values::reads_as_boolean;
 use crate::request_limits::Found;
 
 /// A member that the older form checks, or the members of the entries of a
@@ -136,21 +137,24 @@ const TABLE_NAME: &str = "tableName";
 /// a missing or null `TableName`, or one of 0 or more than 1024 code points.
 /// When every member passes, it checks a `TableName` of more than 1024 UTF-16
 /// code units, and then a `TableName` that is not a table ARN against the
-/// name bounds, counted in UTF-16 code units, and the name pattern. A request
+/// name bounds, counted in UTF-16 code units, and the name pattern, or else a
+/// `TableName` that starts with `arn:` with `table_arn`. A request
 /// with a fault here and a value of the wrong JSON type gets the
 /// `SerializationException` of [`type_fault`] instead. Measured in us-east-1
-/// on 2026-12-17, each request twice, on table names that no table carries.
+/// on 2026-12-17, each request twice, on table names that no table carries,
+/// and on 2026-12-18 for the faults of `table_arn`.
 ///
 /// # Errors
 ///
 /// `ValidationException` that lists each member fault, or else the 1024
 /// fault of a `TableName` of more than 1024 UTF-16 code units, table ARNs
 /// included, or each fault of a table name that is not a table ARN, or the
-/// `SerializationException` of [`type_fault`].
+/// error of `table_arn`, or the `SerializationException` of [`type_fault`].
 pub fn check_older_form_members(
     operation: &str,
     body: &Value,
     limits: &LimitsConfig,
+    table_arn: impl FnOnce(&str) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     let members = match operation {
         "PutItem" => PUT_ITEM,
@@ -223,7 +227,8 @@ pub fn check_older_form_members(
                     found.add(name, TABLE_NAME, PATTERN_CLAUSE);
                 }
             }
-            _ => {}
+            Some(arn) => return table_arn(arn),
+            None => {}
         }
         found.into_result()
     });
@@ -341,7 +346,12 @@ fn value_fault(value: &Value) -> Option<DynamoDbError> {
 /// `AttributeUpdates` read as `E`, or `None`. Its `Value` and each item of its
 /// `AttributeValueList` go through [`value_fault`], and each other field is
 /// read alone. A null entry or field is left out, as a missing one is
-/// (measured 2026-12-17).
+/// (measured 2026-12-17). An `Exists` string that [`reads_as_boolean`] is a
+/// boolean: beside a `TableName` ARN fault, the service answered `"yes"`,
+/// `"no"`, `"TRUE"`, `"F"` and `"0"` with the ARN fault, and `""`, `"abc"`,
+/// `"on"`, `"2"` and `"true "` with `SerializationException` (measured
+/// 2026-12-19, us-east-1, `PutItem`, `UpdateItem` and `DeleteItem` at 204
+/// JSON levels, each request twice).
 fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
     if entry.is_null() {
         return None;
@@ -353,6 +363,7 @@ fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
         .iter()
         .find_map(|(field, value)| match (field.as_str(), value) {
             (_, Value::Null) => None,
+            ("Exists", Value::String(text)) if reads_as_boolean(text) => None,
             ("Value", value) => value_fault(value),
             ("AttributeValueList", Value::Array(list)) => list.iter().find_map(value_fault),
             (field, value) => read_fault::<E>(MapDeserializer::new(once((field, value)))),
@@ -364,7 +375,7 @@ mod tests {
     use super::check_older_form_members;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::limits::LimitsConfig;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn a_table_arn_passes_and_a_value_of_another_kind_comes_first() {
@@ -408,7 +419,8 @@ mod tests {
             ),
         ];
         for (body, refusal) in rows {
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             match (answer, refusal) {
                 (Ok(()), None) | (Err(DynamoDbError::SerializationException(_)), Some("")) => {}
                 (Err(DynamoDbError::ValidationException(message)), Some(refusal)) => {
@@ -446,7 +458,8 @@ mod tests {
             (json!({"TableName": name, "Item": key}), length),
         ];
         for (body, refusal) in rows {
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             let Err(DynamoDbError::ValidationException(message)) = answer else {
                 panic!("{answer:?}");
             };
@@ -484,7 +497,8 @@ mod tests {
         for (mut body, text) in rows {
             body["TableName"] = json!("t");
             body["ConditionalOperator"] = json!("XOR");
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             let Err(DynamoDbError::SerializationException(message)) = answer else {
                 panic!("{body}: {answer:?}");
             };
@@ -493,6 +507,82 @@ mod tests {
                 format!("Start of structure or map found where not expected: {text}"),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn a_table_arn_goes_to_table_arn_after_the_other_checks() {
+        // `PutItem` bodies, and whether `table_arn` is called. The service
+        // answered a member fault alone beside an ARN of a resource type
+        // other than `table`, the 1024 fault for a table ARN of 646 code
+        // points and 1246 UTF-16 code units, and `SerializationException`
+        // for a value of the wrong JSON type beside that ARN, and named the
+        // resource type otherwise (measured 2026-12-17 and 2026-12-18,
+        // us-east-1, each request twice). The long ARN passes the member
+        // check of 1024 code points, so the 1024 fault on UTF-16 code units
+        // answers it.
+        let arn = "arn:aws:dynamodb:us-east-1:123456789012:tabl/fix1876";
+        let long = format!(
+            "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+            "\u{1F600}".repeat(600)
+        );
+        let key = json!({"pk": {"S": "a"}});
+        let rows = [
+            (json!({"TableName": arn, "Item": key}), true, "arn"),
+            (
+                json!({"TableName": arn, "Item": key, "ReturnValues": "BOGUS"}),
+                false,
+                "returnValues",
+            ),
+            (
+                json!({"TableName": arn, "Item": {"pk": {"S": 5}}}),
+                true,
+                "serialization",
+            ),
+            (json!({"TableName": long, "Item": key}), false, "1024"),
+            (json!({"TableName": "a!", "Item": key}), false, "pattern"),
+            (json!({"TableName": "fix1876", "Item": key}), false, "ok"),
+        ];
+        // An `Exists` string beside the ARN or a plain name outside the
+        // pattern. The service answered the ARN fault, or the pattern fault,
+        // for a string it reads as a boolean, and `SerializationException`
+        // for `""`, `"abc"` and `1` (measured 2026-12-19, us-east-1, each
+        // request twice).
+        let exists = |table: &str, exists: Value| json!({"TableName": table, "Item": key, "Expected": {"pk": {"Value": {"S": "a"}, "Exists": exists}}});
+        let rows = rows.into_iter().chain([
+            (exists(arn, json!("yes")), true, "arn"),
+            (exists(arn, json!("true")), true, "arn"),
+            (exists(arn, json!("false")), true, "arn"),
+            (exists(arn, json!("F")), true, "arn"),
+            (exists(arn, json!("0")), true, "arn"),
+            (exists(arn, json!(true)), true, "arn"),
+            (exists(arn, json!("")), true, "serialization"),
+            (exists(arn, json!("abc")), true, "serialization"),
+            (exists(arn, json!(1)), true, "serialization"),
+            (exists("a!", json!("yes")), false, "pattern"),
+        ]);
+        for (body, called, answer) in rows {
+            let seen = std::cell::Cell::new(None);
+            let result =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |a| {
+                    seen.set(Some(a.to_owned()));
+                    Err(DynamoDbError::ValidationException("arn".to_owned()))
+                });
+            assert_eq!(seen.take().is_some(), called, "{body}");
+            match result {
+                Ok(()) => assert_eq!(answer, "ok", "{body}"),
+                Err(DynamoDbError::SerializationException(_)) => {
+                    assert_eq!(answer, "serialization", "{body}");
+                }
+                Err(DynamoDbError::ValidationException(message)) => {
+                    assert!(
+                        !["ok", "serialization"].contains(&answer),
+                        "{body}: {message}"
+                    );
+                    assert!(message.contains(answer), "{body}: {message}");
+                }
+                Err(other) => panic!("{body}: {other:?}"),
+            }
         }
     }
 }
