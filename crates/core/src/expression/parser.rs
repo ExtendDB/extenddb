@@ -30,7 +30,7 @@ use super::ast::{CompareOp, Expr};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::semantics::check_condition_call_name;
-use super::syntax_error::{is_number, is_operator_or_keyword, syntax_error};
+use super::syntax_error::{is_number, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
