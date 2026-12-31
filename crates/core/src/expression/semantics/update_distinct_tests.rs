@@ -39,47 +39,69 @@ fn repeat(first: &str) -> String {
     )
 }
 
+/// Every row whose answer differs, so a failure names all of them.
+fn mismatches(rows: &[(&str, String)]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|(expr, want)| {
+            let got = run(expr);
+            (got != *want).then(|| format!("{expr}: got {got:?}, want {want:?}"))
+        })
+        .collect()
+}
+
 #[test]
 fn repeated_first_operand_is_refused() {
-    assert_eq!(run("SET c = if_not_exists(b, b)"), repeat("[b]"));
-    assert_eq!(run("SET c = if_not_exists(m.x, m.x)"), repeat("[m, x]"));
-    assert_eq!(run("SET c = if_not_exists(b, #n)"), repeat("[b]"));
-    assert_eq!(run("SET c = if_not_exists(#n, #n)"), repeat("[b]"));
-    assert_eq!(
-        run("SET c = if_not_exists(b, :v), d = if_not_exists(b, b)"),
-        repeat("[b]")
-    );
-    assert_eq!(
-        run("SET c = if_not_exists(x, if_not_exists(b, b))"),
-        repeat("[b]")
-    );
-    assert_eq!(run("SET c = :v + if_not_exists(b, b)"), repeat("[b]"));
-    assert_eq!(run("SET c = if_not_exists(b, b) + :v"), repeat("[b]"));
-    assert_eq!(
-        run("SET c = list_append(if_not_exists(b, b), :l)"),
-        repeat("[b]")
-    );
+    let rows = [
+        ("SET c = if_not_exists(b, b)", repeat("[b]")),
+        ("SET c = if_not_exists(m.x, m.x)", repeat("[m, x]")),
+        ("SET c = if_not_exists(b, #n)", repeat("[b]")),
+        ("SET c = if_not_exists(#n, #n)", repeat("[b]")),
+        (
+            "SET c = if_not_exists(b, :v), d = if_not_exists(b, b)",
+            repeat("[b]"),
+        ),
+        (
+            "SET c = if_not_exists(x, if_not_exists(b, b))",
+            repeat("[b]"),
+        ),
+        ("SET c = :v + if_not_exists(b, b)", repeat("[b]")),
+        ("SET c = if_not_exists(b, b) + :v", repeat("[b]")),
+        (
+            "SET c = list_append(if_not_exists(b, b), :l)",
+            repeat("[b]"),
+        ),
+    ];
+    assert_eq!(mismatches(&rows), Vec::<String>::new());
 }
 
 #[test]
 fn distinct_or_non_path_operands_are_served() {
-    assert_eq!(run("SET c = if_not_exists(m.x, m.child)"), "OK");
-    assert_eq!(run("SET c = if_not_exists(b, if_not_exists(b, :v))"), "OK");
-    assert_eq!(run("SET c = list_append(m.child, m.child)"), "OK");
+    let rows = [
+        ("SET c = if_not_exists(m.x, m.child)", "OK".to_owned()),
+        (
+            "SET c = if_not_exists(b, if_not_exists(b, :v))",
+            "OK".to_owned(),
+        ),
+        ("SET c = list_append(m.child, m.child)", "OK".to_owned()),
+    ];
+    assert_eq!(mismatches(&rows), Vec::<String>::new());
 }
 
 #[test]
 fn the_repeat_is_a_fault_in_written_order() {
-    let undefined = "Invalid UpdateExpression: An expression attribute value used in expression is not defined; attribute value: :u";
-    assert_eq!(run("SET c = if_not_exists(b, b), d = :u"), repeat("[b]"));
-    assert_eq!(run("SET d = :u, c = if_not_exists(b, b)"), undefined);
-    assert_eq!(run("SET c = if_not_exists(b, :u)"), undefined);
-    assert_eq!(
-        run("SET c = if_not_exists(b, b, b)"),
-        "Invalid UpdateExpression: Incorrect number of operands for operator or function; operator or function: if_not_exists, number of operands: 3"
-    );
-    assert_eq!(
-        run("SET c = if_not_exists(name, name)"),
-        "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: name"
-    );
+    let undefined = "Invalid UpdateExpression: An expression attribute value used in expression is not defined; attribute value: :u".to_owned();
+    let rows = [
+        ("SET c = if_not_exists(b, b), d = :u", repeat("[b]")),
+        ("SET d = :u, c = if_not_exists(b, b)", undefined.clone()),
+        ("SET c = if_not_exists(b, :u)", undefined),
+        (
+            "SET c = if_not_exists(b, b, b)",
+            "Invalid UpdateExpression: Incorrect number of operands for operator or function; operator or function: if_not_exists, number of operands: 3".to_owned(),
+        ),
+        (
+            "SET c = if_not_exists(name, name)",
+            "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: name".to_owned(),
+        ),
+    ];
+    assert_eq!(mismatches(&rows), Vec::<String>::new());
 }
