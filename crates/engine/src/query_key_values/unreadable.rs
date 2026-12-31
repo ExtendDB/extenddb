@@ -144,14 +144,14 @@ fn null_value() -> Value {
 ///    non-expression parameter mix, then values without an expression (see
 ///    [`values_without_expression`]), then a fault in `ExclusiveStartKey`,
 ///    then the `Segment` and `TotalSegments` pairing
-///    (`validate_segment_pairing`), then an empty `ExpressionAttributeValues`
-///    map;
-/// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
+///    (`validate_segment_pairing`);
+/// 3. the `ExpressionAttributeNames` key checks: an invalid key a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
 ///    text, in either member order, and beside such a value a `Limit` of 0,
 ///    an invalid `Select` or `ReturnConsumedCapacity` and a mix are reported
-///    ahead of it); see [`validate_name_keys`];
+///    ahead of it); see [`validate_name_keys`]; then an empty
+///    `ExpressionAttributeValues` map;
 /// 4. the first fault inside a value, in document order for `L` items and in
 ///    the map's iteration order for `M` members (see [`first_fault`]), as
 ///    `ExpressionAttributeValues contains invalid value: <reason> for key
@@ -316,11 +316,6 @@ pub(crate) fn int32_value(value: &Value) -> Option<i64> {
     let number = value.as_number()?;
     let wide = number
         .as_i64()
-        .or_else(|| {
-            number
-                .as_u64()
-                .map(|big| i64::try_from(big).unwrap_or(i64::MAX))
-        })
         .or_else(|| number.as_f64().map(|float| float as i64))?;
     Some(wide.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
 }
@@ -451,7 +446,7 @@ pub(crate) fn names_without_expression(
     extenddb_core::expression::validate_expression_param_usage(Some(&names), used, None, true, &[])
 }
 
-/// Refuse a non-empty `ExpressionAttributeValues` map in a request that
+/// Refuse an `ExpressionAttributeValues` map, empty or not, in a request that
 /// carries none of `expressions`, with the handler's text naming each of
 /// `expressions` as null. Beside a null name or a value the service cannot
 /// read, the service makes this check after the mix and ahead of the start

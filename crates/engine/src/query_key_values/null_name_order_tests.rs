@@ -15,6 +15,9 @@ const EMPTY_NAME: &str =
 const START_KEY: &str = "The provided starting key is invalid: Supplied AttributeValue is \
                          empty, must contain exactly one of the supported datatypes";
 
+const LIMIT_BELOW_ONE: &str = "1 validation error detected: Value '{}' at 'limit' failed to \
+                               satisfy constraint: Member must have value greater than or equal to 1";
+
 fn key_conditions(members: Value) -> Value {
     let mut body = json!({
         "TableName": "t",
@@ -89,6 +92,14 @@ fn a_null_name_beside_key_conditions_and_values_answers_in_the_service_order() {
                 "ExpressionAttributeValues": {":v": null},
             })),
             "ExpressionAttributeNames can only be specified when using expressions".to_owned(),
+        ),
+        (
+            key_conditions(json!({"Limit": -1.5})),
+            LIMIT_BELOW_ONE.replace("{}", "-1"),
+        ),
+        (
+            key_conditions(json!({"Limit": -9_223_372_036_854_775_809_f64})),
+            LIMIT_BELOW_ONE.replace("{}", "-2147483648"),
         ),
         (
             key_conditions(json!({
