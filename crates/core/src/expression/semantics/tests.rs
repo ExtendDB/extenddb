@@ -68,6 +68,7 @@ fn statement_condition_err(expr: &str, m: &ExpressionMaps, function_operands: bo
         m,
         ExpressionKind::Condition,
         function_operands,
+        false,
     ) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
