@@ -22,32 +22,32 @@
 //! runs the first three on the table's key schema in
 //! `validate_create_table_definition`, after the tag key check and the
 //! keySchema length and before the key schema shape checks, with rule 2 only
-//! outside the multi-part table key preview. After every shape check it runs rule 4 on the
-//! table's key schema, then rules 1 and 4 on each LSI's and each GSI's in turn.
-//! The service checks each index's definitions before that index's shape
-//! (measured 2026-11-25), so a request with both faults in one index gets the
-//! shape sentence here. A restore runs `CreateTable`'s checks without rules 1,
-//! 2 on an index key schema and 3, which earlier releases did not apply
+//! outside the multi-part table key preview. After the table's shape checks it runs rule 4
+//! on the table's key schema, then rules 1 and 4 on each LSI's and each GSI's
+//! in turn, each after that index's shape checks. The service checks each
+//! index's definitions before that index's shape (measured 2026-11-25, #1493),
+//! so a request with both faults in one index gets the shape sentence here. A
+//! restore runs `CreateTable`'s checks without rules 1, 2 on an index key
+//! schema and 3, which earlier releases did not apply
 //! (`validate_recorded_table`).
 //!
 //! A key schema that names one attribute in two elements, other than a HASH
 //! and RANGE pair, gets `The KeySchema contains multiple key attributes with
 //! the same name` (`key_attribute_names.rs`, #1509) after rule 1 of a table
 //! or GSI key schema and before rule 4. `CreateTable` runs rule 2 on each
-//! index key schema too. An LSI's rule answers ahead of the GSI key schema faults. A GSI's rule
-//! answers after the faults of the LSIs, the duplicate LSI names, the GSI
-//! billing checks of the GSIs up to it, and rule 1. An LSI's rule answers after the table's
-//! key definitions, the LSI count and the table's range key check. Each
-//! answers after rules 1 and 4 and the projection of the earlier indexes of
-//! its list (measured 2026-12-24). On an `UpdateTable` GSI `Create` it also comes before rule
+//! index key schema too. An LSI's rule answers after the table's key
+//! definitions, the LSI count, the table's range key check and the faults of
+//! each earlier LSI. A GSI's rule answers after the faults of every LSI and
+//! of each earlier GSI, its own billing check and rule 1 (measured
+//! 2026-12-24). On an `UpdateTable` GSI `Create` it also comes before rule
 //! 3 (measured 2026-11-25 and 2026-12-13).
 
 use std::collections::HashSet;
 
-use super::{TOO_FEW_DEFINITIONS, validate_index_key_definitions};
+use super::TOO_FEW_DEFINITIONS;
 use crate::error::DynamoDbError;
 use crate::map_order::hash_map_order;
-use crate::types::{AttributeDefinition, CreateTableInput, KeySchemaElement};
+use crate::types::{AttributeDefinition, KeySchemaElement};
 
 /// Rule 1: refuse a key schema with more keys than `defs` has entries.
 ///
@@ -167,35 +167,6 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .into_iter()
         .map(|(name, ())| name)
         .collect()
-}
-
-/// Rules 1 and 4 of `key_definitions.rs`, then the projection, of each
-/// index that the service checks before an index whose HASH and RANGE
-/// elements name one attribute.
-pub(super) fn validate_earlier_indexes<'a>(
-    input: &CreateTableInput,
-    earlier: impl Iterator<Item = (&'a Vec<KeySchemaElement>, &'a crate::types::Projection)>,
-) -> Result<(), DynamoDbError> {
-    for (key_schema, projection) in earlier {
-        validate_index_key_definitions(key_schema, &input.attribute_definitions, false)?;
-        super::check_projection(projection)?;
-    }
-    Ok(())
-}
-
-/// The duplicate index name among the LSIs, which the service answers ahead
-/// of a GSI whose HASH and RANGE elements name one attribute (measured
-/// 2026-12-24). A GSI name repeated elsewhere answers after that GSI.
-pub(super) fn validate_unique_lsi_names(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
-    let mut names = std::collections::HashSet::with_capacity(lsis.len());
-    match lsis.iter().find(|lsi| !names.insert(&lsi.index_name)) {
-        Some(lsi) => Err(DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Duplicate index name: {}",
-            lsi.index_name
-        ))),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]
