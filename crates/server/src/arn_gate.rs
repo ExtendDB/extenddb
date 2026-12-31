@@ -368,6 +368,12 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+/// Whether `arn` is a stream ARN of the account `account_id`.
+pub(crate) fn is_stream_of(arn: &str, account_id: &str) -> bool {
+    matches!(parse(arn), Some(res)
+        if matches!(res.sub, Some(SubResource::Stream(_))) && res.account == account_id)
+}
+
 /// A tag operation's `ResourceArn`: a table ARN with a bad table segment is
 /// `Invalid TableArn: Invalid ResourceArn provided as input <arn>` (measured
 /// for `TagResource`; `UntagResource` and `ListTagsOfResource` the same), a

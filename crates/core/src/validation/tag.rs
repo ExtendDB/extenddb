@@ -256,7 +256,8 @@ pub fn validate_stream_tags_member(input: &serde_json::Value) -> Result<(), Dyna
     let Some(entries) = input.get("Tags").and_then(serde_json::Value::as_array) else {
         return Ok(());
     };
-    if !named_by_stream {
+    // A tag of the wrong JSON type anywhere is the request read's error, as on a table ARN.
+    if !named_by_stream || validate_tags_member(input).is_ok() {
         return Ok(());
     }
     let present = |entry: &serde_json::Value, member: &str| {

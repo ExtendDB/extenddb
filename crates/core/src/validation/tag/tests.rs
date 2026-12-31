@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    validate_folded_tag_prefix, validate_tag_key, validate_tag_keys, validate_tag_keys_member,
-    validate_tag_value, validate_tags, validate_tags_member,
+    validate_folded_tag_prefix, validate_stream_tags_member, validate_tag_key, validate_tag_keys,
+    validate_tag_keys_member, validate_tag_value, validate_tags, validate_tags_member,
 };
 use crate::error::DynamoDbError;
 use crate::types::Tag;
@@ -444,4 +444,21 @@ fn a_tag_written_as_an_array_is_left_to_the_typed_read() {
             "tags {tags}"
         );
     }
+}
+
+#[test]
+fn a_stream_arn_leaves_a_wrong_typed_tag_to_the_request_read() {
+    let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/t/stream/2026-01-01T00:00:00.000";
+    let body = |tags| serde_json::json!({ "ResourceArn": arn, "Tags": tags });
+    for tags in [
+        serde_json::json!([{ "Key": "k" }, 5]),
+        serde_json::json!([{ "Key": "k" }, { "Key": 5, "Value": "v" }]),
+        serde_json::json!([{ "Key": "k" }, ["k2", "v"]]),
+    ] {
+        assert!(validate_stream_tags_member(&body(tags)).is_ok());
+    }
+    let m = message(
+        validate_stream_tags_member(&body(serde_json::json!([{ "Key": "k" }]))).unwrap_err(),
+    );
+    assert!(m.contains("tags.1.member.value"), "{m}");
 }

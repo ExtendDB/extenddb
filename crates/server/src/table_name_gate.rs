@@ -186,10 +186,11 @@ pub(crate) fn check_table_name_chars(
             })
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
-            if operation == "TagResource" {
-                extenddb_core::validation::tag::validate_stream_tags_member(input)?;
-            }
             with_str(input, "ResourceArn", |arn| {
+                // Other accounts and malformed ARNs get their own answers first.
+                if operation == "TagResource" && arn_gate::is_stream_of(arn, account_id) {
+                    extenddb_core::validation::tag::validate_stream_tags_member(input)?;
+                }
                 arn_gate::check_tag_resource_arn(arn, account_id, || {
                     crate::request_tags::validate_request_tags(operation, input)
                 })
@@ -1048,6 +1049,22 @@ mod tests {
             );
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+        }
+    }
+
+    #[test]
+    fn a_tag_with_an_absent_member_gets_the_stream_text_only_in_the_callers_account() {
+        let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/stream/2026\u{0}";
+        let other = own.replace("123456789012", "210987654321");
+        let tags = json!([{ "Key": "k" }]);
+        let own_text = message("TagResource", json!({ "ResourceArn": own, "Tags": tags }));
+        assert!(own_text.unwrap().contains("tags.1.member.value"));
+        for arn in [
+            other.as_str(),
+            "arn:aws:dynamodb:us-east-1::table/t/stream/x",
+        ] {
+            let m = message("TagResource", json!({ "ResourceArn": arn, "Tags": tags }));
+            assert!(m.is_none_or(|m| !m.contains("tags.1.member")), "{arn}");
         }
     }
 
