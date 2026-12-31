@@ -29,7 +29,7 @@ import time
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, configured_backend, scoped_table
 
 S = {"AttributeType": "S"}
 
@@ -140,16 +140,23 @@ def _ne(r2, filter_name, value):
 
 
 ROWS += [
-    ("range_ne_ge", _ne(_sk("GE", "1"), "_kc_ne2__kc_sk", "carol"), ["alice/3"]),
-    ("range_ne_begins_with", _ne(_sk("BEGINS_WITH", "3"), "_kc_ne2__kc_sk", "carol"), ["alice/3"]),
-    ("range_ne_between_lo", _ne(_sk("BETWEEN", "1", "3"), "_kc_ne2__kc_sk_lo", "alice"), ["alice/2"]),
-    ("range_ne_between_hi", _ne(_sk("BETWEEN", "1", "3"), "_kc_ne2__kc_sk_hi", "alice"), ["alice/2"]),
     ("range_ne_first_range", {"IndexName": "gsi3",
                               "KeyConditions": {"a": _eq("x"), "r1": _sk("BEGINS_WITH", "m")},
                               "FilterExpression": "foo = :_kc_ne1__kc_sk",
                               "ExpressionAttributeValues": {":_kc_ne1__kc_sk": _s("bob")}},
      ["alice/1"]),
 ]
+
+
+LATER_RANGE_ROWS = [
+    ("range_ne_ge", _ne(_sk("GE", "1"), "_kc_ne2__kc_sk", "carol"), ["alice/3"]),
+    ("range_ne_begins_with", _ne(_sk("BEGINS_WITH", "3"), "_kc_ne2__kc_sk", "carol"), ["alice/3"]),
+    ("range_ne_between_lo", _ne(_sk("BETWEEN", "1", "3"), "_kc_ne2__kc_sk_lo", "alice"), ["alice/2"]),
+    ("range_ne_between_hi", _ne(_sk("BETWEEN", "1", "3"), "_kc_ne2__kc_sk_hi", "alice"), ["alice/2"]),
+]
+
+FIRST_RANGE_ONLY_MARK = "applies a key condition to the first RANGE attribute"
+FIRST_RANGE_ONLY_BACKENDS = ("mongodb", "cassandra")
 
 
 @pytest.mark.parametrize("request_body,expected", [(r[1], r[2]) for r in ROWS],
@@ -171,3 +178,19 @@ def test_a_request_cannot_name_a_desugared_placeholder(dynamodb_client, table, n
     assert err["Code"] == "ValidationException"
     assert err["Message"] == (
         f'ExpressionAttributeValues contains invalid key: Syntax error; key: "{name}"')
+
+
+@pytest.mark.parametrize("request_body,expected", [(r[1], r[2]) for r in LATER_RANGE_ROWS],
+                         ids=[r[0] for r in LATER_RANGE_ROWS])
+def test_filter_values_come_from_the_request_on_a_later_range_attribute(
+        dynamodb_client, table, request_body, expected):
+    backend = None if _is_real_dynamodb() else configured_backend()
+    if backend in FIRST_RANGE_ONLY_BACKENDS:
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.query(TableName=table, **request_body)
+        assert FIRST_RANGE_ONLY_MARK in exc_info.value.response["Error"]["Message"]
+        pytest.skip("this backend applies key conditions to the first RANGE attribute only")
+    response = dynamodb_client.query(TableName=table, **request_body)
+    keys = sorted(i["pk"]["S"] + "/" + i["sk"]["S"] for i in response["Items"])
+    assert keys == expected
+    assert response["Count"] == len(expected)
