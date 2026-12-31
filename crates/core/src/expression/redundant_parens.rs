@@ -49,10 +49,12 @@ pub(super) fn parens_ahead(
 /// - In a condition, a run of `(` at the start of a condition (first, or
 ///   after `AND`, `OR` or `NOT`, but not the `AND` of a `BETWEEN`) is not
 ///   settled when the group holds no comparison or logic keyword, no
-///   comparison, `BETWEEN` or `IN` follows it, and the run is still open or
-///   the group holds no function call: `((a)) $`, `((a)) AND $` and
+///   comparison, `BETWEEN` or `IN` follows it, no `AND` or `OR` follows a
+///   group that holds a function call, and the run is still open or the
+///   group holds no function call: `((a)) $`, `((a)) AND $` and
 ///   `(((size(a))) $` answer the `$`; `((size(a))) $`, `((a = :v)) $`,
-///   `((a)) IN (:v) $` and `a BETWEEN :v AND ((:w)) $` the parentheses.
+///   `((a)) IN (:v) $`, `(((size(a))) AND $` and
+///   `a BETWEEN :v AND ((:w)) $` the parentheses.
 ///
 /// Each step is one pass over `tokens`, so the cost is linear in their
 /// number.
@@ -144,9 +146,10 @@ fn prefix_has_redundant_parens(tokens: &[Token], update: bool) -> bool {
         } else {
             let at_condition = start == 0
                 || matches!(tokens[start - 1], And | Or | Not) && !between_and[start - 1];
-            let decided = words[close + 1] > words[open]
-                || matches!(after, Some(Eq | Ne | Lt | Le | Gt | Ge | Between | In));
             let has_call = calls[close + 1] > calls[open];
+            let decided = words[close + 1] > words[open]
+                || matches!(after, Some(Eq | Ne | Lt | Le | Gt | Ge | Between | In))
+                || has_call && matches!(after, Some(And | Or));
             at_condition && !decided && (open_at_end[start] || !has_call)
         };
         !unsettled

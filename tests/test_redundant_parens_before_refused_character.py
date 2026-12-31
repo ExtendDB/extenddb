@@ -164,6 +164,9 @@ def test_transact_write_items_condition(dynamodb_client, table, kind, body):
         ("((a)) <> :v $", PREFIX + CONDITION_PARENS),
         ("((a)) BETWEEN $", PREFIX + CONDITION_PARENS),
         ("a = :v OR ((b)) $", PREFIX + syntax("ConditionExpression", ") $")),
+        ("(((size(a))) AND $", PREFIX + CONDITION_PARENS),
+        ("(((attribute_exists(a))) OR $", PREFIX + CONDITION_PARENS),
+        ("NOT (((size(a))) AND $", PREFIX + CONDITION_PARENS),
     ],
 )
 def test_condition_expression(dynamodb_client, table, expr, message):
@@ -193,14 +196,14 @@ def test_delete_and_update_item_condition_expression(dynamodb_client, table):
         TableName=table, Key=KEY, ConditionExpression=expr, ExpressionAttributeValues=VALUES
     )
     assert refused(delete) == PREFIX + CONDITION_PARENS
-    update = lambda: dynamodb_client.update_item(  # noqa: E731
+    update_call = lambda: dynamodb_client.update_item(  # noqa: E731
         TableName=table,
         Key=KEY,
         UpdateExpression="SET a = :v",
         ConditionExpression=expr,
         ExpressionAttributeValues=VALUES,
     )
-    assert refused(update) == PREFIX + CONDITION_PARENS
+    assert refused(update_call) == PREFIX + CONDITION_PARENS
 
 
 @pytest.mark.parametrize(
@@ -210,6 +213,7 @@ def test_delete_and_update_item_condition_expression(dynamodb_client, table):
         ("a = (((:v)) $", FILTER_PARENS),
         ("attribute_exists((a)) $", syntax("FilterExpression", ") $")),
         ("a BETWEEN :v AND ((:w)) $", FILTER_PARENS),
+        ("(((size(a))) AND $", FILTER_PARENS),
     ],
 )
 def test_filter_expression(dynamodb_client, table, expr, message):
@@ -236,6 +240,7 @@ def test_query_filter_expression(dynamodb_client, table):
         ("((pk = :v)) \u00e9", KEY_PARENS),
         ("pk = :v AND sk BETWEEN :v AND ((:w)) $", KEY_PARENS),
         ("((pk)) $", syntax("KeyConditionExpression", ") $")),
+        ("pk = :v AND (((begins_with(sk, :w))) AND $", KEY_PARENS),
     ],
 )
 def test_key_condition_expression(dynamodb_client, table, expr, message):

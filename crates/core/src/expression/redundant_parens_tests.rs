@@ -92,6 +92,15 @@ fn redundant_parentheses_before_a_refused_character_are_reported_first() {
         ("attribute_exists(((a))) $", None),
         ("((size(a))) $", None),
         ("((attribute_exists(a))) $", None),
+        ("(((size(a))) AND $", None),
+        ("(((size(a))) OR $", None),
+        ("(((attribute_exists(a))) OR $", None),
+        ("((((size(a)))) AND $", None),
+        ("b = :v AND (((size(a))) AND $", None),
+        ("NOT (((size(a))) AND $", None),
+        ("(((size(a))) AND b = :v $", None),
+        ("(((size(a))) AND #", None),
+        ("(((contains(a, :v))) AND $", None),
         ("$ ((a = :v))", Some("$ (")),
         ("((a = :v) $", Some(") $")),
         ("attribute_exists((a)) $", Some(") $")),
@@ -108,6 +117,7 @@ fn redundant_parentheses_before_a_refused_character_are_reported_first() {
         ("a BETWEEN :v AND :w AND ((b)) $", Some(") $")),
         ("(((size(a))) $", Some(") $")),
         ("attribute_exists(((a)) $", Some(") $")),
+        ("(((size(a)) AND $", Some("AND $")),
     ];
     let key: &[(&str, Option<&str>)] = &[
         ("((pk = :v)) $", None),
@@ -117,6 +127,8 @@ fn redundant_parentheses_before_a_refused_character_are_reported_first() {
         ("(pk = ((:v)) $", None),
         ("pk = :v AND sk BETWEEN :v AND ((:w)) $", None),
         ("pk = :v AND ((sk)) = :w $", None),
+        ("pk = :v AND (((begins_with(sk, :w))) AND $", None),
+        ("pk = :v AND (((begins_with(sk, :w))) $", Some(") $")),
         ("((pk)) $", Some(") $")),
         ("pk = :v AND begins_with((sk), :v) $", Some(") $")),
         ("pk = :v AND begins_with(((sk)), :v $", Some(":v $")),
@@ -167,6 +179,8 @@ fn a_syntax_error_after_the_group_is_not_redundant_parentheses() {
         "((a.b)) AND $",
         "(((a)) AND $",
         "((a)) attribute_exists(b) $",
+        "(((size(a))) NOT $",
+        "(((size(a))) , $",
     ];
     let update = [
         "SET a = (((:v)) , b = :w $",
