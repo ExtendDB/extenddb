@@ -222,14 +222,14 @@ pub(crate) async fn handle_compared_transact_write_items(
     // Vector-valued and search-schema validation failures surface as per-item
     // cancellation reasons rather than a top-level ValidationException.
     if let Some(reasons) = collect_vector_cancellation_reasons(&prepared, strict_vector_bound) {
-        let codes: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
-        return Err(DynamoDbError::TransactionCanceledException {
-            message: format!(
-                "Transaction cancelled, please refer cancellation reasons for specific reasons [{}]",
-                codes.join(", ")
-            ),
-            cancellation_reasons: reasons,
-        });
+        return Err(keep_token_of_cancelled(
+            &*ctx.storage,
+            &ctx.account_id,
+            input.client_request_token.as_deref(),
+            fingerprint_of,
+            extenddb_storage::error::StorageError::TransactionCanceled(reasons),
+        )
+        .await);
     }
 
     let ops: Vec<extenddb_storage::TransactWriteOp<'_>> =
@@ -442,10 +442,6 @@ pub(crate) async fn handle_compared_transact_write_items(
     })
 }
 
-/// Whether a replay leaves out a table: its catalog row is newer than the
-/// token, so it was deleted and created again since the first send. A table
-/// with the same time as the token is kept, and a token without a time
-/// leaves out no table.
 /// The answer to a failed write. The service keeps the token of a send that a
 /// condition or a stored value cancelled: a later send with other parameters
 /// answers the mismatch, and one with the same parameters runs again. A
@@ -475,6 +471,37 @@ async fn keep_token_of_cancelled<S: extenddb_storage::DataEngine + ?Sized>(
     storage_err_to_dynamo(e)
 }
 
+/// The answer to an `ExecuteTransaction` that a stored value cancelled before
+/// it reached [`handle_compared_transact_write_items`]. Its token is kept under
+/// the fingerprint that call computes for `body` and `compared` (measured
+/// 2026-12-31: a later send with another statement answers the mismatch).
+pub(crate) async fn keep_token_of_cancelled_send(
+    ctx: &OperationContext,
+    body: &Value,
+    compared: Option<&Value>,
+    reasons: Vec<CancellationReason>,
+) -> DynamoDbError {
+    let e = extenddb_storage::error::StorageError::TransactionCanceled(reasons);
+    let Ok(input) = crate::read_body::<TransactWriteItemsInput>(body.clone()) else {
+        return storage_err_to_dynamo(e);
+    };
+    let token = input.client_request_token.as_deref();
+    let fingerprint = || {
+        compute_fingerprint(
+            compared.unwrap_or(body),
+            token.unwrap_or_default(),
+            input.return_consumed_capacity,
+            input.return_item_collection_metrics,
+            &ctx.limits,
+        )
+    };
+    keep_token_of_cancelled(&*ctx.storage, &ctx.account_id, token, fingerprint, e).await
+}
+
+/// Whether a replay leaves out a table: its catalog row is newer than the
+/// token, so it was deleted and created again since the first send. A table
+/// with the same time as the token is kept, and a token without a time
+/// leaves out no table.
 fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
     token_created.is_some_and(|token| table_created > token)
 }

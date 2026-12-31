@@ -13,13 +13,15 @@ mismatch. A send cancelled by a key that does not fit the key schema keeps no
 token, and a later send with other items commits.
 
 The answers and reads were measured against Amazon DynamoDB in us-east-1,
-client retries off, on 2026-12-29, two sends of each sequence. The tests run
+client retries off, on 2026-12-29 (the ExecuteTransaction cancelled by nesting
+on 2026-12-31), two sends of each sequence. The tests run
 against both Amazon DynamoDB and ExtendDB. They use the suite's client, which
 retries; every send is idempotent under its token, so a retry changes no answer.
 """
 
 from __future__ import annotations
 
+import os
 import uuid
 
 import pytest
@@ -33,6 +35,13 @@ MISMATCH_MESSAGE = (
     "within the idempotency window"
 )
 CANCELED = "TransactionCanceledException"
+
+# The MongoDB layer applies no item-size limit on updates, so an update the
+# service cancels for its size commits there (see test_item_size_at_limit.py).
+sized_updates_only = pytest.mark.skipif(
+    os.environ.get("EXTENDDB_TEST_BACKEND", "") == "mongodb",
+    reason="UpdateItem is unbounded on MongoDB; see docs/differences-from-dynamodb.md",
+)
 
 
 @pytest.fixture(scope="module")
@@ -217,8 +226,7 @@ def _keeps_no_token(client, table: str, token: str) -> None:
 def test_a_cancelled_send_whose_storage_write_fails_validation_keeps_its_token(
     dynamodb_client, table
 ):
-    # ADD of a number to a string, and an update past the item size limit
-    # through a stored attribute: both cancel with a ValidationError reason.
+    # ADD of a number to a string cancels with a ValidationError reason.
     pk = _seed(dynamodb_client, table)
     token = f"tok-{uuid.uuid4().hex}"
     exc = _cancelled_by(
@@ -230,6 +238,11 @@ def test_a_cancelled_send_whose_storage_write_fails_validation_keeps_its_token(
     ]
     _keeps_token(dynamodb_client, table, token)
 
+
+@sized_updates_only
+def test_an_update_past_the_size_limit_through_a_stored_attribute_keeps_its_token(
+    dynamodb_client, table
+):
     big = _seed(dynamodb_client, table, big={"S": "x" * (300 * 1024)})
     token = f"tok-{uuid.uuid4().hex}"
     exc = _cancelled_by(
@@ -254,6 +267,37 @@ def test_a_cancellation_by_nesting_keeps_its_token(dynamodb_client, table):
     _keeps_token(dynamodb_client, table, token)
 
 
+def test_an_execute_transaction_cancelled_by_nesting_keeps_its_token(
+    dynamodb_client, table
+):
+    pk = _seed(dynamodb_client, table)
+    token = f"tok-{uuid.uuid4().hex}"
+    deep = [
+        {
+            "Statement": f'UPDATE "{table}" SET d = ? WHERE pk = \'{pk}\'',
+            "Parameters": [_nest(32)],
+        }
+    ]
+    for _ in range(2):
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.execute_transaction(
+                TransactStatements=deep, ClientRequestToken=token
+            )
+        assert _code(exc) == CANCELED
+        assert [r["Code"] for r in exc.value.response["CancellationReasons"]] == [
+            "ValidationError"
+        ]
+    other = uuid.uuid4().hex
+    insert = [{"Statement": f"INSERT INTO \"{table}\" VALUE {{'pk': '{other}', 'v': 'x'}}"}]
+    with pytest.raises(ClientError) as exc:
+        dynamodb_client.execute_transaction(
+            TransactStatements=insert, ClientRequestToken=token
+        )
+    _assert_mismatch(exc)
+    assert _item(dynamodb_client, table, other) is None
+
+
+@sized_updates_only
 def test_an_update_sized_past_the_limit_by_its_statement_keeps_no_token(
     dynamodb_client, table
 ):

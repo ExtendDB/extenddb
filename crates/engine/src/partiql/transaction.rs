@@ -42,7 +42,9 @@ use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
 use crate::transact_get_items::transact_get;
-use crate::transact_write_items::handle_compared_transact_write_items;
+use crate::transact_write_items::{
+    handle_compared_transact_write_items, keep_token_of_cancelled_send,
+};
 use crate::{DispatchResult, OperationContext};
 
 use members::{build_write_member, check_exists_form, member_reason};
@@ -387,13 +389,11 @@ async fn run_write(
     if cancelled {
         return Err(cancellation(reasons));
     }
-    if item_depth::has_member_past_the_item_limit(parsed)
-        && let Some(reasons) =
-            item_depth::transaction_reasons(ctx, parsed, &transact_items, &is_insert).await?
-    {
-        return Err(cancellation(reasons));
-    }
-
+    let nesting = if item_depth::has_member_past_the_item_limit(parsed) {
+        item_depth::transaction_reasons(ctx, parsed, &transact_items, &is_insert).await?
+    } else {
+        None
+    };
     // The token is compared by the members in the form the service compares
     // the statements in (see `write::compared_member`).
     let token = body.get("ClientRequestToken").and_then(Value::as_str);
@@ -411,6 +411,11 @@ async fn run_write(
     }
     if let Some(rcc) = rcc {
         tbody["ReturnConsumedCapacity"] = json!(rcc);
+    }
+
+    // The service keeps the token of this cancellation (measured 2026-12-31).
+    if let Some(reasons) = nesting {
+        return Err(keep_token_of_cancelled_send(ctx, &tbody, compared.as_ref(), reasons).await);
     }
 
     match handle_compared_transact_write_items(tbody, compared, ctx, false).await {
