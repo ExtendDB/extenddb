@@ -87,7 +87,8 @@ fn table_name_of(resource: &str) -> &str {
 enum WhileDeleting {
     /// `ListTagsOfResource`: the table is listed until it is gone.
     Serve,
-    /// `TagResource` and `UntagResource`: refused as a table still in use.
+    /// `TagResource` and `UntagResource`: refused as a table still in use, unless
+    /// the handler then finds the call changes no tag and serves it.
     Refuse,
 }
 
@@ -301,7 +302,8 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
+/// deleted and the request changes a tag or names no tag. A request that
+/// changes no tag is served on such a table.
 /// Returns `ValidationException` if the resource ARN is empty or a tag key or
 /// value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -340,10 +342,12 @@ pub async fn handle_tag_resource(
             .list_tags(&input.resource_arn)
             .await
             .map_err(sanitize_storage_error)?;
-        let changes = input
-            .tags
-            .iter()
-            .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
+        // An empty list is not served: it keeps main's refusal (#1237 covers its own answer).
+        let changes = input.tags.is_empty()
+            || input
+                .tags
+                .iter()
+                .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
         if changes {
             return Err(refusal);
         }
@@ -371,7 +375,8 @@ pub async fn handle_tag_resource(
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
 /// Returns `ResourceInUseException` if the ARN names a table that is being
-/// deleted.
+/// deleted and the request changes a tag or names no tag. A request that
+/// changes no tag is served on such a table.
 /// Returns `ValidationException` if the resource ARN is empty or a tag key is
 /// outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -403,10 +408,12 @@ pub async fn handle_untag_resource(
                 .list_tags(&input.resource_arn)
                 .await
                 .map_err(sanitize_storage_error)?;
-            if input
-                .tag_keys
-                .iter()
-                .any(|k| held.iter().any(|h| &h.key == k))
+            // An empty list is not served: it keeps main's refusal (#1237 covers its own answer).
+            if input.tag_keys.is_empty()
+                || input
+                    .tag_keys
+                    .iter()
+                    .any(|k| held.iter().any(|h| &h.key == k))
             {
                 return Err(refusal);
             }

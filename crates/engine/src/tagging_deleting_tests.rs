@@ -130,6 +130,7 @@ async fn a_write_that_changes_no_tag_is_served_on_a_deleting_table() {
         ("UntagResource", untag(vec!["absent"]), true),
         ("UntagResource", untag(vec!["a", "b"]), true),
         ("UntagResource", untag(vec!["K1"]), true),
+        ("TagResource", tags(vec![tag("K1", "v1")]), false),
         ("TagResource", tags(vec![tag("k1", "V1")]), false),
         ("TagResource", tags(vec![tag("k1", "v1")]), true),
         ("TagResource", tags(vec![tag("k1", "other")]), false),
@@ -140,6 +141,8 @@ async fn a_write_that_changes_no_tag_is_served_on_a_deleting_table() {
             false,
         ),
         ("UntagResource", untag(vec!["k1"]), false),
+        ("TagResource", tags(vec![]), false),
+        ("UntagResource", untag(vec![]), false),
         ("UntagResource", untag(vec!["absent", "k1"]), false),
     ];
     for (op, body, expected) in rows {

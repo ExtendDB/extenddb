@@ -16,7 +16,7 @@ answers ``ResourceNotFoundException`` while ``DescribeTable`` still reads
 after ``DeleteTable``. ExtendDB serves them for the whole window.
 
 ``TagResource`` and ``UntagResource`` on the table ARN answer that same
-sentence in the window and ``ListTagsOfResource`` is served with the tags; on
+sentence in the window when they change a tag (a call that changes none is served with 200), and ``ListTagsOfResource`` is served with the tags; on
 the table's stream ARN all three are served (measured 2026-10-26). The
 table-ARN answers hold for the first 0.6 to 2.3 s after ``DeleteTable``
 returns; after that the service answers all three with
@@ -246,6 +246,7 @@ class TestDeletingWindowControlPlane:
             dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
             for tags in (
                 [{"Key": "k1", "Value": "other"}],
+                [{"Key": "K1", "Value": "v1"}],
                 [{"Key": "k1", "Value": "V1"}],
                 [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
             ):
