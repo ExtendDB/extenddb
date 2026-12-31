@@ -161,6 +161,14 @@ fn an_empty_attributes_to_get_is_listed_beside_an_empty_key() {
     assert_eq!(message("BatchGetItem", &input), want);
     let input = json!({ "RequestItems": { "abc": entry } });
     assert_eq!(message("BatchGetItem", &input), None);
+    // A read that fails with another error, here an enum value, is no
+    // serialization fault, so the gate still answers the empty key.
+    let input = json!({ "RequestItems": { "": { "Keys": [{ "pk": { "S": "a" } }] } },
+        "ReturnConsumedCapacity": "BAD" });
+    assert_eq!(
+        message("BatchGetItem", &input),
+        clauses(&[("RequestItems.", AT_LEAST_ONE)])
+    );
 }
 
 /// With no empty name the gate answers as before: a key over 1024 characters
