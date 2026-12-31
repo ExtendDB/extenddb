@@ -30,9 +30,11 @@ use crate::request_limits::Found;
 
 mod attribute_updates;
 mod expressions;
+mod key;
 
 pub use attribute_updates::check_older_form_attribute_updates;
 pub use expressions::check_older_form_expressions;
+pub use key::check_older_form_key;
 
 /// A member that the older form checks, or the members of the entries of a
 /// map member.
@@ -522,7 +524,7 @@ mod tests {
                 json!({"Expected": "x", "ExpressionAttributeValues": values}),
             ),
         ] {
-            body["TableName"] = json!("t");
+            body["TableName"] = json!("tbl");
             body[if op == "PutItem" { "Item" } else { "Key" }] = json!({"pk": {"S": "a"}});
             let answer = check_older_form_members(op, &body, &LimitsConfig::default());
             assert!(

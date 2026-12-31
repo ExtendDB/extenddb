@@ -280,18 +280,20 @@ NAMES = "ExpressionAttributeNames can only be specified when using expressions"
 
 
 @pytest.mark.parametrize(
-    ("action", "extra", "message"),
+    ("action", "extra", "message", "also"),
     [
-        ("ADD", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE),
-        ("DELETE", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE),
-        ("ADD", {"ExpressionAttributeNames": {"#a": "a"}}, "1 validation error detected: " + NAMES),
+        ("ADD", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE, None),
+        ("DELETE", {"ExpressionAttributeValues": {":s": {"S": "s"}}}, "1 validation error detected: " + USAGE, None),
+        ("ADD", {"ExpressionAttributeNames": {"#a": "a"}}, "1 validation error detected: " + NAMES, None),
+        # The service answers either text from one send to the next.
         ("ADD", {"AttributeUpdates": {"a": {"Action": "ADD", "Value": {"S": "s"}},
-                                      "b": {"Action": "PUT", "Value": {"N": "x"}}}}, TYPE_S["ADD"]),
+                                      "b": {"Action": "PUT", "Value": {"N": "x"}}}}, TYPE_S["ADD"],
+         "1 validation error detected: The parameter cannot be converted to a numeric value: x"),
     ],
 )
 @pytest.mark.parametrize("exists", [True, False])
 def test_the_type_check_comes_after_the_usage_checks_and_before_the_numbers(
-    dynamodb_client, table, action, extra, message, exists
+    dynamodb_client, table, action, extra, message, also, exists
 ):
     body = {
         "TableName": table if exists else missing(),
@@ -299,7 +301,9 @@ def test_the_type_check_comes_after_the_usage_checks_and_before_the_numbers(
         "AttributeUpdates": {"a": {"Action": action, "Value": {"S": "s"}}},
         **extra,
     }
-    assert answer(dynamodb_client, "UpdateItem", body) == (400, "ValidationException", message)
+    status, kind, got = answer(dynamodb_client, "UpdateItem", body)
+    assert (status, kind) == (400, "ValidationException")
+    assert got == message or (_is_real_dynamodb() and got == also)
 
 
 @pytest.mark.parametrize(
@@ -400,3 +404,52 @@ def test_a_wrong_type_beside_well_typed_members_is_a_serialization_fault(dynamod
     deep = {"pk": {"S": "a"}, "x": in_maps(63)}
     body = {"TableName": missing(), ("Item" if operation == "PutItem" else "Key"): deep, **extra}
     assert answer(dynamodb_client, operation, body)[:2] == (400, "SerializationException")
+
+
+LONG = "n" * 65536
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ({LONG: in_maps(63)}, NEST),
+        ({"\u00e9" * 32768: in_maps(64)}, NEST),
+        ({"pk": {"S": "a"}, LONG: in_maps(63)}, NEST),
+        ({"x": in_maps(63), LONG: {"S": "x"}}, NEST),
+        ({"pk": {"N": "abc"}, "x": in_maps(63)}, NEST),
+        ({LONG: {"S": "a"}, "x": in_maps(63)}, TOO_LARGE),
+        ({LONG: in_maps(62)}, "1 validation error detected: " + TOO_LARGE),
+    ],
+)
+@pytest.mark.parametrize("operation", ["DeleteItem", "UpdateItem"])
+def test_the_older_form_reads_the_key_one_attribute_at_a_time(dynamodb_client, operation, key, message):
+    body = {"TableName": missing(), "Key": key}
+    assert answer(dynamodb_client, operation, body) == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        ({"pk": {"S": "a"}, LONG: in_maps(63)}, NEST),
+        ({"pk": {"S": "a"}, LONG: {"S": "a"}, "x": in_maps(63)}, TOO_LARGE),
+    ],
+)
+def test_the_older_form_reads_the_item_one_attribute_at_a_time(dynamodb_client, item, message):
+    body = {"TableName": missing(), "Item": item}
+    assert answer(dynamodb_client, "PutItem", body) == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "DeleteItem"])
+def test_an_exists_text_in_the_older_form_is_read_as_a_boolean(dynamodb_client, operation):
+    member = "Item" if operation == "PutItem" else "Key"
+    body = {
+        "TableName": missing(),
+        member: {"pk": {"S": "a"}, "x": in_maps(63)},
+        "Expected": {"a": {"Exists": "false"}},
+        "ExpressionAttributeValues": {":s": {"S": "s"}},
+    }
+    assert answer(dynamodb_client, operation, body) == (
+        400,
+        "ValidationException",
+        "ExpressionAttributeValues can only be specified when using expressions: ConditionExpression is null",
+    )

@@ -826,16 +826,24 @@ async fn serve_request(
     let rerun_input = crate::index_read_rerun::input(operation, &input);
     let mut dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
-        None => {
-            extenddb_engine::dispatch_with_throttle_events(
-                operation,
-                input,
-                &ctx,
-                &state.server_addr,
-                &mut batch_throttle_events,
-            )
-            .await
-        }
+        // In the older form the key (the item on PutItem) is read one
+        // attribute at a time after authorization, as the engine reads it
+        // in the other form (see `extenddb_engine::check_older_form_key`).
+        None => match older
+            .then(|| extenddb_engine::check_older_form_key(operation, &input, &state.limits))
+        {
+            Some(Err(e)) => Err(e),
+            _ => {
+                extenddb_engine::dispatch_with_throttle_events(
+                    operation,
+                    input,
+                    &ctx,
+                    &state.server_addr,
+                    &mut batch_throttle_events,
+                )
+                .await
+            }
+        },
     };
     if let Some(input) = rerun_input
         && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
