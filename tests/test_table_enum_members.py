@@ -34,8 +34,8 @@ AttributeName. Each request went out twice with the same answer.
   After them and the throughput checks of the table, and ahead of the key
   schema, attribute definition, index, GSI throughput and stream checks, it
   refuses an SSESpecification whose members do not go together.
-  It reads an Enabled written as a string as the service reads one, and
-  records that boolean.
+  It reads an Enabled written as a string, and an Enabled that is absent or
+  null from the other members, as the service reads them.
 - UpdateTable refuses before it looks up the table. After a refused
   CreateTable no table exists. After a refused UpdateTable the table has no
   stream, and the same UpdateTable with ``NEW_IMAGE`` enables one.
@@ -428,6 +428,18 @@ ROWS += [
      _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
     ("ct-sse-aes256-key-enabled-string", "CreateTable",
      _sse(Enabled="true", SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
+    # An Enabled that is absent or null reads as true when SSEType or the key is
+    # named (measured 24 Dec 2026).
+    ("ct-sse-aes256-no-enabled", "CreateTable", _sse(SSEType="AES256"), AES256),
+    ("ct-sse-aes256-null-enabled", "CreateTable", _sse(Enabled=None, SSEType="AES256"),
+     AES256),
+    ("ct-sse-key-no-enabled", "CreateTable", _sse(KMSMasterKeyId=ALIAS), KMS_REQUIRED),
+    ("ct-sse-key-null-type-no-enabled", "CreateTable",
+     _sse(SSEType=None, KMSMasterKeyId=ALIAS), KMS_REQUIRED),
+    ("ct-sse-key-null-enabled", "CreateTable",
+     _sse(Enabled=None, KMSMasterKeyId=ALIAS), KMS_REQUIRED),
+    ("ct-sse-aes256-key-no-enabled", "CreateTable",
+     _sse(SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
     ("ct-sse-aes256-key-null", "CreateTable",
      _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=None), AES256),
     # The sentences come after the throughput checks of the table and ahead
@@ -734,13 +746,27 @@ def test_refused_update_leaves_existing_table_without_stream(
 
 
 # DynamoDB's CreateTable reads "TRUE" as true and "no" as false (measured 18
-# Dec 2026).
+# Dec 2026), and an absent or null Enabled from the other members.
 @pytest.mark.parametrize(
     ("spec", "expected"),
     [pytest.param({"Enabled": "TRUE", "SSEType": "KMS"}, ("ENABLED", "KMS"), id="true-kms"),
-     pytest.param({"Enabled": "no"}, None, id="no")],
+     pytest.param({"Enabled": "no"}, None, id="no"),
+     # An Enabled that is absent or null, read from the other members (measured
+     # 24 Dec 2026, each twice).
+     pytest.param({"SSEType": "KMS"}, ("ENABLED", "KMS"), id="kms-no-enabled"),
+     pytest.param({"SSEType": "KMS", "Enabled": None}, ("ENABLED", "KMS"),
+                  id="kms-null-enabled"),
+     pytest.param({"SSEType": "KMS", "KMSMasterKeyId": None}, ("ENABLED", "KMS"),
+                  id="kms-null-key"),
+     pytest.param({"SSEType": "KMS", "KMSMasterKeyId": "alias/aws/dynamodb"},
+                  ("ENABLED", "KMS"), id="kms-aws-key"),
+     pytest.param({}, None, id="empty"),
+     pytest.param({"Enabled": None}, None, id="null-enabled"),
+     pytest.param({"SSEType": None}, None, id="null-type"),
+     pytest.param({"Enabled": None, "SSEType": None, "KMSMasterKeyId": None}, None,
+                  id="all-null")],
 )
-def test_sse_enabled_string_creates_the_table(dynamodb_client, unique_table_name, post, spec,
+def test_sse_enabled_read_creates_the_table(dynamodb_client, unique_table_name, post, spec,
                                               expected):
     resp = post("CreateTable", {"TableName": unique_table_name, **PLAIN,
                                 "SSESpecification": spec})

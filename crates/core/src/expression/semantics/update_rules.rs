@@ -11,7 +11,7 @@ use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_path_refs_reserved, check_value_defined};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -75,9 +75,9 @@ struct Refs<'a> {
 }
 
 impl Refs<'_> {
-    /// Check `path` as `check_path_refs` does, with the reserved word rule.
+    /// See `check_path_refs_reserved`.
     fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
-        check_path_refs(
+        check_path_refs_reserved(
             path,
             self.list_index,
             self.maps,

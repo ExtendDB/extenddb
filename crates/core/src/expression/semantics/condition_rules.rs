@@ -16,7 +16,7 @@ use super::check_condition_call_name;
 use super::errors::{
     operand_count_err, operand_type_err, requires_document_path, validation, with_kind,
 };
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_path_refs_reserved, check_value_defined};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -35,7 +35,11 @@ use crate::types::AttributeValue;
 /// `attribute_type(attribute_exists(a), 'BOOL')` run, and
 /// `begins_with(s, attribute_exists(a))` names `begins_with` and BOOL), and
 /// refuses one in an expression a caller writes. The operand of `size` keeps
-/// the refusal (#1434).
+/// the refusal (#1434). With `reserved`, a bare reserved word in a path is
+/// one more fault of the walk, reported in written order, as in an update
+/// expression. A key condition is checked so (measured 2026-12-24: `pk =
+/// :nope AND name = :s` reports `:nope`, `size(:n) = :b AND name = :c` with
+/// an N `:n` reports `size`, `pk = :p AND #u.name = :s` reports `#u`).
 ///
 /// # Errors
 ///
@@ -44,121 +48,46 @@ use crate::types::AttributeValue;
 pub fn validate_condition_semantics(
     expr: &Expr,
     list_index: Option<&str>,
-    enforce_reserved: bool,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     function_operands: bool,
+    reserved: bool,
 ) -> Result<(), DynamoDbError> {
-    walk_condition(
-        expr,
-        list_index,
-        enforce_reserved,
-        maps,
-        kind,
-        function_operands,
-    )
+    walk_condition(expr, list_index, maps, kind, function_operands, reserved)
 }
 
 /// A node in boolean position: the root, or an operand of AND, OR, NOT.
 fn walk_condition(
     expr: &Expr,
     list_index: Option<&str>,
-    enforce_reserved: bool,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     function_operands: bool,
+    reserved: bool,
 ) -> Result<(), DynamoDbError> {
     match expr {
         Expr::And(l, r) | Expr::Or(l, r) => {
-            walk_condition(
-                l,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
-            walk_condition(
-                r,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )
+            walk_condition(l, list_index, maps, kind, function_operands, reserved)?;
+            walk_condition(r, list_index, maps, kind, function_operands, reserved)
         }
-        Expr::Not(inner) => walk_condition(
-            inner,
-            list_index,
-            enforce_reserved,
-            maps,
-            kind,
-            function_operands,
-        ),
+        Expr::Not(inner) => {
+            walk_condition(inner, list_index, maps, kind, function_operands, reserved)
+        }
         Expr::Compare { left, right, .. } => {
-            walk_condition_operand(
-                left,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
-            walk_condition_operand(
-                right,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
+            walk_condition_operand(left, list_index, maps, kind, function_operands, reserved)?;
+            walk_condition_operand(right, list_index, maps, kind, function_operands, reserved)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::Between { operand, low, high } => {
-            walk_condition_operand(
-                operand,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
-            walk_condition_operand(
-                low,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
-            walk_condition_operand(
-                high,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
+            walk_condition_operand(operand, list_index, maps, kind, function_operands, reserved)?;
+            walk_condition_operand(low, list_index, maps, kind, function_operands, reserved)?;
+            walk_condition_operand(high, list_index, maps, kind, function_operands, reserved)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::In { operand, list } => {
-            walk_condition_operand(
-                operand,
-                list_index,
-                enforce_reserved,
-                maps,
-                kind,
-                function_operands,
-            )?;
+            walk_condition_operand(operand, list_index, maps, kind, function_operands, reserved)?;
             for item in list {
-                walk_condition_operand(
-                    item,
-                    list_index,
-                    enforce_reserved,
-                    maps,
-                    kind,
-                    function_operands,
-                )?;
+                walk_condition_operand(item, list_index, maps, kind, function_operands, reserved)?;
             }
             if list.len() > MAX_IN_OPERANDS {
                 return Err(validation(kind, &too_many_in_operands(list.len())));
@@ -169,11 +98,11 @@ fn walk_condition(
             name,
             args,
             list_index,
-            enforce_reserved,
             maps,
             kind,
             false,
             function_operands,
+            reserved,
         ),
         // A bare path or placeholder in condition position is a syntax error
         // the grammar pass already reported; `Expected` desugaring never
@@ -212,13 +141,13 @@ fn walk_condition(
 fn walk_condition_operand(
     expr: &Expr,
     list_index: Option<&str>,
-    enforce_reserved: bool,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     function_operands: bool,
+    reserved: bool,
 ) -> Result<(), DynamoDbError> {
     match expr {
-        Expr::Path(path) => check_path_refs(path, list_index, maps, kind, enforce_reserved),
+        Expr::Path(path) => check_path_refs_reserved(path, list_index, maps, kind, reserved),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Function { name, args } => {
             let operand_position = !function_operands || name == "size";
@@ -226,11 +155,11 @@ fn walk_condition_operand(
                 name,
                 args,
                 list_index,
-                enforce_reserved,
                 maps,
                 kind,
                 operand_position,
                 function_operands,
+                reserved,
             )
         }
         _ => Ok(()),
@@ -282,20 +211,20 @@ fn walk_condition_function(
     name: &str,
     args: &[Expr],
     list_index: Option<&str>,
-    enforce_reserved: bool,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     operand_position: bool,
     function_operands: bool,
+    reserved: bool,
 ) -> Result<(), DynamoDbError> {
     for arg in args {
         walk_condition_operand(
             arg,
             list_index,
-            enforce_reserved,
             maps,
             kind,
             function_operands && name != "size",
+            reserved,
         )?;
     }
     check_condition_call_name(name, operand_position, kind)?;

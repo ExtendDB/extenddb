@@ -42,10 +42,10 @@ fn run(expr: &str, enforce: bool) -> String {
     let result = validate_condition_semantics(
         &parsed,
         list_index_out_of_range(&tokens),
-        enforce,
         &maps,
         ExpressionKind::Condition,
         false,
+        enforce,
     );
     match result {
         Ok(()) => "OK".to_owned(),

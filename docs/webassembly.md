@@ -65,8 +65,8 @@ to crates.io.
       table or index whose `CreateTable` set `WarmThroughput` units, with those
       units and `Status` `UPDATING`), and `DescribeTable` with `IndexStatus`
       `CREATING` for each vector index. Unless its handler refuses the request
-      first for another reason (a body that does not parse, or a request to
-      disable a time to live that is not enabled, for example), it answers
+      first for another reason (a body that does not parse, for example), it
+      answers
       `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`,
       `SearchVectors`, `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and
       `TransactWriteItems` on the table with `ResourceNotFoundException`
@@ -75,8 +75,12 @@ to crates.io.
       `ResourceInUseException` "Attempt to change a resource which is still in
       use: Table is being created: &lt;name&gt;", and a later `CreateTable` of
       the name with `ResourceInUseException` "Table already exists:
-      &lt;name&gt;"; `UpdateTimeToLive` with `ResourceInUseException` "Table
-      &lt;name&gt; is not in ACTIVE state"; and
+      &lt;name&gt;"; `UpdateTimeToLive` with `ResourceNotFoundException`
+      "Requested resource not found" for 2 s after the table's
+      `CreationDateTime`, and after that an enable with
+      `ResourceInUseException` "Attempt to change a resource which is still in
+      use: Table &lt;name&gt; is being created" and a disable with
+      `ValidationException` "TimeToLive is already disabled"; and
       `TagResource`, `UntagResource` and `ListTagsOfResource` on the table's
       ARN or its stream's with `ResourceNotFoundException` "Requested resource
       not found: ResourceArn: &lt;arn&gt; not found". Every other operation gets the
@@ -309,11 +313,16 @@ check refuses, the answer is for the first of them in that order. On
 **table names** answer also lists every other member's name outside the
 pattern and every member's name shorter than 3 or longer than 255
 characters, all in that order, up to the first ARN that the **table ARNs**
-check refuses. A member's name over 1024 characters changes that answer on
-both builds: it lists each such name alone, as "Value at
+check refuses. On both builds a `TransactWriteItems` with a
+`ClientRequestToken` outside 1 to 36 characters, a count of `TransactItems`
+outside 1 to 100, or a member's name that is empty or over 1024 characters
+gets another answer instead: one message that lists those faults, the token
+first, then the count, then each such name as "Value at
 'TransactItems.&lt;n&gt;.member.&lt;Op&gt;.TableName' failed to satisfy constraint:
-Member must have length less than or equal to 1024", with `<n>` counted from 0
-and `<Op>` written as the request writes it.
+Member must have length greater than or equal to 1" or "... less than or equal
+to 1024", with `<n>` counted from 0 and `<Op>` written as the request writes
+it, at most ten clauses. A member of another JSON type in that request gets
+`SerializationException` instead.
 Three rows read a placeholder from elsewhere:
 the `ListBackups` row of **table ARNs** takes `<name>` from the ARN's
 `table/<name>` resource, **GetRecords iterator scope** takes `<value>` from the
