@@ -240,6 +240,7 @@ fn parse_attempt_into(
         nesting: Nesting::new(inline),
         operators: 0,
         value_operators: 0,
+        sets_within_operator_limit: 0,
         value_start: 0,
         open_operators: 0,
         operator_refusals: 0,
@@ -331,6 +332,9 @@ struct Parser {
     /// The operators of the SET values read so far (see
     /// [`Parser::count_value_operator`]).
     value_operators: usize,
+    /// How many SET assignments were read while `value_operators` was within
+    /// its limit (see [`crate::partiql::ast::UpdateStatement::sets_within_operator_limit`]).
+    sets_within_operator_limit: usize,
     /// The operators of the SET values before the one being read (see
     /// [`Parser::note_arithmetic`]).
     value_start: usize,
