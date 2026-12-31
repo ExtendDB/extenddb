@@ -35,11 +35,11 @@ pub(crate) fn is_placeholder_ident(rest: &str) -> bool {
 /// The too-long message carries `; size of key: N` for both maps: measured
 /// 2026-10-25 (us-east-1) on PutItem, Scan and Query for
 /// `ExpressionAttributeValues` as well as `ExpressionAttributeNames`.
-pub(crate) fn validate_placeholder_key(
-    key: &str,
-    prefix: char,
-    field_name: &str,
-) -> Result<(), String> {
+///
+/// # Errors
+///
+/// Returns the service's text for a key that is too long or malformed.
+pub fn validate_placeholder_key(key: &str, prefix: char, field_name: &str) -> Result<(), String> {
     if key.len() > MAX_PLACEHOLDER_KEY_BYTES {
         return Err(format!(
             "{field_name} contains invalid key: The expression attribute map \

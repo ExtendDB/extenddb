@@ -90,10 +90,9 @@ class TestAttributeUpdatesBeforeTheLookup:
     @pytest.mark.parametrize("updates,message", ATTRIBUTE_UPDATES)
     @pytest.mark.parametrize("exists", [False, True])
     def test_value_fault(self, raw_client, target, updates, message, exists):
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
-            raw_client.update_item(
-                TableName=target(exists), Key=KEY, AttributeUpdates=updates
-            )
+            raw_client.update_item(TableName=name, Key=KEY, AttributeUpdates=updates)
         assert_validation(exc.value, message)
 
     @pytest.mark.parametrize("exists", [False, True])
@@ -108,9 +107,10 @@ class TestAttributeUpdatesBeforeTheLookup:
 
     @pytest.mark.parametrize("exists", [False, True])
     def test_comes_ahead_of_the_expected_number(self, raw_client, target, exists):
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
             raw_client.update_item(
-                TableName=target(exists),
+                TableName=name,
                 Key=KEY,
                 AttributeUpdates=put({"N": "aux"}),
                 Expected={"a": {"Value": {"N": "expx"}}},
@@ -119,9 +119,10 @@ class TestAttributeUpdatesBeforeTheLookup:
 
     @pytest.mark.parametrize("exists", [False, True])
     def test_comes_ahead_of_the_expected_number_for_a_deep_value(self, raw_client, target, exists):
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
             raw_client.update_item(
-                TableName=target(exists),
+                TableName=name,
                 Key=KEY,
                 AttributeUpdates=put(deep(33, {"S": "x"})),
                 Expected={"a": {"Value": {"N": "expx"}}},
@@ -157,18 +158,32 @@ class TestAttributeUpdatesBeforeTheLookup:
     )
     @pytest.mark.parametrize("updates", [put({"N": "bob"}), put(deep(32, {"S": "x"})), put({"N": "1"}) | {"c": {"Action": "FOO", "Value": {"N": "1"}}}])
     def test_usage_and_placeholder_values_come_first(self, raw_client, target, updates, extra, message, exists):
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
-            raw_client.update_item(TableName=target(exists), Key=KEY, AttributeUpdates=updates, **extra)
+            raw_client.update_item(TableName=name, Key=KEY, AttributeUpdates=updates, **extra)
         assert_validation(exc.value, message)
 
     @pytest.mark.parametrize("exists", [False, True])
-    def test_the_first_bad_value_by_name_wins(self, raw_client, target, exists):
-        # The service names either value across sends (aa 3 of 4, bb 1 of 4,
-        # 2026-12-28); this pins ExtendDB's own choice of the first by name.
+    def test_either_bad_value_is_named(self, raw_client, target, exists):
+        # The service names either value across sends (aa 3 of 8, bb 5 of 8,
+        # 2026-12-29). The unit tests pin ExtendDB's choice of the first by name.
         updates = {"b": {"Action": "PUT", "Value": {"N": "bb"}}, "a": {"Action": "PUT", "Value": {"N": "aa"}}}
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
-            raw_client.update_item(TableName=target(exists), Key=KEY, AttributeUpdates=updates)
-        assert_validation(exc.value, NUMERIC + "aa")
+            raw_client.update_item(TableName=name, Key=KEY, AttributeUpdates=updates)
+        assert exc.value.response["Error"]["Message"] in (NUMERIC + "aa", NUMERIC + "bb")
+
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_either_bad_action_is_named(self, raw_client, target, exists):
+        # The service named FOO on one send and BAR on the other (2026-12-31).
+        updates = {"a": {"Action": "FOO", "Value": {"N": "1"}}, "b": {"Action": "BAR", "Value": {"N": "1"}}}
+        name = target(exists)
+        with pytest.raises(ClientError) as exc:
+            raw_client.update_item(TableName=name, Key=KEY, AttributeUpdates=updates)
+        assert exc.value.response["Error"]["Message"] in (
+            ACTION_FOO.replace(".b.", ".a."),
+            ACTION_FOO.replace("FOO", "BAR"),
+        )
 
 
 def single_write(client, op: str, table: str, values: dict) -> None:
@@ -211,6 +226,10 @@ PLACEHOLDER_KEYS = [
     ({"w": W, ":v": {"S": "x", "N": "bob"}}, KEY_W_BARE),
     ({"w": W, ":v": {"L": [{}]}}, KEY_W_BARE),
     ({"w": W, ":e": {}, ":v": {"N": "bob"}}, KEY_W_BARE),
+    ({"w": W, ":e": {"SS": [None]}, ":v": {"N": "bob"}}, KEY_W_BARE),
+    ({"w": W, ":v": {"B": "!!!"}}, KEY_W),
+    ({"w": W, ":b": {"B": "!!!"}, ":v": {"N": "bob"}}, NUMERIC + "bob"),
+    ({":v": deep(33, {"N": "bob"})}, NUMERIC + "bob"),
     (
         {":" + "k" * 260: W},
         PREFIX
@@ -224,6 +243,31 @@ class TestPlaceholderKeyFault:
     @pytest.mark.parametrize("op", ["put_item", "delete_item", "update_item"])
     @pytest.mark.parametrize("exists", [False, True])
     def test_key_fault(self, raw_client, target, op, values, message, exists):
+        name = target(exists)
         with pytest.raises(ClientError) as exc:
-            single_write(raw_client, op, target(exists), values)
+            single_write(raw_client, op, name, values)
         assert_validation(exc.value, message)
+
+    @pytest.mark.parametrize(
+        "other,fault",
+        [
+            ({"SS": []}, "An string set  may not be empty"),
+            ({"SS": ["a", "a"]}, 'Input collection ["a", "a"] contains duplicates.'),
+            ({"NULL": False}, "Null attribute value types must have the value of true"),
+        ],
+    )
+    @pytest.mark.parametrize("op", ["put_item", "delete_item", "update_item"])
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_a_refused_value_keeps_the_number_ahead_of_the_key(
+        self, raw_client, target, op, other, fault, exists
+    ):
+        # The service answers the number of :v or the fault of :e (2026-12-31,
+        # #3032); ExtendDB answers the number.
+        name = target(exists)
+        with pytest.raises(ClientError) as exc:
+            single_write(raw_client, op, name, {"w": W, ":e": other, ":v": {"N": "bob"}})
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] in (
+            NUMERIC + "bob",
+            PREFIX + "One or more parameter values were invalid: " + fault,
+        )

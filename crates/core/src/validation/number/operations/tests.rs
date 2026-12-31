@@ -607,11 +607,12 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // A BatchWriteItem put item holding both a 33-level value and a number
     // the service cannot read answers the nesting message, whichever comes
     // first in the item (measured 2026-10-27, the same on both sends). The
-    // PutItem and DeleteItem condition values answer it too at 33 wrappers,
-    // the order they answered before this check; the service answered the
-    // nesting on one send and the number on the other there. At 32 wrappers
-    // they answer the number: the handlers check that depth after the table
-    // lookup and a condition path (measured 2026-12-14).
+    // PutItem and DeleteItem condition values are visited in name order, each
+    // number ahead of its own depth: here `:d` sorts first, so it answers the
+    // nesting. The service answered the nesting on one send and the number
+    // on the other for this request. At 32 wrappers they answer the number:
+    // the handlers check that depth after the table lookup and a condition
+    // path (measured 2026-12-14).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
@@ -628,6 +629,23 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
         refused(put_item_values(&condition(33))),
         format!("1 validation error detected: {NESTING}")
     );
+    // One value of 33 wrappers around a number the service cannot read
+    // answers the number (measured 2026-12-31, PutItem and DeleteItem, twice).
+    let mut one = json!({"N": "bob"});
+    for _ in 0..33 {
+        one = json!({"L": [one]});
+    }
+    let single = put(json!({
+        "TableName": "t",
+        "Item": {"pk": {"S": "a"}},
+        "ConditionExpression": "n = :v",
+        "ExpressionAttributeValues": {":v": one},
+    }));
+    assert_eq!(
+        refused(put_item_values(&single)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
+
     let values = condition(32);
     assert_eq!(
         refused(put_item_values(&values)),
