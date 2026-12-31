@@ -47,7 +47,9 @@ pub(crate) mod unreadable;
 use condition_values::validate_condition_value_numbers;
 pub(crate) use typed_read::read_input;
 use unreadable::has_null_name;
-pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+pub(crate) use unreadable::{
+    readable_for_read_error, readable_for_shape_check, unreadable, unreadable_value_checks,
+};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";

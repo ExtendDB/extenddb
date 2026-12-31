@@ -160,3 +160,23 @@ fn a_null_in_a_condition_member_is_no_shape_fault() {
         assert_eq!(serialization(scan(&body)), STRING_LIMIT, "{body}");
     }
 }
+
+#[test]
+fn an_unreadable_key_or_filter_value_stays_the_answer_ahead_of_a_later_value_fault() {
+    let query_alone = json!({"TableName": "t", "ExclusiveStartKey": {"pk": {"S": null}}});
+    let query_both = json!({"TableName": "t", "ExclusiveStartKey": {"pk": {"S": null}},
+        "ExpressionAttributeValues": {":a": {"NS": []}}});
+    assert_eq!(
+        format!("{:?}", query(&query_both)),
+        format!("{:?}", query(&query_alone))
+    );
+    let scan_alone = json!({"TableName": "t",
+        "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+    let scan_both = json!({"TableName": "t",
+        "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]},
+                       "b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"SS": ["a", "a"]}]}}});
+    assert_eq!(
+        format!("{:?}", scan(&scan_both)),
+        format!("{:?}", scan(&scan_alone))
+    );
+}

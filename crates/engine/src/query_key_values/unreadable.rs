@@ -59,9 +59,23 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// `{"L": [null, {"B": "!!"}]}`, and `{"S": 5, "X": "1"}` and `{"S": 5, "N":
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
 pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
-    if attribute_values(body).into_iter().any(unreadable) {
+    readable_members(body, &SHAPE_MEMBERS)
+}
+
+/// `body` for the error of the typed read: only `ExpressionAttributeValues`
+/// and `KeyConditions` are rewritten, so an unreadable `ExclusiveStartKey`,
+/// `QueryFilter` or `ScanFilter` value keeps its own error ahead of a later
+/// value fault (measured 2026-12-31: `{"S": null}` in `ExclusiveStartKey`
+/// ahead of an empty `NS` answers `The provided starting key is invalid`).
+pub(crate) fn readable_for_read_error(body: &Value) -> Cow<'_, Value> {
+    readable_members(body, &ERROR_MEMBERS)
+}
+
+/// `body` with the parts of the listed members the service cannot read replaced.
+fn readable_members<'a>(body: &'a Value, names: &[&str]) -> Cow<'a, Value> {
+    if attribute_values(body, names).into_iter().any(unreadable) {
         let mut body = body.clone();
-        attribute_values_mut(&mut body)
+        attribute_values_mut(&mut body, names)
             .into_iter()
             .for_each(make_readable);
         Cow::Owned(body)
@@ -76,9 +90,12 @@ pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
 /// `ScanFilter` entry. The service reads a null in each as it does in
 /// `ExpressionAttributeValues` (see [`attribute_values_mut`] for the mutable
 /// twin).
-fn attribute_values(body: &Value) -> Vec<&Value> {
+fn attribute_values<'a>(body: &'a Value, names: &[&str]) -> Vec<&'a Value> {
     let mut out: Vec<&Value> = Vec::new();
-    for name in ["ExpressionAttributeValues", "ExclusiveStartKey"] {
+    for name in names
+        .iter()
+        .filter(|name| !CONDITION_MEMBERS.contains(name))
+    {
         out.extend(
             body.get(name)
                 .and_then(Value::as_object)
@@ -86,7 +103,7 @@ fn attribute_values(body: &Value) -> Vec<&Value> {
                 .flat_map(Map::values),
         );
     }
-    for name in CONDITION_MEMBERS {
+    for name in names.iter().filter(|name| CONDITION_MEMBERS.contains(name)) {
         for entry in body
             .get(name)
             .and_then(Value::as_object)
@@ -102,12 +119,15 @@ fn attribute_values(body: &Value) -> Vec<&Value> {
 }
 
 /// The members [`attribute_values`] lists, mutable.
-fn attribute_values_mut(body: &mut Value) -> Vec<&mut Value> {
+fn attribute_values_mut<'a>(body: &'a mut Value, names: &[&str]) -> Vec<&'a mut Value> {
     let Some(members) = body.as_object_mut() else {
         return Vec::new();
     };
     let mut out: Vec<&mut Value> = Vec::new();
     for (name, member) in members {
+        if !names.contains(&name.as_str()) {
+            continue;
+        }
         let Some(map) = member.as_object_mut() else {
             continue;
         };
@@ -128,6 +148,18 @@ fn attribute_values_mut(body: &mut Value) -> Vec<&mut Value> {
 
 /// The `Query` and `Scan` members whose entries hold an `AttributeValueList`.
 const CONDITION_MEMBERS: [&str; 3] = ["KeyConditions", "QueryFilter", "ScanFilter"];
+
+/// The members [`readable_for_shape_check`] rewrites.
+const SHAPE_MEMBERS: [&str; 5] = [
+    "ExpressionAttributeValues",
+    "ExclusiveStartKey",
+    "KeyConditions",
+    "QueryFilter",
+    "ScanFilter",
+];
+
+/// The members [`readable_for_read_error`] rewrites.
+const ERROR_MEMBERS: [&str; 2] = ["ExpressionAttributeValues", "KeyConditions"];
 
 /// Replace each part of `value` the service cannot read as one type, in the
 /// value and in the values an `L` or `M` holds. A null, or an object with no
