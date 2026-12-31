@@ -355,6 +355,8 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
         || msg.contains("AttributeValue has more than one datatypes set")
         || msg.contains("parameter values were invalid")
         || extenddb_core::serde_helpers::is_null_member_refusal(&msg)
+        || extenddb_core::serde_helpers::is_number_refusal(&msg)
+        || msg == extenddb_core::serde_helpers::EMPTY_NAME
     {
         DynamoDbError::ValidationException(msg)
     } else {
@@ -367,7 +369,9 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
 pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T, serde_json::Error> {
-    extenddb_core::types::read_request(|| serde_json::from_value(body))
+    extenddb_core::types::read_request(|| {
+        extenddb_core::deferred_refusal::read_deferring(|| serde_json::from_value(body))
+    })
 }
 
 /// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.

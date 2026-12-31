@@ -3,8 +3,8 @@
 
 """Where a JSON null member is refused beside other faults of the request.
 
-Each row went to DynamoDB in us-east-1 on 2026-12-28, twice, with the same
-answer both times, on a table keyed on ``pk`` (S) HASH and ``sk`` (S) RANGE.
+Each row went to DynamoDB in us-east-1 on 2026-12-28 or 2026-12-31, twice, with
+the same answer both times, on a table keyed on ``pk`` (S) HASH and ``sk`` (S) RANGE.
 A shape fault (a value of the wrong JSON type, a ``B`` text that does not
 decode) is answered ahead of a null. A null start key member is named ahead
 of every other start key fault, the first null in the order of a Java
@@ -36,11 +36,38 @@ MIX = (
     "Can not use both expression and non-expression parameters in the same request: "
     "Non-expression parameters: {AttributesToGet} Expression parameters: {ProjectionExpression}"
 )
+EMPTY_START_KEY = (
+    "The provided starting key is invalid: Supplied AttributeValue is empty, "
+    "must contain exactly one of the supported datatypes"
+)
+EMPTY_VALUE = "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
+DUPLICATES = "One or more parameter values were invalid: Input collection [a, a] contains duplicates."
+NUMBER = "The parameter cannot be converted to a numeric value: "
+DIGITS = "Attempting to store more than 38 significant digits in a Number"
+LIMIT_ZERO = (
+    "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1"
+)
+CONDITIONAL_OPERATOR = (
+    "1 validation error detected: Value 'NOPE' at 'conditionalOperator' failed to satisfy "
+    "constraint: Member must satisfy enum value set: [OR, AND]"
+)
+COMPARISON_OPERATOR = (
+    "1 validation error detected: Value 'NOPE' at 'scanFilter.pk.member.comparisonOperator' "
+    "failed to satisfy constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, "
+    "NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+)
+TOTAL_SEGMENTS = (
+    "1 validation error detected: Value '0' at 'totalSegments' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1"
+)
 # The service quotes its own rendering of the whole map, so the rows check the start.
 MAP_KEYS = "1 validation error detected: Value "
 ABSENT = "extenddb-absent-null-member-order"
 S = {"S": "k"}
 KEY = {"pk": S, "sk": S}
+NULL_VALUE = {":v": None}
+NULL_ITEM = {"pk": S, "sk": None}
 KEY_CONDITIONS = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}
 ORDER = {"KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": {"S": "ord"}}}
 
@@ -117,6 +144,57 @@ ROWS = [
     ("put-three-nulls-hash-order", "PutItem", {"Item": {**KEY, "aa": None, "zz": None, "m": None}}, "ValidationException", f"{NULL}: aa is null"),
     ("update-two-null-values-hash-order", "UpdateItem", {"Key": KEY, "UpdateExpression": "SET a = :a, b = :p", "ExpressionAttributeValues": {":a": None, ":p": None}}, "ValidationException", value(":p")),
     ("get-null-range-key", "GetItem", {"Key": {"pk": S, "sk": None}}, "ValidationException", f"{NULL}: sk is null"),
+    # A walk names the first member in hash order that is null or refused: a value fault or a bad number counts.
+    ("start-key-empty-value-ahead-of-null", "Scan", {"ExclusiveStartKey": {"a": {}, "b": None}}, "ValidationException", EMPTY_START_KEY),
+    ("start-key-empty-range-value-ahead-of-null", "Scan", {"ExclusiveStartKey": {"sk": {}, "zz": None}}, "ValidationException", EMPTY_START_KEY),
+    ("start-key-duplicates-ahead-of-null", "Scan", {"ExclusiveStartKey": {"z": {"SS": ["a", "a"]}, "k": None}}, "ValidationException", DUPLICATES),
+    ("start-key-bad-number-ahead-of-null", "Query", {**ORDER, "ExclusiveStartKey": {"pk": S, "sk": {"N": "x"}, "zz": None}}, "ValidationException", NUMBER + "x"),
+    ("item-bad-number-ahead-of-null", "PutItem", {"Item": {"k": None, "z": {"N": "bob"}}}, "ValidationException", NUMBER + "bob"),
+    ("key-bad-number-ahead-of-null", "GetItem", {"Key": {"k": None, "z": {"N": "bob"}}}, "ValidationException", NUMBER + "bob"),
+    ("item-long-number-ahead-of-null", "PutItem", {"Item": {"k": None, "z": {"N": "1" * 50}}}, "ValidationException", DIGITS),
+    ("item-bad-number-in-list-ahead-of-null", "PutItem", {"Item": {"a": None, "zz": {"L": [{"N": "x"}]}}}, "ValidationException", NUMBER + "x"),
+    ("item-bad-number-set-after-null", "PutItem", {"Item": {"zz": None, "a": {"NS": ["x"]}}}, "ValidationException", f"{NULL}: zz is null"),
+    ("key-bad-number-after-null", "GetItem", {"Key": {"pk": {"N": "bob"}, "zz": None}}, "ValidationException", f"{NULL}: zz is null"),
+    ("value-bad-number-ahead-of-null", "PutItem", {"Item": KEY, "ConditionExpression": "pk = :z AND pk = :k", "ExpressionAttributeValues": {":z": {"N": "bob"}, ":k": None}}, "ValidationException", f"ExpressionAttributeValues contains invalid value: {NUMBER}bob for key :z"),
+    ("item-empty-value-ahead-of-null", "PutItem", {"Item": {**KEY, "a": {}, "b": None}}, "ValidationException", EMPTY_VALUE),
+    ("key-empty-value-ahead-of-null", "GetItem", {"Key": {**KEY, "a": {}, "b": None}}, "ValidationException", EMPTY_VALUE),
+    # A value of the wrong JSON type anywhere in the body is a shape fault ahead of a null.
+    ("batch-write-wrong-type-after-null", "BatchWriteItem", {"RequestItems": {"@T": [{"PutRequest": {"Item": {"a": None}}}, {"PutRequest": {"Item": {"pk": {"S": 1}}}}]}}, "SerializationException", None),
+    ("transact-write-wrong-type-after-null", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": "@T", "Item": {"a": None}}}, {"Put": {"TableName": "@T", "Item": {"pk": {"S": 1}}}}]}, "SerializationException", None),
+    ("item-null-ahead-of-wrong-return-values", "PutItem", {"Item": {"a": None}, "ReturnValues": 5}, "SerializationException", None),
+    ("key-null-ahead-of-wrong-table-name", "GetItem", {"Key": {"pk": None}, "TableName": 5}, "SerializationException", None),
+    ("item-null-ahead-of-wrong-value-type", "PutItem", {"Item": {"pk": None}, "ExpressionAttributeValues": {":a": {"S": 1}}, "ConditionExpression": "pk = :a"}, "SerializationException", None),
+    ("value-wrong-type-ahead-of-item-null", "PutItem", {"ExpressionAttributeValues": {":a": {"S": 1}}, "ConditionExpression": "pk = :a", "Item": {"pk": None}}, "SerializationException", None),
+    ("start-key-null-ahead-of-wrong-limit", "Scan", {"ExclusiveStartKey": {"pk": None}, "Limit": "x"}, "SerializationException", None),
+    ("value-null-beside-unpadded-b", "PutItem", {"Item": KEY, "ConditionExpression": "pk = :a AND pk = :b", "ExpressionAttributeValues": {":a": None, ":b": {"B": "YQ"}}}, "SerializationException", None),
+    ("value-unpadded-b-beside-null", "PutItem", {"Item": KEY, "ConditionExpression": "pk = :a AND pk = :b", "ExpressionAttributeValues": {":b": {"B": "YQ"}, ":a": None}}, "SerializationException", None),
+    # Between two members, the answer does not depend on the order they are written in.
+    ("update-value-null-written-ahead-of-key-null", "UpdateItem", {"ExpressionAttributeValues": NULL_VALUE, "UpdateExpression": "SET a = :v", "Key": {"pk": None}}, "ValidationException", f"{NULL}: pk is null"),
+    ("put-value-null-written-ahead-of-item-null", "PutItem", {"ExpressionAttributeValues": NULL_VALUE, "ConditionExpression": "pk = :v", "Item": {"pk": None}}, "ValidationException", f"{NULL}: pk is null"),
+    ("put-empty-value-written-ahead-of-item-null", "PutItem", {"ExpressionAttributeValues": {":v": {}}, "ConditionExpression": "pk = :v", "Item": {"pk": None}}, "ValidationException", f"{NULL}: pk is null"),
+    ("scan-value-null-ahead-of-start-key-null", "Scan", {"FilterExpression": "pk = :v", "ExpressionAttributeValues": NULL_VALUE, "ExclusiveStartKey": {"pk": None}}, "ValidationException", start_key("pk")),
+    ("scan-start-key-null-ahead-of-value-null", "Scan", {"ExclusiveStartKey": {"pk": None}, "FilterExpression": "pk = :v", "ExpressionAttributeValues": NULL_VALUE}, "ValidationException", start_key("pk")),
+    ("query-value-null-ahead-of-start-key-null", "Query", {"KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": NULL_VALUE, "ExclusiveStartKey": {"pk": None}}, "ValidationException", start_key("pk")),
+    ("batch-get-empty-name-ahead-of-key-null", "BatchGetItem", {"RequestItems": {"@T": {"Keys": [{"pk": None}], "AttributesToGet": [""]}}}, "ValidationException", EMPTY_NAME),
+    ("batch-get-null-name-written-ahead-of-key-null", "BatchGetItem", {"RequestItems": {"@T": {"AttributesToGet": [None], "Keys": [{"pk": None}]}}}, "ValidationException", EMPTY_NAME),
+    ("batch-get-key-null", "BatchGetItem", {"RequestItems": {"@T": {"Keys": [{"pk": None}]}}}, "ValidationException", f"{NULL}: pk is null"),
+    ("transact-put-both-nulls", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": "@T", "Item": NULL_ITEM, "ConditionExpression": "pk <> :v", "ExpressionAttributeValues": NULL_VALUE}}]}, "ValidationException", value(":v")),
+    ("transact-put-both-nulls-values-first", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": "@T", "ConditionExpression": "pk <> :v", "ExpressionAttributeValues": NULL_VALUE, "Item": NULL_ITEM}}]}, "ValidationException", value(":v")),
+    ("transact-update-both-nulls", "TransactWriteItems", {"TransactItems": [{"Update": {"TableName": "@T", "Key": NULL_ITEM, "UpdateExpression": "SET a = :v", "ExpressionAttributeValues": NULL_VALUE}}]}, "ValidationException", value(":v")),
+    ("transact-delete-both-nulls", "TransactWriteItems", {"TransactItems": [{"Delete": {"TableName": "@T", "Key": NULL_ITEM, "ConditionExpression": "pk <> :v", "ExpressionAttributeValues": NULL_VALUE}}]}, "ValidationException", value(":v")),
+    ("transact-condition-check-both-nulls", "TransactWriteItems", {"TransactItems": [{"ConditionCheck": {"TableName": "@T", "Key": NULL_ITEM, "ConditionExpression": "attribute_exists(pk)", "ExpressionAttributeValues": NULL_VALUE}}]}, "ValidationException", value(":v")),
+    ("transact-first-member-item-null-ahead-of-second-value-null", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": "@T", "Item": NULL_ITEM}}, {"Put": {"TableName": "@T", "Item": KEY, "ConditionExpression": "pk <> :v", "ExpressionAttributeValues": NULL_VALUE}}]}, "ValidationException", f"{NULL}: sk is null"),
+    ("transact-first-member-value-null-ahead-of-second-item-null", "TransactWriteItems", {"TransactItems": [{"Put": {"TableName": "@T", "Item": KEY, "ConditionExpression": "pk <> :v", "ExpressionAttributeValues": NULL_VALUE}}, {"Put": {"TableName": "@T", "Item": NULL_ITEM}}]}, "ValidationException", value(":v")),
+    # A null AttributesToGet name makes a Scan read its other members in another form.
+    ("scan-null-name-limit-zero", "Scan", {"AttributesToGet": [None], "Limit": 0}, "ValidationException", LIMIT_ZERO),
+    ("scan-null-name-conditional-operator", "Scan", {"AttributesToGet": [None], "ConditionalOperator": "NOPE", "ScanFilter": KEY_CONDITIONS}, "ValidationException", CONDITIONAL_OPERATOR),
+    ("scan-null-name-comparison-operator", "Scan", {"AttributesToGet": [None], "ScanFilter": {"pk": {"ComparisonOperator": "NOPE", "AttributeValueList": [S]}}}, "ValidationException", COMPARISON_OPERATOR),
+    ("scan-null-name-total-segments-zero", "Scan", {"AttributesToGet": [None], "TotalSegments": 0}, "ValidationException", TOTAL_SEGMENTS),
+    ("scan-null-name-segment", "Scan", {"AttributesToGet": [None], "TotalSegments": 2, "Segment": 5}, "ValidationException", EMPTY_NAME),
+    ("query-null-name-limit-zero", "Query", {"KeyConditions": KEY_CONDITIONS, "AttributesToGet": [None], "Limit": 0}, "ValidationException", LIMIT_ZERO),
+    # An empty name comes ahead of an unused ExpressionAttributeNames, and a Scan's `Select`.
+    ("get-empty-name-ahead-of-unused-names", "GetItem", {"Key": KEY, "AttributesToGet": [""], "ExpressionAttributeNames": {"#a": "a"}}, "ValidationException", EMPTY_NAME),
+    ("scan-empty-name-ahead-of-select", "Scan", {"AttributesToGet": [""], "Select": "NOPE"}, "ValidationException", EMPTY_NAME),
 ]
 
 

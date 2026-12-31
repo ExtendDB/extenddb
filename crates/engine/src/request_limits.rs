@@ -433,9 +433,11 @@ pub(crate) fn raw_checks(
 /// the body of an item operation: an owned body is moved into it, and a
 /// borrowed one is read in place.
 pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, DynamoDbError> {
-    read_request(|| match body {
-        Cow::Owned(body) => serde_json::from_value(body),
-        Cow::Borrowed(body) => T::deserialize(body),
+    read_request(|| {
+        extenddb_core::deferred_refusal::read_deferring(|| match body {
+            Cow::Owned(body) => serde_json::from_value(body),
+            Cow::Borrowed(body) => T::deserialize(body),
+        })
     })
     .map_err(crate::deserialize_error)
 }

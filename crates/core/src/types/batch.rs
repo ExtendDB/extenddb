@@ -35,7 +35,7 @@ pub struct KeysAndAttributes {
     #[serde(
         rename = "AttributesToGet",
         default,
-        deserialize_with = "crate::serde_helpers::deserialize_attributes_to_get"
+        deserialize_with = "crate::serde_helpers::deserialize_batch_attributes_to_get"
     )]
     pub attributes_to_get: Option<Vec<String>>,
 }

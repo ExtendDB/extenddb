@@ -209,6 +209,9 @@ pub(crate) fn unreadable_value_checks(
              greater than or equal to 1"
         ));
     }
+    if crate::query_key_values::has_null_attribute_name(body) {
+        violations.extend(null_name_violations(body));
+    }
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(
@@ -220,6 +223,16 @@ pub(crate) fn unreadable_value_checks(
 
     validate_parameter_mix(body)?;
     validate_name_keys(body)?;
+
+    // A null start key member is named ahead of every entry of
+    // `ExpressionAttributeValues`, in either member order (measured
+    // 2026-12-31, us-east-1).
+    if let Some(fault) = start_key_fault(body)
+        && matches!(&fault, DynamoDbError::ValidationException(text)
+            if extenddb_core::serde_helpers::is_null_member_refusal(text))
+    {
+        return Err(fault);
+    }
 
     // The values the service cannot read first, in the order it walks the map
     // (see [`hash_map_order`]). Beside a null name, the values it can read
@@ -344,6 +357,49 @@ fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
         Err(fault) => Err(fault),
         Ok(_) => Ok(()),
     }
+}
+
+/// The clauses a body with a null `AttributesToGet` name adds to the enum and
+/// `Limit` violations, in the form the service gives a body it reads that
+/// way: the value in the text of a `TotalSegments` below 1, a
+/// `ConditionalOperator` that is not `OR` or `AND`, and a `ComparisonOperator`
+/// of a `ScanFilter` or `QueryFilter` entry that is not one of the operators
+/// (measured 2026-12-31, us-east-1, each body twice; an empty name in the
+/// list gets the usual texts of these members instead).
+fn null_name_violations(body: &Value) -> Vec<String> {
+    let mut violations: Vec<String> = enum_violation(
+        body,
+        "ConditionalOperator",
+        "conditionalOperator",
+        &["OR", "AND"],
+    )
+    .into_iter()
+    .collect();
+    if let Some(total) = body.get("TotalSegments").and_then(Value::as_i64)
+        && total < 1
+    {
+        violations.push(format!(
+            "Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have \
+             value greater than or equal to 1"
+        ));
+    }
+    for (field, api_name) in [("ScanFilter", "scanFilter"), ("QueryFilter", "queryFilter")] {
+        let Some(filter) = body.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        for (attribute, condition) in hash_map_order(filter) {
+            if let Some(operator) = condition.get("ComparisonOperator").and_then(Value::as_str)
+                && !crate::older_form::COMPARISON_OPERATORS.contains(&operator)
+            {
+                violations.push(format!(
+                    "Value '{operator}' at '{api_name}.{attribute}.member.comparisonOperator' \
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::COMPARISON_OPERATORS)
+                ));
+            }
+        }
+    }
+    violations
 }
 
 /// The enum violation clause for `field` when the body holds a string that is

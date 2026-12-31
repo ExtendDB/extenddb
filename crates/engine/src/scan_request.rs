@@ -87,7 +87,9 @@ pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
-    validate_ranges(body)?;
+    // A body with a null `AttributesToGet` name gets the `Limit` and
+    // `TotalSegments` texts of the null form (see `unreadable_value_checks`).
+    validate_ranges(body, crate::query_key_values::has_null_attribute_name(body))?;
 
     let values = body
         .get("ExpressionAttributeValues")
@@ -208,10 +210,11 @@ fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
 /// The range constraints on `Limit`, `Segment` and `TotalSegments`, the first
 /// fault in that order. `Limit` answers [`LIMIT_BELOW_ONE`], the text `Query`
 /// uses. `Segment` and `TotalSegments` keep the texts of the previous release.
-fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
+fn validate_ranges(body: &Value, null_form: bool) -> Result<(), DynamoDbError> {
     let get = |field: &str| body.get(field).and_then(Value::as_i64);
     if let Some(limit) = get("Limit")
         && limit < 1
+        && !null_form
     {
         return Err(DynamoDbError::ValidationException(
             LIMIT_BELOW_ONE.to_owned(),
@@ -230,7 +233,7 @@ fn validate_ranges(body: &Value) -> Result<(), DynamoDbError> {
         }
     }
     if let Some(total) = get("TotalSegments") {
-        if total < 1 {
+        if total < 1 && !null_form {
             return Err(DynamoDbError::ValidationException(
                 "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
             ));

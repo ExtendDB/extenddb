@@ -40,7 +40,7 @@ pub struct TransactGet {
     /// Primary key of the item to retrieve.
     #[serde(
         rename = "Key",
-        deserialize_with = "crate::serde_helpers::deserialize_item"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_item"
     )]
     pub key: Item,
     /// Table name.
@@ -101,16 +101,32 @@ pub struct TransactWriteItemsInput {
 #[serde(deny_unknown_fields)]
 pub struct TransactWriteItem {
     /// Condition check (no mutation).
-    #[serde(rename = "ConditionCheck")]
+    #[serde(
+        rename = "ConditionCheck",
+        default,
+        deserialize_with = "crate::deferred_refusal::element"
+    )]
     pub condition_check: Option<TransactConditionCheck>,
     /// Put operation.
-    #[serde(rename = "Put")]
+    #[serde(
+        rename = "Put",
+        default,
+        deserialize_with = "crate::deferred_refusal::element"
+    )]
     pub put: Option<TransactPut>,
     /// Delete operation.
-    #[serde(rename = "Delete")]
+    #[serde(
+        rename = "Delete",
+        default,
+        deserialize_with = "crate::deferred_refusal::element"
+    )]
     pub delete: Option<TransactDelete>,
     /// Update operation.
-    #[serde(rename = "Update")]
+    #[serde(
+        rename = "Update",
+        default,
+        deserialize_with = "crate::deferred_refusal::element"
+    )]
     pub update: Option<TransactUpdate>,
 }
 
@@ -121,7 +137,7 @@ pub struct TransactConditionCheck {
     /// Primary key of the item to check.
     #[serde(
         rename = "Key",
-        deserialize_with = "crate::serde_helpers::deserialize_item"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_item"
     )]
     pub key: Item,
     /// Table name.
@@ -156,7 +172,7 @@ pub struct TransactPut {
     /// The item to write.
     #[serde(
         rename = "Item",
-        deserialize_with = "crate::serde_helpers::deserialize_item"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_item"
     )]
     pub item: Item,
     /// Table name.
@@ -191,7 +207,7 @@ pub struct TransactDelete {
     /// Primary key of the item to delete.
     #[serde(
         rename = "Key",
-        deserialize_with = "crate::serde_helpers::deserialize_item"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_item"
     )]
     pub key: Item,
     /// Table name.
@@ -226,7 +242,7 @@ pub struct TransactUpdate {
     /// Primary key of the item to update.
     #[serde(
         rename = "Key",
-        deserialize_with = "crate::serde_helpers::deserialize_item"
+        deserialize_with = "crate::serde_helpers::deserialize_transact_item"
     )]
     pub key: Item,
     /// Table name.
