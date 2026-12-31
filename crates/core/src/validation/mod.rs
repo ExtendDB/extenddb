@@ -216,55 +216,9 @@ mod index_name_tests;
 mod index_key_arithmetic_tests;
 
 /// The length bounds of an attribute name in a `KeySchema` or
-/// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
-
-/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
-/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
-/// `DynamoDB` lists them: the key schema of each global secondary index, the
-/// table's key schema, the attribute definitions, then the key schema of
-/// each local secondary index. These members have no pattern. The length is
-/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
-/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
-/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
-///
-/// Only `CreateTable` calls this. A restore does not, so that the backup of
-/// a table that an earlier release created with a longer name still
-/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
-/// it either, although `DynamoDB` refuses such a name in both (#2271).
-///
-/// # Errors
-///
-/// `ValidationException` with one clause per name outside the bounds, up to
-/// 10 (`CLAUSE_LIMIT`).
-pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    fn push_keys<'a>(
-        members: &mut Vec<(&'a str, String)>,
-        prefix: &str,
-        schema: &'a [KeySchemaElement],
-    ) {
-        members.extend(schema.iter().enumerate().map(|(n, key)| {
-            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
-            (key.attribute_name.as_str(), path)
-        }));
-    }
-    let mut members = Vec::new();
-    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &gsi.key_schema);
-    }
-    push_keys(&mut members, "", &input.key_schema);
-    for (n, definition) in input.attribute_definitions.iter().enumerate() {
-        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
-        members.push((definition.attribute_name.as_str(), path));
-    }
-    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &lsi.key_schema);
-    }
-    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
-}
+/// `AttributeDefinitions` member, in characters. `CreateTable` checks them
+/// with its other member constraints, in the engine.
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 #[cfg(test)]
 mod key_attribute_name_length_tests;
@@ -286,14 +240,16 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except five, which
+/// It applies the rules of [`validate_create_table`] except six, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
 /// restore: the projection limit of a vector index (`CreateTable` and
 /// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
 /// it), the one that refuses a key schema naming an attribute twice
 /// (1.0.0's `CreateTable` accepted three such global secondary index rows
 /// and an `UpdateTable` index `Create` accepted them too; the table's own
-/// repeated-name rule is skipped as well), a name defined twice in
+/// repeated-name rule is skipped as well), the one that
+/// refuses an index key schema whose HASH and RANGE elements name one
+/// attribute (#1073), a name defined twice in
 /// `AttributeDefinitions`, a key schema with more keys than there are
 /// definitions, and the count of its vector indexes in the budget of
 /// projected attributes and in the count of global secondary indexes, which
@@ -403,29 +359,25 @@ fn validate_create_table_definition_with(
         validate_distinct_key_attributes(&input.key_schema)?;
         validate_unique_attribute_definitions(&input.attribute_definitions)?;
     }
-    // Order of the new rule, from rows measured against the service
-    // (us-east-1, 2026-12-05 and 2026-12-08): the table's billing check is
-    // in `validate_create_table_constraints`, which runs first. The table's
-    // own rule runs above, ahead of the duplicate definition check and the
-    // shape checks of `validate_key_schema`. Each index follows in
-    // turn, and an index whose key schema repeats a name answers the rule
-    // before its own shape checks. A GSI runs its billing checks first, then
-    // the table's key definitions, then the rule. An LSI runs no billing
-    // check: it runs the table's key definitions, then the rule. LSIs are
-    // checked before GSIs. A provisioned GSI with no throughput
+    // The repeated-name rule, as measured against the service (us-east-1,
+    // 2026-12-05 and 2026-12-08): the table's billing check is in
+    // `validate_create_table_constraints`, which runs first. The table's own
+    // rule runs above, ahead of the duplicate definition check and the shape
+    // checks of `validate_key_schema`. Each index follows in turn (see
+    // below), and an index whose key schema repeats a name answers the rule
+    // before its own shape checks. A provisioned GSI with no throughput
     // (`gsi_throughput`, measured 2026-12-09) answers before its own repeated
     // name, as it does before that index's other faults; the rule of an
-    // earlier GSI or of an LSI still answers first. The other definition
-    // checks, and the shape checks of an index that does not repeat a name,
-    // keep main's place. The GSI billing check stays before the attribute
-    // definition checks, as measured on 2026-12-05 (2 of 2). Main always
-    // checked the definitions first; this branch moves the billing check ahead.
+    // earlier GSI or of an LSI still answers first.
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_index_lists_not_empty(input, limits, !recorded)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    // The service checks the LSIs, then the GSIs, each index in turn, after
-    // an empty GSI key schema (a member constraint). Measured 2026-12-29, two
-    // sends each, recorded in `tests/test_create_table_index_fault_order.py`.
+    // After an empty GSI key schema (a member constraint), the service
+    // checks the table's key definitions and the LSIs, then the GSIs, each
+    // index in turn; a GSI's billing check is the first of its own faults.
+    // So the table's key definitions and every LSI fault answer before the
+    // billing check of any GSI. Measured 2026-12-29, two sends each, recorded
+    // in `tests/test_create_table_index_fault_order.py`.
     validate_empty_gsi_key_schema(input, !recorded)?;
     validate_local_index_faults(input, limits, !recorded)?;
     validate_global_index_faults(
@@ -546,16 +498,19 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 #[cfg(test)]
 mod empty_index_list_tests;
 #[cfg(test)]
+mod hash_and_range_tests;
+#[cfg(test)]
 mod index_fault_order_tests;
 #[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
-/// indexes in the order the service reports them, before any GSI fault but
-/// an empty GSI key schema: their count, a table without a range key, then
-/// each LSI in turn with its key schema, an undefined key, a name an earlier
-/// LSI has, and its projection (measured 2026-12-29). The service also
-/// reports them before an empty `GlobalSecondaryIndexes` list.
+/// indexes, before any GSI fault but an empty GSI key schema: their count, a
+/// table without a range key, then each LSI in turn with its key schema, an
+/// undefined key, a name an earlier LSI has, and its projection (measured
+/// 2026-12-29). Inside one LSI the service answers an undefined key before
+/// the key schema shape, which this order does not follow (#1493). The
+/// service also reports them before an empty `GlobalSecondaryIndexes` list.
 fn validate_local_index_faults(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -601,6 +556,8 @@ fn validate_empty_gsi_key_schema(
 /// throughput on an on-demand table, its key schema, an undefined key, a name
 /// an LSI or an earlier GSI has, and its projection (measured 2026-12-29; the
 /// throughput place as measured for an on-demand table on 2026-12-28).
+/// Inside one GSI the service answers an undefined key before the key schema
+/// shape, which this order does not follow (#1493).
 fn validate_global_index_faults(
     input: &CreateTableInput,
     gsis: &[crate::types::GsiInput],
@@ -1496,7 +1453,7 @@ fn validate_key_schema(
     {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         return Err(DynamoDbError::ValidationException(
-            "Second KeySchemaElement is not a RANGE type".to_owned(),
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
         ));
     }
     Ok(())
@@ -1561,11 +1518,20 @@ fn validate_gsi_key_schema_list(
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     for gsi in gsis {
-        // The caller has checked this index's billing and the table's key
-        // definitions, which the service answers first.
+        // The caller has checked the faults of the LSIs and this index's
+        // billing, which the service answers first.
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the faults of the
+        // LSIs and of each earlier GSI, this index's billing, and rule 1 of
+        // `key_definitions.rs` on this index (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
+        {
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            return Err(refusal);
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
@@ -1596,6 +1562,14 @@ fn validate_lsi_key_schema(
     // answers first.
     if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
         validate_distinct_key_attributes(&lsi.key_schema)?;
+    }
+    // A HASH and a RANGE on one name answers after the LSI count, a table
+    // with no range key, and the faults of each earlier LSI (measured
+    // 2026-12-24), which the caller has checked.
+    if refuse_repeated_key_attribute
+        && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
+    {
+        return Err(refusal);
     }
     match lsi.key_schema.as_slice() {
         [hash, range] => {

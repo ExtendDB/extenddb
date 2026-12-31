@@ -15,7 +15,7 @@
 //! in `row12`. The other tests follow from those rules and were not
 //! measured: the `${?}` and `${$}` escapes, `NotResource` in a `2008-10-17`
 //! or no-`Version` document, the default form in a condition value, and the
-//! boundary, session policy and `explicit_deny_matches_arc` paths.
+//! boundary, session policy and `deny_source_arc` paths.
 
 use super::*;
 
@@ -303,7 +303,7 @@ fn session_policy_expands_resource_variable() {
 }
 
 #[test]
-fn explicit_deny_matches_arc_expands_resource_variable() {
+fn deny_source_arc_expands_resource_variable() {
     use std::sync::Arc;
     let p: Vec<Arc<PolicyDocument>> =
         allow_all_deny_get(Some("2012-10-17"), "Resource", "${aws:PrincipalTag/team}")
@@ -311,7 +311,7 @@ fn explicit_deny_matches_arc_expands_resource_variable() {
             .map(Arc::new)
             .collect();
     let deny_on = |target: &str, ctx: &Ctx| {
-        explicit_deny_matches_arc(&p, None, None, "dynamodb:GetItem", &table(target), ctx)
+        deny_source_arc(&p, None, None, "dynamodb:GetItem", &table(target), ctx).explicit
     };
     assert!(deny_on("blue", &team_blue()));
     assert!(!deny_on("red", &team_blue()));

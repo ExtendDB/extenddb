@@ -25,14 +25,21 @@
 //! outside the multi-part table key preview. After the table's shape checks it runs rule 4
 //! on the table's key schema, then rules 1 and 4 on each LSI's and each GSI's
 //! in turn, each after that index's shape checks. The service checks each
-//! index's definitions before that index's shape (measured 2026-11-25), so a
-//! request with both faults in one index gets the shape sentence here. A restore runs `CreateTable`'s checks without rules 1
-//! and 3, which earlier releases did not apply (`validate_recorded_table`).
+//! index's definitions before that index's shape (measured 2026-11-25, #1493),
+//! so a request with both faults in one index gets the shape sentence here. A
+//! restore runs `CreateTable`'s checks without rules 1, 2 on an index key
+//! schema and 3, which earlier releases did not apply
+//! (`validate_recorded_table`).
 //!
 //! A key schema that names one attribute in two elements, other than a HASH
 //! and RANGE pair, gets `The KeySchema contains multiple key attributes with
 //! the same name` (`key_attribute_names.rs`, #1509) after rule 1 of a table
-//! or GSI key schema and before rule 4. On an `UpdateTable` GSI `Create` it also comes before rule
+//! or GSI key schema and before rule 4. `CreateTable` runs rule 2 on each
+//! index key schema too. An LSI's rule answers after the table's key
+//! definitions, the LSI count, the table's range key check and the faults of
+//! each earlier LSI. A GSI's rule answers after the faults of every LSI and
+//! of each earlier GSI, its own billing check and rule 1 (measured
+//! 2026-12-24). On an `UpdateTable` GSI `Create` it also comes before rule
 //! 3 (measured 2026-11-25 and 2026-12-13).
 
 use std::collections::HashSet;

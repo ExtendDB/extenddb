@@ -27,9 +27,11 @@
 //!   reports before the local secondary index faults and the GSIs listed
 //!   before this one.
 //! - After the faults of the local secondary indexes, in this order: their
-//!   count, a table without a range key, then each LSI in turn with its key
-//!   schema, an undefined key, a name an earlier LSI has, and its projection
-//!   (the order among them measured on 2026-12-29). A key attribute named twice in an LSI answers
+//!   count, a table without a range key, then each LSI in turn with its
+//!   faults (the order among them measured on 2026-12-29). ExtendDB checks an
+//!   LSI's key schema shape, an undefined key, a name an earlier LSI has, and
+//!   its projection. The service answers an undefined key before the key
+//!   schema shape (#1493). A key attribute named twice in an LSI answers
 //!   before its key schema checks (measured on 2026-12-08, recorded in
 //!   `tests/test_key_schema_repeated_attribute.py`). On 2026-12-10, beside a
 //!   GSI without throughput, an LSI `[pk HASH, pk HASH]` got the repeated-name
@@ -41,9 +43,11 @@
 //!   before the LSI key schema check as well as before the throughput
 //!   sentence. Its place against the other faults in this list is not
 //!   measured.
-//! - After the faults of each GSI listed before it, index by index: its key
-//!   schema shape, an undefined key, a name an LSI or an earlier GSI has
-//!   (measured on 2026-12-29, 2 of 2 each), and its projection. A key
+//! - After the faults of each GSI listed before it, index by index (measured
+//!   on 2026-12-29, 2 of 2 each). ExtendDB checks its key schema shape, an
+//!   undefined key, a name an LSI or an earlier GSI has, and its projection;
+//!   the service answers an undefined key before the key schema shape
+//!   (#1493). A key
 //!   attribute named twice in such a GSI answers before this sentence
 //!   (measured on 2026-12-10,
 //!   with a GSI whose key schema is two HASH elements of one name, a valid GSI
