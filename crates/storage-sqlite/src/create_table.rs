@@ -842,6 +842,7 @@ impl SqliteEngine {
             // decision about whether create must report it, rather than silently
             // defaulting. Sites that legitimately opt out still use the spread.
             vector_indexes: vector_index_descs,
+            deleting_since: None,
         })
     }
 }

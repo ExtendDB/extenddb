@@ -64,11 +64,11 @@ impl Fixture {
 }
 
 /// The storage TTL write during the window lands on the catalog document. The
-/// engine handler refuses a change on a `DELETING` table first; this write
-/// serves a mark that lands after that check. A CREATING
-/// table keeps `TableNotActive`, ExtendDB's current answer: the service
-/// answers `ResourceNotFoundException` for a CREATING table (measured
-/// 2026-11-20).
+/// engine handler serves a change in the first moments of the window and
+/// refuses it after; this write serves both that change and a mark that lands
+/// after the handler's check. A CREATING table keeps `TableNotActive`; the
+/// engine turns it into the service's answer for the table's age and kind
+/// (#1455).
 #[tokio::test]
 async fn update_ttl_during_the_window_is_served() {
     let Some(f) = Fixture::new().await else {

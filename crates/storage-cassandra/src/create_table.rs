@@ -786,6 +786,7 @@ impl CassandraEngine {
             // Derived by the engine from the record; see core.
             warm_throughput: None,
             warm_throughput_record: warm_record,
+            deleting_since: None,
         };
         Ok((description, heartbeat))
     }

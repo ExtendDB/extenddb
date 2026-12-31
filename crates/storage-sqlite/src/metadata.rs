@@ -158,11 +158,11 @@ impl MetadataEngine for SqliteEngine {
             // D1: every writer holds the engine write lock.
             let _writer = self.write_lock.lock().await;
             let ttl_val: Option<&str> = if enabled { Some(&attribute_name) } else { None };
-            // DELETING is admitted beside ACTIVE: the engine refuses a change on
-            // a DELETING table before this write, so the write reaches such a row
-            // only when DeleteTable marked it after that check. It lands on the
-            // catalog row the delete then removes. The other non-ACTIVE statuses
-            // keep their refusal.
+            // DELETING is admitted beside ACTIVE: the engine serves a change in the first
+            // moments of the window and refuses it after, so the write reaches such a row
+            // then, or when DeleteTable marked it after the engine's check. It lands on the
+            // catalog row the delete then removes. The other non-ACTIVE statuses keep their
+            // refusal.
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = ?, ttl_index_ready = 0 \
                  WHERE account_id = ? AND table_name = ? \

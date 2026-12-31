@@ -134,10 +134,9 @@ async fn update_ttl_in_the_window_checks_the_state_then_refuses_a_change() {
 
 /// The same enable on a table in another status gets that status's answer,
 /// never the `DELETING` refusal: the refusal keys on `DELETING` alone. ACTIVE
-/// is served; CREATING keeps the storage refusal it had before the change.
+/// is served; a CREATING table less than 2 s old answers as a missing one.
 #[tokio::test]
 async fn update_ttl_in_another_status_is_not_the_deleting_refusal() {
-    let not_active = format!("Table {TABLE} is not in ACTIVE state");
     for status in ["ACTIVE", "CREATING"] {
         let engine = engine_with_table(false, status).await;
         let got = extenddb_engine::handle_update_time_to_live(
@@ -151,10 +150,58 @@ async fn update_ttl_in_another_status_is_not_the_deleting_refusal() {
                 out["TimeToLiveSpecification"],
                 json!({"Enabled": true, "AttributeName": "ttl"})
             ),
-            ("CREATING", Err(DynamoDbError::ResourceInUseException(m))) => {
-                assert_eq!(m, not_active);
-            }
+            ("CREATING", Err(DynamoDbError::ResourceNotFoundException(_))) => {}
             (_, other) => panic!("{status}: {other:?}"),
         }
     }
+}
+
+/// Mark `TABLE`'s `DELETING` row as marked `ago` seconds back: with the
+/// control-plane delay of 0 the removal is due at the mark.
+async fn marked_ago(engine: &SqliteEngine, ago: u32) {
+    sqlx::query(
+        "UPDATE tables SET status_transition_at = \
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) WHERE table_name = ?",
+    )
+    .bind(format!("-{ago} seconds"))
+    .bind(TABLE)
+    .execute(&engine.pool)
+    .await
+    .expect("set the mark time");
+}
+
+/// A change sent in the first moments of the window is served, as the
+/// service served an enable 0.1, 0.5 and 1.0 s after `DeleteTable` (measured
+/// 2026-12-31, two tables each). The TTL is then enabled, so a second enable
+/// gets the state check. The same change 5 s after the mark is refused.
+#[tokio::test]
+async fn update_ttl_in_the_first_moments_of_the_window_is_served() {
+    let send = |engine: SqliteEngine, enabled: bool| async move {
+        extenddb_engine::handle_update_time_to_live(
+            json!({"TableName": TABLE,
+                   "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
+            &context(&engine),
+        )
+        .await
+    };
+    let engine = engine_with_table(false, "DELETING").await;
+    marked_ago(&engine, 0).await;
+    let out = send(engine.clone(), true)
+        .await
+        .expect("served at the mark");
+    assert_eq!(
+        out["TimeToLiveSpecification"],
+        json!({"Enabled": true, "AttributeName": "ttl"})
+    );
+    match send(engine.clone(), true).await {
+        Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, ALREADY_ENABLED),
+        other => panic!("second enable: {other:?}"),
+    }
+    marked_ago(&engine, 5).await;
+    match send(engine.clone(), false).await {
+        Err(DynamoDbError::ResourceInUseException(m)) => assert_eq!(m, IN_USE),
+        other => panic!("disable 5 s after the mark: {other:?}"),
+    }
+    let ttl = engine.describe_ttl(ACCOUNT, TABLE).await.expect("describe");
+    assert_eq!(ttl.time_to_live_status, TimeToLiveStatus::Enabled);
 }

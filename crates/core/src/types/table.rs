@@ -919,6 +919,11 @@ impl TableDescription {
             // answer after a raise (measured in us-east-1 on 2026-11-19).
             // DescribeTable while DELETING is not measured and answers alike.
             self.provisioned_throughput.last_increase_date_time = None;
+            // After a decrease, DeleteTable's answer and DescribeTable while
+            // DELETING have no `LastDecreaseDateTime` and count none
+            // (measured in us-east-1 on 2026-11-19 and 2026-12-31).
+            self.provisioned_throughput.last_decrease_date_time = None;
+            self.provisioned_throughput.number_of_decreases_today = 0;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
@@ -1070,6 +1075,11 @@ pub struct TableDescription {
     /// wire member; see [`super::WarmThroughputRecord`]. Nothing acts on it.
     #[serde(skip)]
     pub warm_throughput_record: Option<super::WarmThroughputRecord>,
+    /// When `DeleteTable` marked the table `DELETING`, in seconds since the
+    /// epoch, for `UpdateTimeToLive`. Not a wire member. `None` on a table
+    /// that is not `DELETING` and where the backend does not record it.
+    #[serde(skip)]
+    pub deleting_since: Option<f64>,
 }
 
 /// Details of a restore reported on the restored table's description.

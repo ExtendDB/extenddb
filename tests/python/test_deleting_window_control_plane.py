@@ -16,7 +16,7 @@ answers ``ResourceNotFoundException`` while ``DescribeTable`` still reads
 after ``DeleteTable``. ExtendDB serves them for the whole window.
 
 ``TagResource`` and ``UntagResource`` on the table ARN answer that same
-sentence in the window and ``ListTagsOfResource`` is served with the tags; on
+sentence in the window when they change a tag (a call that changes none is served with 200), and ``ListTagsOfResource`` is served with the tags; on
 the table's stream ARN all three are served (measured 2026-10-26). The
 table-ARN answers hold for the first 0.6 to 2.3 s after ``DeleteTable``
 returns; after that the service answers all three with
@@ -26,13 +26,13 @@ returns; after that the service answers all three with
 first answer after ``DeleteTable``. ``DescribeTimeToLive`` answers
 ``ValidationException`` ``Cannot describe time to live while table is in
 DELETING state: Current table state is DELETING`` (measured 2026-10-25).
-``UpdateTimeToLive`` runs its TTL state checks, then refuses a change with
-``ResourceInUseException`` ``Attempt to change a resource which is still in
-use: Table <name> is being deleted``. The service serves such a change for a
-short time after ``DeleteTable`` returns, which ended between 0.0 and 2.5 s in
-the measured windows, and the windows lasted 3.9 s or more (measured
-2026-12-28), so that test waits 2.6 s on the service and sends the change
-first.
+``UpdateTimeToLive`` runs its TTL state checks. It serves a change sent right
+after ``DeleteTable`` returns (measured 2026-12-31, six tables) and refuses one
+later with ``ResourceInUseException`` ``Attempt to change a resource which is
+still in use: Table <name> is being deleted``. The first refusal came between
+0.76 and 2.44 s and the windows lasted 3.9 s or more (measured 2026-12-28 and
+2026-12-29), so the refusal test waits 3.0 s on both targets and sends the
+change first.
 
 Against the service these tests run on its natural window. Against ExtendDB on
 PostgreSQL the window is held open the way a slow reader would hold it: an
@@ -231,6 +231,45 @@ class TestDeletingWindowControlPlane:
                 _delete_table_after_tag_write(dynamodb_client, name)
         wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
+    def test_tag_writes_that_change_no_tag_are_served(self, dynamodb_client, is_extenddb):
+        """In the first seconds of the window the service answers 200 to an UntagResource of a key
+        the table does not carry (8 of 8 calls) and to a TagResource of a pair it holds (2 of 2),
+        and ResourceInUseException to a call that changes a tag (measured in us-east-1 on
+        2026-11-20 and again on 2026-12-24, each row on four tables, including the mixed rows
+        and the key case rows). The served rows go first and the table is its own, so a run
+        against the service meets them inside the window."""
+        name = unique_name("del-window")
+        lock = _open_window(dynamodb_client, is_extenddb, name)
+        deleted = False
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            _delete_table_after_tag_write(dynamodb_client, name)
+            deleted = True
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent"])
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["K1"])
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            for tags in (
+                [{"Key": "k1", "Value": "other"}],
+                [{"Key": "K1", "Value": "v1"}],
+                [{"Key": "k1", "Value": "V1"}],
+                [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
+            ):
+                with pytest.raises(ClientError) as exc:
+                    dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags)
+                _assert_in_use(exc.value, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent", "k1"])
+            _assert_in_use(exc.value, name)
+            listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
+            assert listed == [{"Key": "k1", "Value": "v1"}]
+        finally:
+            if lock is not None:
+                lock.release()
+            if not deleted:
+                _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
 
 class TestDeletingWindowDataPlane:
     def test_data_plane_is_served_until_the_table_is_gone(self, dynamodb_client, is_extenddb):
@@ -351,6 +390,24 @@ WINDOW_ROWS = [
         id="describe-ttl",
     ),
     pytest.param(
+        False,
+        [],
+        [
+            (
+                "update_time_to_live",
+                {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
+                {"TimeToLiveSpecification": _TTL_ON},
+            ),
+            (
+                "update_time_to_live",
+                {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
+                ("ValidationException", "TimeToLive is already enabled"),
+            ),
+            ("describe_time_to_live", {"TableName": "{name}"}, _DESCRIBE_TTL_REFUSED),
+        ],
+        id="update-ttl",
+    ),
+    pytest.param(
         True,
         [],
         [("tag_resource", {"ResourceArn": "{stream}", "Tags": _STREAM_TAG}, {})],
@@ -409,8 +466,8 @@ def _run_step(dynamodb_client, step, values: dict) -> None:
 
 class TestDeletingWindowTimeToLiveAndStreamTags:
     """``DescribeTimeToLive`` is refused during the window and
-    ``UpdateTimeToLive`` refuses a change. The table's stream ARN is a
-    resource of its own: both tag writes and the read are served on it, where
+    ``UpdateTimeToLive`` serves a change at once and refuses one later. The
+    table's stream ARN is a resource of its own: both tag writes and the read are served on it, where
     the table ARN refuses the writes (``TestDeletingWindowControlPlane``). A
     stream ARN whose label names no stream is ``ResourceNotFoundException``.
     ``DescribeTimeToLive`` on a ``CREATING`` table is refused with the same
@@ -443,15 +500,15 @@ class TestDeletingWindowTimeToLiveAndStreamTags:
         wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
     def test_update_ttl_in_the_window(self, dynamodb_client, is_extenddb):
-        """The state check answers first, then a change is refused."""
+        """3.0 s into the window a change is refused and the state check still
+        answers."""
         name = unique_name("del-window")
         lock = _open_window(dynamodb_client, is_extenddb, name, stream=False)
         deleted = False
         try:
             _delete_table_after_tag_write(dynamodb_client, name)
             deleted = True
-            if not is_extenddb:
-                time.sleep(2.6)
+            time.sleep(3.0)
             values = {"name": name}
             for step in [
                 (
