@@ -159,7 +159,8 @@ async fn update_table_during_the_window_is_table_being_deleted() {
 
 /// An UpdateTable that read the row ACTIVE and writes it after a DeleteTable
 /// claim moved it to DELETING does not apply: the write is conditional on a
-/// status other than DELETING. The same write applies once the row is ACTIVE.
+/// status other than DELETING, and answers TableBeingDeleted from the columns
+/// of the unapplied answer. The same write applies once the row is ACTIVE.
 #[tokio::test]
 async fn the_tables_write_does_not_apply_to_a_deleting_row() {
     use cdrs_tokio::types::IntoRustByName;
@@ -197,37 +198,28 @@ async fn the_tables_write_does_not_apply_to_a_deleting_row() {
     };
     let (table_id, before) = read().await;
 
-    let applied = engine
-        .write_tables_row(
-            &account.account_id,
-            TABLE,
-            &set,
-            &table_id,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("write");
-    assert!(!applied, "the write applied to a DELETING row");
-    let applied = engine
-        .write_tables_row(
-            &account.account_id,
-            TABLE,
-            &set,
-            &table_id,
-            Some(None),
-            Some(None),
-            Some((None, None)),
-            Some(None),
-            Some(None),
-        )
-        .await
-        .expect("write with every read bound");
-    assert!(!applied, "the bound write applied to a DELETING row");
-    assert_eq!(read().await.1, before);
+    for bound in [false, true] {
+        let read_value = bound.then_some(None);
+        let err = engine
+            .write_tables_row(
+                &account.account_id,
+                TABLE,
+                &set,
+                &table_id,
+                read_value,
+                read_value,
+                bound.then_some((None, None)),
+                bound.then_some(None),
+                read_value,
+            )
+            .await
+            .expect_err("a write to a DELETING row");
+        assert!(
+            matches!(&err, StorageError::TableBeingDeleted(name) if name == TABLE),
+            "bound {bound}: expected TableBeingDeleted({TABLE:?}), got {err:?}"
+        );
+        assert_eq!(read().await.1, before, "bound {bound}: the write applied");
+    }
 
     set_status(&engine, &account.account_id, "ACTIVE").await;
     let applied = engine
@@ -386,6 +378,155 @@ async fn update_table_that_loses_a_warm_throughput_race_on_an_active_row_applies
         status_of(&engine, &id).await.as_deref(),
         Some("ACTIVE"),
         "the row stays ACTIVE"
+    );
+    let stored: serde_json::Value = serde_json::from_str(
+        &column_of(&engine, &id, "warm_throughput")
+            .await
+            .expect("a stored warm throughput"),
+    )
+    .expect("warm throughput JSON");
+    assert_eq!(
+        (
+            &stored["ReadUnitsPerSecond"],
+            &stored["WriteUnitsPerSecond"]
+        ),
+        (&serde_json::json!(20_000), &serde_json::json!(5_000)),
+        "the retried write stores the request's warm throughput: {stored}"
+    );
+    remove_row(&engine, &id).await;
+}
+
+/// The text of `column` in the row of `TABLE`, `None` when the row or the
+/// value is missing.
+#[cfg(feature = "test-hooks")]
+async fn column_of(engine: &CassandraEngine, account_id: &str, column: &str) -> Option<String> {
+    use cdrs_tokio::types::IntoRustByName;
+    let query = format!(
+        "SELECT {column} FROM {}.tables WHERE account_id = ? AND table_name = ?",
+        engine.catalog_keyspace()
+    );
+    let rows = engine
+        .session()
+        .query_with_values(&query, cdrs_tokio::query_values!(account_id, TABLE))
+        .await
+        .expect("read the row")
+        .response_body()
+        .expect("response body")
+        .into_rows()
+        .unwrap_or_default();
+    rows.first()
+        .and_then(|row| row.get_by_name(column).ok().flatten())
+}
+
+/// An UpdateTable whose row is removed after its read answers TableNotFound
+/// and does not write a row: the write is conditional on `table_id`.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn update_table_whose_row_is_removed_after_its_read_writes_no_row() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, &test_config().keyspace_prefix).await;
+    let _table = TestTable::with_account(&engine, &account.account_id, TABLE, false).await;
+    let id = account.account_id.clone();
+    set_status(&engine, &id, "ACTIVE").await;
+    let err = update_table_with_row_change(&engine, &id, update_input(), || async {
+        remove_row(&engine, &id).await;
+    })
+    .await
+    .expect_err("UpdateTable on a removed row");
+    assert!(
+        matches!(&err, StorageError::TableNotFound(name) if name == TABLE),
+        "expected TableNotFound({TABLE:?}), got {err:?}"
+    );
+    assert_eq!(
+        column_of(&engine, &id, "table_name").await,
+        None,
+        "the write left a row"
+    );
+}
+
+/// An UpdateTable whose row holds another ACTIVE table of the same name
+/// after its read answers TableNotFound and leaves that table's row as it is.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn update_table_whose_row_holds_another_active_table_leaves_it() {
+    use cdrs_tokio::types::IntoRustByName;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, &test_config().keyspace_prefix).await;
+    let _table = TestTable::with_account(&engine, &account.account_id, TABLE, false).await;
+    let id = account.account_id.clone();
+    set_status(&engine, &id, "ACTIVE").await;
+    let err = update_table_with_row_change(&engine, &id, update_input(), || async {
+        set_column(
+            &engine,
+            &id,
+            "table_id = 'another-table-id', deletion_protection_enabled = false",
+        )
+        .await;
+    })
+    .await
+    .expect_err("UpdateTable on a row of another table");
+    assert!(
+        matches!(&err, StorageError::TableNotFound(name) if name == TABLE),
+        "expected TableNotFound({TABLE:?}), got {err:?}"
+    );
+    let query = format!(
+        "SELECT deletion_protection_enabled FROM {}.tables \
+         WHERE account_id = ? AND table_name = ?",
+        engine.catalog_keyspace()
+    );
+    let rows = engine
+        .session()
+        .query_with_values(&query, cdrs_tokio::query_values!(id.as_str(), TABLE))
+        .await
+        .expect("read the row")
+        .response_body()
+        .expect("response body")
+        .into_rows()
+        .unwrap_or_default();
+    let protection: Option<bool> = rows[0]
+        .get_by_name("deletion_protection_enabled")
+        .ok()
+        .flatten();
+    assert_eq!(protection, Some(false), "the other table's row changed");
+    remove_row(&engine, &id).await;
+}
+
+/// An UpdateTable whose write applied answers with the status the row had
+/// then, ACTIVE, when a DeleteTable claims the row before the description is
+/// read. The service never answers an applied UpdateTable with DELETING.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn update_table_whose_row_turns_deleting_after_its_write_answers_active() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, &test_config().keyspace_prefix).await;
+    let _table = TestTable::with_account(&engine, &account.account_id, TABLE, false).await;
+    let id = account.account_id.clone();
+    set_status(&engine, &id, "ACTIVE").await;
+    let pause = extenddb_storage_cassandra::test_hooks::pause_after_update_table_write(&id);
+    let update = engine.update_table(&id, update_input());
+    tokio::pin!(update);
+    tokio::select! {
+        early = &mut update => panic!("the UpdateTable ended before its pause: {early:?}"),
+        () = pause.reached() => {}
+    }
+    set_status(&engine, &id, "DELETING").await;
+    pause.release();
+    let desc = update.await.expect("the applied UpdateTable");
+    assert_eq!(
+        desc.table_status,
+        extenddb_core::types::TableStatus::Active,
+        "the applied UpdateTable answered {:?}",
+        desc.table_status
     );
     remove_row(&engine, &id).await;
 }

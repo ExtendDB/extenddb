@@ -9,7 +9,8 @@ use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, UpdateTableInput,
+    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, TableStatus,
+    UpdateTableInput,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
@@ -554,6 +555,16 @@ impl CassandraEngine {
             );
         }
         outcome.map(|mut desc| {
+            // The description is read after the write, and a DeleteTable can
+            // claim the row in between. The request applied to a row that was
+            // not DELETING, which the service answers with its status then.
+            if desc.table_status == TableStatus::Deleting {
+                desc.table_status = if updating_until.is_some() {
+                    TableStatus::Updating
+                } else {
+                    TableStatus::Active
+                };
+            }
             answer_status(&mut desc, opens_window);
             desc
         })
@@ -666,12 +677,6 @@ impl CassandraEngine {
                     })?;
                 if written {
                     break Ok(true);
-                }
-                if let Err(e) = self
-                    .refuse_deleting_table(account_id, &input.table_name, table_id)
-                    .await
-                {
-                    break Err(e);
                 }
                 if let Some(read) = transition_read
                     && let Err(e) = self
@@ -826,6 +831,7 @@ impl CassandraEngine {
                 }
                 return Err(StorageError::TableNotFound(input.table_name.clone()));
             }
+            crate::test_hooks::after_update_table_write(account_id).await;
         }
 
         // Execute indexes batch (plain INSERT/DELETE — no LWT mixing issue).
@@ -964,8 +970,10 @@ impl CassandraEngine {
 
     /// One attempt of `update_table`'s write of the `tables` row: `UPDATE ...
     /// SET` the columns of `set`, conditional on [`tables_write_condition`].
-    /// `true` when the write applied. Public for the direct tests, which run
-    /// it against a row that does not exist.
+    /// `true` when the write applied. `TableBeingDeleted` when it did not
+    /// apply because the row of table `table_id` is DELETING, as the
+    /// unapplied answer's columns show. Public for the direct tests, which run
+    /// it against a missing, a DELETING and an ACTIVE row.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn write_tables_row(
@@ -1005,39 +1013,24 @@ impl CassandraEngine {
         let result =
             crate::cassandra_util::query_lwt(&self.session, &cql, QueryValues::SimpleValues(vals))
                 .await?;
-        crate::cassandra_util::lwt_applied(&result)
-    }
-
-    /// `TableBeingDeleted` when the row of table `table_id` is DELETING, which
-    /// is why a conditional write of it did not apply. `Ok` otherwise.
-    async fn refuse_deleting_table(
-        &self,
-        account_id: &str,
-        table_name: &str,
-        table_id: &str,
-    ) -> Result<(), StorageError> {
-        let catalog_ks = self.catalog_keyspace();
-        let row = crate::cassandra_util::query_rows_serial::<StorageError>(
-            &self.session_arc(),
-            &format!(
-                "SELECT table_id, table_status FROM {catalog_ks}.tables \
-                 WHERE account_id = ? AND table_name = ?"
-            ),
-            cdrs_tokio::query_values!(account_id, table_name),
-            "update_table status re-read",
-        )
-        .await?
-        .into_iter()
-        .next();
-        let Some(row) = row else {
-            return Ok(());
-        };
-        let id: Option<String> = row.get_by_name("table_id").ok().flatten();
-        let status: Option<String> = row.get_by_name("table_status").ok().flatten();
-        if id.as_deref() == Some(table_id) && status.as_deref() == Some("DELETING") {
-            return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+        if crate::cassandra_util::lwt_applied(&result)? {
+            return Ok(true);
         }
-        Ok(())
+        // An unapplied answer carries the row's condition columns, none when
+        // the row is gone.
+        let row = result
+            .response_body()
+            .map_err(|e| StorageError::Internal(format!("update_table response_body: {e}")))?
+            .into_rows()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(row) = row {
+            let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            let status: Option<String> = row.get_by_name("table_status").ok().flatten();
+            if id.as_deref() == Some(table_id) && status.as_deref() == Some("DELETING") {
+                return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+            }
+        }
+        Ok(false)
     }
 
     /// The refusal of a capacity change whose conditional write of the
