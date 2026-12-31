@@ -29,7 +29,7 @@
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
 //!   `tableCreationParameters.tableName`, `exclusiveStartTableName`,
-//!   `indexName` for `Query`, `Scan` and `SearchVectors`, and
+//!   `indexName` for `Query` and `Scan`, and
 //!   `transactItems.<n>.member.<op>.tableName` (1-based, `put`, `get`,
 //!   `delete`, `update`, `conditionCheck`). A name inside the pattern but of a
 //!   bad length is left to the engine handlers, for the reason given in
@@ -41,9 +41,10 @@
 //!   the text of `extenddb_engine::check_index_name_length` and no pattern
 //!   clause, ahead of the `TableName` pattern and ARN checks and after a
 //!   member of the wrong JSON type (measured 2026-12-10). A
-//!   `SearchVectors` request leaves it to the request checks the handler
-//!   runs next, which answer a missing member ahead of it, as the service
-//!   does.
+//!   `SearchVectors` request gets its member bounds and name checks from the
+//!   request checks the handler runs first
+//!   (`extenddb_engine::check_search_vectors_request`), so a request that
+//!   reaches this gate passes them.
 //! - `ListStreams` has its own validator: `TableName must be at least 3
 //!   characters long and at most 255 characters long`, measured for a U+0000
 //!   name, and on 2026-11-04 for a table ARN and for `abc:def`; applied to
@@ -187,8 +188,20 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // An absent or null list comes ahead of a bad stream ARN
+                // (measured 2026-12-24).
+                // An ARN of another account keeps its earlier answer; the
+                // service denies access before it reads the list (#2817).
+                let foreign = cross_account::find(operation, input, account_id).is_some();
+                if !foreign && arn_gate::check_stream_arn(arn).is_err() {
+                    crate::request_tags::refuse_null_tag_list(operation, input)?;
+                }
                 arn_gate::check_tag_resource_arn(arn, || {
-                    crate::request_tags::validate_request_tags(operation, input)
+                    if foreign {
+                        crate::request_tags::validate_tag_contents(operation, input)
+                    } else {
+                        crate::request_tags::validate_request_tags(operation, input)
+                    }
                 })
             })
         }
@@ -311,9 +324,9 @@ pub(crate) fn check_table_name_chars(
         "Query" | "Scan" | "SearchVectors" => {
             let index = input.get("IndexName").and_then(Value::as_str);
             if index.is_some_and(|i| extenddb_engine::check_index_name_length(i).is_err()) {
-                // SearchVectors leaves a bad length to its request checks,
-                // which answer a missing or wrong-typed member first, as the
-                // service does, and then this length.
+                // The SearchVectors request checks run ahead of this gate
+                // and refuse a bad length, so this branch and the name checks
+                // below only repeat them for SearchVectors.
                 if operation == "SearchVectors" {
                     return Ok(());
                 }
@@ -485,10 +498,23 @@ fn check_request_items_keys(
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
     };
+    // An empty key comes ahead of every other key fault, the enum members and
+    // the projections, with the service's bounds, but after a value the
+    // handler's typed read refuses (measured 2026-12-24). Each empty
+    // BatchGetItem AttributesToGet is listed with it (measured 2026-12-31).
+    if map.contains_key("") && !extenddb_engine::is_serialization_fault(operation, input) {
+        extenddb_core::validation::table_name_length::check_request_items_member_bound(
+            map.iter().map(|(key, entry)| {
+                let list = entry.get("AttributesToGet").and_then(Value::as_array);
+                (
+                    key,
+                    operation == "BatchGetItem" && list.is_some_and(Vec::is_empty),
+                )
+            }),
+            NAME_BOUNDS.1,
+        )?;
+    }
     for key in map.keys() {
-        if key.is_empty() {
-            continue;
-        }
         if key.starts_with("arn:") {
             if arn_gate::length_left_to_engine(key, account_id) {
                 continue;
@@ -590,27 +616,42 @@ fn check_transact_items(
     Ok(())
 }
 
-/// The names over 1024 characters in the `TransactItems` members `subs`. The
-/// service answers them alone, ahead of a name outside the pattern and an ARN
-/// that the ARN rules refuse (measured 2026-12-03), so they replace the
+/// The names that are empty or over 1024 characters in the `TransactItems`
+/// members `subs`. The service answers them alone, ahead of a name outside the
+/// pattern and an ARN that the ARN rules refuse (measured 2026-12-03 and
+/// 2026-12-24), so they replace the
 /// answer of [`check_transact_items`] when it refuses the request. As there,
 /// the bounds are the service's.
 fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbError> {
-    let items = input.get("TransactItems").and_then(Value::as_array);
     extenddb_core::validation::table_name_length::check_transact_member_bound(
-        items
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .flat_map(|(i, item)| {
-                subs.iter().filter_map(move |sub| {
-                    let name = item.get(sub)?.get("TableName")?.as_str()?;
-                    Some((i, *sub, name))
-                })
-            }),
+        transact_names(input, subs),
         NAME_BOUNDS.1,
     )
 }
+
+/// Each string `TableName` of the `TransactItems` members `subs`, as
+/// `(action index, member, name)`, in action order and then in the order of
+/// `subs`.
+fn transact_names<'a>(
+    input: &'a Value,
+    subs: &'a [&'a str],
+) -> impl Iterator<Item = (usize, &'a str, &'a str)> + 'a {
+    let items = input.get("TransactItems").and_then(Value::as_array);
+    items
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .flat_map(move |(i, item)| {
+            subs.iter().filter_map(move |sub| {
+                let name = item.get(sub)?.get("TableName")?.as_str()?;
+                Some((i, *sub, name))
+            })
+        })
+}
+
+#[cfg(test)]
+#[path = "table_name_gate_empty_tests.rs"]
+mod empty_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1035,16 +1076,64 @@ mod tests {
             "Invalid Backup ARN"
         );
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            let tagged = json!({
+                "ResourceArn": ARN,
+                "Tags": [{"Key": "k", "Value": "v"}],
+                "TagKeys": ["k"],
+            });
             assert_eq!(
-                message(op, json!({ "ResourceArn": ARN })).unwrap(),
+                message(op, tagged).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
-            assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).unwrap(),
-                "Invalid StreamArn"
-            );
+            // With no tags, the empty list comes first (measured 2026-12-24).
+            if op != "ListTagsOfResource" {
+                assert!(
+                    message(op, json!({ "ResourceArn": ARN }))
+                        .unwrap()
+                        .starts_with("Atleast one Tag")
+                );
+            }
+            let tagged_stream = json!({
+                "ResourceArn": stream,
+                "Tags": [],
+                "TagKeys": [],
+            });
+            assert_eq!(message(op, tagged_stream).unwrap(), "Invalid StreamArn");
+            // An absent list comes ahead of the bad stream ARN (measured
+            // 2026-12-24).
+            let bare = message(op, json!({ "ResourceArn": stream })).unwrap();
+            if op == "ListTagsOfResource" {
+                assert_eq!(bare, "Invalid StreamArn");
+            } else {
+                assert!(bare.contains("Value null at 'tag"), "{op}: {bare}");
+            }
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+        }
+    }
+
+    /// Another account's ARN keeps the gate's earlier answer for every list
+    /// form (measured 2026-12-27: the service denies access first).
+    #[test]
+    fn a_tag_list_refusal_is_skipped_for_another_accounts_arn() {
+        let foreign = ARN.replace("123456789012", "111111111111");
+        let stream = format!("{foreign}/stream/2026-10-24T00:00:00.000");
+        for op in ["TagResource", "UntagResource"] {
+            let member = if op == "TagResource" {
+                "Tags"
+            } else {
+                "TagKeys"
+            };
+            for list in [None, Some(json!(null)), Some(json!([]))] {
+                let mut table = json!({ "ResourceArn": foreign });
+                let mut strm = json!({ "ResourceArn": stream });
+                if let Some(l) = list {
+                    table[member] = l.clone();
+                    strm[member] = l;
+                }
+                assert!(message(op, table).unwrap().starts_with("Invalid TableArn"));
+                assert_eq!(message(op, strm).unwrap(), "Invalid StreamArn");
+            }
         }
     }
 

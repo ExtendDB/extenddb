@@ -919,6 +919,11 @@ impl TableDescription {
             // answer after a raise (measured in us-east-1 on 2026-11-19).
             // DescribeTable while DELETING is not measured and answers alike.
             self.provisioned_throughput.last_increase_date_time = None;
+            // After a decrease, DeleteTable's answer and DescribeTable while
+            // DELETING have no `LastDecreaseDateTime` and count none
+            // (measured in us-east-1 on 2026-11-19 and 2026-12-31).
+            self.provisioned_throughput.last_decrease_date_time = None;
+            self.provisioned_throughput.number_of_decreases_today = 0;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
@@ -1456,8 +1461,9 @@ pub struct TimeToLiveSpecificationOutput {
 pub struct TagResourceInput {
     #[serde(rename = "ResourceArn")]
     pub resource_arn: String,
+    /// `None` when absent or null.
     #[serde(rename = "Tags")]
-    pub tags: Vec<Tag>,
+    pub tags: Option<Vec<Tag>>,
 }
 
 /// `UntagResource` request body.
@@ -1465,8 +1471,9 @@ pub struct TagResourceInput {
 pub struct UntagResourceInput {
     #[serde(rename = "ResourceArn")]
     pub resource_arn: String,
+    /// `None` when absent or null.
     #[serde(rename = "TagKeys")]
-    pub tag_keys: Vec<String>,
+    pub tag_keys: Option<Vec<String>>,
 }
 
 /// `ListTagsOfResource` request body.
