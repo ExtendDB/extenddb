@@ -302,6 +302,25 @@ fn every_value_fault_beside_a_non_int32_limit_names_its_key_in_document_order() 
             json!({"M": {"a": {"N": "bob"}, "q": {"NULL": false}}}),
             "The parameter cannot be converted to a numeric value: bob".to_owned(),
         ),
+        // A table sized from the member count: 4 buckets for 2 members, 8 for
+        // 4 to 6 (measured 2026-12-31, twice each).
+        (
+            json!({"M": {"e": {"N": "bob"}, "a": {"NULL": false}}}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
+        (
+            json!({"M": {"a": {"NULL": false}, "e": {"N": "bob"}}}),
+            format!("{invalid}Null attribute value types must have the value of true"),
+        ),
+        (
+            json!({"M": {"d": {"NULL": false}, "h": {"N": "bob"}, "z": {"N": "1"}, "y": {"N": "1"}}}),
+            "The parameter cannot be converted to a numeric value: bob".to_owned(),
+        ),
+        (
+            json!({"M": {"l": {"N": "bob"}, "a": {"NULL": false}, "b": {"N": "1"},
+                "c": {"N": "1"}, "d": {"N": "1"}, "f": {"N": "1"}}}),
+            format!("{invalid}Null attribute value types must have the value of true"),
+        ),
         (
             json!({"M": (0..11)
                 .map(|i| (format!("f{i}"), json!({"N": "1"})))
@@ -327,4 +346,17 @@ fn every_value_fault_beside_a_non_int32_limit_names_its_key_in_document_order() 
         checked(json!({"Limit": 1.5, "ExpressionAttributeValues": values})),
         None
     );
+}
+
+#[test]
+fn a_start_key_number_beside_a_validator_form_limit_needs_no_value_map() {
+    let key = json!({"pk": {"S": "x"}, "sk": {"N": "bob"}});
+    let body = |limit: Value| {
+        json!({"KeyConditionExpression": "pk = :p", "Limit": limit, "ExclusiveStartKey": key})
+    };
+    assert_eq!(
+        checked(body(json!(1.5))).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: bob")
+    );
+    assert_eq!(checked(body(json!(1))), None);
 }
