@@ -93,11 +93,13 @@
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
 //!   DescribeBackup or DeleteBackup `BackupArn` and a
-//!   DescribeContinuousBackups or UpdateContinuousBackups `TableName` that
-//!   is neither a string nor null: `SerializationException`, before every
-//!   check of a value (measured 2026-11-20 and 2026-11-21). On a restore
-//!   this answer comes before the checks of the target name and of the
-//!   overrides, and before the answer to a missing target. A member of
+//!   DescribeContinuousBackups `TableName` that is neither a string nor
+//!   null: `SerializationException`, before every check of a value
+//!   (measured 2026-11-20 and 2026-11-21). An UpdateContinuousBackups body
+//!   is checked before this gate, in written order and with the service's
+//!   text for each JSON type (`crate::continuous_backups_members`). On a
+//!   restore this answer comes before the checks of the target name and of
+//!   the overrides, and before the answer to a missing target. A member of
 //!   another JSON type written before it is answered first by the service,
 //!   which this check does not follow. The text is
 //!   `Start of structure or map found where not expected: ` and the

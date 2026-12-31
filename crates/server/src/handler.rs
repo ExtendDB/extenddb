@@ -215,8 +215,9 @@ pub(crate) async fn handle_request(
         Ok(served) => served,
         Err(refused) => {
             // A refusal before dispatch (authentication, the parse of the
-            // body, the point-in-time recovery refusal, the older-form member
-            // checks, authorization or the throttle) is observed too: the
+            // body, the UpdateContinuousBackups member types, the
+            // point-in-time recovery refusal, the older-form member checks,
+            // authorization or the throttle) is observed too: the
             // operation is known, the table is known once the body is parsed,
             // the error names the cause, and a
             // throttle report that could not see throttled requests would be

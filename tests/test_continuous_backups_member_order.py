@@ -78,6 +78,17 @@ ROWS = [
      b'"PointInTimeRecoveryEnabled":false}}', "Duplicate key found in payload"),
     (b'{"TableName":"t1778","PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true,'
      b'"RecoveryPeriodInDays":"x","RecoveryPeriodInDays":7}}', "STRING_VALUE cannot be converted to Integer"),
+    # A second copy of another JSON type, at both levels (measured on 31 Dec 2026).
+    (b'{"TableName":"bad name!","TableName":123}', "Duplicate key found in payload"),
+    (b'{"TableName":"bad name!","PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true,'
+     b'"PointInTimeRecoveryEnabled":1}}', "Duplicate key found in payload"),
+    (b'{"TableName":"bad name!","PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true},'
+     b'"PointInTimeRecoverySpecification":"x"}', "Duplicate key found in payload"),
+    (b'{"TableName":false}', "FALSE_VALUE cannot be converted to String"),
+    # A body that does not parse gets no message, even after a member of
+    # another JSON type (measured on 31 Dec 2026).
+    (b'{"TableName":123,"Foo":tru}', ""),
+    (b'{"TableName":123,"PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true}', ""),
 ]
 
 NAME_FAULT = (

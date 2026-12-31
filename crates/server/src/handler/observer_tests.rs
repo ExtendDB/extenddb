@@ -345,6 +345,40 @@ async fn refusals_after_authentication_are_recorded_with_the_account() {
     }
 }
 
+/// An `UpdateContinuousBackups` member of another JSON type is refused
+/// before authorization with the table the body names and the account, and
+/// the refusal counts as a user error.
+#[tokio::test]
+async fn a_continuous_backups_member_type_refusal_names_the_table() {
+    let (state, account_id, observer) = observed_state(false).await;
+    let body = json!({
+        "TableName": "t01",
+        "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": 1},
+    });
+    let (status, answer) =
+        super::throttle_wire_tests::call(&state, "UpdateContinuousBackups", body).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer
+            .to_string()
+            .contains("NUMBER_VALUE cannot be converted to Boolean"),
+        "{answer}"
+    );
+    let records = observer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let r = &records[0];
+    assert_eq!(r.error_type.as_deref(), Some("SerializationException"));
+    assert_eq!(r.account_id.as_deref(), Some(account_id.as_str()));
+    assert_eq!(r.table_name.as_deref(), Some("t01"));
+    let errors = crate::throttle_helpers::points(
+        &state.metrics,
+        &account_id,
+        extenddb_core::metrics::MetricName::UserErrors,
+        None,
+    );
+    assert_eq!(errors, (1.0, 1));
+}
+
 #[tokio::test]
 async fn a_request_refused_before_authentication_is_not_recorded() {
     let (state, _, observer) = observed_state(false).await;
