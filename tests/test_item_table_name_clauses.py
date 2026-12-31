@@ -5,9 +5,11 @@
 
 A name outside the pattern and of a bad length gets the length clause alone
 (the pattern clause first on UpdateItem) only when the `Key` or `Item` is an
-object and every AttributeValue in the request has exactly one known,
-non-null type descriptor. A malformed one brings back both clauses, length
-first. Over 1024 characters the one clause answer names the member's bound.
+object and every AttributeValue in the members the operation reads has
+exactly one known type descriptor with a payload of its JSON kind. A
+malformed one, or a member of another JSON kind, brings back both clauses,
+length first. Condition and update entries are read only for their `Value`
+and `AttributeValueList`. Over 1024 characters the one clause answer names the member's bound.
 Measured on DynamoDB in us-east-1 on 2026-12-24 and 2026-12-31 (#1129).
 """
 
@@ -51,6 +53,15 @@ def answer(client, operation: str, body: dict) -> str:
         pytest.param("UpdateItem", {"Key": {"pk": {"L": [Z]}}}, id="update-nested-list"),
         pytest.param("GetItem", {"Key": {"pk": {"M": {"x": Z}}}}, id="get-nested-map"),
         pytest.param("GetItem", {"Key": {"pk": {"SS": [None]}}}, id="get-null-set-element"),
+        pytest.param("GetItem", {"Key": {"pk": {"S": 5}}}, id="get-wrong-payload-kind"),
+        pytest.param("GetItem", {"Key": {"pk": {"Value": {"S": "a"}}}}, id="get-value-keyed"),
+        pytest.param("Scan", {"ExpressionAttributeValues": []}, id="scan-values-array"),
+        pytest.param("Query", {"ExclusiveStartKey": []}, id="query-start-key-array"),
+        pytest.param(
+            "Query",
+            {"KeyConditions": {"x": {"AttributeValueList": {"S": "a"}}}},
+            id="query-list-not-array",
+        ),
         pytest.param("Scan", {"ExpressionAttributeValues": {":v": Z}}, id="scan-values"),
         pytest.param("Query", {"ExclusiveStartKey": {"pk": Z}}, id="query-start-key"),
         pytest.param("Query", {"KeyConditions": COND}, id="query-key-conditions"),
@@ -63,6 +74,32 @@ def answer(client, operation: str, body: dict) -> str:
 )
 def test_a_malformed_attribute_value_keeps_both_clauses(dynamodb_client, operation, body):
     assert answer(dynamodb_client, operation, {"TableName": "a!", **body}) == both("a!", SHORT)
+
+
+@pytest.mark.parametrize(
+    ("operation", "body"),
+    [
+        pytest.param("PutItem", {"Item": K, "Expected": {"x": {"Exists": False}}}, id="put-exists"),
+        pytest.param("PutItem", {"Item": K, "Expected": {"x": {"Value": None}}}, id="put-null-value"),
+        pytest.param(
+            "DeleteItem",
+            {"Key": K, "Expected": {"x": {"ComparisonOperator": "NOT_NULL"}}},
+            id="delete-not-null",
+        ),
+        pytest.param(
+            "UpdateItem", {"Key": K, "AttributeUpdates": {"x": {"Action": "DELETE"}}}, id="update-delete"
+        ),
+        pytest.param("Scan", {"ScanFilter": {"x": {"ComparisonOperator": "NULL"}}}, id="scan-null"),
+        pytest.param("Scan", {"Key": {"pk": Z}}, id="scan-foreign-key"),
+        pytest.param("GetItem", {"Key": K, "Item": {"pk": Z}}, id="get-foreign-item"),
+    ],
+)
+def test_entries_without_values_and_foreign_members_give_one_clause(dynamodb_client, operation, body):
+    got = answer(dynamodb_client, operation, {"TableName": "a!", **body})
+    if operation == "UpdateItem":
+        assert got == f"2 validation errors detected: {clause('a!', PATTERN)}; {clause('a!', SHORT)}"
+    else:
+        assert got == f"1 validation error detected: {clause('a!', SHORT)}"
 
 
 @pytest.mark.parametrize(

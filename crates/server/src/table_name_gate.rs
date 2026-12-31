@@ -28,7 +28,8 @@
 //!   GetItem, PutItem and DeleteItem with their `Key` or `Item` as an
 //!   object, and Query and Scan, give the length clause alone instead, and
 //!   UpdateItem with its `Key` lists the pattern clause first, when every
-//!   AttributeValue in the request is well formed; over 1024 characters
+//!   AttributeValue in the members the operation reads is well formed and
+//!   the deployment's `[limits]` refuse the length too; over 1024 characters
 //!   they give the member's bound (measured 2026-12-24 and 2026-12-31, see
 //!   `item_answer`).
 //!   Locations: `tableName` for `TableName`,
@@ -148,8 +149,8 @@ const LIST_STREAMS_NAME: &str =
 
 /// The service's table name bounds. The gate lists a length clause beside
 /// a pattern fault, and that request is refused whatever the deployment's
-/// bounds. The item operations' one clause answer also needs the
-/// deployment's bounds to fail (`item_answer`).
+/// bounds. The item operations' one clause answer also needs the name to fail
+/// the deployment's bounds (`item_answer`).
 const NAME_BOUNDS: (usize, usize) = (3, 255);
 
 /// The operations that count a table name in UTF-16 code units when they
@@ -408,14 +409,14 @@ fn check_name(
 
 /// The item operations' answer for `name`, outside the pattern, when their
 /// `Key` or `Item` is an object, even an empty one, and every AttributeValue
-/// in the request is well formed (`well_formed`): a name over 1024
+/// in the members the operation reads is well formed (`well_formed`): a name over 1024
 /// characters gets the member's bound, and any other bad length the length
 /// clause alone, the pattern clause first on UpdateItem (#1129, measured
 /// 2026-12-24 and 2026-12-31). Otherwise the gate keeps both clauses, length
 /// first: the service answers a missing member (#1248) and a member of
-/// another JSON type (#1479) in other ways. The length is one the deployment
-/// refuses too, so a name the deployment can create keeps the pattern
-/// clause.
+/// another JSON type (#1479) in other ways. The length must fail both the
+/// service's bounds and the deployment's, so a name either accepts keeps the
+/// pattern clause.
 fn item_answer(
     input: &Value,
     name: &str,
@@ -432,10 +433,15 @@ fn item_answer(
     if !member.is_none_or(|m| input.get(m).is_some_and(Value::is_object)) {
         return None;
     }
-    if !AV_MEMBERS.iter().all(|m| well_formed(input.get(*m))) {
+    let (values, conditions) = av_members(operation);
+    let ok = values.iter().all(|m| well_formed(input.get(*m), false))
+        && conditions.iter().all(|m| well_formed(input.get(*m), true));
+    if !ok {
         return None;
     }
-    let length = length_clause(name, bounds)?;
+    // The text is the service's; the guard is the deployment's bounds.
+    length_clause(name, bounds)?;
+    let length = length_clause(name, NAME_BOUNDS)?;
     if name.chars().count() > MEMBER_MAX.max(bounds.1) {
         return Some(DynamoDbError::ValidationException(
             validation_errors_detected(&[format!(
@@ -453,41 +459,58 @@ fn item_answer(
     ])))
 }
 
-/// The request members that hold AttributeValues, as maps of them
-/// (`Key`, `Item`, `ExclusiveStartKey`, `ExpressionAttributeValues`) or of
-/// conditions and updates with a `Value` or an `AttributeValueList`.
-const AV_MEMBERS: [&str; 9] = [
-    "Key",
-    "Item",
-    "ExclusiveStartKey",
-    "ExpressionAttributeValues",
-    "Expected",
-    "AttributeUpdates",
-    "KeyConditions",
-    "QueryFilter",
-    "ScanFilter",
-];
+/// The members of `operation` that hold AttributeValues: maps of them, then
+/// maps of conditions and updates with a `Value` or an `AttributeValueList`.
+/// The service reads only the operation's own members (measured 2026-12-31).
+fn av_members(operation: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match operation {
+        "GetItem" => (&["Key"], &[]),
+        "PutItem" => (&["Item", "ExpressionAttributeValues"], &["Expected"]),
+        "DeleteItem" => (&["Key", "ExpressionAttributeValues"], &["Expected"]),
+        "UpdateItem" => (
+            &["Key", "ExpressionAttributeValues"],
+            &["Expected", "AttributeUpdates"],
+        ),
+        "Query" => (
+            &["ExclusiveStartKey", "ExpressionAttributeValues"],
+            &["KeyConditions", "QueryFilter"],
+        ),
+        _ => (
+            &["ExclusiveStartKey", "ExpressionAttributeValues"],
+            &["ScanFilter"],
+        ),
+    }
+}
 
-/// False when a member of `AV_MEMBERS` holds an AttributeValue without
-/// exactly one known, non-null type descriptor, at any depth, or a null set
-/// element (measured 2026-12-24 and 2026-12-31). A payload of another JSON
-/// kind (`{"S": 5}`) counts as well formed here; the service answers it
-/// with `SerializationException`.
-fn well_formed(member: Option<&Value>) -> bool {
-    let Some(Value::Object(entries)) = member else {
-        return true;
+/// False when `member` is not absent, null or an object, or holds an
+/// AttributeValue that is not well formed (`av_ok`) at any depth. With
+/// `conditions`, each entry is an object and only its `Value` and the
+/// elements of its `AttributeValueList` are read, null counting as absent
+/// (measured 2026-12-31). Anything else the service answers in another way.
+fn well_formed(member: Option<&Value>, conditions: bool) -> bool {
+    let entries = match member {
+        None | Some(Value::Null) => return true,
+        Some(Value::Object(entries)) => entries,
+        Some(_) => return false,
     };
-    entries.values().all(|v| match v {
-        Value::Object(c) if c.contains_key("Value") || c.contains_key("AttributeValueList") => {
-            c.get("Value").is_none_or(av_ok)
-                && c.get("AttributeValueList")
-                    .and_then(Value::as_array)
-                    .is_none_or(|l| l.iter().all(av_ok))
+    entries.values().all(|v| {
+        if !conditions {
+            return av_ok(v);
         }
-        v => av_ok(v),
+        let Some(c) = v.as_object() else {
+            return false;
+        };
+        let list = match c.get("AttributeValueList") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(l)) => l.iter().all(av_ok),
+            Some(_) => false,
+        };
+        list && c.get("Value").is_none_or(|v| v.is_null() || av_ok(v))
     })
 }
 
+/// An AttributeValue with exactly one known type descriptor whose payload has
+/// that type's JSON kind.
 fn av_ok(value: &Value) -> bool {
     let Some(map) = value.as_object() else {
         return false;
@@ -496,15 +519,13 @@ fn av_ok(value: &Value) -> bool {
     let (Some((key, payload)), None) = (entries.next(), entries.next()) else {
         return false;
     };
+    let strings = |items: &Vec<Value>| items.iter().all(Value::is_string);
     match (key.as_str(), payload) {
-        (_, Value::Null) => false,
+        ("S" | "N" | "B", Value::String(_)) | ("BOOL" | "NULL", Value::Bool(_)) => true,
+        ("SS" | "NS" | "BS", Value::Array(items)) => strings(items),
         ("L", Value::Array(items)) => items.iter().all(av_ok),
         ("M", Value::Object(m)) => m.values().all(av_ok),
-        ("SS" | "NS" | "BS", Value::Array(items)) => items.iter().all(|i| !i.is_null()),
-        (k, _) => matches!(
-            k,
-            "S" | "N" | "B" | "SS" | "NS" | "BS" | "M" | "L" | "NULL" | "BOOL"
-        ),
+        _ => false,
     }
 }
 
@@ -892,6 +913,9 @@ mod tests {
             json!({ "L": [z] }),
             json!({ "M": { "x": z } }),
             json!({ "SS": [null] }),
+            json!({ "S": 5 }),
+            json!({ "BOOL": "x" }),
+            json!({ "Value": { "S": "a" } }),
         ];
         for av in &bad {
             for op in ["GetItem", "PutItem", "DeleteItem", "UpdateItem"] {
@@ -942,13 +966,107 @@ mod tests {
             json!({ "S": "" }),
             json!({ "NULL": false }),
             json!({ "SS": [] }),
-            json!({ "S": 5 }),
         ] {
             let input = item_request("GetItem", "a!", json!({ "pk": av }));
             assert_eq!(
                 message("GetItem", input).unwrap(),
                 one("a!", "tableName", SHORT),
                 "{av}"
+            );
+        }
+    }
+
+    /// A member that is not an object, an `AttributeValueList` that is not an
+    /// array and a `Value`-keyed object in a map of values keep both clauses.
+    #[test]
+    fn a_member_of_another_kind_keeps_both_clauses() {
+        let cases = [
+            ("Scan", json!({ "ExpressionAttributeValues": [] })),
+            ("Query", json!({ "ExclusiveStartKey": [] })),
+            (
+                "Scan",
+                json!({ "ExpressionAttributeValues": { ":v": { "S": 5 } } }),
+            ),
+            (
+                "Scan",
+                json!({ "ExpressionAttributeValues": { ":v": { "Value": { "S": "a" } } } }),
+            ),
+            (
+                "Query",
+                json!({ "KeyConditions": { "x": { "AttributeValueList": { "S": "a" } } } }),
+            ),
+            ("Scan", json!({ "ScanFilter": { "x": "y" } })),
+            (
+                "Scan",
+                json!({ "ScanFilter": { "x": { "AttributeValueList": "x" } } }),
+            ),
+        ];
+        for (op, mut input) in cases {
+            input["TableName"] = json!("a!");
+            assert_eq!(
+                message(op, input.clone()).unwrap(),
+                two("a!", SHORT, PAT),
+                "{op} {input}"
+            );
+        }
+    }
+
+    /// Legal condition and update entries without a `Value` or an
+    /// `AttributeValueList`, and a malformed value in a member the operation
+    /// does not read, keep the one clause answer.
+    #[test]
+    fn entries_without_values_and_other_operations_members_give_one_clause() {
+        let z = json!({ "Z": "a" });
+        let k = json!({ "pk": { "S": "a" } });
+        let cases = [
+            (
+                "PutItem",
+                json!({ "Item": k, "Expected": { "x": { "Exists": false } } }),
+            ),
+            (
+                "PutItem",
+                json!({ "Item": k, "Expected": { "x": { "Exists": true } } }),
+            ),
+            (
+                "PutItem",
+                json!({ "Item": k, "Expected": { "x": { "Value": null } } }),
+            ),
+            ("PutItem", json!({ "Item": k, "Expected": { "x": {} } })),
+            (
+                "DeleteItem",
+                json!({ "Key": k, "Expected": { "x": { "ComparisonOperator": "NOT_NULL" } } }),
+            ),
+            (
+                "UpdateItem",
+                json!({ "Key": k, "AttributeUpdates": { "x": { "Action": "DELETE" } } }),
+            ),
+            (
+                "Query",
+                json!({ "KeyConditions": { "x": { "ComparisonOperator": "NULL" } } }),
+            ),
+            (
+                "Scan",
+                json!({ "ScanFilter": { "x": { "ComparisonOperator": "NULL" } } }),
+            ),
+            ("Scan", json!({ "Key": { "pk": z } })),
+            ("GetItem", json!({ "Key": k, "Item": { "pk": z } })),
+            (
+                "PutItem",
+                json!({ "Item": k, "ExclusiveStartKey": { "pk": z } }),
+            ),
+            ("Query", json!({ "ScanFilter": { "x": { "Value": z } } })),
+        ];
+        for (op, mut input) in cases {
+            input["TableName"] = json!("a!");
+            let expected = if op == "UpdateItem" {
+                two("a!", PAT, SHORT)
+            } else {
+                one("a!", "tableName", SHORT)
+            };
+            assert_eq!(
+                message(op, input.clone()).unwrap(),
+                expected,
+                "{op} {input}"
             );
         }
     }
@@ -974,19 +1092,32 @@ mod tests {
         }
     }
 
-    /// A length the deployment's `[limits]` allow keeps both clauses.
+    /// A length that the deployment's `[limits]` or the service's bounds
+    /// allow keeps both clauses.
     #[test]
-    fn item_operations_keep_both_clauses_for_a_length_the_deployment_allows() {
+    fn item_operations_keep_both_clauses_for_a_length_either_allows() {
         let k = json!({ "pk": { "S": "a" } });
         let long = format!("{}!", "a".repeat(280));
-        for (name, length) in [("a!", SHORT), (long.as_str(), LONG)] {
+        let mid = format!("{}!", "a".repeat(150));
+        let cases = [
+            ("a!", SHORT, (1, 300)),
+            (long.as_str(), LONG, (1, 300)),
+            ("abc!", "", (5, 255)),
+            (mid.as_str(), "", (3, 100)),
+        ];
+        for (name, length, bounds) in cases {
             for op in ITEM_OPS {
                 let input = item_request(op, name, k.clone());
-                let m = check_table_name_chars(op, &input, "123456789012", "us-east-1", (1, 300));
+                let m = check_table_name_chars(op, &input, "123456789012", "us-east-1", bounds);
                 let Err(DynamoDbError::ValidationException(m)) = m else {
                     panic!("{op} {m:?}");
                 };
-                assert_eq!(m, two(name, length, PAT), "{op}");
+                let expected = if length.is_empty() {
+                    one(name, "tableName", PAT)
+                } else {
+                    two(name, length, PAT)
+                };
+                assert_eq!(m, expected, "{op} {name} {bounds:?}");
             }
         }
     }
