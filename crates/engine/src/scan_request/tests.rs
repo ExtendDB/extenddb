@@ -674,3 +674,24 @@ fn unicode_decimal_digits_pass_the_number_check() {
         );
     }
 }
+
+/// Beside a value the service cannot read, a `Limit` below 1 has the text
+/// that names the value; the same `Limit` alone has the text without it
+/// (measured 2026-12-30, each body twice).
+#[test]
+fn a_limit_below_one_beside_an_unreadable_value_names_the_value() {
+    let named = "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+    for value in [json!({}), json!({"X": "1"})] {
+        let body =
+            json!({"TableName": "t", "Limit": 0, "ExpressionAttributeValues": {":a": value}});
+        assert_eq!(
+            message(validate_scan_request_body(&body)).as_deref(),
+            Some(named)
+        );
+    }
+    let body = json!({"TableName": "t", "Limit": 0});
+    assert_eq!(
+        message(validate_scan_request_body(&body)).as_deref(),
+        Some(&*format!("1 validation error detected: {LIMIT_RANGE}"))
+    );
+}

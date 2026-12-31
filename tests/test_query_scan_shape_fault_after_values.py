@@ -177,3 +177,49 @@ def test_a_limit_fault_ahead_of_a_table_name_fault(dynamodb_client, op, row, mem
     assert status == 400, payload
     assert payload.get("__type", "").endswith("SerializationException"), payload
     assert message(payload) == STRING_INT, payload
+
+
+# A null inside KeyConditions, QueryFilter, ScanFilter or ExclusiveStartKey is
+# no shape fault, as in ExpressionAttributeValues (measured 2026-12-30, each
+# body twice): a value fault after it is the answer, and a Limit or Select of
+# the wrong JSON type beside it is the shape fault.
+NULLS = [None, {"S": None}, {"M": {"a": None}}, {"L": [None]}]
+LIMIT_LOW = (
+    "1 validation error detected: Value '0' at 'limit' failed to satisfy "
+    "constraint: Member must have value greater than or equal to 1"
+)
+
+
+def condition(value) -> dict:
+    return {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [value]}}
+
+
+@pytest.mark.parametrize("null", NULLS, ids=["null", "S null", "M null", "L null"])
+def test_a_null_in_a_condition_is_no_shape_fault(dynamodb_client, ss_table, null):
+    status, payload = client_post(dynamodb_client, "Query", {
+        "TableName": ss_table, "KeyConditions": condition(null),
+        "QueryFilter": condition(NS0)})
+    assert status == 400, payload
+    assert payload.get("__type", "").endswith("ValidationException"), payload
+    assert message(payload) == EMPTY_NS, payload
+    for op, body in (
+        ("Query", {"KeyConditions": condition(null), "Limit": "0"}),
+        ("Scan", {"ScanFilter": condition(null), "Limit": "0"}),
+        ("Scan", {"ExclusiveStartKey": {"pk": null}, "Limit": "0"}),
+    ):
+        status, payload = client_post(dynamodb_client, op, {"TableName": ss_table, **body})
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("SerializationException"), payload
+        assert message(payload) == STRING_INT, payload
+
+
+@pytest.mark.parametrize("op", ["Query", "Scan"])
+@pytest.mark.parametrize("value", [{}, {"X": "1"}], ids=["empty", "unknown type"])
+def test_limit_below_one_beside_an_unreadable_value_names_it(dynamodb_client, ss_table, op, value):
+    key = KCE if op == "Query" else {}
+    for members in ({"Limit": 0, "ExpressionAttributeValues": values(op, value)},
+                    {"ExpressionAttributeValues": values(op, value), "Limit": 0}):
+        status, payload = client_post(dynamodb_client, op, {"TableName": ss_table, **key, **members})
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("ValidationException"), payload
+        assert message(payload) == LIMIT_LOW, payload

@@ -186,7 +186,8 @@ fn shape_fault_ahead_of(
 /// its own. So an absent, null or mistyped `TableName` is no fault of the
 /// other members, and a `TableName` of another JSON type is a fault at its own
 /// place (measured 2026-12-24: `Limit: "0"` ahead of `TableName: 5`, beside
-/// `TableName: null` or with no `TableName` answers the `Limit` text). The answer is the first shape fault in the map's iteration order (see
+/// `TableName: null` or with no `TableName` answers the `Limit` text). The
+/// answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
 /// first fault. The members are read in one [`read_request`], as the handler
 /// reads the body (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}`

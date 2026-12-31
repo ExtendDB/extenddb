@@ -87,13 +87,21 @@ pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
 fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
-    validate_ranges(body)?;
-
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
+    let unreadable_values = values.is_some_and(|values| values.values().any(unreadable));
+    // Beside a value the service cannot read, a Limit below 1 has the text
+    // that names the value (measured 2026-12-30, each body twice).
+    let limit_below_one = body
+        .get("Limit")
+        .and_then(Value::as_i64)
+        .is_some_and(|n| n < 1);
+    if !(unreadable_values && limit_below_one) {
+        validate_ranges(body)?;
+    }
     if let Some(values) = values
-        && values.values().any(unreadable)
+        && unreadable_values
     {
         return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
     }

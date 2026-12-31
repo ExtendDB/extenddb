@@ -125,5 +125,38 @@ fn a_table_name_fault_is_answered_in_written_order() {
     }
     // A TableName of another JSON type written first is the answer.
     let body = json!({"TableName": 5, "Limit": "0"});
-    assert_ne!(serialization(query(&body)), STRING_LIMIT);
+    assert_eq!(
+        serialization(query(&body)),
+        "Start of structure or map found where not expected: invalid type: integer `5`, expected a string"
+    );
+}
+
+/// A null inside `KeyConditions`, `QueryFilter`, `ScanFilter` or
+/// `ExclusiveStartKey` is read as one inside `ExpressionAttributeValues`:
+/// it is no shape fault, and a value fault after it is the answer
+/// (measured 2026-12-30, each body twice).
+#[test]
+fn a_null_in_a_condition_member_is_no_shape_fault() {
+    let nulls = [
+        json!(null),
+        json!({"S": null}),
+        json!({"M": {"a": null}}),
+        json!({"L": [null]}),
+    ];
+    for null in nulls {
+        let condition = |value: &Value| json!({"a": {"ComparisonOperator": "EQ", "AttributeValueList": [value]}});
+        let body = json!({
+            "TableName": "t",
+            "KeyConditions": condition(&null),
+            "QueryFilter": condition(&json!({"NS": []})),
+        });
+        assert!(
+            matches!(query(&body), DynamoDbError::ValidationException(msg) if msg == EMPTY_NS),
+            "{body}"
+        );
+        let body = json!({"TableName": "t", "ScanFilter": condition(&null), "Limit": "0"});
+        assert_eq!(serialization(scan(&body)), STRING_LIMIT, "{body}");
+        let body = json!({"TableName": "t", "ExclusiveStartKey": {"pk": null}, "Limit": "0"});
+        assert_eq!(serialization(scan(&body)), STRING_LIMIT, "{body}");
+    }
 }
