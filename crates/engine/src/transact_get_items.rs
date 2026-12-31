@@ -56,7 +56,7 @@ pub(crate) async fn transact_get(
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
-    request_limits::check_transact_count(input.transact_items.len(), "TransactGetItem")?;
+    request_limits::check_transact_count(input.transact_items.len())?;
 
     // A table name of a bad length comes ahead of the projection and key
     // checks (measured 2026-12-24). The PartiQL form reaches this with the

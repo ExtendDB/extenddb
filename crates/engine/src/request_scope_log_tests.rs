@@ -394,6 +394,28 @@ async fn the_delete_backup_line_for_an_unreadable_catalog_names_the_request() {
     );
 }
 
+/// A BatchWriteItem whose requests all meet a held item applies nothing and
+/// answers 500. Its one warn line says so.
+#[tokio::test]
+async fn the_batch_write_item_line_for_a_batch_that_met_a_conflict_says_500() {
+    let logged = scoped_fault_lines("req-batch", "BatchWriteItem", async {
+        let err =
+            crate::batch_write_item::scripted::batch_that_applies_nothing_after_a_conflict().await;
+        assert_eq!(err.status_code(), 500, "{err:?}");
+    })
+    .await;
+    assert_eq!(
+        logged
+            .iter()
+            .map(|s| s.message.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "BatchWriteItem: 2 request(s) of the batch not applied; no request applied \
+             and the batch answers 500"
+        ]
+    );
+}
+
 /// A BatchWriteItem whose first write meets a connection error applies
 /// nothing and answers 503. Its one line, at warn level, names the request.
 #[tokio::test]
