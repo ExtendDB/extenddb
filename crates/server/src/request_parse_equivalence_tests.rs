@@ -19,8 +19,8 @@ use extenddb_core::error::DynamoDbError;
 
 use crate::AppState;
 use crate::request_parse::{
-    UNAUTHENTICATED_PARSE_DEPTH, check_before_authentication, check_request_value, nesting_depth,
-    parse_request_value,
+    REQUEST_WORKER_STACK_SIZE, UNAUTHENTICATED_PARSE_DEPTH, check_before_authentication,
+    check_request_value, nesting_depth, parse_request_value,
 };
 use crate::request_parse_memory_tests::{NoCaller, raw_wrapped, server_with};
 
@@ -260,4 +260,211 @@ async fn the_raw_value_key_is_refused_before_and_after_authentication() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(error, expected, "{body}");
     }
+}
+
+/// `target` with `body` on `state`: the status, the error type and the error
+/// message when the response carries one.
+async fn target_answer(
+    state: &Arc<AppState>,
+    target: &'static str,
+    body: &[u8],
+) -> (StatusCode, String, Option<String>) {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-target", HeaderValue::from_static(target));
+    let response = crate::handler::handle_request(
+        State(state.clone()),
+        Uri::from_static("/"),
+        ConnectInfo("127.0.0.1:1".parse().unwrap()),
+        headers,
+        Ok(Bytes::copy_from_slice(body)),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let error = body["__type"].as_str().unwrap_or_default();
+    let error = error.rsplit('#').next().unwrap().to_owned();
+    let message = body["message"].as_str().map(str::to_owned);
+    (status, error, message)
+}
+
+#[tokio::test]
+async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
+    let state = server_with(Arc::new(AnyCaller)).await;
+    let rows: [(&[u8], &str); 7] = [
+        (b"", "EOF while parsing a value at line 1 column 0"),
+        (b"  ", "EOF while parsing a value at line 1 column 2"),
+        (b"\t", "EOF while parsing a value at line 1 column 1"),
+        (b"\n", "EOF while parsing a value at line 2 column 0"),
+        (b" \n  ", "EOF while parsing a value at line 2 column 2"),
+        (
+            br#"{"TableName":"#,
+            "EOF while parsing a value at line 1 column 13",
+        ),
+        (
+            br#"{"TableName":"x","#,
+            "EOF while parsing a value at line 1 column 17",
+        ),
+    ];
+    for (body, expected) in rows {
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "ValidationException", "{body:?}");
+        assert_eq!(message.as_deref(), Some(expected), "{body:?}");
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.PutItem", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "SerializationException", "{body:?}");
+        assert_eq!(message, None, "{body:?}");
+    }
+    for body in [
+        b"}".as_slice(),
+        br#"{"TopK":01,"#.as_slice(),
+        br#"{"TableName":123,"IndexName":"i","#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"N":1}],"#.as_slice(),
+        br#"{"Unknown":1."#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"X":"1"}],"#.as_slice(),
+        br#"{"TableName":"t","IndexName":"i","SearchVector":[{"S":"a","N":"1"}],"#.as_slice(),
+    ] {
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "SerializationException", "{body:?}");
+        assert_eq!(message, None, "{body:?}");
+    }
+    // Values the service reads cleanly stay clean, and these faults are its
+    // own validation answers. `None` is the EOF text at the end of the body.
+    for (body, expected) in [
+        (
+            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"NULL":false}],"#.as_slice(),
+            None,
+        ),
+        (
+            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"SS":[]}],"#.as_slice(),
+            None,
+        ),
+        (
+            br#"{"TableName":"t","IndexName":"i","SearchVector":[{"B":"Y"}],"#.as_slice(),
+            None,
+        ),
+        (
+            br#"{"TableName":"t","TableName":"u","#.as_slice(),
+            Some("duplicate field `TableName` at line 1 column 28"),
+        ),
+        (
+            br#"{"TopK":1,"TopK":2,"#.as_slice(),
+            Some("duplicate field `TopK` at line 1 column 16"),
+        ),
+    ] {
+        let expected = expected.map_or_else(
+            || format!("EOF while parsing a value at line 1 column {}", body.len()),
+            str::to_owned,
+        );
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "ValidationException", "{body:?}");
+        assert_eq!(message.as_deref(), Some(expected.as_str()), "{body:?}");
+    }
+    // A repeated key in a name or value map, and a top-level array, are type
+    // faults. A repeated key inside an `M` value stays an EOF.
+    for body in [
+        br##"{"ExpressionAttributeNames":{"#a":"b","#a":"c"},"##.as_slice(),
+        br#"{"ExpressionAttributeValues":{":a":{"S":"b"},":a":{"S":"c"}},"#.as_slice(),
+        br#"["a""#.as_slice(),
+    ] {
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "SerializationException", "{body:?}");
+        assert_eq!(message, None, "{body:?}");
+    }
+    let (_, error, _) = target_answer(
+        &state,
+        "DynamoDB_20120810.SearchVectors",
+        br#"{"ExpressionAttributeValues":{":a":{"M":{"k":{"S":"b"},"k":{"S":"c"}}},"#,
+    )
+    .await;
+    assert_eq!(error, "ValidationException");
+    // Deep cut bodies past the ceiling get the message-less refusal for every
+    // operation, as main does.
+    for levels in [6_000, 16_001, 20_000] {
+        let body = format!("{{\"x\":{}", "[".repeat(levels));
+        for target in [
+            "DynamoDB_20120810.SearchVectors",
+            "DynamoDB_20120810.PutItem",
+        ] {
+            let (status, error, message) = target_answer(&state, target, body.as_bytes()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+            assert_eq!(error, "SerializationException", "{levels}");
+            assert_eq!(message, None, "{levels}");
+        }
+    }
+}
+
+/// The typed `SearchVectors` pass keeps `serde_json`'s recursion limit of 128,
+/// as the service does: a cut body answers the EOF text up to 62 nested
+/// `{"L":[` and a message-less `SerializationException` from 63. The handler
+/// runs on a thread with [`REQUEST_WORKER_STACK_SIZE`] of stack, as it does in
+/// the server.
+#[test]
+fn search_vectors_typed_pass_keeps_the_default_recursion_limit() {
+    std::thread::Builder::new()
+        .stack_size(REQUEST_WORKER_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let state = server_with(Arc::new(AnyCaller)).await;
+                    // The typed pass keeps serde_json's recursion limit of 128, as the service
+                    // does: a cut body answers the EOF text up to 62 nested `{"L":[` and a
+                    // message-less SerializationException from 63.
+                    for (levels, validation) in [(20, true), (62, true), (63, false), (64, false)] {
+                        let body = format!(
+                            "{{\"TableName\":\"t\",\"SearchVector\":[{}",
+                            "{\"L\":[".repeat(levels)
+                        );
+                        let expected =
+                            format!("EOF while parsing a list at line 1 column {}", body.len());
+                        let (status, error, message) = target_answer(
+                            &state,
+                            "DynamoDB_20120810.SearchVectors",
+                            body.as_bytes(),
+                        )
+                        .await;
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+                        if validation {
+                            assert_eq!(error, "ValidationException", "{levels}");
+                            assert_eq!(message.as_deref(), Some(expected.as_str()), "{levels}");
+                        } else {
+                            assert_eq!(error, "SerializationException", "{levels}");
+                            assert_eq!(message, None, "{levels}");
+                        }
+                    }
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn search_vectors_authenticates_before_reading_the_body() {
+    let state = server_with(Arc::new(NoCaller)).await;
+    for body in [br#"{"TableName":"#.as_slice(), b"}".as_slice()] {
+        let (status, error, _) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "MissingAuthenticationTokenException", "{body:?}");
+    }
+    let (status, error, message) =
+        target_answer(&state, "DynamoDB_20120810.PutItem", br#"{"TableName":"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error, "SerializationException");
+    assert_eq!(message, None);
 }

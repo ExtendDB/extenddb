@@ -263,6 +263,8 @@ pub(super) async fn member_reason(
             None => Ok(index_key_reason(ctx, stmt, &key_info, params).await),
         },
         Statement::Update(update) => {
+            let path_reason =
+                |refusal: Option<String>| refusal.map(CancellationReason::validation_error);
             if let Some(reason) = key_reason(stmt, &key_info, params)?
                 .or_else(|| key_update_reason(update, &key_info))
             {
@@ -270,7 +272,9 @@ pub(super) async fn member_reason(
             }
             Ok(match index_key_reason(ctx, stmt, &key_info, params).await {
                 Some(reason) => Some(reason),
-                None => condition_key(update.where_clause.as_ref()),
+                None => path_reason(write::target_key_refusal(update, &key_info))
+                    .or_else(|| path_reason(write::value_key_refusal(update, &key_info)))
+                    .or_else(|| condition_key(update.where_clause.as_ref())),
             })
         }
         Statement::Delete(delete) => Ok(key_reason(stmt, &key_info, params)?
@@ -317,10 +321,7 @@ fn condition_key_reason(
     key_info: &TableKeyInfo,
     params: &[AttributeValue],
 ) -> Option<CancellationReason> {
-    let (Some(pk), sk) = common::key_names(&key_info.key_schema) else {
-        return None;
-    };
-    common::condition_key_refusal(where_clause?, pk, sk, params)
+    common::condition_key_refusal(where_clause?, key_info, params)
         .map(CancellationReason::validation_error)
 }
 
