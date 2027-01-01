@@ -66,7 +66,7 @@ fn request_items_keys_pass_without_an_empty_key_and_are_listed_sorted_with_one()
 }
 
 #[test]
-fn transact_names_take_arns_only_beside_an_empty_name_and_stop_at_ten() {
+fn transact_names_take_arns_and_stop_at_ten() {
     let arn = format!(
         "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
         "a".repeat(2000)
@@ -74,7 +74,7 @@ fn transact_names_take_arns_only_beside_an_empty_name_and_stop_at_ten() {
     let at = |n: usize| format!("TransactItems.{n}.member.Put.TableName");
     assert_eq!(
         message(check_transact_member_bound([(0, "Put", arn.as_str())], 255)),
-        None
+        Some(clauses(&[(&at(0), MEMBER_TOO_LONG)]))
     );
     assert_eq!(
         message(check_transact_member_bound(

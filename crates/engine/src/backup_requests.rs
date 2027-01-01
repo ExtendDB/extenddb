@@ -538,6 +538,7 @@ pub(crate) mod pitr;
 
 mod member_types;
 pub use member_types::check_create_backup_member_types;
+pub(crate) use member_types::string_member_text;
 
 pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;

@@ -258,7 +258,10 @@ pub(crate) fn refusal(
 /// with `1234` and U+0000, `12345678901x`, 11 and 13 digits, in `TableArn`,
 /// `SourceTableArn`, `ResourceArn`, `StreamArn`, `BackupArn` and the
 /// control-plane `TableName`).
-async fn account_in_catalog(state: &AppState, account: &str) -> Result<bool, DynamoDbError> {
+pub(crate) async fn account_in_catalog(
+    state: &AppState,
+    account: &str,
+) -> Result<bool, DynamoDbError> {
     if !extenddb_core::arn::is_account_id(account) {
         return Ok(false);
     }

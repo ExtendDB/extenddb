@@ -56,6 +56,7 @@ mod response;
 mod run_to_completion;
 mod serve;
 mod table_name_gate;
+mod table_name_member_bound;
 mod throttle_helpers;
 mod workers;
 

@@ -290,10 +290,6 @@ EMPTY = (
 A1024 = "a" * 1024
 A1025 = "a" * 1025
 X65536 = "x" * 65536
-MAP_KEYS_MEMBER = (
-    "Map keys must satisfy constraint: [Member must have length less than or equal to 1024, "
-    "Member must have length greater than or equal to 1]"
-)
 
 
 def _at(value: str, location: str, clause: str) -> str:
@@ -460,7 +456,7 @@ LENGTH_ROWS = [
                 A1025: [{"PutRequest": {"Item": _pk("a")}}],
             }
         ),
-        ("requestItems", A1025, MAP_KEYS_MEMBER),
+        _over(f"RequestItems.{A1025}"),
         id="BatchWriteItem-over-1024-beside-short",
     ),
     pytest.param(

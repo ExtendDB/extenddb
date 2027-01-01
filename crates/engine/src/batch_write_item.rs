@@ -102,7 +102,6 @@ pub(crate) fn check_request(
     // request, an attribute name over the size limit and a number the service
     // cannot read (measured 2026-12-03).
     extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchWriteItem",
         input.request_items.keys(),
         limits,
     )?;
