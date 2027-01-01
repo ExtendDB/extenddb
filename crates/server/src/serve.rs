@@ -115,6 +115,10 @@ pub struct ServeParams {
     /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
     /// Ignored unless `dev_mode` is also set.
     pub ignore_clock_skew: bool,
+    /// A thin binary's extension points: HTTP routers to mount and an optional
+    /// per-request observer. The empty default leaves the server as it is
+    /// without them.
+    pub extensions: crate::Extensions,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
     pub config_path: Option<String>,
@@ -137,8 +141,17 @@ impl ServeParams {
             build,
             dev_mode: false,
             ignore_clock_skew: false,
+            extensions: crate::Extensions::default(),
             config_path: None,
         }
+    }
+
+    /// Install a thin binary's [`Extensions`](crate::Extensions): HTTP routers
+    /// to mount and an optional per-request observer.
+    #[must_use]
+    pub fn with_extensions(mut self, extensions: crate::Extensions) -> Self {
+        self.extensions = extensions;
+        self
     }
 
     /// Send log output to `target` instead of the syslog default.
@@ -409,8 +422,16 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         build,
         dev_mode,
         ignore_clock_skew,
+        extensions,
         config_path,
     } = params;
+    // The observer goes into AppState for the handler; the routers go to
+    // start_server, which mounts them.
+    let crate::Extensions {
+        http: extension_http,
+        request_observer,
+        console_tabs,
+    } = extensions;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
 
     // Write the PID file, when the caller asked for one, so `extenddb status`,
@@ -488,6 +509,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(filter_layer)
+        .with(crate::log_filter::driver_parameter_filter())
         .with(fmt_layer)
         .try_init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize tracing: {e}"))?;
@@ -926,6 +948,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         table_key_info_cache,
         config_entries,
         docs_store,
+        request_observer,
         admission: admission.clone(),
     };
 
@@ -1054,7 +1077,15 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         None
     };
 
-    let server_result = crate::start_server(listener, state, pid_file, tls_config).await;
+    let server_result = crate::start_server(
+        listener,
+        state,
+        pid_file,
+        tls_config,
+        extension_http,
+        console_tabs,
+    )
+    .await;
 
     // The HTTP server has stopped accepting.
     drain_then_release(

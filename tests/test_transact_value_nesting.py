@@ -77,10 +77,10 @@ def missing_table() -> str:
     return f"extenddb-missing-{uuid.uuid4().hex[:12]}"
 
 
-def _deep(wrappers: int) -> dict:
+def _deep(wrappers: int, kind: str = "M") -> dict:
     value: dict = {"S": "leaf"}
     for _ in range(wrappers):
-        value = {"M": {"a": value}}
+        value = {"M": {"a": value}} if kind == "M" else {"L": [value]}
     return value
 
 
@@ -128,6 +128,15 @@ UNUSED_VALUE_ROWS = [
     pytest.param("Delete", "", 33, ITEM_NESTING, id="delete-empty-condition-33"),
     pytest.param("Delete", "   ", 33, ITEM_NESTING, id="delete-blank-condition-33"),
     pytest.param("Put", "attribute_not_exists(pk)", 33, ITEM_NESTING, id="put-condition-33"),
+]
+
+# An Update `SET d = list_append(:v, :e)` on a key with no item, where `:e` is
+# a list of one string, measured 2026-12-19, each request twice: (`:v`, the
+# stored `d`, or None when the transaction is cancelled with STORED_NESTING
+# and no item is written).
+LIST_APPEND_ROWS = [
+    pytest.param(_deep(31, "L"), {"L": [_deep(30, "L"), {"S": "e"}]}, id="lists-31"),
+    pytest.param(_deep(32, "L"), None, id="lists-32"),
 ]
 
 
@@ -216,6 +225,24 @@ class TestStoredValues:
     def test_an_update_stores_31_deep_and_cancels_at_32(self, dynamodb_client, table):
         dynamodb_client.transact_write_items(TransactItems=[_set_value(table, 31)])
         assert _reasons(dynamodb_client, [_set_value(table, 32)]) == [("ValidationError", STORED_NESTING)]
+
+    @pytest.mark.parametrize("value, stored", LIST_APPEND_ROWS)
+    def test_a_list_append_stores_31_deep_and_cancels_at_32(self, dynamodb_client, table, value, stored):
+        key = {"pk": {"S": "list-append-" + uuid.uuid4().hex[:8]}, "sk": {"S": "s"}}
+        update = {
+            "Update": {
+                "TableName": table,
+                "Key": key,
+                "UpdateExpression": "SET d = list_append(:v, :e)",
+                "ExpressionAttributeValues": {":v": value, ":e": {"L": [{"S": "e"}]}},
+            }
+        }
+        if stored is None:
+            assert _reasons(dynamodb_client, [update]) == [("ValidationError", STORED_NESTING)]
+        else:
+            dynamodb_client.transact_write_items(TransactItems=[update])
+        item = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True).get("Item")
+        assert item == (None if stored is None else {**key, "d": stored})
 
     def test_every_offending_update_is_flagged(self, dynamodb_client, table):
         items = [_set_value(table, 32), _set_value(table, 32, OTHER_KEY)]

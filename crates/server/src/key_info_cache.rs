@@ -199,8 +199,8 @@ impl CachedTableKeyInfoStore {
 /// and one `describe_table` on the auth path; the engine does not load
 /// again, because authorization records the table as missing in the
 /// snapshot it hands the engine (`OperationContext::authorized_key_info`). On
-/// PostgreSQL
-/// `describe_table` is itself two queries. Measured on SQLite with a
+/// PostgreSQL and SQLite `describe_table` is six statements: four reads in
+/// one read transaction with its `BEGIN` and `COMMIT`. Measured on SQLite with a
 /// `GetItem` loop on a `CREATING` restore target: see
 /// `docs/differences-from-dynamodb.md`, "Reads on a restore target".
 async fn load_key_info<P, F>(

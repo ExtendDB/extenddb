@@ -3,6 +3,7 @@
 
 //! `DataEngine` trait implementation for `MongoEngine`.
 
+use crate::data::stored::StoredDoc;
 use bson::{Document, doc};
 use futures::future::BoxFuture;
 use mongodb::options::{FindOneAndReplaceOptions, ReturnDocument};
@@ -21,8 +22,8 @@ use extenddb_storage::util::{
     composite_pk_to_text, encode_netstring_composite, pk_to_text, scan_segment, sk_info,
 };
 use extenddb_storage::{
-    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, StreamCapture, TransactGetOp,
-    TransactWriteOp,
+    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, ReadOptions, StreamCapture,
+    TransactGetOp, TransactWriteOp,
 };
 
 use crate::MongoEngine;
@@ -157,6 +158,22 @@ fn transaction_options(
     }
 }
 
+/// The options of the catalog transactions of a restore's registration and
+/// of the decision of `DeleteBackup`. They read at `majority`, whatever
+/// `transaction_read_concern` says, and commit at `w: majority`.
+///
+/// At `snapshot` the read point trails a write that a `local` read already
+/// returns while an earlier write is still in progress. At `majority` a
+/// transaction reads the newest committed data, as `DescribeBackup` and
+/// `DescribeTable` do at `local` (`catalog_database`), and a commit at
+/// `w: majority` returns once that data is majority-committed.
+pub(crate) fn catalog_transaction_options() -> mongodb::options::TransactionOptions {
+    transaction_options(
+        mongodb::options::ReadConcern::majority(),
+        TransactionKind::Write,
+    )
+}
+
 impl DataEngine for MongoEngine {
     fn put_item(
         &self,
@@ -185,10 +202,21 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts.consistent_read` is accepted and not acted on. On a replica-set
+    /// connection every read goes to the primary: `guarded_client_options`
+    /// (behind `connect_guarded` and `MongoEngine::new`) refuses a connection
+    /// string with a non-primary read preference. A `directConnection=true`
+    /// string pins one member instead, and the driver sends its reads with
+    /// `$readPreference: primaryPreferred`, as the server selection
+    /// specification asks for a direct connection, so a member that stepped
+    /// down keeps answering reads. A routing change would select
+    /// `secondaryPreferred` per operation on a `false` read against a replica
+    /// set; `true` stays on the primary.
     fn get_item(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, Result<Option<Item>, StorageError>> {
         let key_info = key_info.clone();
         let key = key.clone();
@@ -254,6 +282,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn query(
         &self,
         key_info: &TableKeyInfo,
@@ -263,6 +292,7 @@ impl DataEngine for MongoEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let key_condition = key_condition.clone();
@@ -283,6 +313,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn scan(
         &self,
         key_info: &TableKeyInfo,
@@ -291,6 +322,7 @@ impl DataEngine for MongoEngine {
         segment: Option<i64>,
         total_segments: Option<i64>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let exclusive_start_key = exclusive_start_key.cloned();
@@ -451,7 +483,7 @@ impl MongoEngine {
         self.validate_index_keys_for_item(key_info, &item).await?;
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(&item, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -487,8 +519,11 @@ impl MongoEngine {
             && stream.is_none()
             && self.gsi_cache_get_fresh(&key_info.table_id) == Some(false)
         {
-            let new_doc =
-                item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)?;
+            let new_doc = StoredDoc(item_to_document(
+                &item,
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+            )?);
             let opts = FindOneAndReplaceOptions::builder()
                 .upsert(true)
                 .return_document(ReturnDocument::Before)
@@ -570,7 +605,7 @@ impl MongoEngine {
                             .return_document(ReturnDocument::Before)
                             .build();
                         let old_doc = coll
-                            .find_one_and_replace(key_filter.clone(), new_doc)
+                            .find_one_and_replace(key_filter.clone(), StoredDoc(new_doc))
                             .with_options(opts)
                             .session(&mut session)
                             .await
@@ -591,7 +626,11 @@ impl MongoEngine {
                         // the winner's image; let WriteConflict fall
                         // through TxErr::Transient and retry — the
                         // retry will re-read and see the winner.
-                        if let Err(e) = coll.insert_one(new_doc).session(&mut session).await {
+                        if let Err(e) = coll
+                            .insert_one(StoredDoc(new_doc))
+                            .session(&mut session)
+                            .await
+                        {
                             if is_duplicate_key(&e) {
                                 let _ = session.abort_transaction().await;
                                 let winner = coll
@@ -630,7 +669,7 @@ impl MongoEngine {
                     // the create race error once that many attempts have met
                     // such a document.
                     let old_doc = match coll
-                        .find_one_and_replace(key_filter.clone(), new_doc)
+                        .find_one_and_replace(key_filter.clone(), StoredDoc(new_doc))
                         .with_options(opts)
                         .session(&mut session)
                         .await
@@ -717,7 +756,7 @@ impl MongoEngine {
         key: &Item,
     ) -> Result<Option<Item>, StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let doc = coll
@@ -752,7 +791,7 @@ impl MongoEngine {
         }
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -930,7 +969,7 @@ impl MongoEngine {
         }
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -1135,10 +1174,11 @@ impl MongoEngine {
                 )
                 .map_err(|e| TxErr::Fatal(StorageError::Validation(e.to_string())))?;
 
-                // Secondary-index keys on the written item. Literal operands
-                // were checked by the engine ahead of the condition; a value
-                // computed from the existing item is only known now and
-                // carries the service's computed-value wording, and a key the
+                // Secondary-index keys on the written item. Operands whose
+                // type the statement fixes were checked by the engine ahead of
+                // the condition; a value written from an attribute reference or
+                // from if_not_exists is only known now and carries the
+                // service's computed-value wording, and a key the
                 // statement leaves empty carries the update-expression wording.
                 self.validate_index_keys_after_update(key_info, &new_item)
                     .await
@@ -1167,7 +1207,7 @@ impl MongoEngine {
                         versioned_filter.insert("_v", current_version);
                     }
                     let result = coll
-                        .replace_one(versioned_filter, new_doc)
+                        .replace_one(versioned_filter, StoredDoc(new_doc))
                         .session(&mut session)
                         .await
                         .map_err(TxErr::from)?;
@@ -1184,7 +1224,7 @@ impl MongoEngine {
                     let opts = mongodb::options::ReplaceOptions::builder()
                         .upsert(true)
                         .build();
-                    coll.replace_one(key_filter.clone(), new_doc)
+                    coll.replace_one(key_filter.clone(), StoredDoc(new_doc))
                         .with_options(opts)
                         .session(&mut session)
                         .await
@@ -1302,7 +1342,7 @@ impl MongoEngine {
                 key_info.key_schema.clone(),
             )
         };
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Build the query filter — handle multi-part HASH keys
         let pk_text = if key_condition.extra_pk_conditions.is_empty() {
@@ -1534,7 +1574,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let docs: Vec<Document> = cursor
+        let docs: Vec<StoredDoc> = cursor
             .try_collect()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -1610,7 +1650,7 @@ impl MongoEngine {
                 key_info.key_schema.clone(),
             )
         };
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let is_index = index_name.is_some();
         let mut filter = Document::new();
@@ -2156,7 +2196,7 @@ impl MongoEngine {
             };
 
             let idx_coll_name = data_collection_name(&index_id);
-            let idx_coll = self.data_db.collection::<Document>(&idx_coll_name);
+            let idx_coll = self.data_db.collection::<StoredDoc>(&idx_coll_name);
 
             if let Some(old) = old_item
                 && item_has_index_keys(old, &idx_key_schema)
@@ -2205,7 +2245,7 @@ impl MongoEngine {
                     .upsert(true)
                     .build();
                 idx_coll
-                    .replace_one(filter, idx_doc)
+                    .replace_one(filter, StoredDoc(idx_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -2225,8 +2265,6 @@ impl MongoEngine {
         new_item: Option<&Item>,
         session: &mut mongodb::ClientSession,
     ) -> Result<(), StorageError> {
-        use extenddb_core::types::StreamViewType;
-
         let source_item = new_item.or(old_item);
         let Some(source) = source_item else {
             return Ok(());
@@ -2248,15 +2286,6 @@ impl MongoEngine {
                     .map(|v| (ks.attribute_name.clone(), v.clone()))
             })
             .collect();
-
-        let new_image = match capture.view_type {
-            StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-            _ => None,
-        };
-        let old_image = match capture.view_type {
-            StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-            _ => None,
-        };
 
         let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
@@ -2293,6 +2322,13 @@ impl MongoEngine {
             .next_sequence_number_in_session(&shard_id, &mut *session)
             .await?;
 
+        // The shard's stream decides the view type, not the capture, which can
+        // come from key info cached before the stream was replaced.
+        let view_type =
+            extenddb_storage::stream_lineage::shard_view_type(&shard_id, capture.view_type);
+        let (old_image, new_image) =
+            extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
+
         // One wall-clock read feeds both the record's ApproximateCreationDateTime
         // and the created_at field, so the two never disagree.
         let created_at = mongodb::bson::DateTime::now();
@@ -2309,7 +2345,7 @@ impl MongoEngine {
                 old_image,
                 sequence_number: seq,
                 size_bytes: size,
-                stream_view_type: capture.view_type,
+                stream_view_type: view_type,
             },
             user_identity: capture.user_identity.clone(),
         };
@@ -2338,9 +2374,9 @@ impl MongoEngine {
         if escaped {
             record_doc.insert(NAMES_ESCAPED, true);
         }
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
         records_coll
-            .insert_one(record_doc)
+            .insert_one(StoredDoc(record_doc))
             .session(&mut *session)
             .await
             .map_err(crate::write_conflict::transaction_error)?;
@@ -2395,7 +2431,7 @@ impl MongoEngine {
         let mut results = Vec::with_capacity(ops.len());
         for (key_info, key) in ops {
             let coll_name = data_collection_name(&key_info.table_id);
-            let coll = self.data_db.collection::<Document>(&coll_name);
+            let coll = self.data_db.collection::<StoredDoc>(&coll_name);
             let filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             let doc = coll
                 .find_one(filter)
@@ -2507,43 +2543,46 @@ impl MongoEngine {
                         Err(e) => return Err(StorageError::Internal(e.to_string())),
                     };
 
-                    // Filter out rows older than the DDB spec's 10-minute
-                    // dedup window. Even with the TTL index set to 540s,
-                    // MongoDB's TTL monitor runs on a ~60s cadence so a
-                    // just-expired row can linger briefly. Treating a stale
-                    // row as "not present" makes the read strictly correct
-                    // regardless of monitor timing. See D-m4.
-                    let existing = existing.filter(|doc| {
-                        doc.get_datetime("created_at").is_ok_and(|dt| {
-                            let age_ms = mongodb::bson::DateTime::now()
-                                .timestamp_millis()
-                                .saturating_sub(dt.timestamp_millis());
-                            age_ms < 600_000
-                        })
-                    });
+                    // A document older than the 10-minute window is a token
+                    // the TTL monitor, which runs about once a minute, has
+                    // not removed yet. It reads as absent, and the write
+                    // below replaces it.
+                    let window_start = token_window_start();
+                    let existing = existing.filter(|doc| token_is_live(doc, window_start));
 
                     if let Some(existing_doc) = existing {
                         let stored_fp = existing_doc.get_str("fingerprint").unwrap_or_default();
                         return Err(if stored_fp == key.fingerprint {
-                            StorageError::IdempotentReplay
+                            StorageError::IdempotentReplay {
+                                created_at: token_created_at(&existing_doc),
+                            }
                         } else {
                             StorageError::IdempotentMismatch
                         });
                     }
 
-                    // Store the token. A unique index on (account_id, token)
+                    // Store the token, in place of a document older than the
+                    // window. A unique index on (account_id, token)
                     // catches the case where a concurrent request under
                     // snapshot isolation didn't see our pre-check but raced
                     // us to the insert. On E11000, resolve the winner by
                     // re-reading outside the session — same replay/mismatch
                     // logic as the pre-check path.
                     let insert_res = idem_coll
-                        .insert_one(doc! {
-                            "account_id": key.account_id,
-                            "token": key.token,
-                            "fingerprint": key.fingerprint,
-                            "created_at": mongodb::bson::DateTime::now(),
-                        })
+                        .replace_one(
+                            doc! {
+                                "account_id": key.account_id,
+                                "token": key.token,
+                                "created_at": { "$lte": window_start },
+                            },
+                            doc! {
+                                "account_id": key.account_id,
+                                "token": key.token,
+                                "fingerprint": key.fingerprint,
+                                "created_at": mongodb::bson::DateTime::now(),
+                            },
+                        )
+                        .upsert(true)
                         .session(&mut session)
                         .await;
                     if let Err(e) = insert_res {
@@ -2558,14 +2597,7 @@ impl MongoEngine {
                             // Same 10-min age filter as the pre-check —
                             // don't let a barely-expired row masquerade
                             // as a live token. D-m4.
-                            let winner = winner.filter(|d| {
-                                d.get_datetime("created_at").is_ok_and(|dt| {
-                                    let age_ms = mongodb::bson::DateTime::now()
-                                        .timestamp_millis()
-                                        .saturating_sub(dt.timestamp_millis());
-                                    age_ms < 600_000
-                                })
-                            });
+                            let winner = winner.filter(|d| token_is_live(d, token_window_start()));
                             // If the winner aged out between our insert
                             // and this follow-up read, the row will be
                             // TTL'd shortly and the request is not a
@@ -2579,7 +2611,9 @@ impl MongoEngine {
                             return Err(
                                 match winner.as_ref().and_then(|d| d.get_str("fingerprint").ok()) {
                                     Some(fp) if fp == key.fingerprint => {
-                                        StorageError::IdempotentReplay
+                                        StorageError::IdempotentReplay {
+                                            created_at: winner.as_ref().and_then(token_created_at),
+                                        }
                                     }
                                     _ => StorageError::IdempotentMismatch,
                                 },
@@ -2751,7 +2785,7 @@ impl MongoEngine {
                 }
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(item, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -2798,7 +2832,7 @@ impl MongoEngine {
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();
-                coll.replace_one(key_filter, new_doc)
+                coll.replace_one(key_filter, StoredDoc(new_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -2850,7 +2884,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -2941,9 +2975,10 @@ impl MongoEngine {
                     TransactOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
                 })?;
 
-                // A literal operand of the wrong type on a secondary-index key
-                // is reported on the statement, ahead of the condition and
-                // ahead of applying any action.
+                // An operand whose type the statement fixes (a placeholder,
+                // list_append, arithmetic) is checked against the type of a
+                // secondary-index key on the statement, ahead of the condition
+                // and ahead of applying any action.
                 let idx_pairs = self
                     .fetch_index_key_schemas(&key_info.table_id)
                     .await
@@ -2966,7 +3001,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -3064,7 +3099,7 @@ impl MongoEngine {
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();
-                coll.replace_one(key_filter, new_doc)
+                coll.replace_one(key_filter, StoredDoc(new_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -3120,7 +3155,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -3180,7 +3215,7 @@ impl MongoEngine {
         maps: &ExpressionMaps,
     ) -> Result<Option<Item>, StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let cond_filter = condition_to_filter(condition, maps)?;
@@ -3241,7 +3276,7 @@ impl MongoEngine {
         maps: &ExpressionMaps,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let cond_filter = condition_to_filter(condition, maps)?;
@@ -3322,7 +3357,7 @@ impl MongoEngine {
                     // would replace that item. A duplicate key means it did,
                     // so the session-scoped path reads the item and
                     // evaluates the condition against it.
-                    if let Err(e) = coll.insert_one(new_doc).await {
+                    if let Err(e) = coll.insert_one(StoredDoc(new_doc)).await {
                         if is_duplicate_key(&e) {
                             return Err(StorageError::Internal(
                                 "pushdown update raced by concurrent writer; retry via session-scoped path"
@@ -3371,7 +3406,7 @@ impl MongoEngine {
         }
 
         let result = coll
-            .replace_one(versioned_filter, new_doc_versioned)
+            .replace_one(versioned_filter, StoredDoc(new_doc_versioned))
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -3463,6 +3498,8 @@ impl MongoEngine {
             .and_then(|d| d.get("_id").ok().flatten())
             .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
+        restore_backfill::test_hold(context.index_id, restore_backfill::HoldPoint::Read).await;
+
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
         // claim transaction begins, without consuming transaction lifetime.
@@ -3472,7 +3509,7 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
+        let mut restore_rows = restore_backfill::RestoreRows::new(self, context.index_id);
         for (n, raw) in docs.iter().enumerate() {
             restore_backfill::pace(restore, n).await;
             // A stored document that does not decode fails the batch, as a
@@ -4100,6 +4137,31 @@ pub(crate) enum CommitOutcome {
     /// The transaction aborted without committing. The caller may re-run
     /// its body in the next loop iteration. Carries the driver's error text.
     RerunBody(String),
+}
+
+/// The `created_at` of a token document, read as `TableKeyInfo::creation_date_time`
+/// is read (`table_engine.rs`): epoch milliseconds, as seconds.
+fn token_created_at(doc: &Document) -> Option<f64> {
+    let created_at = doc.get_datetime("created_at").ok()?;
+    Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
+}
+
+/// How long a `TransactWriteItems` token stays in use, in milliseconds. The
+/// service replays a retry at 570 s and runs one at 610 s as a new request
+/// (measured in us-east-1 on 2026-12-19).
+const TOKEN_WINDOW_MS: i64 = 600_000;
+
+/// The start of the window: a token document whose `created_at` is at or
+/// before it is older than the window.
+fn token_window_start() -> mongodb::bson::DateTime {
+    let now = mongodb::bson::DateTime::now().timestamp_millis();
+    mongodb::bson::DateTime::from_millis(now.saturating_sub(TOKEN_WINDOW_MS))
+}
+
+/// Whether a token document was written after `window_start`.
+fn token_is_live(doc: &Document, window_start: mongodb::bson::DateTime) -> bool {
+    doc.get_datetime("created_at")
+        .is_ok_and(|created_at| *created_at > window_start)
 }
 
 /// Detect a duplicate-key error (E11000, code 11000).

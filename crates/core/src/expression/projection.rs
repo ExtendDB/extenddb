@@ -12,7 +12,7 @@ use super::ast::PathElement;
 use super::kind::ExpressionKind;
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use super::semantics::check_path_refs;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::syntax_error;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 use crate::types::{AttributeValue, Item};
@@ -63,41 +63,17 @@ pub fn parse_projection_from(
 }
 
 /// Parse one projected path. Input that ends where a path is required (`#v,`)
-/// and a comma, operator or keyword there (`#v, , #v`) answer the service's
-/// syntax error (measured 2026-10-25: token ",", near ", , #v"; token "<EOF>",
-/// near ","). Input that ends inside a path (`#v.`, `#v[`, `#v[1`) and an
-/// operator or keyword after a dot (`#v.=`) answer it too (measured
-/// 2026-11-19: `#v.` answers token "<EOF>", near "."; `#v.=` answers token
-/// "=", near ".="). Any other token keeps the previous text.
+/// and any token there that does not start a path (`#v, , #v`) answer the
+/// service's syntax error (measured 2026-10-25: token ",", near ", , #v";
+/// token "<EOF>", near ","), and so does any fault inside a path (measured
+/// 2026-12-24: `l[-1]` answers token "-", near "[-1"; `a..b` token ".", near
+/// "..b"). See [`super::parser_common::parse_path`].
 fn parse_projection_path(
     tokens: &[Token],
     source: &str,
     pos: &mut usize,
 ) -> Result<Vec<PathElement>, DynamoDbError> {
-    match tokens.get(*pos) {
-        None | Some(Token::Comma) => Err(syntax_error(
-            ExpressionKind::Projection,
-            source,
-            tokens,
-            *pos,
-        )),
-        Some(token) if is_operator_or_keyword(token) => Err(syntax_error(
-            ExpressionKind::Projection,
-            source,
-            tokens,
-            *pos,
-        )),
-        Some(_) => super::parser_common::parse_path(tokens, pos).map_err(|err| {
-            let after_dot = *pos > 0 && tokens[*pos - 1] == Token::Dot;
-            match tokens.get(*pos) {
-                None => syntax_error(ExpressionKind::Projection, source, tokens, *pos),
-                Some(token) if after_dot && is_operator_or_keyword(token) => {
-                    syntax_error(ExpressionKind::Projection, source, tokens, *pos)
-                }
-                Some(_) => err,
-            }
-        }),
-    }
+    super::parser_common::parse_path(ExpressionKind::Projection, tokens, source, pos)
 }
 
 /// A node in the projection trie.
@@ -230,28 +206,24 @@ fn resolve_path(
     Ok(elems)
 }
 
-/// Reject `path` when it and an earlier path overlap, one a prefix of the
-/// other (DynamoDB's overlap rule), naming the first such earlier path.
-/// Siblings are fine. Measured 2026-12-13: `a, b, b, a.x` reports `[b]` and
-/// `[b]`.
+/// Reject `path` when it and an earlier path meet (see [`paths_meeting`]).
+/// The earlier paths are compared latest first, and the first that meets
+/// `path` is reported as path one. Siblings are fine. Measured 2026-12-13 in
+/// us-east-1: `a, b, b, a.x` reports `[b]` and `[b]`, and `a.b, a.c, a[1]`
+/// reports `[a, c]` and `[a, [1]]`.
 fn check_overlap(
     earlier: &[Vec<ResolvedElement>],
     path: &[ResolvedElement],
 ) -> Result<(), DynamoDbError> {
-    for one in earlier {
-        if is_prefix(one, path) || is_prefix(path, one) {
+    for one in earlier.iter().rev() {
+        if let Some(meeting) = paths_meeting(one, path) {
             return Err(DynamoDbError::ValidationException(format!(
                 "Invalid ProjectionExpression: {}",
-                paths_meet_message("overlap", one, path)
+                paths_meet_message(meeting, one, path)
             )));
         }
     }
     Ok(())
-}
-
-/// Return true when `a` is a prefix of `b` (equal paths included).
-fn is_prefix(a: &[ResolvedElement], b: &[ResolvedElement]) -> bool {
-    a.len() <= b.len() && a == &b[..a.len()]
 }
 
 /// How two resolved paths meet, as the service's refusal words it:

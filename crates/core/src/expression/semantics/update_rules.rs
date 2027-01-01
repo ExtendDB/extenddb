@@ -4,13 +4,15 @@
 //! The update-expression rules of the semantic pass. See the module
 //! documentation in the parent module for the order the service checks them in.
 
+use super::super::ast::PathElement;
 use super::super::ast::{ArithOp, Expr, UpdateAction};
 use super::super::kind::ExpressionKind;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
+use super::condition_rules::distinct_first_operand;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_path_refs_reserved, check_value_defined};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -19,7 +21,10 @@ use crate::types::AttributeValue;
 ///
 /// Messages carry the `Invalid UpdateExpression:` prefix. `list_index` is
 /// the first list index of the expression above 2147483647 (see
-/// `check_path_refs`).
+/// `check_path_refs`). With `enforce_reserved`, a bare reserved word in a
+/// path is one more fault of the walk, reported in written order (measured
+/// 2026-12-15: `SET a = foo(:n), out = :n` reports `foo`, `SET a = :u, out =
+/// :n` reports `:u`, `SET out = :n, a = foo(:n)` reports `out`).
 ///
 /// # Errors
 ///
@@ -29,23 +34,28 @@ pub fn validate_update_semantics(
     parsed: &ParsedUpdate,
     list_index: Option<&str>,
     maps: &ExpressionMaps,
+    enforce_reserved: bool,
 ) -> Result<(), DynamoDbError> {
-    let kind = ExpressionKind::Update;
+    let refs = Refs {
+        list_index,
+        maps,
+        enforce_reserved,
+    };
     let mut seen: Vec<&'static str> = Vec::new();
     for section in &parsed.sections {
         for action in &parsed.actions[section.actions.clone()] {
             match action {
                 UpdateAction::Set { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
-                    walk_set_value(value, list_index, maps, false)?;
+                    refs.path(path)?;
+                    walk_set_value(value, &refs, false)?;
                 }
-                UpdateAction::Remove { path } => check_path_refs(path, list_index, maps, kind)?,
+                UpdateAction::Remove { path } => refs.path(path)?,
                 UpdateAction::Add { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
+                    refs.path(path)?;
                     check_add_delete_value("ADD", value, maps)?;
                 }
                 UpdateAction::Delete { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
+                    refs.path(path)?;
                     check_add_delete_value("DELETE", value, maps)?;
                 }
             }
@@ -58,21 +68,37 @@ pub fn validate_update_semantics(
     super::super::resolver::validate_update_paths(&parsed.actions, maps)
 }
 
+/// What the walk checks a document path against.
+struct Refs<'a> {
+    list_index: Option<&'a str>,
+    maps: &'a ExpressionMaps,
+    enforce_reserved: bool,
+}
+
+impl Refs<'_> {
+    /// See `check_path_refs_reserved`.
+    fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
+        check_path_refs_reserved(
+            path,
+            self.list_index,
+            self.maps,
+            ExpressionKind::Update,
+            self.enforce_reserved,
+        )
+    }
+}
+
 /// Walk a SET value. `nested` is true inside a function's operands or an
 /// arithmetic operand, where `list_append` is refused.
-fn walk_set_value(
-    expr: &Expr,
-    list_index: Option<&str>,
-    maps: &ExpressionMaps,
-    nested: bool,
-) -> Result<(), DynamoDbError> {
+fn walk_set_value(expr: &Expr, refs: &Refs<'_>, nested: bool) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
+    let maps = refs.maps;
     match expr {
-        Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
+        Expr::Path(path) => refs.path(path),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Arithmetic { left, op, right } => {
-            walk_set_value(left, list_index, maps, true)?;
-            walk_set_value(right, list_index, maps, true)?;
+            walk_set_value(left, refs, true)?;
+            walk_set_value(right, refs, true)?;
             let symbol = match op {
                 ArithOp::Add => "+",
                 ArithOp::Sub => "-",
@@ -89,7 +115,7 @@ fn walk_set_value(
         }
         Expr::Function { name, args } => {
             for arg in args {
-                walk_set_value(arg, list_index, maps, true)?;
+                walk_set_value(arg, refs, true)?;
             }
             if nested && name == "list_append" {
                 return Err(validation(
@@ -103,6 +129,9 @@ fn walk_set_value(
             }
             if name == "if_not_exists" && !matches!(args[0], Expr::Path(_)) {
                 return Err(requires_document_path(kind, name));
+            }
+            if name == "if_not_exists" {
+                distinct_first_operand(name, &args[0], &args[1..], maps, kind)?;
             }
             if name == "list_append" {
                 for arg in args {

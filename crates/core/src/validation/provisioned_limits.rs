@@ -7,9 +7,10 @@
 //! `per_account_max_wcu`).
 //!
 //! The checks are pure: the engine reads the account's tables and passes in
-//! what it found. Every refusal is `LimitExceededException`. The capacity
-//! sentences are the ones Amazon `DynamoDB` returns, measured on 2026-10-31,
-//! 2026-11-16 and 2026-11-27; the table-quota sentence was not measured.
+//! what it found. Every refusal but [`check_table_capacity_bounds`] is
+//! `LimitExceededException`. The capacity sentences are the ones Amazon
+//! `DynamoDB` returns, measured on 2026-10-31, 2026-11-16 and 2026-11-27; the
+//! table-quota sentence was not measured.
 
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
@@ -21,6 +22,11 @@ use crate::types::{
 /// The closing sentence of every provisioned-capacity refusal.
 const LIMITS_GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits \
                             and how to request higher limits.";
+
+/// The largest figure a table's `ReadCapacityUnits` or `WriteCapacityUnits`
+/// may carry. Measured 2026-11-14 and 2026-11-18 on `CreateTable` and
+/// `UpdateTable`: 1000000000001 and every larger figure are out of bounds.
+const MAX_TABLE_CAPACITY_UNITS: i64 = 1_000_000_000_000;
 
 /// Read and write capacity units held by a table and its global secondary
 /// indexes, or by every table in an account.
@@ -37,6 +43,17 @@ impl CapacityUnits {
         Self {
             read: self.read.saturating_add(other.read),
             write: self.write.saturating_add(other.write),
+        }
+    }
+
+    /// `self` plus `other` as the service's `CreateTable` sum adds them: write
+    /// units wrap past `i64::MAX` (measured 2026-12-25) and read units
+    /// saturate at it. The service adds read figures past about 2^62 another
+    /// way (#2948).
+    fn create_table_add(self, other: Self) -> Self {
+        Self {
+            read: self.read.saturating_add(other.read),
+            write: self.write.wrapping_add(other.write),
         }
     }
 
@@ -99,9 +116,18 @@ impl Unit {
 }
 
 /// What a `CreateTable` request provisions: the table's units plus those of
-/// every global secondary index. `None` for an on-demand table.
+/// every global secondary index, write units wrapping past `i64::MAX`.
+/// `None` for an on-demand table.
 #[must_use]
 pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> {
+    create_table_sum(input, CapacityUnits::create_table_add)
+}
+
+/// The units of `input`'s table and indexes, added with `add`.
+fn create_table_sum(
+    input: &CreateTableInput,
+    add: fn(CapacityUnits, CapacityUnits) -> CapacityUnits,
+) -> Option<CapacityUnits> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
         return None;
     }
@@ -113,7 +139,7 @@ pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> 
             .flatten()
             .filter_map(|gsi| gsi.provisioned_throughput.as_ref())
             .map(CapacityUnits::of)
-            .fold(table, CapacityUnits::saturating_add),
+            .fold(table, add),
     )
 }
 
@@ -209,12 +235,21 @@ pub fn update_table_capacity(
 ///
 /// `reserved` is what the account's tables hold already. The account maximum
 /// is checked first, against what the request provisions
-/// ([`create_table_capacity`]), read units before write units. Then the
+/// ([`create_table_capacity`]), read units before write units. Like the
+/// service, the sum of `reserved` and the request's write units wraps past
+/// `i64::MAX`, so the account check passes on a sum that wraps below the
+/// maximum, and the per-table and per-index checks answer (measured
+/// 2026-12-25). Read units saturate at `i64::MAX`. Then the
 /// table's own throughput is checked against the per-table maximum, and then
 /// each index's throughput against the same maximum, with the per-index
 /// sentence. The service does not hold the table and its indexes together to
 /// the per-table maximum: a table at 20001 read units with an index at 20000
 /// is created under a per-table maximum of 40000 (measured 2026-11-27).
+/// Last, every request that passed those checks has the account maximum
+/// checked again on a sum that saturates at `i64::MAX`, so a wrapped sum
+/// never admits a request over it. With the default maxima no wrapped sum
+/// passes the per-index check. A `reserved` figure near `i64::MAX`, a raised
+/// per-table maximum or a raised `max_gsis_per_table` can pass it.
 ///
 /// # Errors
 ///
@@ -229,12 +264,17 @@ pub fn check_create_table_capacity(
     let Some(requested) = create_table_capacity(input) else {
         return Ok(());
     };
+    let total = reserved.create_table_add(requested);
     for unit in Unit::BOTH {
         let limit = unit.account_max(limits);
-        let (reserved, requested) = (unit.of(reserved), unit.of(requested));
-        if reserved.saturating_add(requested) > limit {
+        if unit.of(total) > limit {
             return Err(account_refusal(
-                unit, region, reserved, limit, None, requested,
+                unit,
+                region,
+                unit.of(reserved),
+                limit,
+                None,
+                unit.of(requested),
             ));
         }
     }
@@ -254,6 +294,37 @@ pub fn check_create_table_capacity(
             if unit.of(requested) > max {
                 return Err(per_table_refusal(unit, index, requested, max, region));
             }
+        }
+    }
+    let capped = create_table_sum(input, CapacityUnits::saturating_add).unwrap_or_default();
+    for unit in Unit::BOTH {
+        let limit = unit.account_max(limits);
+        let (reserved, requested) = (unit.of(reserved), unit.of(capped));
+        if reserved.saturating_add(requested) > limit {
+            return Err(account_refusal(
+                unit, region, reserved, limit, None, requested,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a table's `ProvisionedThroughput` that carries a figure above
+/// [`MAX_TABLE_CAPACITY_UNITS`]. Checked after the minimum of 1, as measured
+/// on 2026-11-18. An index's figure is held to the per-index maximum instead.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first figure out of bounds.
+pub fn check_table_capacity_bounds(pt: &ProvisionedThroughput) -> Result<(), DynamoDbError> {
+    let units = CapacityUnits::of(pt);
+    for unit in Unit::BOTH {
+        let value = unit.of(units);
+        if value > MAX_TABLE_CAPACITY_UNITS {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Given value {value} for {} is out of bounds",
+                unit.name()
+            )));
         }
     }
     Ok(())

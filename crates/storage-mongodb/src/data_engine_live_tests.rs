@@ -53,6 +53,12 @@ mod update_window;
 #[path = "data_engine_live_tests_contention.rs"]
 mod contention;
 
+#[path = "data_engine_live_tests_extjson_names.rs"]
+mod extjson_names;
+
+#[path = "data_engine_live_tests_token_window.rs"]
+mod token_window;
+
 fn uri() -> String {
     std::env::var("EXTENDDB_TEST_MONGODB_URI").expect(
         "set EXTENDDB_TEST_MONGODB_URI to a MongoDB replica set, e.g. \

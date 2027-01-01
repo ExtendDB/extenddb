@@ -10,13 +10,25 @@
 //! `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems` answered
 //! `SerializationException` for a short name beside a member of the wrong
 //! type (measured 2026-11-18). So the handlers run these checks after the
-//! request is read and before the first lookup. A name outside the pattern is
+//! request is read and before the first lookup. `GetItem`, `PutItem`,
+//! `UpdateItem` and `DeleteItem` run them after a walk of the body for a value
+//! of the wrong JSON type and before the rest of their checks (measured
+//! 2026-12-24). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
 //!
-//! An empty name gets other sentences from the service, which these checks
-//! leave to the code after them, except in `GetItem` and `PutItem`.
+//! An empty name gets the clause of the `TableName` member's lower bound,
+//! 1, at the member as the request names it (see below). In
+//! `TransactWriteItems`, `BatchGetItem` and `BatchWriteItem` it comes ahead of
+//! every other fault of the request's names, its enum members, an unresolved
+//! projection placeholder and a mixed projection, and is listed with the
+//! names over 1024 characters, table ARNs included, and each empty
+//! `BatchGetItem` `AttributesToGet` (measured 2026-12-24 and 2026-12-31). In
+//! the batch operations it comes after a value the handler's typed read
+//! refuses (see `extenddb_engine::is_serialization_fault`).
+//! The other operations still look an empty name up (#2740), except `GetItem`,
+//! `PutItem`, `UpdateItem` and `DeleteItem`.
 //!
 //! Ahead of those bounds the service checks the bound of the `TableName`
 //! member, which also takes a table ARN: 1024 characters at most. A name over
@@ -25,10 +37,23 @@
 //! `TransactItems.<n>.member.<Op>.TableName` with `n` counted from 0.
 //! `BatchWriteItem` gives the map-key sentence with the member's list. The
 //! clause comes alone, ahead of a name of 2 characters, a name outside the
-//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03). These
+//! pattern and an ARN that the ARN rules refuse (measured 2026-12-03), except
+//! in the older form of a body, where it is listed with the enum faults
+//! (measured 2026-12-31). These
 //! checks give it to a name that does not start with `arn:`. A deployment
 //! whose maximum is above 1024 can create longer names, so for it the bound
 //! is that maximum.
+//!
+//! A table ARN names its table after `table/`. The service refuses a table
+//! name shorter than 3 or longer than 255 there with the clauses of
+//! [`arn_length_clause`], whatever the deployment's bounds (measured
+//! 2026-11-20). In `BatchGetItem`, `BatchWriteItem`, `TransactWriteItems`,
+//! `Query` and `Scan` these checks give those clauses, after the counts of keys
+//! and write requests, the `ClientRequestToken`, the single-account rule and a
+//! `Limit` of 0, which the service answers first (measured in the review of
+//! 2026-12-14). The server's table name gate gives them before authorization
+//! in the other operations, and for an ARN of another account or a table name
+//! outside the pattern.
 
 use crate::error::{
     DynamoDbError, validation_error, validation_errors, validation_errors_detected,
@@ -49,18 +74,25 @@ pub const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
 /// The clause of a table name under the minimum length. It names the
 /// service's minimum, 3, whatever the deployment's is, as the sentence of
 /// [`validate_table_name`] does.
-pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
+pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.
-pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
+pub const TOO_LONG: &str = "Member must have length less than or equal to 255";
 
-/// The bound of the `TableName` member, in characters.
-const MEMBER_MAX: usize = 1024;
+/// The clause of a name outside the table name pattern.
+pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+
+/// The bound of the `TableName` member, in characters (code points), as the
+/// checks of this module count it. The older form of `PutItem`, `UpdateItem`
+/// and `DeleteItem` counts it in code points in its list of member faults.
+/// When every member passes, that form counts it in UTF-16 code units
+/// (measured 2026-12-17).
+pub const MEMBER_MAX: usize = 1024;
 
 /// The clauses of the `TableName` member's bounds.
-const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
-const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
+pub const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
+pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
 
 /// The constraint list of a `BatchWriteItem` `RequestItems` key over the
 /// member's bound (measured 2026-12-03).
@@ -68,11 +100,82 @@ const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 1024, \
     Member must have length greater than or equal to 1]";
 
+/// The `RequestItems` map-key constraint list for a key that is an ARN.
+pub const MAP_KEYS_ARN: &str = "Map keys must satisfy constraint: \
+    [Valid resource name or resource arn must be given. Valid resource arn format is \
+    'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
+    where Resource name must have length less than or equal to 255, \
+    Resource name must have length greater than or equal to 3, \
+    Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
+
+/// The clauses of a table ARN whose table name is shorter than 3, the empty
+/// one included, or longer than 255 (measured 2026-11-20).
+const ARN_TOO_SHORT: &str = "Table name of ARN must have length greater than or equal to 3";
+const ARN_TOO_LONG: &str = "Table name of ARN must have length less than or equal to 255";
+
+/// The clause of a table ARN whose table name fails the pattern.
+pub const ARN_PATTERN_CLAUSE: &str =
+    "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+
+/// The clause of a table ARN whose table name `table`, the part after
+/// `table/`, has a length outside 3 to 255, or `None` for one within them.
+/// With `utf16` the length is in UTF-16 code units, as the control-plane
+/// operations count it, and otherwise in UTF-8 bytes, as the item operations
+/// count it (measured 2026-11-20).
+#[must_use]
+pub fn arn_length_clause(table: &str, utf16: bool) -> Option<&'static str> {
+    let length = if utf16 {
+        table.encode_utf16().count()
+    } else {
+        table.len()
+    };
+    match length {
+        3..=255 => None,
+        ..3 => Some(ARN_TOO_SHORT),
+        _ => Some(ARN_TOO_LONG),
+    }
+}
+
+/// [`arn_length_clause`] in UTF-8 bytes for `name` when it is a table ARN:
+/// five fields and a resource `table/<table name>` with no other `/`. Any
+/// other value gets `None`.
+fn item_arn_length_clause(name: &str) -> Option<&'static str> {
+    let table = crate::arn::fields(name)?.resource.strip_prefix("table/")?;
+    if table.contains('/') {
+        return None;
+    }
+    arn_length_clause(table, false)
+}
+
+/// The `tableName` fault of a `Query` or `Scan` table ARN whose table name
+/// has a bad length, which the service answers after `Limit`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the length clause.
+pub fn validate_table_arn_length(name: &str) -> Result<(), DynamoDbError> {
+    match item_arn_length_clause(name) {
+        Some(clause) => Err(DynamoDbError::ValidationException(validation_error(
+            name,
+            "tableName",
+            clause,
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The length clause a table name fails under the bounds `(min, max)`, in
 /// characters, or `None` for a name within them.
 #[must_use]
-pub fn length_clause(name: &str, (min, max): (usize, usize)) -> Option<&'static str> {
-    match name.chars().count() {
+pub fn length_clause(name: &str, bounds: (usize, usize)) -> Option<&'static str> {
+    count_clause(name.chars().count(), bounds)
+}
+
+/// [`length_clause`] for a name `count` units long, for an operation that
+/// counts a name in a unit other than characters.
+#[must_use]
+pub fn count_clause(count: usize, (min, max): (usize, usize)) -> Option<&'static str> {
+    match count {
         n if n < min => Some(TOO_SHORT),
         n if n > max => Some(TOO_LONG),
         _ => None,
@@ -106,6 +209,68 @@ fn over_member_bound(name: &str, max: usize) -> bool {
     !name.starts_with("arn:") && name.chars().count() > MEMBER_MAX.max(max)
 }
 
+/// The clause of the `TableName` member's bounds that `name` fails: the
+/// lower bound for an empty name, the upper for one over
+/// [`over_member_bound`]. With `arns`, a table ARN over the bound gets the
+/// upper bound too, as the service lists one beside an empty name (measured
+/// 2026-12-24). Alone, such an ARN is left to the code after these checks
+/// (#2768).
+fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static str> {
+    if name.is_empty() {
+        Some(MEMBER_TOO_SHORT)
+    } else if over_member_bound(name, max) || (arns && name.chars().count() > MEMBER_MAX.max(max)) {
+        Some(MEMBER_TOO_LONG)
+    } else {
+        None
+    }
+}
+
+/// The most member bound clauses one message lists. The service lists 10,
+/// in an order that varies, and counts only those: 11 empty names, and an
+/// empty name beside 11 names over 1024 characters, each got `10 validation
+/// errors detected` (measured 2026-12-24).
+const MAX_MEMBER_CLAUSES: usize = 10;
+
+/// The `RequestItems` keys outside the `TableName` member's bounds, when one
+/// of them is empty: one `Value at 'RequestItems.<key>'` clause for each, a
+/// table ARN over 1024 characters included, at most [`MAX_MEMBER_CLAUSES`],
+/// the keys sorted, in `BatchGetItem` and `BatchWriteItem` alike. Each entry
+/// is `(key, empty AttributesToGet)`: a `BatchGetItem` entry with an empty
+/// `AttributesToGet` also gets `Value at 'RequestItems.<key>.member.AttributesToGet'`
+/// with the list's lower bound, after its key's clause. The service listed
+/// the entries in another order from one request to the next in both
+/// operations (measured 2026-12-24 and 2026-12-31). With no empty key it
+/// passes, and [`validate_request_items_keys`] answers.
+///
+/// # Errors
+///
+/// `ValidationException` listing each such key and list.
+pub fn check_request_items_member_bound<'a>(
+    entries: impl IntoIterator<Item = (&'a String, bool)>,
+    max: usize,
+) -> Result<(), DynamoDbError> {
+    let mut entries: Vec<(&str, bool)> = entries
+        .into_iter()
+        .map(|(k, empty_list)| (k.as_str(), empty_list))
+        .collect();
+    if !entries.iter().any(|(k, _)| k.is_empty()) {
+        return Ok(());
+    }
+    entries.sort_unstable();
+    Err(member_error(entries.into_iter().flat_map(
+        |(k, empty_list)| {
+            let key = member_bound_clause(k, max, true).map(|c| (format!("RequestItems.{k}"), c));
+            let list = empty_list.then(|| {
+                (
+                    format!("RequestItems.{k}.member.AttributesToGet"),
+                    MEMBER_TOO_SHORT,
+                )
+            });
+            key.into_iter().chain(list)
+        },
+    )))
+}
+
 /// The service's message for members outside the `TableName` member's
 /// bounds: one `Value at '<location>'` clause for each, with no value quoted.
 fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> DynamoDbError {
@@ -114,14 +279,16 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
         .map(|(location, constraint)| {
             format!("Value at '{location}' failed to satisfy constraint: {constraint}")
         })
+        .take(MAX_MEMBER_CLAUSES)
         .collect();
     DynamoDbError::ValidationException(validation_errors_detected(&clauses))
 }
 
-/// The table name check `GetItem` and `PutItem` run before the lookup. The
-/// service answers an empty name and a name over 1024 characters in both
-/// with `Value at 'TableName'` and the member's bound (measured 2026-11-18
-/// and 2026-12-03). Any other name gets the answer of
+/// The table name check `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
+/// run before the lookup. The service answers an empty name and a name over
+/// 1024 characters in each with `Value at 'TableName'` and the member's bound
+/// (measured 2026-11-18, 2026-12-03 and 2026-12-31), unless it reads the body
+/// in its older form. Any other name gets the answer of
 /// [`validate_table_name`].
 ///
 /// # Errors
@@ -144,8 +311,10 @@ pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(),
 /// the module comment); any other gets the map-key sentence at
 /// `requestItems`. Where the service quotes its rendering of the whole map in
 /// `Value '...'`, this renders the key alone, as the server's table name gate
-/// does for a key outside the pattern. An empty key and a table ARN are left
-/// to the code after this.
+/// does for a key outside the pattern. A table ARN whose table name has a bad
+/// length gets the sentence with [`MAP_KEYS_ARN`] (see the module comment).
+/// An empty key gets the answer of [`check_request_items_member_bound`]
+/// first.
 ///
 /// # Errors
 ///
@@ -159,11 +328,12 @@ pub fn validate_request_items_keys<'a>(
     keys: impl IntoIterator<Item = &'a String>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let mut keys: Vec<&str> = keys
-        .into_iter()
-        .map(String::as_str)
-        .filter(|k| !k.is_empty() && !k.starts_with("arn:"))
-        .collect();
+    let keys: Vec<&String> = keys.into_iter().collect();
+    check_request_items_member_bound(
+        keys.iter().map(|k| (*k, false)),
+        limits.max_table_name_length,
+    )?;
+    let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
     keys.sort_unstable();
     let over: Vec<&str> = keys
         .iter()
@@ -185,21 +355,31 @@ pub fn validate_request_items_keys<'a>(
         });
     }
     let bounds = table_name_bounds(limits);
-    if let Some(key) = keys.iter().find(|k| length_clause(k, bounds).is_some()) {
+    let refused = keys.iter().find_map(|key| {
+        let constraint = if key.starts_with("arn:") {
+            item_arn_length_clause(key).map(|_| MAP_KEYS_ARN)
+        } else {
+            length_clause(key, bounds).map(|_| MAP_KEYS_NAME)
+        };
+        Some((*key, constraint?))
+    });
+    if let Some((key, constraint)) = refused {
         return Err(DynamoDbError::ValidationException(validation_error(
             key,
             "requestItems",
-            MAP_KEYS_NAME,
+            constraint,
         )));
     }
     Ok(())
 }
 
-/// The `TransactItems` names over 1024 characters and over the deployment's
-/// maximum `max`, each `(action index, member, name)` with the member as the
-/// request writes it (`Put`), in the order given, at
+/// The `TransactItems` names that are empty or over 1024 characters and over
+/// the deployment's maximum `max`, each `(action index, member, name)` with
+/// the member as the request writes it (`Put`), in the order given, at
 /// `TransactItems.<n>.member.<Op>.TableName`. The service lists them alone,
-/// ahead of every other name fault of the request (see the module comment).
+/// ahead of every other name fault of the request, at most
+/// [`MAX_MEMBER_CLAUSES`] (see the module comment). When a name is empty, a
+/// table ARN over 1024 characters is listed too.
 ///
 /// # Errors
 ///
@@ -208,14 +388,15 @@ pub fn check_transact_member_bound<'a>(
     names: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
     max: usize,
 ) -> Result<(), DynamoDbError> {
+    let names: Vec<(usize, &str, &str)> = names.into_iter().collect();
+    let arns = names.iter().any(|(_, _, name)| name.is_empty());
     let over: Vec<(String, &str)> = names
         .into_iter()
-        .filter(|(_, _, name)| over_member_bound(name, max))
-        .map(|(i, member, _)| {
-            (
+        .filter_map(|(i, member, name)| {
+            Some((
                 format!("TransactItems.{i}.member.{member}.TableName"),
-                MEMBER_TOO_LONG,
-            )
+                member_bound_clause(name, max, arns)?,
+            ))
         })
         .collect();
     if over.is_empty() {
@@ -223,6 +404,12 @@ pub fn check_transact_member_bound<'a>(
     }
     Err(member_error(over))
 }
+
+/// The order in which the service lists the members of one `TransactItems`
+/// action in a message of member faults: `ConditionCheck`, `Delete`, `Put`,
+/// `Update`, for empty names and for names over 1024 characters (measured
+/// 2026-12-24 with two, three and four members in one action).
+pub const TRANSACT_MEMBER_ORDER: [&str; 4] = ["ConditionCheck", "Delete", "Put", "Update"];
 
 /// The clause of a `TransactItems` action that holds no operation, which the
 /// service reports at `transactItems` with an empty value (measured
@@ -235,8 +422,9 @@ const NO_OPERATION: &str =
 /// [`check_transact_member_bound`]), then an action with no operation in any
 /// place of the list (measured 2026-12-07), or else every action's fault of
 /// the deployment's bounds in one message, in action order (measured
-/// 2026-11-18). An empty name and a table ARN are left to the code after
-/// this.
+/// 2026-11-18). A table ARN takes the fault of its table name's length (see
+/// the module comment) in the same message. An empty name is listed with
+/// the names over 1024 characters.
 ///
 /// # Errors
 ///
@@ -249,18 +437,19 @@ pub fn validate_transact_write_names(
     let mut names: Vec<(usize, &str, &str)> = Vec::new();
     let mut no_operation = false;
     for (i, item) in items.iter().enumerate() {
+        // In the order of [`TRANSACT_MEMBER_ORDER`].
         let members = [
             (
                 "ConditionCheck",
                 item.condition_check.as_ref().map(|o| &o.table_name),
             ),
-            ("Put", item.put.as_ref().map(|o| &o.table_name)),
             ("Delete", item.delete.as_ref().map(|o| &o.table_name)),
+            ("Put", item.put.as_ref().map(|o| &o.table_name)),
             ("Update", item.update.as_ref().map(|o| &o.table_name)),
         ];
         no_operation |= members.iter().all(|(_, name)| name.is_none());
         for (member, name) in members {
-            if let Some(name) = name.filter(|n| !n.is_empty() && !n.starts_with("arn:")) {
+            if let Some(name) = name {
                 names.push((i, member, name));
             }
         }
@@ -277,11 +466,12 @@ pub fn validate_transact_write_names(
     let located: Vec<(&str, String, &str)> = names
         .iter()
         .filter_map(|&(i, member, name)| {
-            Some((
-                name,
-                transact_name_location(i, member),
-                length_clause(name, bounds)?,
-            ))
+            let clause = if name.starts_with("arn:") {
+                item_arn_length_clause(name)
+            } else {
+                length_clause(name, bounds)
+            };
+            Some((name, transact_name_location(i, member), clause?))
         })
         .collect();
     if located.is_empty() {
@@ -295,3 +485,7 @@ pub fn validate_transact_write_names(
         &faults,
     )))
 }
+
+#[cfg(test)]
+#[path = "table_name_length_tests.rs"]
+mod tests;

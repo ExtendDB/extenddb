@@ -172,12 +172,6 @@ pub(crate) fn timestamp_to_millis(secs: f64) -> Option<i64> {
     })
 }
 
-/// A sequence number as a number, or "Invalid SequenceNumber".
-pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
-    raw.parse::<u128>()
-        .map_err(|_| DynamoDbError::ValidationException("Invalid SequenceNumber".to_owned()))
-}
-
 /// Convert an AT_SEQUENCE_NUMBER position to the AFTER position the token
 /// carries: `n - 1`, zero-padded to the backend's stored width so lexicographic
 /// order matches numeric order. `n == 0` is the first possible record, so
@@ -195,7 +189,7 @@ pub(crate) fn at_sequence_to_after(
     width: usize,
     last: Option<&str>,
 ) -> Result<String, DynamoDbError> {
-    let mut n = parse_sequence_number(raw)?;
+    let mut n = crate::streams_sequence_number::parse_sequence_number(raw)?;
     if let Some(end) = last.and_then(|e| e.parse::<u128>().ok()) {
         n = n.min(end);
     }
@@ -610,6 +604,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pos, "000000000000000000005");
+        // 10^21 + 5, the number reported for record 5, is AT record 5.
+        let pos = crate::streams::resolve_at_sequence(
+            &shard,
+            "shardId-x",
+            "1000000000000000000005",
+            21,
+            Some("000000000000000000005".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pos, "000000000000000000004");
     }
 
     /// On a closed shard a malformed number is refused before the tip read,
@@ -629,7 +634,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.message(), "Invalid SequenceNumber");
+        assert_eq!(err.message(), "Invalid SequenceNumber for the shard");
         assert_eq!(shard.records.lock().unwrap().len(), 1);
     }
 

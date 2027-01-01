@@ -6,7 +6,7 @@
 use super::*;
 use crate::partiql::ast::{Operand, WhereExpr};
 use crate::partiql::parse;
-use crate::partiql::parser::parse_with_full_caps;
+use crate::partiql::parser::{IN_OPERANDS, parse_with_full_caps};
 use crate::types::AttributeValue;
 
 const WF: &str = "Statement wasn't well formed, can't be processed: ";
@@ -99,6 +99,32 @@ fn a_condition_may_hold_300_operators() {
         err(&format!("{SELECT}{}", functions.join(" AND "))),
         too_many_operators()
     );
+}
+
+#[test]
+fn the_operand_type_of_size_comes_ahead_of_the_count() {
+    // Measured 2026-12-18 (#1209): `size(1) = 1` then 151 terms joined by OR
+    // names `size`. A `size` call that the checks take keeps the count.
+    let size_type = |code: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: size, \
+             operand type: {code}"
+        )
+    };
+    let terms = vec!["d = 1"; 151].join(" OR ");
+    for (call, want) in [
+        ("size(1)", size_type("N")),
+        ("size(true)", size_type("BOOL")),
+        ("size(size(s))", size_type("N")),
+        ("size(s)", too_many_operators()),
+        ("size('ab')", too_many_operators()),
+    ] {
+        assert_eq!(
+            err(&format!("{SELECT}{call} = 1 OR {terms}")),
+            want,
+            "{call}"
+        );
+    }
 }
 
 #[test]
@@ -349,6 +375,17 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
         fill(&format!("UPDATE \"t\" SET {head}"), open, inner, close, KEY)
     };
     vec![
+        (
+            "queries after IN",
+            fill(
+                "SELECT * FROM \"t\" WHERE ",
+                "a IN (SELECT a FROM \"t\" WHERE ",
+                "a = 1   ",
+                ")",
+                "",
+            ),
+            Err(IN_OPERANDS.to_owned()),
+        ),
         (
             "brackets",
             keyed("m[", "k[", "k", "]", "] = 1"),
@@ -890,7 +927,7 @@ fn deepest_that_parse() -> Vec<String> {
 fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
     use crate::partiql::operand_types::check_ordering_operands;
     use crate::partiql::plan::{
-        KeyNames, WhereAnalysis, condition_key_path, keyed_condition, path_tested_against_values,
+        KeyNames, WhereAnalysis, keyed_condition, path_tested_against_values, where_path_roots,
     };
     use crate::partiql::values::{check_condition_values, check_written_values};
     // The checks the server runs on a parsed statement and the plan walk its
@@ -924,6 +961,8 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
             let keys = KeyNames {
                 partition: "pk",
                 sort: Some("sk"),
+                table: None,
+                global: false,
             };
             for (sql, statement) in statements {
                 let _ = statement.parameter_count();
@@ -940,7 +979,7 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
                     let _ = analysis.path_into_key_refusal(keys);
                     let _ = keyed_condition(condition, keys);
                     let _ = path_tested_against_values(condition, keys);
-                    let _ = condition_key_path(&[condition], keys);
+                    let _ = where_path_roots([condition]);
                 }
             }
         })

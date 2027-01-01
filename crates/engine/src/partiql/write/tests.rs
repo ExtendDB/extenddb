@@ -360,3 +360,74 @@ fn a_write_key_with_two_values_is_refused_naming_the_key() {
         Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
     );
 }
+
+/// The condition a token retry compares an `UPDATE` statement's `WHERE` by:
+/// the key equality left out, the chain nested from the left as the
+/// statement nests it, `NOT` and `IS NOT MISSING` as written.
+#[test]
+fn a_where_is_compared_without_its_key_and_as_written() {
+    // The compared form of `WHERE <where_text>`, and the attribute that each
+    // of its name placeholders names.
+    let compared_where = |where_text: &str| {
+        let sql = format!("UPDATE \"t\" SET c = 'z' WHERE {where_text}");
+        let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
+            panic!("an UPDATE");
+        };
+        let where_clause = update.where_clause.as_ref().unwrap();
+        let common::WhereKey::Pinned { residual, .. } =
+            common::where_key(where_clause, "pk", None, &[])
+        else {
+            panic!("a pinned key");
+        };
+        let mut builder = ExprBuilder::default();
+        let compared = builder
+            .compared(where_clause, Some(&residual), &[])
+            .unwrap();
+        (compared, Value::Object(builder.names))
+    };
+    let compared = |condition: &str| compared_where(&format!("pk = 'k' AND {condition}")).0;
+    for (condition, want) in [
+        (
+            "a = 'x' AND b = 'y' AND n = 5",
+            "((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)",
+        ),
+        (
+            "a = 'x' AND (b = 'y' AND n = 5)",
+            "(#n0 = :v0 AND (#n1 = :v1 AND #n2 = :v2))",
+        ),
+        (
+            "(a = 'x' OR b = 'q' OR n = 1)",
+            "((#n0 = :v0 OR #n1 = :v1) OR #n2 = :v2)",
+        ),
+        ("a IS NOT MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT a IS MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT zz IS NOT MISSING", "NOT NOT attribute_not_exists(#n0)"),
+        ("NOT (a = 'x' AND b = 'y')", "NOT (#n0 = :v0 AND #n1 = :v1)"),
+        (
+            "(a = 'x') = TRUE",
+            "(:equal_true = :equal_true AND #n0 = :v0)",
+        ),
+        (
+            "(a = 'q') <> false",
+            "(:not_equal_false = :not_equal_false AND #n0 = :v0)",
+        ),
+        (
+            "(a = 'x') = TRUE = FALSE",
+            "(:equal_false = :equal_false AND :equal_true = :equal_true AND #n0 = :v0)",
+        ),
+    ] {
+        assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
+    }
+    // The key equality between other terms is left out, and not the first
+    // term in its place.
+    let (text, names) = compared_where("a = 'x' AND pk = 'k' AND b = 'y' AND n = 5");
+    assert_eq!(
+        text.as_deref(),
+        Some("((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)")
+    );
+    assert_eq!(
+        names,
+        serde_json::json!({"#n0": "a", "#n1": "b", "#n2": "n"})
+    );
+    assert_eq!(compared_where("pk = 'k'").0, None);
+}

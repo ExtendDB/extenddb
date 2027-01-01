@@ -336,6 +336,12 @@ fn overlap_child_then_parent() {
         "Invalid ProjectionExpression: Two document paths overlap with each other; \
          must remove or rewrite one of these paths; path one: [a, b], path two: [a]"
     );
+    // The first path that overlaps an earlier one (measured 2026-11-12).
+    assert_eq!(
+        overlap_msg("a, b, b.y, a.x"),
+        "Invalid ProjectionExpression: Two document paths overlap with each other; \
+         must remove or rewrite one of these paths; path one: [b], path two: [b, y]"
+    );
 }
 
 #[test]
@@ -367,6 +373,21 @@ fn overlap_reports_first_pair_in_order() {
         overlap_msg("x, a.b, a"),
         "Invalid ProjectionExpression: Two document paths overlap with each other; \
          must remove or rewrite one of these paths; path one: [a, b], path two: [a]"
+    );
+}
+
+#[test]
+fn conflict_names_the_latest_earlier_path() {
+    // Measured 2026-12-13 in us-east-1.
+    assert_eq!(
+        overlap_msg("a.b, a[1]"),
+        "Invalid ProjectionExpression: Two document paths conflict with each other; \
+         must remove or rewrite one of these paths; path one: [a, b], path two: [a, [1]]"
+    );
+    assert_eq!(
+        overlap_msg("a.b, a.c, a[1]"),
+        "Invalid ProjectionExpression: Two document paths conflict with each other; \
+         must remove or rewrite one of these paths; path one: [a, c], path two: [a, [1]]"
     );
 }
 
@@ -480,9 +501,36 @@ fn a_fault_after_or_inside_a_path_answers_the_syntax_error() {
 }
 
 #[test]
-fn other_projection_texts_are_unchanged() {
-    assert_eq!(
-        proj_msg("#v, )"),
-        "Invalid expression: expected attribute name"
-    );
+fn every_projection_fault_answers_the_syntax_error() {
+    // Measured 2026-12-24 (us-east-1), GetItem, each request twice.
+    let rows = [
+        ("#v, )", ")", ", )"),
+        ("l[-1]", "-", "[-1"),
+        ("l[]", "]", "[]"),
+        ("l[1.5]", ".", "1.5"),
+        ("a[1", "<EOF>", "1"),
+        ("a..b", ".", "..b"),
+        ("a.[0]", "[", ".[0"),
+        ("a[0]b", "b", "]b"),
+        ("a b", "b", "a b"),
+        ("a#b", "#b", "a#b"),
+        ("size(a)", "(", "size(a"),
+        (",a", ",", ",a"),
+        (":v", ":v", ":v"),
+        ("[0]", "[", "[0"),
+        ("a, and", "and", ", and"),
+        ("(", "(", "("),
+        ("a[0x1]", "x1", "0x1]"),
+        ("some-name", "-", "some-name"),
+        ("a.1", "1", ".1"),
+    ];
+    for (src, token, near) in rows {
+        assert_eq!(
+            proj_msg(src),
+            format!(
+                "Invalid ProjectionExpression: Syntax error; token: \"{token}\", near: \"{near}\""
+            ),
+            "{src}"
+        );
+    }
 }

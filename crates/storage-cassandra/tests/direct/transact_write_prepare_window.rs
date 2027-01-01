@@ -25,7 +25,7 @@ use crate::helpers::{TestTable, setup_engine};
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement, UpdateAction};
 use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine as _, TransactWriteOp};
+use extenddb_storage::{DataEngine as _, ReadOptions, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks;
 
@@ -381,7 +381,7 @@ async fn run_cases(engine: &CassandraEngine, sort_key: bool) -> Vec<String> {
             Err(other) => panic!("{}: the transaction answered {other:?}", case.name),
         };
         let after = engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("get_item");
         let expected_after = case
@@ -465,7 +465,7 @@ async fn a_transaction_that_waits_for_another_marks_the_version_it_committed() {
         first_answer.expect("the first transaction");
         second_answer.expect("the delete");
         let after = engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("get_item");
         assert_eq!(after, None, "sort key {sort_key}");

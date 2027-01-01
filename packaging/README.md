@@ -137,10 +137,10 @@ Flow (mirrors the container release: candidate first, promotion is a
 deliberate second step, each a separately approved workflow run):
 
 1. Land the release state on `main`. With the release PR ("The release PR"
-   below), the PR carries every change this step lists except the upgrade
-   notes: a maintainer's PR assembles them, and it merges before the release
-   PR. Merging the release PR creates the tag `vX.Y.Z` on the merge commit
-   and a draft GitHub release. By hand: bump the workspace version and the 13
+   below), the PR carries every change this step lists, the assembled
+   upgrade notes included. Merging the release PR creates the tag `vX.Y.Z`
+   on the merge commit and a draft GitHub release, which `release-publish.yml`
+   publishes. By hand: bump the workspace version and the 13
    `=X.Y.Z` pins in the root `[workspace.dependencies]`, the version in
    `.release-please-manifest.json`, the workspace entries of `Cargo.lock`
    (`cargo update --workspace`) and the sample output in
@@ -218,10 +218,10 @@ deliberate second step, each a separately approved workflow run):
    registry at `X.Y.Z` with a provenance attestation whose signed statement
    names this repository, `main`, and `npm-publish.yml` or
    `release-publish.yml` (which calls it), and refuses to move `latest`
-   backwards; the five verify legs run again; then the run re-reads every
-   `latest`, adds and removes a transient tag on every package (a write,
-   which proves the OIDC credential and the dist-tag permission on each
-   entry before `latest` moves), moves `latest` to `X.Y.Z` on each platform
+   backwards; the five verify legs run again; then the run adds and removes
+   a transient tag on every package (a write, which proves the OIDC
+   credential and the dist-tag permission on each entry before `latest`
+   moves), re-reads every `latest`, moves `latest` to `X.Y.Z` on each platform
    package and the launcher with `npm dist-tag add` over the same OIDC
    credential, and reads every tag back from the registry. No maintainer
    login or token is involved. Re-running `promote` for the version `latest`
@@ -305,7 +305,7 @@ carries the version also needs an entry in `extra-files` in
 checks on release-please's commit read their list of files from that config
 on `main`, so the entry is all they need.
 
-Two more jobs then finish the PR. The first, `prepare-release-pr`, refuses
+Three more jobs then finish the PR. The first, `prepare-release-pr`, refuses
 the PR's branch unless it is one release-please commit on top of `main` that
 changes only `CHANGELOG.md` and the version lines, and refuses a version
 other than the next minor version after the highest release tag on `main` or
@@ -315,12 +315,23 @@ next push to `main` rebuilds the branch. The job then makes `Cargo.lock`
 (`cargo update --workspace`; it fails if an entry other than the workspace
 crates changes), the four license notices, and the migration freeze
 (`devtools/freeze-migrations --release-version X.Y.Z`, CONTRIBUTING.md
-"Adding a catalog migration"). The second job, `push-release-pr`, refuses a
-change to any file that `.github/release-pr-files.txt` does not list, and
-checks the content again: in `Cargo.lock` only the workspace crates'
-versions may change, and in the migration files only the `RELEASED_THROUGH`
-line and `Released` entries added at the end of each table. It then commits
-the result to the PR's branch: push-release-pr's commit. Until that commit
+"Adding a catalog migration"). The second job, `assemble-notes`, runs
+`devtools/upgrade-notes assemble X.Y.Z` for the PR's version (the upgrade
+manual, below). It runs on the parent of release-please's commit, and first
+checks that `main`, fetched to a depth of 200, reaches the parent. Then it
+runs the parent's `devtools/upgrade-notes`, and reads the PR's branch as
+data. The only other code it runs is the pinned `actions/upload-artifact`.
+Its `GITHUB_TOKEN` has no permission. Like
+every job, it has the Actions runtime token, with which a step can write
+artifacts and caches in `main`'s scope. It gives the SHA-256 digest of its
+patch as its output. The third job,
+`push-release-pr`, refuses a change to any file that
+`.github/release-pr-files.txt` does not list, and checks the content again:
+in `Cargo.lock` only the workspace crates' versions may change, and in the
+migration files only the `RELEASED_THROUGH` line and `Released` entries
+added at the end of each table. Then it applies the patch of
+`assemble-notes` if its digest is the one that job gave, and commits the
+result to the PR's branch: push-release-pr's commit. Until that commit
 lands, the checks on release-please's own commit fail on the stale
 `Cargo.lock`; the checks that count are those on the head commit after it.
 The freeze refuses a breaking migration in a patch release; merge a commit
@@ -330,27 +341,30 @@ overrides the older footer.
 A security fix ships in the next release from `main` with everything merged
 since the last one, and it is public on `main` before that release ships.
 
-The release PR does not write the upgrade manual
-(`docs/manuals/07-upgrade-manual.md`). Each PR that changes behavior adds a
-note file under `docs/manuals/upgrade-notes/`, not an entry in the manual
-(CONTRIBUTING.md). Before the release PR merges, a maintainer lands a normal
-PR that runs `devtools/upgrade-notes assemble X.Y.Z`, which moves the notes
-into the manual as `vX.Y.Z:` entries and deletes the note files; the PR also
-names the version by hand in "Current Status", "General Upgrade Procedure"
-and "Rollback Procedure". `assemble` writes the version into
-`docs/manuals/upgrade-notes-assembled.txt`. With no note file left,
-`devtools/upgrade-notes check` accepts the entries of that version above the
-workspace version until the release PR bumps it, and no other entry above
-it. Merge a note PR after the release PR, not between the two: the check
-then fails on `main`, and on the note PR's own run when that starts after
-the maintainer's PR merged. The release PR's reviewer checks that
-`docs/manuals/upgrade-notes/` holds only its README and that each
-`### vX.Y.Z:` entry above the last release names the PR's version. A
-`Release-As:` footer merged after the maintainer's PR changes the version,
-so a second PR redoes it by hand: it renames the `### vX.Y.Z:` entries, the
-version in the three sections and the version in
-`docs/manuals/upgrade-notes-assembled.txt`. `assemble` with the new version
-refuses, because the file names an unreleased version.
+The release PR also carries the upgrade manual
+(`docs/manuals/07-upgrade-manual.md`) of its version. Each PR that changes
+behavior adds a note file under `docs/manuals/upgrade-notes/`, not an entry
+in the manual (CONTRIBUTING.md). `assemble-notes` moves the notes on `main`
+into the manual as `vX.Y.Z:` entries, deletes the note files and writes the
+version into `docs/manuals/upgrade-notes-assembled.txt`. The text that names
+the version in "Current Status", "General Upgrade Procedure" and "Rollback
+Procedure" links to these entries, which do not exist before the assembly.
+So a maintainer writes it in `docs/manuals/upgrade-notes/manual-edits.toml`,
+in a normal PR before the release, and the assembly makes those edits first
+(`docs/manuals/upgrade-notes/README.md`). A note PR can merge at any time.
+Each push to `main` rebuilds the release PR with the notes on `main`, and a
+note that merges after the release PR ships in the next release. A
+`Release-As:` footer changes the version of the entries on the next run.
+Change the version that `manual-edits.toml` names in the same PR. The release
+PR's reviewer reads the manual: the edits, and the `### vX.Y.Z:` entries of
+the PR's version. `devtools/upgrade-notes check` refuses a manual entry
+above the workspace version, and a version above it in
+`docs/manuals/upgrade-notes-assembled.txt`. So it refuses an assembly merged
+on `main` before its release. It also makes the edits and refuses an edited
+manual that `assemble` would refuse. When `assemble` refuses on `main` (a
+malformed note or edit), `push-release-pr` does not run and the release PR
+fails `release-pr` on `Cargo.lock`. The cause is in the `assemble-notes` log
+of the `release.yml` run, and the fix is a PR on `main`.
 
 The PR is reviewed and merged like any other. Its reviewer reads the
 changelog and the version: release-please takes a merged PR's commit message
@@ -359,8 +373,8 @@ edited after the merge, so such a block can change the changelog and carry
 a `Release-As:` footer. Each push to `main` rebuilds the PR, and the jobs
 push to its branch again. The `main` ruleset's `require_last_push_approval`
 requires an approval of the most recent push, by someone other than the one
-who pushed it, and with that setting GitHub also dismisses an approval when
-the PR's merge base changes. So approve the PR after the last push to its
+who pushed it, and GitHub also dismisses an approval when the PR's merge
+base changes. So approve the PR after the last push to its
 branch, and merge it with no merge to `main` in between. Merging it creates
 the tag `vX.Y.Z` on the merge commit and a draft GitHub release whose body
 is the changelog section. If the tag already existed on another commit,
@@ -386,37 +400,69 @@ tags as before.
   `squash_merge_commit_title=PR_TITLE`, `squash_merge_commit_message=PR_BODY`),
   so the subjects release-please reads are the titles the PR title check
   validated and the footers it reads are in the PR descriptions. The `main`
-  ruleset's allowed merge methods and the merge queue's merge method become
-  `squash` only.
+  ruleset's allowed merge methods become `squash` only; the merge queue
+  already merges by squash.
 - Required checks on `main`: the PR title check's `conventional` and
-  `release-pr.yml`'s `release-pr`, both from the GitHub Actions app. A PR
-  that was open before `release-pr.yml` merged has no `release-pr` result
-  until its next push, or a close and reopen. Make the check required
-  after the open PRs have been updated, or update them afterwards.
+  `release-pr.yml`'s `release-pr`, both from the GitHub Actions app. Add
+  them to the branch protection rule of `main` (Settings > Branches), not to
+  the `main` ruleset: the branch protection holds the other required checks
+  and the merge queue. A PR that was open before `release-pr.yml` merged has
+  no `release-pr` result until its next push, or a close and reopen. Make
+  the check required after the open PRs have been updated, or update them
+  afterwards.
 - A GitHub App owned by the organization, installed on this repository only,
-  with read and write access to contents, pull requests and issues and no
-  other permission. A PR that the default `GITHUB_TOKEN` opens starts no
-  workflow, so the release PR would get no CI. With these permissions the
-  App can open, update and review PRs, push to any branch that no ruleset
-  protects, and create and edit tags and releases. It cannot push to `main`
-  or approve an environment.
+  with read and write access to contents, pull requests, issues and
+  workflows, and no other permission (Metadata read is mandatory). A PR that
+  the default `GITHUB_TOKEN` opens starts no workflow, so the release PR
+  would get no CI. release-please creates the draft release on the release
+  PR's merge commit, and GitHub refuses that for an App token without the
+  workflows permission when the commit adds or modifies a file under
+  `.github/workflows` relative to `main`, which it does once `main` has
+  moved past it with a workflow change. The release-please job's token asks
+  for that permission, so creating the token fails until the App has it: an
+  App created before this needs the permission added and the new permission
+  accepted on its installation before `RELEASE_APP_CLIENT_ID` is set. With
+  these permissions the App can open, update and review PRs, push to any
+  branch that no ruleset protects, and create and edit tags and releases. It
+  cannot push to `main` or approve an environment.
+
+  The workflows permission adds this: a workflow file that the App pushes to
+  a branch no ruleset protects runs on that push, and its jobs can raise
+  their `GITHUB_TOKEN` to `statuses: write` and `checks: write`. Those
+  results post as the GitHub Actions app, to which all of `main`'s required
+  checks are pinned, so such a workflow can post a passing result for them
+  on any commit. It reaches no stored secret: every environment admits only
+  `main`, and there are no repository-level or organization secrets.
+  The three jobs that hold the App's private key (`release-please` and
+  `push-release-pr` in `release.yml`, `notes` in `release-publish.yml`) can
+  each mint a token with every permission of the installation, so the key
+  gives this power wherever it is used.
 - A GitHub environment `release-please` with deployment branch rule
-  `branch: main`, no required reviewers, and the App's private key as the
-  secret `RELEASE_APP_PRIVATE_KEY`. Only the two jobs that mint the App's
-  token name this environment.
+  `branch: main`, no required reviewers and administrator bypass off
+  ("Allow administrators to bypass configured protection rules"), and no
+  secrets. Only the three jobs that mint the App's token name this
+  environment.
+- The App's private key in AWS Secrets Manager, as the JSON key
+  `private_key` of the secret that `release.yml` names. An AWS role, also
+  named in `release.yml` and `release-publish.yml`, trusts only the
+  `release-please` environment through the OIDC `sub` claim and may read
+  only that secret. Build the JSON and rotate the key as the header of
+  `project-status-sweep.yml` says.
 - A new tag ruleset, `release-tag-creation`, on `refs/tags/v*` with the one
-  rule "Restrict creations" and the App as its only bypass actor. Today
-  anyone with write access can create a `v*` tag. A bypass actor bypasses
-  every rule of its ruleset, so the creation rule cannot go into
-  `protect-release-tags`, which keeps no bypass actors and still forbids
-  every update and deletion of a `v*` tag.
+  rule "Restrict creations" and the App as its only bypass actor
+  ("Always allow"). Clear the rules that GitHub selects by default for a new
+  ruleset. Today anyone with write access can create a `v*` tag. A bypass
+  actor bypasses every rule of its ruleset, so the creation rule cannot go
+  into `protect-release-tags`, which keeps no bypass actors and still
+  forbids every update and deletion of a `v*` tag.
 - A branch ruleset on `release-please--branches--main--components--extenddb`
-  with the rules "Restrict creations", "Restrict updates" and "Restrict
-  deletions", no rule that blocks force pushes (release-please force-pushes
-  the branch), and the release App as its only bypass actor, so that only
-  release-please and push-release-pr push to the release PR's branch.
-  `release-pr` checks the commits' authors and files, which a push by hand
-  could imitate.
+  with the rules "Restrict creations", "Restrict updates" and
+  "Restrict deletions", and the release App as its only bypass actor
+  ("Always allow"), so that only release-please and push-release-pr push to
+  the release PR's branch. Clear any other rule that GitHub selects by
+  default, such as "Block force pushes"; the App bypasses it anyway, and
+  "Restrict updates" stops everyone else. `release-pr` checks the commits'
+  authors and files, which a push by hand could imitate.
 - The merge queue keeps "Only merge non-failing pull requests" on. With
   it off, a failing release PR entry merges with the entries behind it.
 - Last, the repository variable `RELEASE_APP_CLIENT_ID` with the App's client
@@ -447,22 +493,22 @@ publisher entries as they are.
 
 What maintainers do for a release, in order:
 
-1. Merge a PR that runs `devtools/upgrade-notes assemble X.Y.Z` and names the
-   version in the upgrade manual ("The release PR" above). This push to
-   `main` rebuilds the release PR. Merge no PR with a note until the release
-   PR merges.
+1. When the release needs text that names its version in the upgrade
+   manual, merge a PR that writes it in
+   `docs/manuals/upgrade-notes/manual-edits.toml` ("The release PR" above).
+   Each push to `main` rebuilds the release PR, with the notes and these
+   edits in its manual. Note PRs can merge at any time.
 2. Wait until `release-pr` passes on the release PR. The rehearsal it waits
    for includes the crates.io plan and package steps.
 3. Review the release PR: the version, the changelog, the migration freeze,
-   and the manual: `docs/manuals/upgrade-notes/` holds only its README, and
-   each `### vX.Y.Z:` entry above the last release names the PR's version.
-   Approving it is the decision to release: once queued,
-   it merges and publishes without another step. Approve it and queue it
-   while no other PR is queued.
-4. Watch the `release-publish` run. It needs no approval.
-5. Read the draft release, add the highlights, and publish it with the `gh
-   release edit` command in the summary of the `notes` job. This is the one
-   step after the approval that a person takes.
+   and the manual: `docs/manuals/upgrade-notes/` holds only its README, the
+   edits read as intended, and each `### vX.Y.Z:` entry above the last
+   release names the PR's version. Approving it is the decision to release:
+   once queued, it merges and publishes without another step. Approve it
+   and queue it while no other PR is queued.
+4. Watch the `release-publish` run. It needs no approval. Its `notes` job
+   publishes the release.
+5. Add the highlights to the body of the published release.
 
 The run does what steps 3 and 4 of the manual procedure and the container
 release do by hand:
@@ -489,8 +535,15 @@ release do by hand:
 6. `release-crates`, after the PostgreSQL image is promoted.
 7. `notes` writes the behavior changes, the image digests read back from
    Docker Hub and the `cosign verify` command into the draft release, between
-   two HTML comment markers, so a rerun replaces its own block. It does not
-   edit a published release.
+   two HTML comment markers, so a rerun replaces its own block. Then it
+   publishes the release, with `--latest` when `latest` moves and
+   `--latest=false` otherwise. A higher release that became the latest
+   after `target` ran stays the latest. It edits the release with the
+   release App's token, which it mints in the `release-please` environment as
+   `release.yml` does: GitHub refuses the edit with `GITHUB_TOKEN` once
+   `main` has changed a workflow file after the tagged commit. It does not
+   edit a published release, so a rerun after the release was published
+   fails in `notes` and changes nothing.
 
 A failure in one artifact stops that artifact's later jobs and `notes`. A
 PostgreSQL image failure also stops `crates`, because its gate reads the
@@ -636,10 +689,11 @@ Setup, in this order (this section and "The release PR" above):
    ```
 
    `release-auto` needs no setup; the first run that names it creates it.
-4. Switch the release PR on ("The release PR", one-time setup): the App,
-   the `release-please` environment, the `release-tag-creation` ruleset,
-   the release branch ruleset, and last `RELEASE_APP_CLIENT_ID`. Until the
-   variable is set, releases are made by hand ("Releasing by hand").
+4. Switch the release PR on ("The release PR", one-time setup): the App
+   and its key in AWS Secrets Manager, the `release-please` environment,
+   the `release-tag-creation` ruleset, the release branch ruleset, and last
+   `RELEASE_APP_CLIENT_ID`. Until the variable is set, releases are made by
+   hand ("Releasing by hand").
 5. Within two days before the first run of `release-publish.yml`, add the
    trusted publishers: before you approve the first release PR, or before a
    whole release by hand ("Releasing by hand"), whichever comes first. npm
@@ -680,10 +734,13 @@ approval for each dispatch:
   changes by hand, as for 1.0.0 and 1.1.0 (step 1 of the npm flow lists
   them, `.release-please-manifest.json` included). After it merges, push
   the tag `vX.Y.Z` on its merge commit, create the draft release that
-  `notes` fills (`gh release create vX.Y.Z --draft --verify-tag --notes
-  ""`), and dispatch `release-publish.yml` with the tag and
-  `require_rehearsal` cleared: `gh workflow run release-publish.yml --ref
-  main -f tag=vX.Y.Z -f require_rehearsal=false`.
+  `notes` fills and publishes (`gh release create vX.Y.Z --draft
+  --verify-tag --notes ""`), and dispatch `release-publish.yml` with the
+  tag and `require_rehearsal` cleared: `gh workflow run release-publish.yml
+  --ref main -f tag=vX.Y.Z -f require_rehearsal=false`. `notes` needs the
+  release App (`RELEASE_APP_CLIENT_ID`, the key and the role). Without it,
+  the run ends red after it publishes the artifacts. A maintainer then
+  writes the notes from the job summary and publishes the draft by hand.
 - A run of `release-publish.yml` (a whole release, or a dispatch after a
   failed run) needs the trusted publishers of setup step 5. Without them
   npm refuses to publish in the first wave and crates.io after the images

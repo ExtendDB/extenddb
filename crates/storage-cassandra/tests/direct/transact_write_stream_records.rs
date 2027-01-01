@@ -11,7 +11,7 @@ use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction}
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValuesOnConditionCheckFailure, StreamViewType,
 };
-use extenddb_storage::{DataEngine, StreamCapture, TransactWriteOp};
+use extenddb_storage::{DataEngine, ReadOptions, StreamCapture, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::helpers::{TestTable, setup_engine};
@@ -291,7 +291,7 @@ async fn test_transact_write_records_streamed_table_only() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = crate::helpers::unique_test_account();
+    let (account_id, _dropped) = crate::helpers::unique_dropped_test_account();
     let streamed = TestTable::with_account(&engine, &account_id, "TxnStreamOn", false).await;
     let plain = TestTable::with_account(&engine, &account_id, "TxnStreamOff", false).await;
     let maps = ExpressionMaps::default();
@@ -499,7 +499,7 @@ async fn test_cancelled_transaction_records_nothing() {
     // The uncancelled op's item is not written either.
     assert!(
         engine
-            .get_item(&table.key_info, &key_for("free"))
+            .get_item(&table.key_info, &key_for("free"), ReadOptions::default())
             .await
             .unwrap()
             .is_none(),

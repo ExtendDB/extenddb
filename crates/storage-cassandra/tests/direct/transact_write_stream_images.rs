@@ -14,7 +14,7 @@ use extenddb_core::types::{
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 
-use crate::helpers::{TestTable, setup_engine, unique_test_account};
+use crate::helpers::{TestTable, setup_engine, unique_dropped_test_account};
 use crate::transact_write_stream_records::{
     capture, item_with, key_for, records_for_keys, set_val_action,
 };
@@ -198,7 +198,7 @@ async fn test_transacted_records_match_the_single_item_records() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let solo = TestTable::with_account(&engine, &account_id, "TxnStreamSoloPath", false).await;
     let txn = TestTable::with_account(&engine, &account_id, "TxnStreamTxnPath", false).await;
     let maps = ExpressionMaps::default();

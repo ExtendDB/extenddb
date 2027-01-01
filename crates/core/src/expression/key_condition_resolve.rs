@@ -138,7 +138,7 @@ impl KeyCondition {
 
     /// [`Self::resolve_multipart`] with a check on every clause's value,
     /// called with the clause's path and value after the structural rules
-    /// (condition count, HASH coverage, RANGE gap) and before the non-key
+    /// (HASH coverage, RANGE gap) and before the non-key
     /// rule. That is where the service reports a value of
     /// the wrong type (measured 2026-10-21: a wrong-typed value loses to a
     /// duplicate, a count overflow, a missing HASH attribute and a RANGE gap,
@@ -213,18 +213,6 @@ impl KeyCondition {
         hash_eqs.sort_by_key(|(pos, _, _)| *pos);
         range_eqs.sort_by_key(|(pos, _, _)| *pos);
 
-        // More conditions than key attributes (measured 2026-10-21: the count
-        // is reported ahead of which attribute is missing).
-        let condition_count =
-            hash_eqs.len() + range_eqs.len() + other_eqs.len() + usize::from(non_eq.is_some());
-        let key_attribute_count = hash_attrs.len() + range_attrs.len();
-        if condition_count > key_attribute_count {
-            return Err(DynamoDbError::ValidationException(format!(
-                "The number of query conditions ({condition_count}) exceeds the number of key \
-                 attributes defined in the schema ({key_attribute_count})"
-            )));
-        }
-
         // Every HASH attribute needs an equality condition. On a
         // multi-attribute key schema the service names every HASH attribute
         // without one, in key-schema order (measured 2026-10-21); the
@@ -283,8 +271,9 @@ impl KeyCondition {
         // service refuses it by naming the first RANGE attribute that has no
         // condition (measured 2026-10-21: `h = :h AND z = :z` on RANGE
         // `a, b, c, d` is `Query condition missed key schema element: a`;
-        // with `a` given, `b`). The count check above has already refused
-        // the case where every key attribute has a condition as well.
+        // with `a` given, `b`). Query's handler counts clauses before it calls
+        // this resolver, so it refuses the case where every key attribute has
+        // a condition as well; a direct call reaches that case.
         let non_key_non_eq = non_eq.is_some() && non_eq_pos.is_none() && non_eq_hash_pos.is_none();
         if !other_eqs.is_empty() || non_key_non_eq {
             let missing_range = range_attrs

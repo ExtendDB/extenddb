@@ -88,14 +88,29 @@ impl Parser {
             // `CASE` words as it answers 100, measured 2026-11-24); the
             // answer is the last word's.
             "not" | "case" | "pivot" => {
+                // The service reads a run of NOTs before an operand and a
+                // CASE before WHEN, and a held SET call refusal comes ahead
+                // of this one. It gives its own syntax error for `CASE y`,
+                // `PIVOT y`, `NOT CASE y` and `CASE NOT y` (measured
+                // 2026-12-16).
+                let mut only_not = word == "not";
+                let mut last_case = word == "case";
                 self.bump();
                 while let TokenKind::Ident(w) = &self.peek().kind
                     && matches!(w.to_ascii_lowercase().as_str(), "not" | "case" | "pivot")
                 {
+                    only_not &= w.eq_ignore_ascii_case("not");
+                    last_case = w.eq_ignore_ascii_case("case");
                     fallback = self.term_error();
                     self.bump();
                 }
+                if last_case && self.is_keyword("WHEN") {
+                    self.note_unread_value();
+                }
                 self.operand()?;
+                if only_not {
+                    self.note_unread_value();
+                }
                 Err(fallback)
             }
             // A query: its select list starts at the next token.
@@ -188,7 +203,7 @@ impl Parser {
             return Err(self.term_error());
         }
         let name = token_text(&self.bump().kind);
-        if self.at_term_start() {
+        if self.term_starts_at(0) {
             loop {
                 self.operand()?;
                 if !self.eat(&TokenKind::Comma) {
@@ -202,21 +217,23 @@ impl Parser {
         Ok(Operand::Literal(AttributeValue::Null))
     }
 
-    /// Whether the current token can start a term.
-    fn at_term_start(&self) -> bool {
-        match &self.peek().kind {
-            TokenKind::Ident(w) => word_class(w) == WordClass::Name,
-            TokenKind::QuotedIdent(_)
-            | TokenKind::String(_)
-            | TokenKind::Number(_)
-            | TokenKind::Ion(_)
-            | TokenKind::Param
-            | TokenKind::LParen
-            | TokenKind::LBracket
-            | TokenKind::LBrace
-            | TokenKind::LDoubleAngle
-            | TokenKind::Plus
-            | TokenKind::Minus => true,
+    /// Whether the token `n` places after the current one can start a term.
+    pub(super) fn term_starts_at(&self, n: usize) -> bool {
+        match self.nth_kind(n) {
+            Some(TokenKind::Ident(w)) => word_class(w) == WordClass::Name,
+            Some(
+                TokenKind::QuotedIdent(_)
+                | TokenKind::String(_)
+                | TokenKind::Number(_)
+                | TokenKind::Ion(_)
+                | TokenKind::Param
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::LDoubleAngle
+                | TokenKind::Plus
+                | TokenKind::Minus,
+            ) => true,
             _ => false,
         }
     }

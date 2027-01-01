@@ -113,7 +113,7 @@ where
     }
     let wrong_type = |value: &Value| match kind {
         MapKind::Names => !value.is_string() && !value.is_null(),
-        MapKind::Values => !value.is_null() && check_types(value).is_err(),
+        MapKind::Values => !value.is_null() && check_types(value, decode_padded_base64).is_err(),
     };
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
@@ -127,6 +127,11 @@ where
     for (key, _) in &members {
         validate_placeholder_key(key, prefix, field_name).map_err(de::Error::custom)?;
     }
+    if kind == MapKind::Values
+        && let Some(refusal) = crate::value_faults::keyed_values_refusal(&members)
+    {
+        return Err(de::Error::custom(refusal));
+    }
     let mut out = HashMap::with_capacity(members.len());
     for (key, value) in members {
         if kind == MapKind::Values {
@@ -136,6 +141,41 @@ where
         out.insert(key, converted);
     }
     Ok(Some(out))
+}
+
+/// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure. This
+/// reader truncates a fraction toward zero and saturates a figure outside the
+/// 64-bit range. `DynamoDB` saturates an integer outside that range, and a
+/// figure whose integer part has 20 or more digits (measured 2026-11-14,
+/// 2026-11-18 and December 2026). It wraps a figure with a fraction or an
+/// exponent modulo 2^64 when its integer part has 19 digits and lies outside
+/// that range. In December 2026 `DynamoDB` read `9.3e18` as
+/// -9146744073709551616, where this reader reads 9223372036854775807. No
+/// wrapped figure lands in 1 to 1000000000000, so both refuse such a figure,
+/// with different texts.
+/// The saturation goes only as far as the largest 64-bit float, the largest
+/// number `serde_json` reads. A larger figure, such as `1e400`, gets the parse
+/// error `number out of range`, where `DynamoDB` reads it as
+/// 9223372036854775807 too (measured 2026-12-03).
+/// A figure with a fraction is read as a 64-bit float before the truncation,
+/// because the body is parsed before this reader runs. `DynamoDB` truncates
+/// the written decimal. So the answers differ where the float is the next
+/// integer up: `1.9999999999999999` reads as 2, where `DynamoDB` reads 1
+/// (measured in us-east-1 in December 2026). #1203 tracks the exact reading.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a number, or is
+/// a number past the largest 64-bit float.
+pub fn deserialize_capacity_units<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let number = serde_json::Number::deserialize(deserializer)?;
+    // `as` truncates a float toward zero and saturates it at the 64-bit bounds.
+    #[allow(clippy::cast_possible_truncation)]
+    let float = || number.as_f64().map_or(0, |v| v as i64);
+    Ok(number.as_i64().unwrap_or_else(float))
 }
 
 /// Deserialize `ExpressionAttributeNames`: keys are `#<ident>` (at most 255
@@ -188,19 +228,8 @@ where
         ':',
         "ExpressionAttributeValues",
         MapKind::Values,
-        |key, value| {
-            // Empty AttributeValue (no datatype). Caught here so the error names
-            // its key. Mirrors the empty-object check in `types::attribute_value`;
-            // keep in sync. Only the empty case is prefixed, matching DynamoDB.
-            if value.as_object().is_some_and(serde_json::Map::is_empty) {
-                return Err(format!(
-                    "ExpressionAttributeValues contains invalid value: Supplied \
-                     AttributeValue is empty, must contain exactly one of the \
-                     supported datatypes for key {key}"
-                ));
-            }
-            Ok(())
-        },
+        // An empty value is named with its key by `value_faults`.
+        |_, _| Ok(()),
         serde_json::from_value::<AttributeValue>,
     )
 }
@@ -220,15 +249,68 @@ where
 /// model cannot read: a value that is not a JSON object, or a member with a
 /// payload of the wrong JSON type.
 pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
-    parameters.iter().try_for_each(check_types)
+    parameters
+        .iter()
+        .try_for_each(|parameter| check_types(parameter, decode_padded_base64))
 }
 
-/// A `B` text and each `BS` member must carry their `=` padding. A PartiQL
-/// parameter without it is refused (measured 2026-11-21). An expression
-/// attribute value without it is readable, but it goes to the attribute value
-/// model ahead of the key checks, so a second fault in the same value, such as
-/// a `BS` whose members decode alike, is refused first (measured 2026-12-13).
-fn check_types(value: &Value) -> Result<(), String> {
+/// [`check_parameter_types`] of one wire attribute value, with `decode` for
+/// each `B` text and `BS` member. The `PartiQL` checks decode them with their
+/// `=` padding: a parameter without it is refused (measured 2026-11-21). An
+/// expression attribute value without it is readable, but it goes to the
+/// attribute value model ahead of the key checks, so a second fault in the
+/// same value, such as a `BS` whose members decode alike, is refused first
+/// (measured 2026-12-13).
+///
+/// # Errors
+///
+/// The refusal of `decode`, or the description of the first payload of the
+/// wrong JSON type.
+pub fn check_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    check_payloads(value, decode, false)
+}
+
+/// [`check_types`] for the values a `PutItem` or `BatchWriteItem` writes,
+/// where the service reads a `BOOL` or `NULL` payload written as one of the
+/// strings in [`reads_as_boolean`] as a boolean. The other readers keep
+/// refusing them (#1424).
+///
+/// # Errors
+///
+/// As [`check_types`].
+pub fn check_written_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    check_payloads(value, decode, true)
+}
+
+/// The strings the service reads as a boolean, in any ASCII case: the first
+/// five as true, the others as false. It refuses every other string with
+/// `SerializationException`. Measured 2026-11-10 for each of them in
+/// `UpdateContinuousBackups` `PointInTimeRecoveryEnabled`, 2026-11-11 for
+/// `"yes"` and `"TRUE"` in `GetItem` `ConsistentRead` and `"no"` in `Query`
+/// `ScanIndexForward`, and 2026-11-23 on `Query` for `"T"`, `"0"` and the
+/// refused `"on"`.
+pub const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
+
+/// Whether the service reads `text` in a `BOOL` or `NULL` payload as a
+/// boolean: one of [`BOOLEAN_TEXTS`] (measured 2026-12-28, us-east-1, two
+/// sends per string; `on`, `off`, the empty string and `x` are refused).
+fn reads_as_boolean(text: &str) -> bool {
+    BOOLEAN_TEXTS
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+fn check_payloads(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+    boolean_text: bool,
+) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -238,7 +320,8 @@ fn check_types(value: &Value) -> Result<(), String> {
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => drop(decode_padded_base64(text)?),
+            ("NULL" | "BOOL", Value::String(text)) if boolean_text && reads_as_boolean(text) => {}
+            ("B", Value::String(text)) => drop(decode(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
                     .iter()
@@ -250,7 +333,7 @@ fn check_types(value: &Value) -> Result<(), String> {
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => drop(decode_padded_base64(text)?),
+                        Value::String(text) => drop(decode(text)?),
                         Value::Null => {}
                         _ => return Err("BS member must be a base64 string".to_owned()),
                     }
@@ -258,12 +341,12 @@ fn check_types(value: &Value) -> Result<(), String> {
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member)?;
+                    check_payloads(member, decode, boolean_text)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item)?;
+                    check_payloads(item, decode, boolean_text)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),
@@ -295,7 +378,8 @@ pub(crate) fn typed_members(members: &Map<String, Value>) -> impl Iterator<Item 
 }
 
 /// The `AttributeValue` type descriptors ExtendDB recognizes.
-const KNOWN_DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
+pub(crate) const KNOWN_DESCRIPTORS: &[&str] =
+    &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
 
 /// Read one `ExclusiveStartKey` value, and each value nested in its `L` or
 /// `M`, as DynamoDB does when each payload is valid (measured 2026-12-01,
@@ -356,10 +440,67 @@ where
     Ok(Some(out))
 }
 
+/// Whether the JSON number token `text`, as written, is a decimal: it has a
+/// fraction or an exponent (`1.0`, `-0.0`, `1e5`, `1E5`, `1e20`). The service
+/// reads any other token, digits with an optional leading `-`, as an integer
+/// however large, `-0` included (measured 2026-12-14, us-east-1). A parsed
+/// `Number` has lost this: `18446744073709551616` and `18446744073709551616.0`
+/// parse to the same `f64`.
+#[must_use]
+pub fn is_decimal_token(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn written_types_read_a_boolean_string_and_check_types_does_not() {
+        let decode = decode_padded_base64;
+        for word in [
+            "true", "FALSE", "t", "Yes", "y", "1", "false", "F", "no", "N", "0",
+        ] {
+            for tag in ["BOOL", "NULL"] {
+                let value = serde_json::json!({ tag: word });
+                assert_eq!(check_written_types(&value, decode), Ok(()), "{value}");
+                assert!(check_types(&value, decode).is_err(), "{value}");
+            }
+        }
+        for word in ["on", "off", "", "x"] {
+            let value = serde_json::json!({"BOOL": word});
+            assert!(check_written_types(&value, decode).is_err(), "{value}");
+        }
+        let in_map = serde_json::json!({"M": {"a": {"BOOL": "y"}, "b": {"NULL": "f"}}});
+        assert_eq!(check_written_types(&in_map, decode), Ok(()));
+        assert!(check_types(&in_map, decode).is_err());
+        let nested = serde_json::json!({"L": [{"BOOL": "true"}, {"NS": [1]}]});
+        assert!(check_written_types(&nested, decode).is_err());
+    }
+
+    #[test]
+    fn a_token_is_a_decimal_when_it_has_a_fraction_or_an_exponent() {
+        for text in [
+            "1.0",
+            "-0.0",
+            "1e5",
+            "1E5",
+            "1e20",
+            "18446744073709551616.0",
+        ] {
+            assert!(is_decimal_token(text), "{text}");
+        }
+        for text in [
+            "0",
+            "-0",
+            "1",
+            "18446744073709551616",
+            "-9223372036854775809",
+        ] {
+            assert!(!is_decimal_token(text), "{text}");
+        }
+    }
 
     #[derive(Debug, Deserialize)]
     struct TestNames {
@@ -699,23 +840,25 @@ mod tests {
                 values_key.to_owned(),
             ),
             ("names", r#""b":"x""#, r##""#c":"""##, empty_name("#c")),
-            // A value refused for its content is met in its bucket.
+            // Beside an empty value, a value refused for its content is
+            // named with its key (2026-12-24).
             (
                 "values",
                 r#"":b":{"NULL":false}"#,
                 r#"":a":{}"#,
-                "One or more parameter values were invalid: Null attribute value types \
-                 must have the value of true"
+                "ExpressionAttributeValues contains invalid value: One or more parameter \
+                 values were invalid: Null attribute value types must have the value of \
+                 true for key :b"
                     .to_owned(),
             ),
             // A `BS` whose members decode alike once a missing padding is
-            // read, ahead of a malformed key (2026-12-13). The service writes
-            // the members padded and quoted (#1312).
+            // read, ahead of a malformed key (2026-12-13). The service also
+            // quotes the members (#1312).
             (
                 "values",
                 r#""b":{"S":"p"}"#,
                 r#"":c":{"BS":["YQ","YQ=="]}"#,
-                "One or more parameter values were invalid: Input collection [YQ, YQ==]of \
+                "One or more parameter values were invalid: Input collection [YQ==, YQ==]of \
                  type BS contains duplicates."
                     .to_owned(),
             ),

@@ -11,10 +11,11 @@
 //! number, the service gave either answer to the same request, and those
 //! tests accept either.
 //!
-//! The tests check that the answer contains the expected message rather than
-//! equals it: DynamoDB puts `1 validation error detected: ` on the PutItem
-//! item and mixed-parameter messages, and ExtendDB does not, which is a known
-//! difference these tests leave alone.
+//! Most tests check that the answer contains the expected message rather than
+//! equals it: DynamoDB puts `1 validation error detected: ` on the
+//! mixed-parameter messages, and ExtendDB does not, which is a known
+//! difference these tests leave alone. The PutItem item number tests compare
+//! the whole text, prefix included.
 
 use aws_sdk_dynamodb::types::{
     AttributeValue, ConditionCheck, ExpectedAttributeValue, Get, KeysAndAttributes, Put,
@@ -23,7 +24,7 @@ use aws_sdk_dynamodb::types::{
 
 use crate::number_validation_all_ops::{
     batch_write, delete_of, n_raw, number_key, put_request, refused, string_key, transact_write,
-    txn_check, txn_delete, Key, NUMERIC,
+    txn_check, txn_delete, Key, NUMERIC, PREFIX,
 };
 use crate::test_base::*;
 
@@ -123,7 +124,10 @@ async fn put_item_reports_the_item_number_ahead_of_an_absent_table() {
         .set_item(Some(item_with_a_malformed_number("o618")))
         .send()
         .await;
-    assert_refused_with(&refused(result), NUMERIC);
+    assert_eq!(
+        refused(result),
+        format!("ValidationException:{PREFIX}{NUMERIC}")
+    );
 }
 
 #[tokio::test]
@@ -138,7 +142,10 @@ async fn put_item_reports_the_item_number_ahead_of_the_mixed_parameter_error() {
         .condition_expression("attribute_not_exists(b)")
         .send()
         .await;
-    assert_refused_with(&refused(result), NUMERIC);
+    assert_eq!(
+        refused(result),
+        format!("ValidationException:{PREFIX}{NUMERIC}")
+    );
 }
 
 #[tokio::test]

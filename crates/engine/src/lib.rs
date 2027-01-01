@@ -7,6 +7,8 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+#[macro_use]
+mod fault_log;
 mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
@@ -30,25 +32,35 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
-    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
-    store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_backup_arn,
+    check_restore_override_kinds, maintenance, migrate_legacy, read_identity_bounded, reconciler,
+    store_identity, store_maintenance, sync,
 };
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+mod serialization_fault;
+pub use backup_requests::{
+    check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
+};
+pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
+#[cfg(test)]
+mod deep_condition_tests;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+pub use expected::{
+    EXISTS_AND_OPERATOR, LIST_WITHOUT_OPERATOR, NO_VALUE_WITH_EXISTS_NULL,
+    NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE, older_form_expected_fault,
+};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +75,8 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+mod index_name_length;
+pub use index_name_length::{check_index_name_length, check_read_index_name};
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
 mod int32_member;
@@ -70,10 +84,15 @@ mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
 mod nested_enums;
+mod older_form;
+mod table_constraints;
+pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
 mod pre_dispatch;
+#[cfg(test)]
+mod tag_count_tests;
 #[cfg(test)]
 mod test_context;
 pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
@@ -88,26 +107,45 @@ mod query;
 mod query_key_size_tests;
 pub mod query_key_values;
 mod read_helpers;
+// The tests use the backup module's storage double, which compiles only
+// with the `backup` feature.
+#[cfg(all(test, feature = "backup", not(target_arch = "wasm32")))]
+mod read_options_tests;
 mod request_limits;
+#[cfg(test)]
+mod request_scope_log_tests;
 mod scan;
+pub mod scan_request;
 mod search_vectors;
 mod search_vectors_extended;
 mod search_vectors_params;
+#[cfg(test)]
+mod service_error_log_tests;
+mod single_item;
+pub(crate) use single_item::check_single_item_table_name;
+pub use single_item::{single_item_refusal, single_item_type_fault};
+#[cfg(test)]
+mod single_item_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod streams_sequence_number;
 mod table_lifecycle;
 mod table_limits;
 mod tagging;
+#[cfg(test)]
+mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
+mod transact_write_members;
 mod ttl;
 mod update_item;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
+mod write_read_prefix;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
 
@@ -130,18 +168,23 @@ pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
-    handle_search_vectors, search_vectors_lacks_required_member,
+    handle_search_vectors,
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
+    check_get_records_member_types, get_records_iterator_fault, list_streams_member_error,
+    list_streams_start_arn_in_bounds,
+};
+pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
 };
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
+pub use transact_write_members::check_transact_write_members;
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;
@@ -291,29 +334,15 @@ pub(crate) fn serialize_output(
 ///
 /// Use this for storage calls that don't go through `storage_err_to_dynamo`
 /// (e.g., tagging, metadata operations that return `StorageError` directly).
+/// A [`StorageError::Service`] error is the backend's own classification of
+/// the failure and reaches the client through
+/// [`create_table::service_err_to_dynamo`], without the fault log line.
 pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -> DynamoDbError {
-    tracing::error!(internal_error = %e, "storage internal error");
-    DynamoDbError::InternalServerError("Internal server error".to_owned())
-}
-
-/// The null-member sentence for a `StreamSpecification` object without
-/// `StreamEnabled`, on `CreateTable` and `UpdateTable` alike (measured
-/// 2026-10-24). Checked before the body is deserialised, where the missing
-/// field would otherwise surface as a serialization error; its order against
-/// the other request checks is not measured. A `StreamSpecification` that is
-/// not an object is left to deserialisation, which refuses it as a
-/// `SerializationException`.
-pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<(), DynamoDbError> {
-    if let Some(spec) = body.get("StreamSpecification").filter(|v| v.is_object())
-        && spec
-            .get("StreamEnabled")
-            .is_none_or(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null".to_owned(),
-        ));
+    if let extenddb_storage::error::StorageError::Service(e) = e {
+        return create_table::service_err_to_dynamo(e);
     }
-    Ok(())
+    log_storage_fault!(e, "storage internal error");
+    DynamoDbError::InternalServerError("Internal server error".to_owned())
 }
 
 /// Map a serde deserialization error to the appropriate `DynamoDB` error type.
@@ -339,6 +368,55 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     } else {
         serialization_exception(msg)
     }
+}
+
+/// `serde_json::from_value` of a request body, in one
+/// [`extenddb_core::types::read_request`].
+pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    extenddb_core::types::read_request(|| serde_json::from_value(body))
+}
+
+/// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
+/// In a body that holds its `TableName` and its `Item` or `Key`, the service
+/// checks the number of `Expected` entries ahead of the value set of
+/// `ConditionalOperator`. So when the read stops at a `ConditionalOperator`
+/// string outside `[AND, OR]`, the number of entries decides the answer. An
+/// `Expected` that is absent, null, or holds one entry or none gets the
+/// refusal of [`extenddb_core::validation::validate_conditional_operator_usage`]
+/// with the single-item write prefix (measured in us-east-1 on 2026-12-19).
+/// When `TableName`, `Item` or `Key` is absent or null, the service lists that
+/// member beside the value set fault in one message. This read does not give
+/// that message (#2576). Any other error of the read goes to
+/// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
+pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+    items: &[&str],
+) -> Result<T, DynamoDbError> {
+    use serde::Deserialize as _;
+    let operator_fault = body
+        .get("ConditionalOperator")
+        .filter(|operator| operator.is_string())
+        .and_then(|operator| extenddb_core::types::ConditionalOperator::deserialize(operator).err())
+        .map(|e| e.to_string());
+    let entries = match body.get("Expected") {
+        None | Some(serde_json::Value::Null) => Some(0),
+        Some(serde_json::Value::Object(entries)) => Some(entries.len()),
+        Some(_) => None,
+    };
+    let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
+    read_body(body).map_err(|e| {
+        let refusal = entries
+            .filter(|_| operator_fault == Some(e.to_string()))
+            .and_then(|n| {
+                extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
+            });
+        refusal.map_or_else(
+            || prefix.apply(deserialize_error(e)),
+            expression_helpers::single_item_write_prefix,
+        )
+    })
 }
 
 /// The `SerializationException` for a deserializer's text. The text of a `B`
@@ -390,11 +468,21 @@ pub(crate) const RETURN_VALUES_BARE_CLAUSE: &str = "Failed to satisfy constraint
 pub(crate) const RETURN_VALUES_MEMBERS: &[&str] =
     &["NONE", "ALL_OLD", "ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"];
 
+/// The full `ReturnValues` enum set, in the order the service lists it in a
+/// fault that names the member.
+pub(crate) const RETURN_VALUES_LISTED: &[&str] =
+    &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
+
+/// The values of `ReturnItemCollectionMetrics`, as the service lists them.
+pub(crate) const COLLECTION_METRICS_VALUES: &[&str] = &["SIZE", "NONE"];
+
 /// Pre-validate enum fields in a JSON body and return a combined error if
 /// multiple are invalid, in the order listed. Whether an operation aggregates
 /// its enum violations or stops at the first is per operation on the service
-/// (PutItem/DeleteItem/Scan aggregate; UpdateItem and Query stop at the
-/// first), so callers choose by passing one list or several sequential calls.
+/// (`PutItem` and `DeleteItem` aggregate; `UpdateItem` stops at the first, and
+/// so do `Query` and `Scan` for a body whose `ExpressionAttributeValues` the
+/// service can read), so callers choose by passing one list or several
+/// sequential calls.
 pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
@@ -449,13 +537,11 @@ pub(crate) fn enum_constraint(valid: &[&str]) -> String {
 pub(crate) fn validate_put_delete_return_values(
     body: &serde_json::Value,
 ) -> Result<(), DynamoDbError> {
-    // Full ReturnValues enum set, in the order real DynamoDB reports it.
-    const ALL: &[&str] = &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
     if let Some(rv) = body.get("ReturnValues").and_then(serde_json::Value::as_str) {
         if rv == "NONE" || rv == "ALL_OLD" {
             return Ok(());
         }
-        if ALL.contains(&rv) {
+        if RETURN_VALUES_LISTED.contains(&rv) {
             return Err(DynamoDbError::ValidationException(
                 "ReturnValues can only be ALL_OLD or NONE".to_owned(),
             ));
@@ -463,7 +549,7 @@ pub(crate) fn validate_put_delete_return_values(
         return Err(DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{rv}' at 'returnValues' failed to satisfy \
              constraint: Member must satisfy enum value set: [{}]",
-            ALL.join(", ")
+            RETURN_VALUES_LISTED.join(", ")
         )));
     }
     Ok(())
@@ -486,6 +572,13 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
+    /// The throttle events of each table, by its catalog name, of a batch
+    /// that answered 200 with entries a backend throttled: one per throttled
+    /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
+    /// 16 throttled keys of the table (`batch_get_item`'s
+    /// `read_throttle_events`). The server records each count as read or
+    /// write throttle events: its own bucket never saw them.
+    pub throttled_tables: std::collections::BTreeMap<String, u32>,
 }
 
 /// Result of an engine dispatch: the JSON response body plus sideband metrics.
@@ -637,6 +730,42 @@ pub async fn dispatch(
     ctx: &OperationContext,
     server_addr: &str,
 ) -> Result<DispatchResult, DynamoDbError> {
+    dispatch_with_throttle_events(
+        operation,
+        body,
+        ctx,
+        server_addr,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
+///
+/// The server calls this inside the request scope
+/// (`extenddb_storage::request_scope`), so everything reached from here on the
+/// same task, including the storage backend and the error mappers, can read
+/// the request id and operation. The trace event at entry, under the target
+/// `extenddb_engine::dispatch`, is written inside that scope too. The engine
+/// writes it once for each request that reaches dispatch, here or in
+/// [`handle_checked_search_vectors`], and a second time for a Query or Scan
+/// of an index that the server dispatches again because its key info was
+/// older than the table. A request refused before dispatch writes none.
+///
+/// # Errors
+///
+/// The error of the operation's handler.
+pub async fn dispatch_with_throttle_events(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
+    trace_dispatch_entry(operation);
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -664,8 +793,8 @@ pub async fn dispatch(
         "Query" => handle_query(body, ctx).await,
         "Scan" => handle_scan(body, ctx).await,
         "SearchVectors" => handle_search_vectors(body, ctx).await,
-        "BatchGetItem" => handle_batch_get_item(body, ctx).await,
-        "BatchWriteItem" => handle_batch_write_item(body, ctx).await,
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
         "TransactGetItems" => handle_transact_get_items(body, ctx).await,
         "TransactWriteItems" => handle_transact_write_items(body, ctx).await,
         "DescribeTimeToLive" => handle_describe_time_to_live(body, ctx)
@@ -767,6 +896,15 @@ pub async fn dispatch(
     }
 }
 
+/// The trace event at dispatch entry, under the target
+/// `extenddb_engine::dispatch`, with the operation. The server reaches an
+/// operation's handler through [`dispatch_with_throttle_events`] or, for a
+/// `SearchVectors` request it checked, [`handle_checked_search_vectors`];
+/// each writes this event once.
+fn trace_dispatch_entry(operation: &str) {
+    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
+}
+
 /// The message of the `UnknownOperationException` that a native build
 /// without the `backup` feature answers a store-backed backup operation with.
 /// It names the feature, in the form of the wasm32 build's refusal
@@ -784,3 +922,27 @@ mod backup_feature_off_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod backup_runtime_traits_tests;
+
+#[cfg(test)]
+mod sanitize_storage_error_tests {
+    use super::sanitize_storage_error;
+    use extenddb_core::error::DynamoDbError;
+    use extenddb_storage::error::StorageError;
+
+    // Control: every other variant is still redacted behind the fixed string.
+    #[test]
+    fn other_variants_are_redacted() {
+        for e in [
+            StorageError::Internal("driver text".to_owned()),
+            StorageError::Connection("host unreachable".to_owned()),
+            StorageError::Transient("pool timeout".to_owned()),
+        ] {
+            match sanitize_storage_error(e) {
+                DynamoDbError::InternalServerError(msg) => {
+                    assert_eq!(msg, "Internal server error");
+                }
+                other => panic!("expected InternalServerError, got {other:?}"),
+            }
+        }
+    }
+}

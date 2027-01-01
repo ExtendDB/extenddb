@@ -118,7 +118,7 @@ for backend failures.
 
 Every key of `extenddb.toml`, its default and what it controls is listed on the [Configuration](../configuration.md) page, which is generated from `extenddb.sample.toml` and checked against the configuration structs by the test suite. These settings take effect at the next server start. Scalar keys, the numeric keys of `[storage.sqlite]` and `[storage.cassandra]` included, can also be set through an environment variable. Its name takes the `EXTENDDB__` prefix and `__` between levels (`EXTENDDB__SERVER__PORT=9000`). A list key (`import.paths`, `export.paths`, `storage.cassandra.contact_points`) takes one comma-delimited string (`EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"`). Precedence, highest first, is environment variables, the configuration file, then the built-in defaults; `extenddb serve --port` overrides `server.port` on top of all three.
 
-When the name or value of an `EXTENDDB__` variable is not UTF-8, `extenddb serve` and the other commands that load the configuration stop with an error that names the variable. `extenddb stop` and `extenddb status --port` show no error in that case, as for any other configuration error. `stop` then uses port 18443 unless `--port` gives another, and signals the process named in the default PID file of that port. `status --port`, when that port is in use, reads the default PID file of that port.
+When the name or value of an `EXTENDDB__` variable is not UTF-8, `extenddb serve` and the other commands that load the configuration stop with an error that names the variable. `extenddb stop` does the same when its `--config` file exists, as for any other configuration error. When the file does not exist, `stop` shows no error, uses port 18443 unless `--port` gives another, and signals the process named in the default PID file of that port. `extenddb status --port` shows no error for a configuration error and, when that port is in use, reads the default PID file of that port.
 
 #### PostgreSQL connection budget and restores
 
@@ -230,13 +230,13 @@ Managed via `extenddb settings set`. Changes take effect within 30 seconds witho
 |---------|---------|-------------|
 | `log_level` | `info` | Log level: trace, debug, info, warn, error |
 | `sqlx_log_level` | `warn` | Log level for sqlx query traces, independent of `log_level`: trace, debug, info, warn, error |
-| `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. |
+| `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. A vector index that `UpdateTable` adds reports `Backfilling: false` for this time before its backfill starts. With `index_propagation_delay_ms` above 0, a write to its table in that time reaches the table's global secondary indexes when the vector index is `ACTIVE`. That is at the earliest this time plus 1 s after the `UpdateTable`. With this setting at 3, a `PutItem` sent right after the `UpdateTable` reached a global secondary index 4.0 s later on SQLite and PostgreSQL. That was with `index_propagation_delay_ms` at 10, the previous default. At 0, the `PutItem` reached the index within 20 ms. |
 | `allow_credential_import` | `false` | Whether `import-access-key` is allowed. Only `true` enables it |
-| `index_propagation_delay_ms` | `10` | Delay before an asynchronous GSI update is applied (0 = synchronous). The pre-rename key `gsi_propagation_delay_ms` is still accepted and writes to the same row |
+| `index_propagation_delay_ms` | `0` (`10` on Cassandra) | Delay before an asynchronous GSI update is applied (0 = synchronous). The pre-rename key `gsi_propagation_delay_ms` is still accepted and writes to the same row |
 | `throttling_enabled` | `false` | Enforce provisioned throughput limits with a token bucket per table and partition |
 | `search_inequality_filters` | every account | The accounts whose `SearchVectors` requests accept the extended `SearchConditionExpression` grammar, which DynamoDB accepts on the accounts and regions measured (us-east-1, eu-north-1, ap-southeast-2): `all`, `off`, or a comma-separated list of 12-digit account IDs. An absent or empty value is every account. A malformed value in the catalog, which the CLI and the management API refuse to write, is no account. With `off`, or for an account the list does not name, a search condition is an AND of equalities. A server reads the setting only for a search whose answer depends on the grammar, and at most once a second, so a change applies within about a second without a restart. When a read fails or does not end within two seconds, the server uses the value of its last read that answered; before any read has answered, such a search answers `ServiceUnavailable` (HTTP 503). The [upgrade manual](07-upgrade-manual.md) says which searches read it |
 | `vector_backfill_batch_delay_ms` | `0` | **Test-oriented.** Milliseconds to pause between batches while a vector index backfills. Zero in production. A test sets it so a write is guaranteed to land while the index is still building. The pause is outside the batch transaction, so writes are still accepted throughout, but it does extend the per-table propagation hold: no index on that table advances while the build runs, GSIs included, and the accepted range goes up to 60 s per batch. |
-| `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a new vector index in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts. Zero in production. Without it the phase lasts only from the `UpdateTable` transaction, which inserts the row as `CREATING` with `Backfilling: false`, until the detached build task flips the flag, which is a window no client can time reliably rather than one that cannot exist. |
+| `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a vector index that `UpdateTable` adds in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts, when that is longer than `control_plane_delay_seconds`. Zero in production, and the phase then lasts `control_plane_delay_seconds`. In the phase, `SearchVectors` on the index answers that the table does not have the index, and an `UpdateTable` `Delete` of the index is refused. A test sets a value so that the phase lasts longer than its requests take. |
 
 ```bash
 # View all settings
@@ -305,7 +305,7 @@ By default, control plane operations (CreateTable, DeleteTable) emulate the serv
 
 #### GSI propagation delay
 
-On PostgreSQL, SQLite and Cassandra, GSI updates are applied asynchronously after a configurable delay, simulating the DynamoDB service's eventually consistent GSI behavior. The system-wide default is 10 ms, and each GSI can override it with a per-index `propagation_delay_ms` stored in the catalog. MongoDB maintains GSIs in the write itself and reads no delay.
+On PostgreSQL, SQLite and Cassandra, GSI updates can be applied asynchronously after a configurable delay, simulating the DynamoDB service's eventually consistent GSI behavior. The system-wide default is 0 on PostgreSQL and SQLite, which applies GSI updates in the write, and 10 ms on Cassandra. The service shows most writes in an index read sent right after the write, and a positive delay shows fewer of them than 0 does. Each GSI can override it with a per-index `propagation_delay_ms` stored in the catalog. MongoDB maintains GSIs in the write itself and reads no delay.
 
 ```bash
 # Set system-wide default to 0 for synchronous GSI updates (fast tests)
@@ -925,14 +925,17 @@ upgrading:
   also needs those actions on the target table name. From v0.1.15,
   RestoreTableToPointInTime is refused before authorization, for every
   principal, because point-in-time recovery is not supported.
-- **Denial messages.** An AccessDeniedException now ends with the clause the
-  service uses: "with an explicit deny in an identity-based policy" when an
-  explicit Deny matched the request, or "because no identity-based policy allows
-  the <action> action" otherwise. Earlier builds returned the common prefix with
-  no trailing clause and did not distinguish the two cases. The error code is
-  unchanged, so a client that checks the code or the substring "is not
-  authorized to perform" is unaffected; tooling that matched the full message
-  text verbatim will see the new clause.
+- **Denial messages.** An AccessDeniedException ends with the clause the
+  service uses. The clause names the policy type that refused the request:
+  "with an explicit deny in an identity-based policy", "in a permissions
+  boundary" or "in a session policy" when an explicit Deny matched, and
+  "because no identity-based policy allows the <action> action", "no
+  permissions boundary allows" or "no session policy allows" otherwise. A role
+  session is named by its `arn:aws:sts::` ARN. Earlier builds returned the
+  common prefix with no trailing clause and did not distinguish these cases.
+  The error code is unchanged, so a client that checks the code or the
+  substring "is not authorized to perform" is unaffected; tooling that matched
+  the full message text verbatim will see the new text.
 
 #### Backup and restore permissions
 
@@ -1474,7 +1477,7 @@ Table backups (`CreateBackup`) hold one table's items and definition; they do no
 | MongoDB | `extenddb_catalog` and `extenddb_data`, fixed names |
 | Cassandra | The catalog keyspace `<keyspace_prefix>_catalog` and one keyspace per account, `<keyspace_prefix>_account_<account id>` (`keyspace_prefix` defaults to `extenddb`) |
 
-Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. `extenddb status` sees only the listener. The server closes its listener when its shutdown starts. It then keeps its database open for up to 76 s while it drains requests, backup jobs and workers. So go on only when the command below exits 0 and the SQLite or PostgreSQL command further below also exits 0. The command below exits 0 only when `extenddb status` reports that nothing listens on the port:
+Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. A config file that exists but does not load stops `stop` with the load error and exit 1. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. `extenddb status` sees only the listener. The server closes its listener when its shutdown starts. It then keeps its database open for up to 76 s while it drains requests, backup jobs and workers. So go on only when the command below exits 0 and the SQLite or PostgreSQL command further below also exits 0. The command below exits 0 only when `extenddb status` reports that nothing listens on the port:
 
 ```bash
 # Confirm the stop: exits 0 only when nothing listens on the port

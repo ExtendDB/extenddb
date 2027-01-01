@@ -18,7 +18,7 @@ use cdrs_tokio::types::blob::Blob;
 use cdrs_tokio::types::decimal::Decimal;
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{AttributeValue, ScalarAttributeType};
-use extenddb_storage::DataEngine;
+use extenddb_storage::{DataEngine, ReadOptions};
 use extenddb_storage_cassandra::CassandraEngine;
 use futures::StreamExt;
 use std::str::FromStr;
@@ -50,6 +50,10 @@ impl Sk {
                 let (unscaled, scale) = BigDecimal::from_str(n)
                     .expect("decimal")
                     .as_bigint_and_exponent();
+                // bigdecimal's BigInt is num-bigint 0.4 and the driver's is
+                // 0.5, as in the crate's `bigdecimal_to_cql_decimal`.
+                let unscaled =
+                    num_bigint::BigInt::from_signed_bytes_be(&unscaled.to_signed_bytes_be());
                 Value::from(Decimal::new(unscaled, i32::try_from(scale).expect("scale")))
             }
             Sk::B(b) => Value::from(Blob::new(b.clone())),
@@ -282,15 +286,15 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     let short_timeout = range_request_timeout_ms(&engine).await < 1_000;
     #[cfg(feature = "test-hooks")]
     for (limit, n, key_of, want_reads) in [(128, 5, None, 5), (3, 3, Some(2), 2)] {
-        extenddb_storage_cassandra::test_hooks::time_out_reads(
-            &crate::helpers::data_table(&engine, &table),
-            1,
-        );
+        let data_table = crate::helpers::data_table(&engine, &table);
+        // The hook times out the first read of each read of the page, so a
+        // page read again after a timeout of the node starts the same way.
+        let arm = || extenddb_storage_cassandra::test_hooks::time_out_reads(&data_table, 0, 1);
         let before = range_reads(&engine, &table).await;
-        let (items, last_key) = engine
-            .scan(&table.key_info, Some(limit), None, None, None, None)
-            .await
-            .expect("scan after a read timed out");
+        let (items, last_key) =
+            crate::helpers::scan_page(&engine, &table, Some(limit), None, None, arm)
+                .await
+                .expect("scan after a read timed out");
         let reads = range_reads(&engine, &table).await - before;
         let want_key = key_of.map(|i: usize| key(&live[i], sort()));
         assert_eq!(
@@ -311,7 +315,15 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     }
 
     let (items, last_key) = engine
-        .scan(&table.key_info, Some(128), None, None, None, None)
+        .scan(
+            &table.key_info,
+            Some(128),
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("scan, Limit 128");
     assert_eq!(ids(&items), live);
@@ -325,6 +337,7 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("scan after the fifth item, Limit 1024");
@@ -337,7 +350,15 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     // of 500. A read of 250 rows passes 245 emptied partitions (98,000
     // tombstones) and returns the 5 items with the fifth item's key.
     let (items, last_key) = engine
-        .scan(&table.key_info, Some(1000), None, None, None, None)
+        .scan(
+            &table.key_info,
+            Some(1000),
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("scan from the start, Limit 1000");
     assert_eq!(ids(&items), live);

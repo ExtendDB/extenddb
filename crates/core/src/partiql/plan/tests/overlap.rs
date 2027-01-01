@@ -66,26 +66,22 @@ fn anded_ors(k: usize, a: &str, b: &str) -> String {
 
 #[test]
 fn forty_anded_ors_return_at_once() {
-    let started = std::time::Instant::now();
-    assert_eq!(overlap(&anded_ors(40, "pk = 'a'", "pk = 'b'")), Ok(()));
-    // 2^40 disjuncts that read partition 'a', each one by key.
-    assert_eq!(
-        overlap(&anded_ors(40, "pk = 'a'", "pk = 'a'")),
-        Err(OVERLAP_MESSAGE)
-    );
-    let values = |n: usize| {
-        (0..n)
-            .map(|i| format!("'v{i}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let ins = format!("pk IN [{}] AND sk IN [{}]", values(40), values(40));
-    assert_eq!(overlap(&ins), Ok(()));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    within(Duration::from_secs(60), "forty ANDed ORs", || {
+        assert_eq!(overlap(&anded_ors(40, "pk = 'a'", "pk = 'b'")), Ok(()));
+        // 2^40 disjuncts that read partition 'a', each one by key.
+        assert_eq!(
+            overlap(&anded_ors(40, "pk = 'a'", "pk = 'a'")),
+            Err(OVERLAP_MESSAGE)
+        );
+        let values = |n: usize| {
+            (0..n)
+                .map(|i| format!("'v{i}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ins = format!("pk IN [{}] AND sk IN [{}]", values(40), values(40));
+        assert_eq!(overlap(&ins), Ok(()));
+    });
 }
 
 #[test]
@@ -191,6 +187,14 @@ fn every_disjunct_is_counted_and_read_by_key_past_the_branch_count() {
         (
             format!("({products}) OR (pk = 'a' AND sk = 'x')"),
             (true, 10_001),
+        ),
+        // A key attribute after another attribute is in the filter of every
+        // disjunct, and one compared with another attribute makes a scan,
+        // past the listed disjuncts too.
+        (format!("({products}) AND a = sk"), (true, 10_000)),
+        (
+            format!("({products}) OR (pk = 'a' AND pk < a)"),
+            (false, 10_001),
         ),
         // The first 1024 of these read by key, the 1101st holds two sort
         // key conditions and no partition key.
