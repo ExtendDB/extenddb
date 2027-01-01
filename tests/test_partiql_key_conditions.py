@@ -96,7 +96,6 @@ ATTRIBUTE_TYPE_NUMBER = (
 TYPE_NAME_Q = (
     "Invalid attribute type name found; type: Q, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
 )
-VALID_TYPES = ", valid types: "
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
 TABLE_KEY_PATH = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
@@ -1200,10 +1199,7 @@ def test_the_refusals_ahead_of_the_key_refusals_of_a_filter(
 ):
     kwargs = {"Parameters": parameters} if parameters else {}
     statement = f"SELECT * FROM {_target(request, table)} WHERE {condition}"
-    answer = _message(dynamodb_client, statement, **kwargs)
-    # ExtendDB lists the valid types of the type name refusal in another
-    # order (#1040), so the comparison stops at the list.
-    assert answer.partition(VALID_TYPES)[0] == message.partition(VALID_TYPES)[0]
+    assert _message(dynamodb_client, statement, **kwargs) == message
 
 
 @pytest.fixture(scope="module")
