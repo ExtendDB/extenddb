@@ -470,11 +470,10 @@ def held_creating(made: list, attempt) -> tuple:
     the table inside ``creating_held`` and sends its requests. Returns the
     name, what ``attempt`` returned, and the first DescribeTable after it,
     which read the table CREATING, so the requests were answered while the
-    table was CREATING. Cassandra starts the window before CreateTable creates
-    the tables, so a slow CreateTable can use it up: when that DescribeTable
-    reads the table in another status (ACTIVE, or UPDATING after an UpdateTable
-    that the table took once ACTIVE), the attempt runs once more on a fresh
-    name."""
+    table was CREATING. When that DescribeTable reads the table in another
+    status (ACTIVE, or UPDATING after an UpdateTable that the table took once
+    ACTIVE), the window ended before it, and the attempt runs once more on a
+    fresh name."""
     for _ in range(2):
         made.append(table_name())
         answers = attempt(made[-1])
@@ -542,10 +541,10 @@ WHILE_CREATING = {
 }
 # The CREATING window of these rows on ExtendDB, in seconds. The last row and
 # the DescribeTable after it come 3.5 s after the CreateTable answer and the
-# three earlier rows, and Cassandra sets the window's end before CreateTable
-# creates the tables, which took more than 3 s on a loaded host. The block of ``creating_held`` is still
-# open when Cassandra's worker reads the delay after the CreateTable, so the
-# worker reads this one.
+# three earlier rows. MongoDB, PostgreSQL and SQLite count the window from the
+# CreateTable request, so it must outlast the CreateTable answer and those
+# 3.5 s. The block of ``creating_held`` is still open when Cassandra's worker
+# reads the delay after the CreateTable, so the worker reads this one.
 WHILE_CREATING_DELAY_S = "10"
 
 

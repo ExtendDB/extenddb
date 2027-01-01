@@ -300,13 +300,15 @@ mod tests {
     /// #1606: a control-plane round while CreateTable is paused after its
     /// data table DDL, before its index tables' DDL and its schema agreement
     /// wait, then a round after CreateTable answers. The row is inserted
-    /// CREATING and due 60 s past its deadline. A case dates it back so the
-    /// first round finds it due, gives the table a GSI whose index table
-    /// does not exist yet at that round, fails CreateTable's agreement wait,
-    /// or fails its write to the row after the DDL. A round moves a due row
-    /// only when its data table and index tables exist. With a delay of 0,
-    /// CreateTable answers the row's status; with a delay, it answers
-    /// CREATING, as DynamoDB does.
+    /// CREATING and due 60 s past the start plus the delay. A case dates it
+    /// back so the first round finds it due, gives the table a GSI whose
+    /// index table does not exist yet at that round, fails CreateTable's
+    /// agreement wait, fails its write to the row after the DDL, or holds
+    /// the pause past the delay, so that a round right after the answer
+    /// finds the row not due (#3146). A round moves a due row only when its
+    /// data table and index tables exist. With a delay of 0, CreateTable
+    /// answers the row's status; with a delay, it answers CREATING, as
+    /// DynamoDB does.
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
     async fn create_table_and_a_round_during_it() {
@@ -329,6 +331,7 @@ mod tests {
             ("due, with a GSI", "0.25", false, Creating, true),
             ("no agreement", "0", false, Creating, true),
             ("write fails", "0.25", false, Creating, false),
+            ("held past the delay", "1", false, Creating, true),
         ];
         let (isolated, account_id) = engine_without_delay("cp_during").await;
         let engine = &isolated.engine;
@@ -384,15 +387,23 @@ mod tests {
                 fail_control_plane_agreement(&isolated.config.keyspace_prefix);
             } else if step == "write fails" {
                 fail_creating_row_writes(&account_id, 1);
+            } else if step.starts_with("held") {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             }
             pause.release();
             let created = created.await.expect("join").expect("CreateTable");
             assert_eq!(created.table_status, answer, "{case}: CreateTable");
             let moved_before = first || answer == Active;
             assert_eq!(status(&name).await, active(moved_before), "{case}: after");
-            // CreateTable makes the row due at its deadline, the delay after
-            // CreateTable started. Wait past it, so that the round finds the
-            // row due also when CreateTable took less time than the delay.
+            if step.starts_with("held") {
+                // A CreateTable that took longer than the delay leaves its
+                // row due the delay after the agreement wait (#3146).
+                let moved = engine.process_control_plane_transitions().await;
+                assert_eq!(moved.expect("at the answer"), moves(&name, false), "{case}");
+            }
+            // CreateTable makes the row due the delay after its agreement
+            // wait, before it answers. Wait past it, so that the round finds
+            // the row due.
             let delay_seconds: f64 = delay.parse().expect("delay");
             tokio::time::sleep(std::time::Duration::from_secs_f64(delay_seconds)).await;
             let moved = engine.process_control_plane_transitions().await;

@@ -220,19 +220,18 @@ impl CassandraEngine {
         // Every table is inserted CREATING. Restore targets have no generic
         // transition deadline; only the restore path may publish them after
         // payload verification. Any other row is due `UNLOCKED_DDL_TIMEOUT`
-        // (60 s) past its deadline, so no poller round moves it to ACTIVE
-        // while the DDL below runs, for up to those 60 s; after the DDL and
-        // the agreement wait, CreateTable makes it due at the deadline
-        // (#1606). If this server stops before that, the poller still moves
-        // the row, once the nodes agree.
-        let deadline = schedule_activation.then(|| {
-            #[allow(clippy::cast_possible_truncation)]
-            let delay_ms = (delay_seconds * 1000.0) as i64;
-            (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms)).timestamp_millis()
-        });
+        // (60 s) past the start plus the delay, so no poller round moves it
+        // to ACTIVE while the DDL below runs, for up to those 60 s; after the
+        // DDL and the agreement wait, CreateTable makes it due the delay
+        // after that wait (#1606), so the DDL does not use up the delay
+        // (#3146). If this server stops after the DDL and before that, the
+        // poller still moves the row, once the nodes agree.
+        #[allow(clippy::cast_possible_truncation)]
+        let delay = chrono::Duration::milliseconds((delay_seconds * 1000.0) as i64);
         let unscheduled_ms =
             i64::try_from(crate::migrations::UNLOCKED_DDL_TIMEOUT.as_millis()).unwrap_or(i64::MAX);
-        let status_transition_at = deadline.map(|at| at + unscheduled_ms);
+        let status_transition_at = schedule_activation
+            .then(|| (chrono::Utc::now() + delay).timestamp_millis() + unscheduled_ms);
 
         let creation_timestamp = chrono::Utc::now().timestamp_millis();
 
@@ -288,9 +287,10 @@ impl CassandraEngine {
             Value::from(status_transition_at),
         ];
         // WarmThroughput as sent, reported back and acted on by nothing (see
-        // catalog migration 9). UPDATING for the same delay the CREATING to
-        // ACTIVE flip takes. Named only when sent, so a table created without
-        // it writes no null cell.
+        // catalog migration 9). UPDATING for the delay from the start of
+        // CreateTable, while the table turns ACTIVE the delay after the
+        // agreement wait (#3146). Named only when sent, so a table created
+        // without it writes no null cell.
         let warm_record =
             warm_throughput_record_for_create(input.warm_throughput.as_ref(), delay_seconds);
         if let Some(record) = warm_record.as_ref() {
@@ -608,16 +608,17 @@ impl CassandraEngine {
         .inspect_err(|e| tracing::warn!("CreateTable {}: {e}", input.table_name))
         .is_ok();
         let mut response_status = TableStatus::Creating;
-        if let Some(deadline) = deadline {
+        if schedule_activation {
             let activate = agreed && delay_seconds == 0.0;
             let (set, values) = if activate {
                 (crate::worker_store::ACTIVATE, Vec::new())
             } else {
-                ("status_transition_at = ?", vec![Value::from(deadline)])
+                let due = (chrono::Utc::now() + delay).timestamp_millis();
+                ("status_transition_at = ?", vec![Value::from(due)])
             };
             // The tables exist, so CreateTable answers a failed write as a
-            // write that did not apply. The row is then due 60 s past its
-            // deadline at the latest.
+            // write that did not apply. The row is then due 60 s past the
+            // start plus the delay at the latest.
             let applied = self
                 .update_creating_row(account_id, &input.table_name, &table_id, set, values)
                 .await
