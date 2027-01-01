@@ -11,11 +11,49 @@ use extenddb_core::error::DynamoDbError;
 use http::HeaderMap;
 
 use super::canonical;
+use super::item_body::{self, ITEM_OPERATIONS};
 use super::parse::ParsedAuthorization;
 use super::signing_key;
 
 /// Maximum allowed clock skew between client and server (±15 minutes).
 const MAX_CLOCK_SKEW_SECS: i64 = 15 * 60;
+
+/// Maximum allowed clock skew for the ten item operations (±5 minutes).
+///
+/// Measured 2026-12-29 in us-east-1 on signed requests that name a table that
+/// does not exist, each sent twice: `PutItem`, `GetItem`, `DeleteItem`,
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `BatchWriteItem`,
+/// `TransactGetItems` and `TransactWriteItems` accept a date 298 s from the
+/// clock and refuse one 305 s from it; every other operation accepts a date
+/// 14 minutes from the clock.
+const ITEM_OPERATION_CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+/// The allowed clock skew for the request: 5 minutes for an item operation
+/// whose body reads as the operation's input, 15 minutes otherwise.
+///
+/// The operation is the one dispatch runs, so either wire prefix counts.
+/// Measured 2026-12-29: the service uses the shorter window only when the body
+/// passes its typed read (a `GetItem` with body `{}` is accepted 6 minutes from
+/// the clock and answers its `ValidationException`; a body that is typed
+/// correctly and fails a later check is refused at 5 minutes). See
+/// `item_body.rs`.
+fn max_clock_skew_secs(headers: &HeaderMap, body: &[u8]) -> i64 {
+    let item_operation = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("DynamoDB_20120810.")
+                .or_else(|| v.strip_prefix("DynamoDBStreams_20120810."))
+        })
+        .is_some_and(|operation| {
+            ITEM_OPERATIONS.contains(&operation) && item_body::reads_as_input(operation, body)
+        });
+    if item_operation {
+        ITEM_OPERATION_CLOCK_SKEW_SECS
+    } else {
+        MAX_CLOCK_SKEW_SECS
+    }
+}
 
 /// The scope complaint for a date that is not the `YYYYMMDD` prefix of
 /// `X-Amz-Date`, with the trailing period and space the service sends.
@@ -156,11 +194,12 @@ pub fn verify_signature(
     Ok(())
 }
 
-/// Validate the request timestamp is within ±15 minutes of now.
+/// Validate the request timestamp is within ±15 minutes of now, or ±5 minutes
+/// for an item operation whose `body` reads as its input.
 ///
 /// Returns the `X-Amz-Date` value, which the caller passes to `check_scope`.
 ///
-/// `ignore_clock_skew` skips the ±15 minute comparison, not the format check.
+/// `ignore_clock_skew` skips the clock comparison, not the format check.
 ///
 /// # Errors
 ///
@@ -169,17 +208,27 @@ pub fn verify_signature(
 /// Returns `InternalServerError` if the system clock is misconfigured.
 pub fn validate_timestamp(
     headers: &HeaderMap,
+    body: &[u8],
     ignore_clock_skew: bool,
 ) -> Result<String, DynamoDbError> {
-    let timestamp = extract_timestamp(headers)?;
-
-    // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or_else(|| DynamoDbError::InternalServerError("server clock error".to_owned()))?;
+    validate_timestamp_at(headers, body, ignore_clock_skew, now)
+}
 
+/// [`validate_timestamp`] with the clock `now`, in Unix epoch seconds.
+fn validate_timestamp_at(
+    headers: &HeaderMap,
+    body: &[u8],
+    ignore_clock_skew: bool,
+    now: i64,
+) -> Result<String, DynamoDbError> {
+    let timestamp = extract_timestamp(headers)?;
+
+    // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
     let request_epoch = parse_iso8601_basic(&timestamp).ok_or_else(|| {
         DynamoDbError::IncompleteSignature(
             "Date must be in ISO 8601 basic format (YYYYMMDDTHHMMSSZ)".to_owned(),
@@ -191,7 +240,8 @@ pub fn validate_timestamp(
     }
 
     let skew = (now - request_epoch).abs();
-    if skew > MAX_CLOCK_SKEW_SECS {
+    // The body read decides only a skew between the two windows.
+    if skew > ITEM_OPERATION_CLOCK_SKEW_SECS && skew > max_clock_skew_secs(headers, body) {
         return Err(DynamoDbError::UnrecognizedClientException(
             "Signature expired: the signature is too old or the request date is too far in the future.".to_owned(),
         ));
@@ -275,9 +325,160 @@ mod tests {
     #[test]
     fn validate_timestamp_rejects_an_unreadable_date_with_skew_ignored() {
         assert!(matches!(
-            validate_timestamp(&make_headers("20210101T000000z"), true),
+            validate_timestamp(&make_headers("20210101T000000z"), b"", true),
             Err(DynamoDbError::IncompleteSignature(_))
         ));
+    }
+
+    /// The clock of the tests below, in Unix epoch seconds.
+    const NOW: i64 = 1_800_000_000;
+
+    /// Headers dated `offset_secs` from [`NOW`], naming `operation` of the
+    /// `DynamoDB_20120810` service.
+    fn headers_for(operation: &str, offset_secs: i64) -> HeaderMap {
+        let t = time::OffsetDateTime::from_unix_timestamp(NOW + offset_secs).unwrap();
+        let date = format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        let mut h = make_headers(&date);
+        h.insert(
+            "x-amz-target",
+            format!("DynamoDB_20120810.{operation}").parse().unwrap(),
+        );
+        h
+    }
+
+    /// A body that reads as the input of `operation`.
+    fn typed_body(operation: &str) -> &'static [u8] {
+        match operation {
+            "BatchGetItem" => br#"{"RequestItems":{"t":{"Keys":[{"pk":{"S":"x"}}]}}}"#,
+            "BatchWriteItem" => br#"{"RequestItems":{"t":[{"PutRequest":{"Item":{}}}]}}"#,
+            "TransactGetItems" => br#"{"TransactItems":[{"Get":{"TableName":"t","Key":{}}}]}"#,
+            "TransactWriteItems" => br#"{"TransactItems":[]}"#,
+            "PutItem" => br#"{"TableName":"t","Item":{}}"#,
+            _ => br#"{"TableName":"t","Key":{}}"#,
+        }
+    }
+
+    fn check(headers: &HeaderMap, body: &[u8]) -> Result<String, DynamoDbError> {
+        validate_timestamp_at(headers, body, false, NOW)
+    }
+
+    #[test]
+    fn an_item_operation_refuses_a_date_over_five_minutes_from_now() {
+        for operation in ITEM_OPERATIONS {
+            let body = typed_body(operation);
+            for offset in [-301, 301, -360, 360, -840, 840] {
+                assert!(
+                    matches!(
+                        check(&headers_for(operation, offset), body),
+                        Err(DynamoDbError::UnrecognizedClientException(_))
+                    ),
+                    "{operation} at {offset} s"
+                );
+            }
+            for offset in [-300, -298, 0, 298, 300] {
+                assert!(
+                    check(&headers_for(operation, offset), body).is_ok(),
+                    "{operation} at {offset} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_operation_with_an_untyped_body_keeps_the_fifteen_minute_window() {
+        for body in [&b"{}"[..], b"", br#"{"TableName":5,"Key":{}}"#] {
+            for offset in [-900, -360, 360, 900] {
+                let h = headers_for("GetItem", offset);
+                assert!(check(&h, body).is_ok(), "{body:?} at {offset} s");
+            }
+            for offset in [-901, 901] {
+                let h = headers_for("GetItem", offset);
+                assert!(check(&h, body).is_err(), "{body:?} at {offset} s");
+            }
+        }
+    }
+
+    #[test]
+    fn another_operation_keeps_the_fifteen_minute_window() {
+        for operation in [
+            "DescribeTable",
+            "ListTables",
+            "CreateTable",
+            "ExecuteStatement",
+            "BatchExecuteStatement",
+            "ExecuteTransaction",
+            "NoSuchOperation",
+        ] {
+            let body = typed_body("GetItem");
+            for offset in [-900, -840, 840, 900] {
+                assert!(
+                    check(&headers_for(operation, offset), body).is_ok(),
+                    "{operation} at {offset} s"
+                );
+            }
+            for offset in [-901, 901, 960] {
+                assert!(
+                    check(&headers_for(operation, offset), body).is_err(),
+                    "{operation} at {offset} s"
+                );
+            }
+        }
+        assert!(check(&make_headers("20210101T000000Z"), b"{}").is_err());
+    }
+
+    #[test]
+    fn ignoring_the_clock_skips_the_item_operation_window() {
+        let h = headers_for("GetItem", 600);
+        assert!(validate_timestamp_at(&h, typed_body("GetItem"), true, NOW).is_ok());
+    }
+
+    #[test]
+    fn the_first_target_header_picks_the_window() {
+        let mut h = headers_for("DescribeTable", 600);
+        h.append("x-amz-target", "DynamoDB_20120810.GetItem".parse().unwrap());
+        assert!(check(&h, typed_body("GetItem")).is_ok());
+        let mut h = headers_for("GetItem", 600);
+        h.append(
+            "x-amz-target",
+            "DynamoDB_20120810.DescribeTable".parse().unwrap(),
+        );
+        assert!(check(&h, typed_body("GetItem")).is_err());
+    }
+
+    #[test]
+    fn a_target_without_the_item_operation_prefix_keeps_the_fifteen_minute_window() {
+        for target in [
+            "GetItem",
+            "Other_20120810.GetItem",
+            "dynamodb_20120810.GetItem",
+        ] {
+            let mut h = headers_for("GetItem", 840);
+            h.insert("x-amz-target", target.parse().unwrap());
+            assert!(check(&h, typed_body("GetItem")).is_ok(), "{target}");
+        }
+        let mut h = headers_for("GetItem", 840);
+        h.remove("x-amz-target");
+        assert!(check(&h, typed_body("GetItem")).is_ok(), "no target");
+        h.insert("x-amz-target", b"\xff\xfe"[..].try_into().unwrap());
+        assert!(check(&h, typed_body("GetItem")).is_ok(), "non-UTF-8 target");
+    }
+
+    #[test]
+    fn a_streams_prefix_takes_the_window_dispatch_gives_it() {
+        let mut h = headers_for("GetItem", 360);
+        h.insert(
+            "x-amz-target",
+            "DynamoDBStreams_20120810.GetItem".parse().unwrap(),
+        );
+        assert!(check(&h, typed_body("GetItem")).is_err());
     }
 
     #[test]
@@ -396,7 +597,7 @@ mod tests {
             now.second(),
         );
         let headers = make_headers(&value);
-        assert_eq!(validate_timestamp(&headers, false).unwrap(), value);
+        assert_eq!(validate_timestamp(&headers, b"", false).unwrap(), value);
     }
 
     /// CB-6: Reject SignedHeaders missing "host".

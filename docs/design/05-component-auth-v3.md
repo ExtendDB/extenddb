@@ -328,7 +328,7 @@ Unchanged from v2.0 §5.1. The server-side flow:
 1. Parse `Authorization: AWS4-HMAC-SHA256 Credential=<access_key>/<date>/<region>/dynamodb/aws4_request, SignedHeaders=<headers>, Signature=<hex>`
 2. Look up `access_key_id` in the credential cache; on a miss, read `StoredCredential` (encrypted secret, account_id, user_name) from the catalog
 3. On a miss, decrypt the secret key (AES-256-GCM), derive the signing key of step 6 into a slot of the locked key store, and wipe the secret; a hit uses the cached signing key
-4. Validate timestamp (X-Amz-Date within ±15 minutes)
+4. Validate timestamp (X-Amz-Date within ±15 minutes, ±5 minutes for the ten item operations)
 5. Reconstruct canonical request from HTTP method, URI, signed headers, body hash
 6. Derive signing key: 4-step HMAC-SHA256 chain (date → region → service → aws4_request), once per access key and scope date
 7. Compute expected signature

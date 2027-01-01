@@ -8,6 +8,7 @@
 //! constant-time signature comparison.
 
 pub mod canonical;
+pub(crate) mod item_body;
 pub mod parse;
 pub mod presigned_query;
 pub mod signing_key;

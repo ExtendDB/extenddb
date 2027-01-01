@@ -20,14 +20,14 @@ use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseError, TestRu
 
 use crate::corpus::{self, ENDPOINTS, ITEM_TOKENS, SDK_HEADERS, TARGETS, UNSIGNED_HEADERS};
 use crate::harness::{Key, SERVER_REGION, Shape, Tally};
-use crate::mutate::{self, MARGIN, SKEW_WINDOW};
+use crate::mutate::{self, ITEM_SKEW_WINDOW, MARGIN};
 
 /// Requests generated per run.
 const CASES: u32 = 256;
 /// The seed every run starts from.
 const SEED: u64 = 0x5167_7634_2026_1103;
 /// The widest clock offset a generated client signs with, in seconds.
-const MAX_OFFSET: i64 = SKEW_WINDOW - MARGIN;
+const MAX_OFFSET: i64 = ITEM_SKEW_WINDOW - MARGIN;
 /// Name spellings drawn per request, one per header line.
 const SPELLINGS: usize = 12;
 
