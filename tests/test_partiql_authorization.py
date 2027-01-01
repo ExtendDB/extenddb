@@ -587,14 +587,6 @@ class TestPartiqlAuthorization(PartiqlAuthzCase):
         assert resp["Error"]["Message"] == CANCELLED + "[None, AccessDenied]"
         assert [r["Code"] for r in resp["CancellationReasons"]] == ["None", "AccessDenied"]
 
-    @pytest.mark.xfail(
-        reason="the shared authorization message names a role session "
-               "arn:aws:iam::<acct>:assumed-role/... and an identity-based policy for "
-               "every refusal; the service names arn:aws:sts::<acct>:assumed-role/... "
-               "and the session policy",
-        raises=AssertionError,
-        strict=True,
-    )
     def test_a_session_policy_refusal_names_the_session_and_its_policy(self, t):
         # Measured 2026-11-03.
         s = self._session({"Version": "2012-10-17", "Statement": [

@@ -31,8 +31,8 @@ use extenddb_storage::backup_definition::{BACKUP_DEFINITION_VERSION, BackupTable
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished, JobPermit,
-    LegacyBackupReader, MetadataEngine, RestoreEngine, RestoreRequest, SnapshotEngine, TableEngine,
-    TableSnapshot,
+    LegacyBackupReader, MetadataEngine, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    TableEngine, TableSnapshot,
 };
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -43,6 +43,9 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod restore_response;
+mod table_arn_name;
+mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -59,7 +62,7 @@ fn source_arn() -> String {
 // --- double -----------------------------------------------------------------
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     /// Cancelled by `list_dead_restore_jobs`: a token that fires in the
     /// middle of a cycle, after its store check.
     cancel_on_list_dead: Mutex<Option<extenddb_storage::CancellationToken>>,
@@ -68,7 +71,7 @@ struct Fake {
     summaries: Mutex<Vec<BackupSummary>>,
     restore_error: Mutex<Option<StorageError>>,
     /// Returned (once) by `restore_source` instead of the stored source.
-    source_error: Mutex<Option<StorageError>>,
+    pub(crate) source_error: Mutex<Option<StorageError>>,
     restores: Mutex<Vec<RestoreRequest>>,
     /// The permits the legacy restore and create were handed, held as the
     /// backend would hold them for the job's life.
@@ -124,7 +127,7 @@ struct Fake {
     bounds_seen: Mutex<Vec<TimeBounds>>,
     /// The account's tables, by name, as `describe_table` reports them; a
     /// name absent is `TableNotFound`.
-    tables: Mutex<HashMap<String, TableDescription>>,
+    pub(crate) tables: Mutex<HashMap<String, TableDescription>>,
     /// The names `describe_table` was asked for.
     table_reads: Mutex<Vec<String>>,
     /// What `catalog_id` answers; `catalog-1` unless a test changes it.
@@ -480,6 +483,58 @@ struct Fake {
     /// When set, the next `holder_status` fails with it (a catalog read
     /// that failed), reading nothing.
     holder_status_error: Mutex<Option<String>>,
+    /// The tables `table_key_info` answers, by name; a name absent, or one
+    /// under another account, is `TableNotFound`.
+    pub(crate) key_infos: Mutex<HashMap<String, TableKeyInfo>>,
+    /// The indexes `index_info` and `index_info_by_table_id` answer, by name;
+    /// a name absent is `IndexNotFound`.
+    pub(crate) indexes: Mutex<Vec<IndexInfo>>,
+    /// Every `get_item`, `query` and `scan` received, with its read options.
+    pub(crate) reads: Mutex<Vec<ReadCall>>,
+    /// The pages `query` and `scan` answer, in order; once they are used up,
+    /// an empty last page.
+    pub(crate) read_pages: Mutex<std::collections::VecDeque<(Vec<Item>, Option<Item>)>>,
+    /// When set, the next `update_item` fails with it instead of being
+    /// unused.
+    pub(crate) update_error: Mutex<Option<StorageError>>,
+}
+
+/// One read that reached the `Fake`: the operation, the table, the index
+/// and the [`ReadOptions`] it carried.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadCall {
+    pub(crate) op: &'static str,
+    pub(crate) table: String,
+    pub(crate) index_name: Option<String>,
+    pub(crate) opts: ReadOptions,
+}
+
+impl Fake {
+    fn record_read(
+        &self,
+        op: &'static str,
+        key_info: &TableKeyInfo,
+        index_name: Option<&str>,
+        opts: ReadOptions,
+    ) {
+        self.reads.lock().unwrap().push(ReadCall {
+            op,
+            table: key_info.table_name.clone(),
+            index_name: index_name.map(str::to_owned),
+            opts,
+        });
+    }
+
+    /// Every read received so far, in order.
+    pub(crate) fn reads(&self) -> Vec<ReadCall> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    /// The next page of `read_pages`, or an empty last page.
+    fn next_read_page(&self) -> BoxedFuture<'static, extenddb_storage::QueryResult> {
+        let page = self.read_pages.lock().unwrap().pop_front();
+        Box::pin(async move { Ok(page.unwrap_or_default()) })
+    }
 }
 
 /// One in-catalog backup the `Fake`'s `items` opens.
@@ -1016,7 +1071,7 @@ fn unused<T: Send + 'static>() -> BoxedFuture<'static, Result<T, StorageError>> 
 }
 
 /// The runtime the tests run with: four slots, no configured store.
-fn runtime() -> BackupRuntime {
+pub(crate) fn runtime() -> BackupRuntime {
     BackupRuntime::new(4)
 }
 
@@ -1827,6 +1882,35 @@ fn runtime_on(mem: &Arc<MemStore>, identity: StoreIdentity) -> BackupRuntime {
         None,
         Ok(identity),
     ))
+}
+
+/// A `RestoreTableFromBackup` whose backup row is AVAILABLE on the configured
+/// store, and whose store refuses every read under the backup's prefix: the
+/// request's read of the manifest's sidecar fails. The catalog, the runtime
+/// and the request body.
+pub(crate) fn restore_from_an_unreadable_store() -> (Arc<Fake>, BackupRuntime, Value) {
+    let mem = Arc::new(MemStore::default());
+    let fake = Arc::new(Fake::default());
+    let runtime = runtime_on(&mem, store());
+    let arn = arn(ACCOUNT);
+    seed_rows(&fake, &[row(&arn, BackupStatus::Available)]);
+    *mem.fail_gets_under.lock().unwrap() = Some(prefix_of(&arn));
+    (fake, runtime, restore_body(json!({})))
+}
+
+/// A `DeleteBackup` of a backup whose row is AVAILABLE on the configured
+/// store, run against a catalog whose id cannot be read, so the deletion
+/// fence fails before the DELETING write: the client's error.
+pub(crate) async fn delete_backup_with_an_unreadable_catalog() -> DynamoDbError {
+    let mem = Arc::new(MemStore::default());
+    let fake = Arc::new(Fake::default());
+    let runtime = runtime_on(&mem, store());
+    let arn = arn(ACCOUNT);
+    seed_rows(&fake, &[row(&arn, BackupStatus::Available)]);
+    *fake.catalog_id_error.lock().unwrap() = true;
+    delete_backup(&*fake, &runtime, ACCOUNT, REGION, &own(&arn))
+        .await
+        .unwrap_err()
 }
 
 /// A runtime whose configured store (`store()`'s kind and root) failed its
@@ -3377,12 +3461,15 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Records the read and finds no item.
     fn get_item(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &Item,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
-        unused()
+        self.record_read("GetItem", key_info, None, opts);
+        Box::pin(async { Ok(None) })
     }
 
     fn delete_item(
@@ -3397,6 +3484,7 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Fails with `update_error` when one is set.
     fn update_item(
         &self,
         _: &TableKeyInfo,
@@ -3408,32 +3496,41 @@ impl DataEngine for Fake {
         _: &extenddb_core::expression::ExpressionMaps,
         _: Option<&extenddb_storage::StreamCapture>,
     ) -> BoxedFuture<'_, extenddb_storage::ItemPairResult> {
-        unused()
+        match self.update_error.lock().unwrap().take() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => unused(),
+        }
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn query(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &extenddb_core::expression::KeyCondition,
         _: &extenddb_core::expression::ExpressionMaps,
         _: bool,
         _: Option<i64>,
         _: Option<&Item>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Query", key_info, index_name, opts);
+        self.next_read_page()
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn scan(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: Option<i64>,
         _: Option<&Item>,
         _: Option<i64>,
         _: Option<i64>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Scan", key_info, index_name, opts);
+        self.next_read_page()
     }
 
     fn scan_key_in_segment(
@@ -3464,7 +3561,7 @@ impl DataEngine for Fake {
         &self,
         _: &[extenddb_storage::TransactWriteOp<'_>],
         _: Option<extenddb_storage::IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -3687,28 +3784,144 @@ impl TableEngine for Fake {
         unused()
     }
 
+    /// The account's table of that name in `key_infos`, or `TableNotFound`.
     fn table_key_info(
         &self,
-        _account_id: &str,
-        _table_name: &str,
+        account_id: &str,
+        table_name: &str,
     ) -> BoxedFuture<'_, Result<TableKeyInfo, StorageError>> {
-        unused()
+        let found = self
+            .key_infos
+            .lock()
+            .unwrap()
+            .get(table_name)
+            .filter(|info| info.account_id == account_id)
+            .cloned()
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()));
+        Box::pin(async move { found })
     }
 
     fn index_info(
         &self,
         _account_id: &str,
         _table_name: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
-        unused()
+        self.index_info_by_table_id("", index_name)
     }
 
+    /// The index of that name in `indexes`, or `IndexNotFound`.
     fn index_info_by_table_id(
         &self,
         _table_id: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
+        let found = self
+            .indexes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|idx| idx.index_name == index_name)
+            .cloned()
+            .ok_or_else(|| StorageError::IndexNotFound(index_name.to_owned()));
+        Box::pin(async move { found })
+    }
+}
+
+/// Unreached by the handlers the doubles run; every method is unused.
+impl extenddb_storage::StreamEngine for Fake {
+    fn write_stream_record(
+        &self,
+        _account_id: &str,
+        _record: &extenddb_core::types::StreamRecord,
+        _shard_id: &str,
+        _table_name: &str,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unused()
+    }
+
+    fn get_stream_records(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+        _after_sequence: Option<&str>,
+        _limit: i64,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamRecordsResult> {
+        unused()
+    }
+
+    fn describe_stream(
+        &self,
+        _account_id: &str,
+        _input: &extenddb_core::types::DescribeStreamInput,
+    ) -> BoxedFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>> {
+        unused()
+    }
+
+    fn list_streams(
+        &self,
+        _account_id: &str,
+        _table_name: Option<&str>,
+        _limit: i64,
+        _exclusive_start_stream_arn: Option<&str>,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamListResult> {
+        unused()
+    }
+
+    fn cleanup_expired_stream_records(
+        &self,
+        _retention_hours: i64,
+    ) -> BoxedFuture<'_, Result<u64, StorageError>> {
+        unused()
+    }
+
+    fn assign_shard(
+        &self,
+        _account_id: &str,
+        _table_name: &str,
+        _partition_key: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn next_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn validate_shard(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn latest_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        _shard_id: &str,
+        _at_ms: i64,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+}
+
+/// Unreached by the handlers the doubles run.
+impl extenddb_storage::WorkerStore for Fake {
+    fn process_control_plane_transitions(
+        &self,
+    ) -> BoxedFuture<'_, Result<Vec<(String, &'static str)>, StorageError>> {
         unused()
     }
 }
@@ -4150,10 +4363,13 @@ fn described(request: &RestoreRequest) -> TableDescription {
         key_schema: input.key_schema.clone(),
         attribute_definitions: input.attribute_definitions.clone(),
         table_status: TableStatus::Creating,
-        billing_mode_summary: Some(BillingModeSummary {
-            billing_mode: input.billing_mode.unwrap_or(BillingMode::Provisioned),
-            last_update_to_pay_per_request_date_time: Some(1.0),
-        }),
+        // As the backends describe a new table: a summary only when on demand.
+        billing_mode_summary: (input.billing_mode == Some(BillingMode::PayPerRequest)).then_some(
+            BillingModeSummary {
+                billing_mode: BillingMode::PayPerRequest,
+                last_update_to_pay_per_request_date_time: Some(1.0),
+            },
+        ),
         provisioned_throughput: ProvisionedThroughputDescription {
             read_capacity_units: 9,
             write_capacity_units: 9,
@@ -4356,153 +4572,172 @@ fn account_prefix_does_not_match() {
     ));
 }
 
-/// Measured on DynamoDB: the shapes the service refuses as `ValidationException`
-/// with `Invalid Request: BackupArn is not valid` (not an ARN, oversize,
-/// control characters, a slash or `..` in the region) or `Invalid Backup ARN`
-/// (an id suffix of the wrong length or not hex, a wildcard id), on every
-/// member that carries a backup ARN. Which text goes with which input was
-/// not captured, so the split is the parser's (see `BackupArnError`).
+/// Measured on DynamoDB in us-east-1 on 21 Nov 2026 with
+/// `RestoreTableFromBackup`, `DescribeBackup` and `DeleteBackup`, which
+/// answered each shape alike, except that the restore answers a slash or
+/// `..` in the region with its cross-region text, which ExtendDB does not
+/// give. The `ListBackups` cursor is checked by the same parser before its
+/// account is compared, with no not-found answer; the service's texts for it
+/// are its own.
 #[tokio::test]
 async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
-    const NOT_VALID: &str = "Invalid Request: BackupArn is not valid";
-    const INVALID_ID: &str = "Invalid Backup ARN";
+    const NOT_VALID: &str = "ValidationException: Invalid Request: BackupArn is not valid";
+    const INVALID: &str = "ValidationException: Invalid Backup ARN";
+    const DENIED: &str = "AccessDeniedException: Access is denied";
     let id = "01791976431438-73d8d5bc";
-    let long_table = "x".repeat(1000);
+    let base = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music");
+    let in_region = |region: &str| format!("arn:aws:dynamodb:{region}:{ACCOUNT}:table/Music");
+    let upper = format!("{base}/backup/01791976431438-73D8D5BC");
+    let not_found = format!("BackupNotFoundException: Backup not found: {upper}");
+    let mixed = format!("{base}/backup/01791976431438-73D8d5bc");
+    let mixed_not_found = format!("BackupNotFoundException: Backup not found: {mixed}");
+    let upper_lf = format!("{upper}\n");
+    let upper_lf_not_found = format!("BackupNotFoundException: Backup not found: {upper_lf}");
     let cases: Vec<(String, &str)> = vec![
-        ("not-an-arn".to_owned(), NOT_VALID),
-        ("arn:aws:dynamodb".to_owned(), NOT_VALID),
-        (format!("arn:aws:dynamodb:{REGION}"), NOT_VALID),
-        (String::new(), NOT_VALID),
-        (
-            format!("arn:aws:dynamodb:{REGION}::table/Music/backup/{id}"),
-            NOT_VALID,
-        ),
+        ("x".to_owned(), INVALID),
+        ("not-an-arn".to_owned(), INVALID),
+        ("arn:".to_owned(), INVALID),
+        ("arn:aws:dynamodb".to_owned(), INVALID),
+        (format!("arn:aws:dynamodb:{REGION}"), INVALID),
+        (String::new(), INVALID),
+        ("x".repeat(1025), INVALID),
         (
             format!("arn:aws:dynamodb:{REGION}:table/Music/backup/{ACCOUNT}"),
-            NOT_VALID,
+            INVALID,
+        ),
+        (format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:x"), INVALID),
+        (base.clone(), INVALID),
+        (format!("{base}/stream/{id}"), INVALID),
+        (format!("{base}/index/x"), INVALID),
+        // The table segment: 1000 characters (the ARN is then longer than
+        // the model's 1024), a control character, a space.
+        (
+            base.replace("Music", &"x".repeat(1000)) + "/backup/" + id,
+            INVALID,
         ),
         (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music"),
-            NOT_VALID,
+            base.replace("Music", "Mu\u{1}sic") + "/backup/" + id,
+            INVALID,
         ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/stream/{id}"),
-            NOT_VALID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:999999999999:table/Music/index/x"),
-            NOT_VALID,
-        ),
-        // Oversize (the model's max is 1024).
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{long_table}/backup/{id}"),
-            NOT_VALID,
-        ),
-        // Control characters, inside and at the end (a NUL byte was a 500 on
-        // PostgreSQL before the check).
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/{id}\u{0}"),
-            NOT_VALID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Mu\u{1}sic/backup/{id}"),
-            NOT_VALID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/{id}\n\u{7}"),
-            NOT_VALID,
-        ),
+        (base.replace("Music", "Mu sic") + "/backup/" + id, INVALID),
+        // The id: empty or of one character, then 3 characters or more that
+        // are not an id, control characters at the end included.
+        (format!("{base}/backup/"), INVALID),
+        (format!("{base}/backup/1"), INVALID),
+        (format!("{base}/backup/*"), INVALID),
+        // The id is counted in UTF-16 code units: two U+00E9 (4 bytes) and
+        // one U+20AC (3 bytes) are short, three U+00E9 are not an id
+        // (measured on DynamoDB in us-east-1 on 3 Dec 2026). U+1F600 is two
+        // code units, so it is not short beside another character (measured
+        // on 19 Dec 2026).
+        (format!("{base}/backup/\u{e9}\u{e9}"), INVALID),
+        (format!("{base}/backup/\u{20ac}"), INVALID),
+        (format!("{base}/backup/\u{e9}\u{e9}\u{e9}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\u{1f600}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\u{e9}"), NOT_VALID),
+        (format!("{base}/backup/\u{e9}\u{1f600}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\n"), NOT_VALID),
+        // A service field other than `dynamodb` and a `:` after the id are
+        // not valid, and an empty service or partition field is "Invalid
+        // Backup ARN" (measured on DynamoDB in us-east-1 on 19 Dec 2026).
+        (arn(ACCOUNT).replace(":dynamodb:", ":DYNAMODB:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":DynamoDB:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":dynamodbx:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":s3:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":dynamo db:"), NOT_VALID),
+        (format!("{}:x", arn(ACCOUNT)), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", "::"), INVALID),
+        (arn(ACCOUNT).replace("arn:aws:", "arn::"), INVALID),
+        (format!("{base}/backup/bad"), NOT_VALID),
+        (format!("{base}/backup/01791976431438-*"), NOT_VALID),
+        (format!("{base}/backup/01791976431438-73d8d5b"), NOT_VALID),
+        (format!("{base}/backup/01791976431438-73d8d5bcd"), NOT_VALID),
+        (format!("{base}/backup/01791976431438-73d8d5bg"), NOT_VALID),
+        (format!("{base}/backup/0179197643143x-73d8d5bc"), NOT_VALID),
+        (format!("{base}/backup/{id}\u{0}"), NOT_VALID),
+        (format!("{base}/backup/{id}\n\u{7}"), NOT_VALID),
         // A slash or `..` in the region.
+        (format!("{}/backup/{id}", in_region("us/east-1")), NOT_VALID),
+        (format!("{}/backup/{id}", in_region("..")), NOT_VALID),
         (
-            format!("arn:aws:dynamodb:us/east-1:{ACCOUNT}:table/Music/backup/{id}"),
+            format!("{}/backup/{id}", in_region("us-east-1/..")),
             NOT_VALID,
         ),
-        (
-            format!("arn:aws:dynamodb:..:{ACCOUNT}:table/Music/backup/{id}"),
-            NOT_VALID,
-        ),
-        (
-            format!("arn:aws:dynamodb:us-east-1/..:{ACCOUNT}:table/Music/backup/{id}"),
-            NOT_VALID,
-        ),
-        // The id: wrong length, not hex, a wildcard.
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/1"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/*"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431438-*"),
-            INVALID_ID,
-        ),
-        (
-            format!(
-                "arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5b"
-            ),
-            INVALID_ID,
-        ),
-        (
-            format!(
-                "arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bcd"
-            ),
-            INVALID_ID,
-        ),
-        (
-            format!(
-                "arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431438-73D8D5BC"
-            ),
-            INVALID_ID,
-        ),
-        (
-            format!(
-                "arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bg"
-            ),
-            INVALID_ID,
-        ),
-        (
-            format!(
-                "arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/0179197643143x-73d8d5bc"
-            ),
-            INVALID_ID,
-        ),
+        // The account first, whatever the rest of the ARN.
+        (base.replace(ACCOUNT, "") + "/backup/" + id, DENIED),
+        ("arn:aws:s3:::bucket".to_owned(), DENIED),
+        // The service's id shape in upper-case hex, which no build issues,
+        // and in mixed case (measured on DynamoDB in us-east-1 on 3 Dec 2026).
+        (upper.clone(), not_found.as_str()),
+        (mixed.clone(), mixed_not_found.as_str()),
+        // Whitespace before the ARN, and whitespace after it other than one
+        // line terminator (measured on 2026-11-21, the whitespace rows of
+        // tests/test_backup_restore_fidelity.py).
+        (format!(" {}", arn(ACCOUNT)), INVALID),
+        (format!("\u{a0}{}", arn(ACCOUNT)), INVALID),
+        (format!("{} ", arn(ACCOUNT)), NOT_VALID),
+        // Backup ids of one to three UTF-16 code units, counted as sent with
+        // their line terminator: one or two are "Invalid Backup ARN", and
+        // three that are not a backup id are "not valid". The ids " ",
+        // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
+        // the others in December 2026.
+        (music_arn(ACCOUNT, " "), INVALID),
+        (music_arn(ACCOUNT, "\t"), INVALID),
+        (music_arn(ACCOUNT, "\u{c}"), INVALID),
+        (music_arn(ACCOUNT, "\n\n"), INVALID),
+        (music_arn(ACCOUNT, "\t\n"), INVALID),
+        (music_arn(ACCOUNT, " \n"), INVALID),
+        (music_arn(ACCOUNT, "\r\r"), INVALID),
+        (music_arn(ACCOUNT, " \u{85}"), INVALID),
+        (music_arn(ACCOUNT, "  "), INVALID),
+        (music_arn(ACCOUNT, " \t"), INVALID),
+        (music_arn(ACCOUNT, "1 "), INVALID),
+        (music_arn(ACCOUNT, "a\t"), INVALID),
+        (music_arn(ACCOUNT, "* "), INVALID),
+        (music_arn(ACCOUNT, "   "), NOT_VALID),
+        (music_arn(ACCOUNT, "  \n"), NOT_VALID),
+        (music_arn(ACCOUNT, " \r\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{85}"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{2028}"), NOT_VALID),
+        // Measured on DynamoDB in us-east-1 on 18 Dec 2026: two characters
+        // and a line terminator are a 3-character id that is not valid, and
+        // the upper-case id is not found under the ARN as sent.
+        (music_arn(ACCOUNT, "ab\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "\u{e9}\u{e9}\n"), NOT_VALID),
+        (upper_lf.clone(), upper_lf_not_found.as_str()),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
+    let answer = |e: DynamoDbError| format!("{}: {}", e.error_type(), e.message());
     for (candidate, expected) in &cases {
-        for (member, result) in [
-            ("BackupArn", arn_field(&json!({ "BackupArn": candidate }))),
-            (
-                "RestoreTableFromBackup",
-                restore(&fake, restore_body(json!({ "BackupArn": candidate })))
-                    .await
-                    .map(|_| String::new()),
-            ),
-            (
-                "ExclusiveStartBackupArn",
-                list(&fake, json!({ "ExclusiveStartBackupArn": candidate }))
-                    .await
-                    .map(|_| String::new()),
-            ),
-        ] {
-            let msg = validation_message(result.unwrap_err());
-            assert_eq!(msg, *expected, "{member} {candidate:?}");
+        let field = arn_field(&json!({ "BackupArn": candidate })).map(drop);
+        let restored = restore(&fake, restore_body(json!({ "BackupArn": candidate }))).await;
+        for (member, result) in [("BackupArn", field), ("Restore", restored.map(drop))] {
+            assert_eq!(
+                answer(result.unwrap_err()),
+                *expected,
+                "{member} {candidate:?}"
+            );
         }
+        let cursor = match *expected {
+            DENIED => INVALID,
+            e if e == not_found || e == mixed_not_found || e == upper_lf_not_found => NOT_VALID,
+            e => e,
+        };
+        let listed = list(&fake, json!({ "ExclusiveStartBackupArn": candidate })).await;
+        assert_eq!(answer(listed.unwrap_err()), cursor, "cursor {candidate:?}");
     }
     assert_eq!(fake.source_reads(), 0);
     assert!(fake.restores().is_empty());
 }
 
-/// Measured on DynamoDB: the service trims a trailing newline and resolves an ARN
-/// naming another region of the caller's account. The engine hands the
-/// backend the ARN it issued: trimmed, in its own region.
+/// Measured on DynamoDB: the service strips one trailing line terminator and
+/// resolves an ARN naming another region of the caller's account. The engine
+/// hands the backend the ARN it issued: stripped, in its own region.
 #[tokio::test]
-async fn whitespace_is_trimmed_and_another_region_resolves() {
+async fn a_trailing_line_terminator_is_stripped_and_another_region_resolves() {
     let ours = arn(ACCOUNT);
     for candidate in [
         format!("{ours}\n"),
-        format!("  {ours}\t\r\n"),
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc"),
         format!(
             "arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc\n"
@@ -4531,7 +4766,7 @@ async fn whitespace_is_trimmed_and_another_region_resolves() {
         format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Mu sic/backup/01791976431438-73d8d5bc");
     assert_eq!(
         validation_message(arn_field(&json!({ "BackupArn": inside })).unwrap_err()),
-        "Invalid Request: BackupArn is not valid"
+        "Invalid Backup ARN"
     );
 }
 
@@ -4551,7 +4786,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert_eq!(spellings.as_written.as_deref(), Some(stored.as_str()));
     // The server's own spelling has no second spelling to try.
     assert_eq!(own(&ours).as_written, None);
-    assert_eq!(own(&format!(" {ours}\n")).as_written, None, "trimmed first");
+    assert_eq!(own(&format!("{ours}\n")).as_written, None, "stripped first");
 
     let stored_source = || {
         let mut src = source(Some(definition("PROVISIONED")));
@@ -4667,9 +4902,16 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert!(fake.restores().is_empty());
 }
 
-/// An ARN in another partition names nothing here: `ValidationException`
-/// (the service's class for one naming the caller's account), before the
-/// account is compared, on every member that carries a backup ARN.
+/// An ARN in another partition names nothing here. One naming the caller's
+/// account is `ValidationException` `Invalid Request: BackupArn is not
+/// valid` on every member that carries a backup ARN, after a restore's
+/// `TargetTableName`. One of another account is `AccessDeniedException`
+/// first, as one with an empty account is. Measured on DynamoDB in us-east-1
+/// on 21 Nov 2026 for `aws-cn` on RestoreTableFromBackup and DescribeBackup,
+/// on 25 Nov 2026 for the caller's account in `aws-cn` with the service's id
+/// shape in upper-case hex, and on 19 Dec 2026 for the caller's account in
+/// `aws_cn`, `aws.cn` and `aws cn`; the other rows here are derived from
+/// these. The `ListBackups` cursor is refused before its account is compared.
 #[tokio::test]
 async fn an_arn_in_another_partition_is_a_validation_exception() {
     let ours = arn(ACCOUNT);
@@ -4679,23 +4921,42 @@ async fn an_arn_in_another_partition_is_a_validation_exception() {
         .unwrap()
         .insert(ours.clone(), backup_description("AVAILABLE", "PROVISIONED"));
     *fake.summaries.lock().unwrap() = vec![summary(1, 1)];
-    for partition in ["aws-cn", "aws-us-gov", "aws-iso", "AWS", "x"] {
+    let id = "01791976431438-73d8d5bc";
+    let rows = ["aws-cn", "aws-us-gov", "aws-iso", "AWS", "x"]
+        .map(|partition| (partition, id))
+        .into_iter()
+        .chain([("aws-cn", "01791976431438-73D8D5BC")])
+        .chain(["aws_cn", "aws.cn", "aws cn"].map(|partition| (partition, id)));
+    for (partition, id) in rows {
         for account in [ACCOUNT, "999999999999"] {
-            let candidate = format!(
-                "arn:{partition}:dynamodb:{REGION}:{account}:table/Music/backup/01791976431438-73d8d5bc"
-            );
-            let err = arn_field(&json!({ "BackupArn": candidate })).unwrap_err();
-            assert_eq!(
-                validation_message(err),
-                "Invalid Request: BackupArn is not valid"
-            );
-            let err = restore(&fake, restore_body(json!({ "BackupArn": candidate })))
+            let candidate =
+                format!("arn:{partition}:dynamodb:{REGION}:{account}:table/Music/backup/{id}");
+            let expected = if account == ACCOUNT {
+                "ValidationException: Invalid Request: BackupArn is not valid"
+            } else {
+                "AccessDeniedException: Access is denied"
+            };
+            let field = arn_field(&json!({ "BackupArn": candidate })).map(drop);
+            let restored = restore(&fake, restore_body(json!({ "BackupArn": candidate })))
                 .await
-                .unwrap_err();
-            assert!(
-                matches!(err, DynamoDbError::ValidationException(_)),
-                "{err:?}"
-            );
+                .map(drop);
+            for err in [field.unwrap_err(), restored.unwrap_err()] {
+                let answer = format!("{}: {}", err.error_type(), err.message());
+                assert_eq!(answer, expected, "{candidate}");
+            }
+            let short = json!({ "BackupArn": candidate, "TargetTableName": "ab" });
+            let err = restore(&fake, short).await.unwrap_err();
+            let answer = format!("{}: {}", err.error_type(), err.message());
+            if account == ACCOUNT {
+                assert_eq!(
+                    answer,
+                    "ValidationException: TableName must be at least 3 characters long and \
+                     at most 255 characters long",
+                    "{candidate}"
+                );
+            } else {
+                assert_eq!(answer, expected, "{candidate}");
+            }
             let err = list(&fake, json!({ "ExclusiveStartBackupArn": candidate }))
                 .await
                 .unwrap_err();
@@ -4717,10 +4978,19 @@ async fn an_arn_in_another_partition_is_a_validation_exception() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-#[test]
-fn missing_arn_field_is_a_validation_error() {
+/// Measured on DynamoDB in us-east-1 on 21 Nov 2026: an absent `BackupArn`
+/// is `Invalid Backup ARN`, before a restore's `TargetTableName`.
+#[tokio::test]
+async fn missing_arn_field_is_a_validation_error() {
     let err = arn_field(&json!({})).unwrap_err();
-    assert!(matches!(err, DynamoDbError::ValidationException(m) if m.contains("backupArn")));
+    assert_eq!(validation_message(err), "Invalid Backup ARN");
+    let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
+    for target in [json!("MusicRestored"), json!("ab"), Value::Null] {
+        let err = restore(&fake, json!({ "TargetTableName": target }))
+            .await
+            .unwrap_err();
+        assert_eq!(validation_message(err), "Invalid Backup ARN", "{target}");
+    }
 }
 
 /// A request dropped while the engine is still reading the backup (the client
@@ -4784,7 +5054,7 @@ async fn restore_checks_the_arn_before_the_target_name() {
     // "x" is shorter than the 3-character minimum table name.
     let malformed = json!({ "TargetTableName": "x", "BackupArn": "garbage" });
     let msg = validation_message(restore(&fake, malformed).await.unwrap_err());
-    assert!(msg.contains("BackupArn"), "{msg}");
+    assert_eq!(msg, "Invalid Backup ARN");
 
     let foreign = json!({ "TargetTableName": "x", "BackupArn": arn("999999999999") });
     assert!(matches!(
@@ -4827,6 +5097,35 @@ fn provisioned_override_with_throughput_is_accepted() {
     validate_override_shape(&overrides).unwrap();
     assert_eq!(overrides.billing_mode, Some(BillingMode::Provisioned));
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
+}
+
+/// A restore of a backup that exists reads an override figure with the
+/// capacity reader on both paths, so `5.5` restores at 5. DynamoDB's answer
+/// to `5.5` here is not measured. An override figure
+/// past the table bound gets the CreateTable bound text. DynamoDB answers
+/// `LimitExceededException` for such a `WriteCapacityUnits` (#2175).
+#[tokio::test]
+async fn a_throughput_override_past_the_table_bound_is_refused_on_both_paths() {
+    for (write, answer) in [
+        (json!(1_000_000_000_000_i64), Ok(1_000_000_000_000)),
+        (json!(5.5), Ok(5)),
+        (
+            json!(1_000_000_000_001_i64),
+            Err("Given value 1000000000001 for WriteCapacityUnits is out of bounds"),
+        ),
+    ] {
+        let body = json!({
+            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": write },
+        });
+        let restored = restored_input(source(Some(definition("PROVISIONED"))), body).await;
+        match answer {
+            Ok(write) => assert_eq!(
+                restored.unwrap().provisioned_throughput,
+                Some(throughput(1, write))
+            ),
+            Err(text) => assert_eq!(validation_message(restored.unwrap_err()), text),
+        }
+    }
 }
 
 #[test]
@@ -4961,16 +5260,14 @@ async fn a_malformed_index_override_is_refused_before_any_storage_read() {
 /// An index override's `IndexName` is checked at the entry's member path
 /// after the `BackupArn` account and the `TargetTableName`, and before the
 /// backup is read. The answers are DynamoDB's for a backup that does not
-/// exist (measured in us-east-1 on 18 and 20 Nov 2026), except the text for
-/// the target name, which is CreateTable's.
+/// exist (measured in us-east-1 on 18 and 20 Nov 2026).
 #[tokio::test]
 async fn an_index_override_name_is_checked_before_the_backup_is_read() {
     let short = "Member must have length greater than or equal to 3";
     let long = "Member must have length less than or equal to 255";
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
-    let target_ab = validation_message(
-        extenddb_core::validation::validate_table_name("ab", &LimitsConfig::default()).unwrap_err(),
-    );
+    let target_ab =
+        "TableName must be at least 3 characters long and at most 255 characters long".to_owned();
     let (emoji, x256): (&str, &str) = ("\u{1F600}\u{1F600}", &"x".repeat(256));
     for (field, mut entry) in [
         ("GlobalSecondaryIndexOverride", gsi_entry(None)),
@@ -5013,6 +5310,128 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
             assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
+    }
+}
+
+/// Bad `IndexName` values in both override lists, or two in one list, get
+/// one answer: the LSI list first, each list in entry order (DynamoDB's
+/// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
+/// one name in either order, so they are compared as a set. Once 10
+/// constraints have failed, DynamoDB checks no more names, and it lists both
+/// clauses of the name that brings the count to 10 (measured in us-east-1 on
+/// 3 Dec 2026).
+#[tokio::test]
+async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
+    use std::collections::BTreeSet;
+    // (entry, name, the constraints it fails)
+    type Fault<'a> = (&'a str, &'a str, &'a [&'a str]);
+    fn each<'a>(entries: &'a [String], name: &'a str, failed: &'a [&'a str]) -> Vec<Fault<'a>> {
+        entries.iter().map(|e| (e.as_str(), name, failed)).collect()
+    }
+    let short: &[&str] = &["Member must have length greater than or equal to 3"];
+    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
+    let both: &[&str] = &[short[0], pat[0]];
+    let entries = |kind: &str| -> Vec<String> {
+        (1..=10)
+            .map(|n| format!("{kind}SecondaryIndexOverride.{n}"))
+            .collect()
+    };
+    let (g, l) = (entries("global"), entries("local"));
+    let (g1, g2, l1) = (g[0].as_str(), g[1].as_str(), l[0].as_str());
+    let mut nine_then_both = vec!["g i"; 9];
+    nine_then_both.push("a!");
+    // (GSI names, LSI names, DynamoDB's faults in order)
+    let rows: [(&[&str], &[&str], &[Fault]); 9] = [
+        (&["ab"], &["g i"], &[(l1, "g i", pat), (g1, "ab", short)]),
+        (&["g i"], &["ab"], &[(l1, "ab", short), (g1, "g i", pat)]),
+        (&["ab", "g i"], &[], &[(g1, "ab", short), (g2, "g i", pat)]),
+        (&["a!"], &["a!"], &[(l1, "a!", both), (g1, "a!", both)]),
+        // Measured on 3 Dec 2026 with 100 and with 5000 in each list.
+        (&["g i"; 11], &["g i"; 11], &each(&l, "g i", pat)),
+        (
+            &["g i"; 100],
+            &["g i"; 3],
+            &[each(&l[..3], "g i", pat), each(&g[..7], "g i", pat)].concat(),
+        ),
+        (&["a!"; 6], &[], &each(&g[..5], "a!", both)),
+        (
+            &nine_then_both,
+            &[],
+            &[each(&g[..9], "g i", pat), each(&g[9..], "a!", both)].concat(),
+        ),
+        (
+            &["a!"; 2],
+            &["g i"; 9],
+            &[each(&l[..9], "g i", pat), each(&g[..1], "a!", both)].concat(),
+        ),
+    ];
+    for (gsis, lsis, faults) in rows {
+        let entries = |template: Value, names: &[&str]| -> Value {
+            let with_name = |name: &&str| {
+                let mut entry = template.clone();
+                entry["IndexName"] = json!(name);
+                entry
+            };
+            names.iter().map(with_name).collect()
+        };
+        let mut overrides = json!({});
+        if !gsis.is_empty() {
+            overrides["GlobalSecondaryIndexOverride"] = entries(gsi_entry(None), gsis);
+        }
+        if !lsis.is_empty() {
+            overrides["LocalSecondaryIndexOverride"] = entries(lsi_entry(), lsis);
+        }
+        let fake = Arc::new(Fake::default());
+        let message =
+            validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
+        assert_eq!(fake.source_reads(), 0, "{gsis:?} {lsis:?}");
+        let (head, clauses) = message.split_once(": ").unwrap();
+        let mut clauses = clauses.split("; ");
+        let mut count = 0;
+        for (entry, name, failed) in faults {
+            let at = format!("Value '{name}' at '{entry}.member.indexName' failed to satisfy");
+            let want: BTreeSet<String> = failed
+                .iter()
+                .map(|c| format!("{at} constraint: {c}"))
+                .collect();
+            let got: BTreeSet<String> = clauses
+                .by_ref()
+                .take(failed.len())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(got, want, "{gsis:?} {lsis:?}: {message}");
+            count += failed.len();
+        }
+        assert_eq!(clauses.next(), None, "{message}");
+        let plural = if count == 1 { "" } else { "s" };
+        assert_eq!(head, format!("{count} validation error{plural} detected"));
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
     }
 }
 
@@ -5243,6 +5662,66 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
         entry["ProvisionedThroughput"] = json!({ "ReadCapacityUnits": r, "WriteCapacityUnits": w });
     }
     entry
+}
+
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
+/// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
+}
+
+/// A backup of a table whose GSI and LSI each name one attribute as HASH and
+/// RANGE (#1073: an earlier release created such a table) restores on both
+/// paths, because `validate_recorded_table` skips the rule. CreateTable
+/// refuses the same input.
+#[tokio::test]
+async fn a_backup_whose_indexes_name_one_attribute_as_hash_and_range_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema =
+        vec![key("g", KeyType::Hash), key("g", KeyType::Range)];
+    definition.local_secondary_indexes[0].key_schema =
+        vec![key("pk", KeyType::Hash), key("pk", KeyType::Range)];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("g")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m.ends_with("Both the Hash Key and the Range Key element in the KeySchema have the same name")
+    ));
 }
 
 /// Measured on DynamoDB: an empty index override list
@@ -5980,20 +6459,22 @@ async fn one_hundred_projected_attributes_are_accepted() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-/// A PROVISIONED table whose GSI has no throughput (CreateTable accepts one)
-/// or 0/0 (what UpdateTable to PROVISIONED leaves on an on-demand table's
-/// GSIs) restores with no override, the GSI taking the target table's
+/// A PROVISIONED table whose GSI has no throughput (one created before
+/// CreateTable refused that shape) or 0/0 (what UpdateTable to PROVISIONED
+/// leaves on an on-demand table's GSIs) restores with no override, the GSI
+/// taking the target table's
 /// throughput. With `BillingModeOverride` `PROVISIONED` and no GSI list it is
 /// refused like any backup with a GSI (the override, not the recorded
 /// throughput, decides); the list route restores it.
 #[tokio::test]
 async fn a_table_create_table_accepted_restores() {
-    // The CreateTable half: the shape is accepted there.
+    // CreateTable now refuses the shape, as the service does; a catalog
+    // can still hold such a table from an earlier release.
     let mut created = source(Some(definition("PROVISIONED")))
         .restore_input("Music", &RestoreTableOverrides::default());
     created.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput = None;
     extenddb_core::validation::validate_create_table(&created, &LimitsConfig::default())
-        .expect("CreateTable accepts a PROVISIONED GSI without throughput");
+        .expect_err("CreateTable refuses a PROVISIONED GSI without throughput");
 
     let provisioned = json!({
         "BillingModeOverride": "PROVISIONED",
@@ -6046,6 +6527,56 @@ async fn a_table_create_table_accepted_restores() {
     }
 }
 
+/// An on-demand table with key pk and a GSI on gpk, with the given recorded
+/// definitions and GSI key schema.
+fn source_with_gsi_keys(
+    attribute_definitions: Vec<AttributeDefinition>,
+    gsi_keys: Vec<KeySchemaElement>,
+) -> BackupRestoreSource {
+    let mut src = source(Some(definition("PAY_PER_REQUEST")));
+    src.key_schema = vec![key("pk", KeyType::Hash)];
+    src.attribute_definitions = attribute_definitions;
+    let def = src.definition.as_mut().unwrap();
+    def.local_secondary_indexes = Vec::new();
+    def.global_secondary_indexes[0].key_schema = gsi_keys;
+    src
+}
+
+/// Earlier releases accepted a name defined twice in `AttributeDefinitions` at
+/// `CreateTable` and stored both definitions. A backup of such a table restores
+/// on both paths and keeps the recorded definitions.
+#[tokio::test]
+async fn a_backup_that_records_a_name_defined_twice_restores() {
+    let numeric = AttributeDefinition {
+        attribute_name: "gpk".to_owned(),
+        attribute_type: ScalarAttributeType::N,
+    };
+    let defs = vec![attr("pk"), numeric, attr("gpk")];
+    let src = source_with_gsi_keys(defs.clone(), vec![key("gpk", KeyType::Hash)]);
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+}
+
+/// Earlier releases accepted a GSI key schema with more keys than there are
+/// definitions when the keys repeat a name. A backup of such a table restores
+/// on both paths and keeps the recorded definitions and keys.
+#[tokio::test]
+async fn a_backup_that_records_more_index_keys_than_definitions_restores() {
+    let defs = vec![attr("pk"), attr("gpk")];
+    let gsi_keys = vec![
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Range),
+    ];
+    let src = source_with_gsi_keys(defs.clone(), gsi_keys.clone());
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+    assert_eq!(
+        input.global_secondary_indexes.unwrap()[0].key_schema,
+        gsi_keys
+    );
+}
+
 #[tokio::test]
 async fn a_missing_backup_is_backup_not_found() {
     let fake = Arc::new(Fake::default());
@@ -6088,6 +6619,38 @@ async fn a_legacy_backup_restores_with_its_old_defaults() {
     assert!(input.local_secondary_indexes.is_none());
 }
 
+/// The service's `RestoreTableFromBackup` answer carries each vector index with
+/// no `IndexStatus` (measured in us-east-1 on 2026-12-12, two restores of a
+/// table with one vector index).
+#[test]
+fn the_response_carries_no_vector_index_status() {
+    let mut index = vector_index();
+    index.index_status = extenddb_core::types::IndexStatus::Creating;
+    let desc = TableDescription {
+        table_name: "MusicRestored".to_owned(),
+        vector_indexes: Some(vec![index]),
+        ..Default::default()
+    };
+    let source = RestoreSource {
+        backup_arn: arn(ACCOUNT),
+        source_table_arn: source_arn(),
+        backup_creation_date_time: CREATED,
+    };
+    let out = restore_response(desc, &source).unwrap();
+    assert_eq!(
+        out["TableDescription"]["VectorIndexes"],
+        json!([{
+            "IndexName": "v",
+            "VectorAttribute": { "AttributeName": "emb" },
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "IndexSizeBytes": 0,
+            "ItemCount": 0,
+            "IndexArn": ""
+        }])
+    );
+}
+
 #[tokio::test]
 async fn the_response_matches_the_service_shape() {
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
@@ -6102,31 +6665,18 @@ async fn the_response_matches_the_service_shape() {
     let gsi = td["GlobalSecondaryIndexes"][0].as_object().unwrap();
     assert!(!gsi.contains_key("IndexStatus"), "{gsi:?}");
     assert!(gsi.contains_key("IndexName"));
-    assert!(
-        td["BillingModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
-    assert!(
-        td["TableThroughputModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
     assert_eq!(
-        td["TableThroughputModeSummary"]["TableThroughputMode"],
-        "PROVISIONED"
+        td["BillingModeSummary"],
+        json!({ "BillingMode": "PROVISIONED" })
     );
-    // Omitted by the service here; the backend's description carries both.
+    // Omitted by the service here; the backend's description carries them.
+    assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
     assert!(td.get("DeletionProtectionEnabled").is_none(), "{td}");
     let pt = td["ProvisionedThroughput"].as_object().unwrap();
-    assert!(!pt.contains_key("NumberOfDecreasesToday"), "{pt:?}");
+    assert_eq!(pt["NumberOfDecreasesToday"], 0, "{pt:?}");
     assert_eq!(pt["ReadCapacityUnits"], 9);
     let backend = serde_json::to_value(described(&fake.restores()[0])).unwrap();
     assert_eq!(backend["DeletionProtectionEnabled"], false);
-    assert_eq!(
-        backend["ProvisionedThroughput"]["NumberOfDecreasesToday"],
-        0
-    );
 }
 
 #[tokio::test]
@@ -6371,7 +6921,7 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
 /// limits (`CreateBackup` and `ListBackups` agree with `CreateTable`);
 /// `BackupName` keeps the model's 3 to 255.
 #[tokio::test]
-async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits() {
+async fn name_lengths_are_counted_in_characters_and_plain_table_names_take_the_limits() {
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
     // Two characters, four bytes: too short, and not in the pattern (two
     // clauses, not one).
@@ -6411,11 +6961,15 @@ async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits(
         create_backup_table_name(&json!({ "TableName": "ab" }), ACCOUNT, REGION, &raised).unwrap(),
         "ab"
     );
+    // The ARN form takes the service's bounds, as the server's ARN gate does.
     let arn_form = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{long}");
-    assert_eq!(
+    let msg = validation_message(
         create_backup_table_name(&json!({ "TableName": arn_form }), ACCOUNT, REGION, &raised)
-            .unwrap(),
-        long
+            .unwrap_err(),
+    );
+    assert!(
+        msg.ends_with("Table name of ARN must have length less than or equal to 255"),
+        "{msg}"
     );
     let fake = fake_with_summaries(vec![]);
     list_backups(
@@ -6818,6 +7372,39 @@ async fn describe_backup_reports_features_of_an_on_demand_table() {
     );
 }
 
+/// A table whose ceilings a switch to PROVISIONED cleared stores
+/// `OnDemandThroughput::UNSET`, and a backup of it records that. `DescribeBackup`
+/// leaves it out of `SourceTableDetails`, from a backend's recorded definition
+/// and from a catalog row's recorded source alike, as a table description
+/// leaves it out.
+#[tokio::test]
+async fn describe_backup_leaves_cleared_ceilings_out() {
+    let mut def = definition("PROVISIONED");
+    def.on_demand_throughput = Some(OnDemandThroughput::UNSET);
+    let from_definition = fake_with_backup("AVAILABLE", source(Some(def)));
+    let from_catalog_row = fake_with_row(BackupStatus::Available);
+    from_catalog_row
+        .rows
+        .lock()
+        .unwrap()
+        .get_mut(&arn(ACCOUNT))
+        .unwrap()
+        .source_table_details_json["on_demand_throughput"] =
+        serde_json::to_value(OnDemandThroughput::UNSET).unwrap();
+    for (case, fake) in [
+        ("recorded definition", from_definition),
+        ("catalog row", from_catalog_row),
+    ] {
+        let v = describe(&fake).await;
+        assert_eq!(v["SourceTableDetails"]["TableName"], "Music", "{case}");
+        assert_eq!(
+            v["SourceTableDetails"].get("OnDemandThroughput"),
+            None,
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn describe_backup_reports_provisioned_throughput_and_omits_absent_members() {
     let fake = fake_with_backup("AVAILABLE", source(Some(definition("PROVISIONED"))));
@@ -7000,6 +7587,80 @@ async fn list_backups_limit_is_bounded() {
         let msg = validation_message(list(&fake, json!({ "Limit": bad })).await.unwrap_err());
         assert!(msg.contains("'limit'"), "{msg}");
     }
+    // A bad BackupType beside a bad Limit joins the service's two clauses,
+    // limit first (issue #1843). Both values are measured.
+    let enum_clause = "Value 'BAD' at 'backupType' failed to satisfy constraint: \
+                       Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]";
+    for (limit, clause) in [
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: Member must have value \
+             less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": "BAD", "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!("2 validation errors detected: {clause}; {enum_clause}")
+        );
+    }
+    // Every string outside the set joins the same way, and so do the other
+    // limits outside 1 to 100.
+    for (bad_type, limit, clause) in [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            2_147_483_647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: Member must have \
+             value less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": bad_type, "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "2 validation errors detected: {clause}; Value '{bad_type}' at 'backupType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [ALL, AWS_BACKUP, USER, SYSTEM]"
+            ),
+            "BackupType {bad_type:?}, Limit {limit}"
+        );
+    }
+    // A valid BackupType adds no clause.
+    let msg = validation_message(
+        list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        msg,
+        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
     assert!(matches!(
         list(&fake, json!({ "Limit": "ten" })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -7121,7 +7782,7 @@ async fn list_backups_refuses_a_cursor_it_cannot_place() {
                 .await
                 .unwrap_err()
         ),
-        "Invalid Request: BackupArn is not valid"
+        "Invalid Backup ARN"
     );
 }
 
@@ -7291,16 +7952,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -27633,7 +28295,9 @@ async fn the_report_of_other_stores_names_status_entries_with_no_row() {
 
 /// The tombstone duty's removal names the store it listed the row with: a
 /// row a move rewrote to another store after the duty's fence is left for
-/// that store's duties.
+/// that store's duties. The prefix deletion before the removal runs in the
+/// configured store, the one the duty listed the row and its empty prefix
+/// in (the cycle's only store), once, under the row's own prefix.
 #[tokio::test]
 async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let mem = Arc::new(MemStore::default());
@@ -27653,6 +28317,7 @@ async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let cycle = cycle_on(&fake, &runtime).await;
     assert!(cycle.tombstones_removed.is_empty(), "{cycle:?}");
     assert_eq!(fake.rows.lock().unwrap()[&tombstone].store, old_store());
+    assert_eq!(*mem.deletes.lock().unwrap(), [prefix_of(&tombstone)]);
     assert_eq!(*fake.remove_attempts.lock().unwrap(), [tombstone]);
 }
 

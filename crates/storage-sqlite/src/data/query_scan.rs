@@ -110,7 +110,9 @@ impl SqliteEngine {
                     "The provided starting key is invalid: The provided key element does not match the schema".to_owned(),
                 ));
             }
-            let pk_text = pk_to_text(start_key.get(pk_name).unwrap())?.into_owned();
+            // The `pk` column holds every HASH attribute of the key schema,
+            // netstring-joined when there are several.
+            let pk_text = composite_pk_to_text(start_key, &key_info.key_schema)?;
 
             if index_name.is_some() {
                 if let Some((sk_name, sk_type)) = sk_info_val {

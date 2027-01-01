@@ -522,6 +522,75 @@ def test_postgresql_refuses_nul_in_a_key_value(dynamodb_client):
         assert resp["Count"] == 0, "a refused write stored an item"
 
 
+@pytest.mark.skipif(not ON_POSTGRESQL, reason="the refusal is the PostgreSQL backend's")
+def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
+    """An item written before its GSI existed, whose key for the GSI holds NUL:
+    the backfill leaves it out and indexes an item whose key does not hold
+    NUL, a later UpdateItem of another attribute gets NUL_IN_KEY, a
+    TransactWriteItems Update of it cancels with a ValidationError reason, and
+    a write that sets the key without NUL adds the item to the index. The
+    service indexes the item and accepts both updates."""
+    from test_gsi_attribute_definitions import wait_for_gsi_active
+
+    with scoped_table(dynamodb_client) as table:
+        key = {"pk": {"S": "p"}}
+        plain = {"pk": {"S": "q"}, "g": {"S": "plain"}}
+        dynamodb_client.put_item(TableName=table, Item={**key, "g": {"S": f"g{NUL}"}})
+        dynamodb_client.put_item(TableName=table, Item=plain)
+        dynamodb_client.update_table(
+            TableName=table,
+            AttributeDefinitions=[{"AttributeName": "g", "AttributeType": "S"}],
+            GlobalSecondaryIndexUpdates=[
+                {
+                    "Create": {
+                        "IndexName": "gsi1",
+                        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"},
+                    }
+                }
+            ],
+        )
+        wait_for_gsi_active(dynamodb_client, table, "gsi1")
+
+        def scan():
+            return dynamodb_client.scan(TableName=table, IndexName="gsi1")["Items"]
+
+        assert wait_for_gsi_items(scan, 1) == [plain]
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.update_item(
+                TableName=table,
+                Key=key,
+                UpdateExpression="SET y = :y",
+                ExpressionAttributeValues={":y": {"S": "y"}},
+            )
+        assert _error(exc) == (400, "ValidationException", NUL_IN_KEY)
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Update": {
+                            "TableName": table,
+                            "Key": key,
+                            "UpdateExpression": "SET y = :y",
+                            "ExpressionAttributeValues": {":y": {"S": "y"}},
+                        }
+                    }
+                ]
+            )
+        assert _error(exc)[:2] == (400, "TransactionCanceledException")
+        assert exc.value.response["CancellationReasons"] == [
+            {"Code": "ValidationError", "Message": NUL_IN_KEY}
+        ]
+        dynamodb_client.update_item(
+            TableName=table,
+            Key=key,
+            UpdateExpression="SET g = :g",
+            ExpressionAttributeValues={":g": {"S": "g"}},
+        )
+        items = sorted(wait_for_gsi_items(scan, 2), key=lambda item: item["pk"]["S"])
+        assert items == [{**key, "g": {"S": "g"}}, plain]
+
+
 @pytest.fixture(scope="module")
 def nul_streams_client(endpoint_url):
     """Streams client on the ExtendDB endpoint. The service routes Streams to a

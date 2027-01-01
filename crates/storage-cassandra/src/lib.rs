@@ -40,6 +40,12 @@ pub mod operations;
 mod password_hash_store;
 pub(crate) mod propagation_hold;
 mod restore_engine;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
+mod session;
 mod snapshot_engine;
 mod stream_at_timestamp;
 mod stream_engine;
@@ -49,6 +55,7 @@ pub mod table_engine;
 mod table_helpers;
 #[doc(hidden)]
 pub mod test_hooks;
+mod tls;
 pub mod ttl_worker;
 mod update_table;
 mod warm_throughput;

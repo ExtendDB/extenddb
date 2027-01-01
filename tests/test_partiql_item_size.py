@@ -3,12 +3,12 @@
 
 """Dual-target wire tests for the item size limit of a PartiQL UPDATE.
 
-The service sizes a PartiQL UPDATE by its finished item alone, as it sizes a
-transacted Update: the item may grow to exactly 409,600 bytes, and one byte
+The service sizes a PartiQL UPDATE by its finished item alone: the item may
+grow to exactly 409,600 bytes, and one byte
 more is refused with "Item size to update has exceeded the maximum allowed
-size". A standalone UpdateItem is sized by its statement instead, so at the
-same key it refuses a finished item of 409,600 bytes. More SET clauses and
-an if_not_exists add nothing to a PartiQL UPDATE. A WHERE term that fails, and
+size". More SET clauses and an if_not_exists add nothing to a PartiQL UPDATE.
+A standalone UpdateItem is also held to a limit on its statement (see
+tests/test_item_size_at_limit.py). A WHERE term that fails, and
 the implicit check that the item exists, are answered before the size: an
 UPDATE over the limit that would not run gets ConditionalCheckFailedException.
 BatchExecuteStatement gives the refusal as the statement's ValidationError
@@ -99,22 +99,6 @@ def test_an_update_writes_a_finished_item_of_the_limit(dynamodb_client, table):
 
 
 @refused_on_default_backends_only
-def test_updateitem_refuses_the_same_finished_item(dynamodb_client, table):
-    # The statement figure of SET p = :p is 23 bytes more than p, 17 more
-    # than the finished item at this key, so UpdateItem stops 17 bytes short
-    # of the limit.
-    _base(dynamodb_client, table, "u01")
-    err = _error(lambda: dynamodb_client.update_item(
-        TableName=table,
-        Key={"pk": {"S": "u01"}},
-        UpdateExpression="SET p = :p",
-        ExpressionAttributeValues={":p": {"S": _p("u01", LIMIT)}},
-    ))
-    assert (err["Code"], err["Message"]) == ("ValidationException", UPDATE_WORDING)
-    assert _stored(dynamodb_client, table, "u01") == 7
-
-
-@refused_on_default_backends_only
 def test_an_update_one_byte_over_is_refused_with_the_update_wording(dynamodb_client, table):
     _base(dynamodb_client, table, "e02")
     err = _error(lambda: _update(dynamodb_client, table, "e02", _p("e02", LIMIT + 1)))
@@ -132,6 +116,17 @@ def test_more_clauses_add_nothing_to_the_size(dynamodb_client, table, key, sets)
     _update(dynamodb_client, table, key, _p(key, LIMIT, other=11), sets=sets,
             more=({"S": "c" * 10},))
     assert _stored(dynamodb_client, table, key) == LIMIT
+
+
+@pytest.mark.parametrize(("key", "size"), [("e12", LIMIT), ("e13", LIMIT + 100)],
+                         ids=["at-the-limit", "past-the-limit"])
+def test_a_value_that_if_not_exists_keeps_out_adds_nothing(dynamodb_client, table, key, size):
+    """p = if_not_exists(p, ?) on an item that holds p keeps p, so the finished
+    item stays small whatever the size of the value (measured us-east-1,
+    2026-12-12). UpdateItem refuses the same statement at these sizes."""
+    _base(dynamodb_client, table, key)
+    _update(dynamodb_client, table, key, "v" * size, sets="p = if_not_exists(p, ?)")
+    assert _stored(dynamodb_client, table, key) == 7
 
 
 @refused_on_default_backends_only
@@ -212,3 +207,47 @@ def test_a_transacted_update_one_byte_over_cancels_the_transaction(dynamodb_clie
         ("ValidationError", UPDATE_WORDING)
     ]
     assert _stored(dynamodb_client, table, "t02") == 7
+
+
+@refused_on_default_backends_only
+def test_a_transacted_update_past_the_limit_cancels_with_its_reason(dynamodb_client, table):
+    """The statement is over the limit too, and a PartiQL member is still
+    sized by its finished item alone (measured us-east-1, 2026-12-23)."""
+    _base(dynamodb_client, table, "t03")
+    with pytest.raises(ClientError) as e:
+        _transact(dynamodb_client, table, "t03", "v" * (LIMIT + 100))
+    resp = e.value.response
+    assert resp["Error"]["Code"] == "TransactionCanceledException"
+    assert [(r.get("Code"), r.get("Message")) for r in resp["CancellationReasons"]] == [
+        ("ValidationError", UPDATE_WORDING)
+    ]
+    assert _stored(dynamodb_client, table, "t03") == 7
+
+
+def _if_not_exists_member(table: str, key: str) -> dict:
+    return {
+        "Statement": f'UPDATE "{table}" SET p = if_not_exists(p, ?) WHERE pk = ?',
+        "Parameters": [{"S": "v" * LIMIT}, {"S": key}],
+    }
+
+
+def test_a_transacted_value_that_if_not_exists_keeps_out_adds_nothing(dynamodb_client, table):
+    """TransactWriteItems refuses the same statement in an Update before the
+    transaction runs (measured us-east-1, 2026-12-23)."""
+    _base(dynamodb_client, table, "t04")
+    dynamodb_client.execute_transaction(TransactStatements=[_if_not_exists_member(table, "t04")])
+    assert _stored(dynamodb_client, table, "t04") == 7
+
+
+def test_a_false_where_on_another_member_cancels_the_transaction(dynamodb_client, table):
+    _base(dynamodb_client, table, "t05")
+    _base(dynamodb_client, table, "t06")
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[_if_not_exists_member(table, "t05"), {
+            "Statement": f'UPDATE "{table}" SET p = \'y\' WHERE pk = ? AND p = \'zz\'',
+            "Parameters": [{"S": "t06"}],
+        }])
+    resp = e.value.response
+    assert resp["Error"]["Code"] == "TransactionCanceledException"
+    assert [r.get("Code") for r in resp["CancellationReasons"]] == ["None", "ConditionalCheckFailed"]
+    assert _stored(dynamodb_client, table, "t05") == 7

@@ -27,6 +27,19 @@ TOO_MANY_OPERATORS = "The expression contains too many operators; operator count
 MISSING_RHS = WF + "Missing right-hand side expression of infix operator"
 MAX_LENGTH = 8192
 
+# Past 300 operators in the SET values, ExtendDB reports the operator count
+# for arithmetic on a value that is not a number when more than 300 groups and
+# calls are open round it, so that its translation stays within them. The
+# service gives the operand type at 151 and 300 calls round as many groups
+# (measured 2026-12-13), and inside more than 300 groups (measured 2026-12-13
+# at 301, 400 and 1000 groups, #2149).
+COUNT_ROUND_301_GROUPS = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="ExtendDB reports the operator count inside more than 300 groups and calls",
+    raises=AssertionError,
+    strict=True,
+)
+
 
 @pytest.fixture(scope="module")
 def table(dynamodb_client):
@@ -62,9 +75,9 @@ def _items(client, statement: str) -> list:
     return client.execute_statement(Statement=statement).get("Items", [])
 
 
-def _message(client, statement: str) -> str:
+def _message(client, statement: str, **kwargs) -> str:
     with pytest.raises(ClientError) as e:
-        client.execute_statement(Statement=statement)
+        client.execute_statement(Statement=statement, **kwargs)
     err = e.value.response["Error"]
     assert err["Code"] == "ValidationException", err
     return err["Message"]
@@ -216,6 +229,170 @@ def test_an_unknown_function_comes_before_the_operator_count(dynamodb_client, ta
     assert _message(dynamodb_client, statement) == f"Unrecognized function: foo at 1:{column}:3"
 
 
+# --- the operator count of the SET values ------------------------------------
+#
+# The calls and the `+` and `-` of the SET values are counted apart from the
+# condition's. Measured 2026-11-28 (each statement twice), 2026-11-29,
+# 2026-12-12 (four times for each repeated first operand), 2026-12-13
+# (each statement twice, both places, on a table that exists and on one that
+# does not) and 2026-12-14 (four times for a sign on the right of the 301st
+# operator, on both tables). The answer of a sign, of a call with the wrong
+# number of arguments and of arithmetic on a literal, or on a `?` bound to a
+# value, that is not a number depends on where it is written; the rest do not.
+
+
+def _set_count_rows() -> list:
+    sets = ", ".join(f"x{i} = a + 1" for i in range(301))
+    first_300 = ", ".join(f"x{i} = a + 1" for i in range(300))
+    calls = "x = " + "if_not_exists(x, " * 301 + "1" + ")" * 301
+    overflow = (
+        "Number overflow. Attempting to store a number with magnitude larger than "
+        "supported range under root"
+    )
+    distinct = (
+        "The first operand must be distinct from the remaining operands for this "
+        "operator or function; operator: =, first operand: "
+    )
+    operands = "Incorrect number of operands for operator or function; operator or function: "
+
+    def operand_type(operator: str, kind: str) -> str:
+        return (
+            "Incorrect operand type for operator or function; operator or function: "
+            f"{operator}, operand type: {kind}"
+        )
+
+    rows = [
+        pytest.param(sets, "pk = 'q'", TOO_MANY_OPERATORS, id="alone"),
+        pytest.param(sets, "pk = 'q' RETURNING ALL NEW *", TOO_MANY_OPERATORS, id="returning"),
+        pytest.param(sets, "pk = pk", distinct + "[pk]", id="pk = pk"),
+        pytest.param(sets, "a = a AND pk = 'q'", distinct + "[a]", id="a = a"),
+        pytest.param(sets, "pk = 'q' AND pk = 'r'", TOO_MANY_OPERATORS, id="two keys"),
+        pytest.param(f"{sets}, y = 1e200", "pk = pk", distinct + "[pk]", id="1e200 and pk = pk"),
+        pytest.param(calls, "pk = pk", distinct + "[pk]", id="301 calls and pk = pk"),
+        pytest.param(f"y = -a, {sets}", "pk = 'q'", operands + "-, number of operands: 1",
+                     id="sign first"),
+        pytest.param(f"{sets}, y = -a", "pk = 'q'", TOO_MANY_OPERATORS, id="sign last"),
+        pytest.param(f"{first_300}, y = -(a + 1)", "pk = 'q'", TOO_MANY_OPERATORS,
+                     id="sign round the 301st"),
+        pytest.param(f"{first_300}, y = 'x' + -b", "pk = 'q'",
+                     operands + "-, number of operands: 1", id="sign on the right of the 301st"),
+        # Not measured: a sign or a string sum in a call that is the 301st
+        # operator, or on the right of the 301st (main's answers).
+        pytest.param(f"{first_300}, y = if_not_exists(c, -b)", "pk = 'q'",
+                     operands + "-, number of operands: 1", id="sign in a call as the 301st"),
+        pytest.param(f"{first_300}, y = 'x' + if_not_exists(c, -b)", "pk = 'q'",
+                     operands + "-, number of operands: 1",
+                     id="sign in a call on the right of the 301st"),
+        pytest.param(f"{first_300}, y = if_not_exists(c, 'x' + a)", "pk = 'q'",
+                     operand_type("+", "S"), id="string sum in a call as the 301st"),
+        pytest.param(f"{first_300}, y = 1 + ('x' + a)", "pk = 'q'", operand_type("+", "S"),
+                     id="string sum on the right of the 301st"),
+        pytest.param(f"y = if_not_exists(a, 1, 2), {sets}", "pk = 'q'",
+                     operands + "if_not_exists, number of operands: 3", id="three operands first"),
+        pytest.param(sets, "pk = 'q' AND x < true", operand_type("<", "BOOL"),
+                     id="ordering of a boolean"),
+        pytest.param(sets, "pk = 'q' AND b = <<>>", "Empty bags are not supported",
+                     id="empty bag in the condition"),
+        pytest.param(f"q = 1, q = 2, {sets}", "pk = 'q'",
+                     "Two document paths overlap with each other; must remove or rewrite one of "
+                     "these paths; path one: [q], path two: [q]", id="overlapping paths"),
+        # Arithmetic on a literal that holds no more than the 301st operator,
+        # then past it.
+        pytest.param(f"y = 'x' - a, {sets}", "pk = 'q'", operand_type("-", "S"),
+                     id="string difference first"),
+        pytest.param(f"{first_300}, y = 'x' + a", "pk = 'q'", operand_type("+", "S"),
+                     id="string sum as the 301st"),
+        pytest.param(f"{first_300}, y = a + 'x'", "pk = 'q'", operand_type("+", "S"),
+                     id="string on the right as the 301st"),
+        pytest.param(f"{first_300}, y = (a + 1) + 'x'", "pk = 'q'", TOO_MANY_OPERATORS,
+                     id="string after a group that holds the 301st"),
+        pytest.param(f"y = if_not_exists(b, 'x' + a), {sets}", "pk = 'q'", operand_type("+", "S"),
+                     id="string sum in a call first"),
+    ]
+    for name, literal, kind in [
+        ("string", "'x'", "S"), ("true", "true", "BOOL"), ("null", "null", "NULL"),
+        ("list", "[1]", "L"), ("map", "{'a': 1}", "M"), ("number bag", "<<1>>", "NS"),
+        ("string bag", "<<'a'>>", "SS"),
+    ]:
+        for side, value in [("left", f"y = {literal} + a"), ("right", f"y = a + {literal}")]:
+            rows.append(pytest.param(f"{value}, {sets}", "pk = 'q'", operand_type("+", kind),
+                                     id=f"{name} {side} first"))
+            rows.append(pytest.param(f"{sets}, {value}", "pk = 'q'", TOO_MANY_OPERATORS,
+                                     id=f"{name} {side} last"))
+    for name, value, message in [
+        ("1e200", "y = 1e200", overflow),
+        ("1e126", "y = 1e126", overflow),
+        ("size", "y = size(a)",
+         "The function is not allowed in an update expression; function: size"),
+        ("lists", "y = " + "[" * 33 + "1" + "]" * 33,
+         "Nesting Levels have exceeded supported limits under " + _nested(32)),
+        ("maps", "y = " + "{'a': " * 33 + "1" + "}" * 33,
+         "Nesting Levels have exceeded supported limits under root" + ".a" * 32),
+        ("parameter", "y = ?", "Number of parameters in request and statement don't match."),
+        ("bag", "y = <<1, 'a'>>",
+         "Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags"),
+        ("empty name", '"" = 1', "Path component cannot be an empty string"),
+        ("empty bag", "y = <<>>", "Empty bags are not supported"),
+        ("number set", "y = <<1, 1.0>>",
+         "One or more parameter values were invalid: Input collection [1, 1.0] contains "
+         "duplicates! under root"),
+        ("string set", "y = <<'a', 'a'>>",
+         "One or more parameter values were invalid: Input collection [a, a] contains "
+         "duplicates."),
+        ("unknown function", "y = foo(a)",
+         lambda s: f"Unrecognized function: foo at 1:{s.index('foo(') + 1}:3"),
+        ("negative zero", "y = -0.0",
+         lambda s: f"Negative zero decimal is not supported under key root at "
+                   f"1:{s.index('-0.0') + 2}:3"),
+    ]:
+        rows.append(pytest.param(f"{value}, {sets}", "pk = 'q'", message, id=f"{name} first"))
+        rows.append(pytest.param(f"{sets}, {value}", "pk = 'q'", message, id=f"{name} last"))
+    # A `?` bound to a value is answered as the same literal is.
+    rows = [pytest.param(*row.values, [], id=row.id) for row in rows]
+    string = [{"S": "x"}]
+    rows += [
+        pytest.param(f"y = ? + a, {sets}", "pk = 'q'", operand_type("+", "S"), string,
+                     id="string parameter first"),
+        pytest.param(f"{sets}, y = ? + a", "pk = 'q'", TOO_MANY_OPERATORS, string,
+                     id="string parameter last"),
+        pytest.param(f"y = ? + a, {sets}", "pk = 'q'", TOO_MANY_OPERATORS, [{"N": "1"}],
+                     id="number parameter first"),
+    ]
+    # The string in 300 groups, each closed by a `+ 1`, then in 301, then in
+    # 151 levels of a call in a group, each closed by a `+1`.
+    rows += [
+        pytest.param(_groups(300), "pk = 'q'", operand_type("+", "S"), [],
+                     id="string in 300 groups"),
+        pytest.param(_groups(301), "pk = 'q'", operand_type("+", "S"), [],
+                     id="string in 301 groups", marks=COUNT_ROUND_301_GROUPS),
+        pytest.param("y = " + "(if_not_exists(b," * 151 + "'x'+1" + ")+1)+1" * 151, "pk = 'q'",
+                     operand_type("+", "S"), [], id="string in 151 calls and groups",
+                     marks=COUNT_ROUND_301_GROUPS),
+    ]
+    return rows
+
+
+def _groups(n: int) -> str:
+    return "y = " + "(" * n + "'x'" + " + 1)" * n
+
+
+@pytest.mark.parametrize("sets, condition, message, parameters", _set_count_rows())
+def test_the_operator_count_of_the_set_values_comes_after_their_other_refusals(
+    dynamodb_client, table, sets, condition, message, parameters
+):
+    statement = f"UPDATE \"{table}\" SET {sets} WHERE {condition}"
+    expected = message(statement) if callable(message) else message
+    extra = {"Parameters": parameters} if parameters else {}
+    assert _message(dynamodb_client, statement, **extra) == expected
+
+
+def test_300_operators_in_the_set_values_run(dynamodb_client, table):
+    sets = ", ".join(f"x{i} = a + 1" for i in range(300))
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_statement(Statement=f"UPDATE \"{table}\" SET {sets} WHERE pk = 'q'")
+    assert e.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
+
+
 # --- long conditions within the operator limit -------------------------------
 
 
@@ -326,6 +503,66 @@ def test_an_update_condition_nested_to_depth_148_runs(dynamodb_client, table, de
 def test_1000_nested_groups_run(dynamodb_client, table, after_key):
     head = _where(table) + ("pk = 'a' AND " if after_key else "")
     assert _items(dynamodb_client, head + "(" * 1000 + "a = 1" + ")" * 1000) == []
+
+
+# Parentheses round an operand nest as groups, and calls nest as operands
+# (measured 2026-11-24). Below 1000 levels the service read every depth on
+# every connection (measured 2026-12-08).
+
+
+def _nested_operand_rows() -> list:
+    def nested(n: int, open_: str, inner: str, close: str) -> str:
+        return open_ * n + inner + close * n
+
+    def update(table: str, value: str) -> str:
+        return f"UPDATE \"{table}\" SET x = {value} WHERE pk = 'q'"
+
+    keyed = "SELECT * FROM \"{t}\" WHERE pk = 'q' AND a = "
+    calls = "if_not_exists(x, "
+    ccf = "ConditionalCheckFailedException"
+    rnfe = "ResourceNotFoundException"
+    return [
+        pytest.param(keyed + nested(101, "(", "b", ")"), None, id="a name in 101 parentheses"),
+        pytest.param(keyed + nested(101, "(", "'x'", ")"), None,
+                     id="a string in 101 parentheses"),
+        pytest.param(update("{t}", nested(101, "(", "a", ")")), ccf,
+                     id="a SET value in 101 parentheses"),
+        pytest.param(update("{t}", nested(101, calls, "1", ")")), ccf, id="101 nested calls"),
+        pytest.param(update("{t}-missing", nested(300, calls, "1", ")")), rnfe,
+                     id="300 nested calls"),
+        pytest.param(update("{t}-missing", nested(301, calls, "1", ")")), TOO_MANY_OPERATORS,
+                     id="301 nested calls"),
+    ]
+
+
+@pytest.mark.parametrize("statement, answer", _nested_operand_rows())
+def test_a_nested_operand_runs_within_the_caps(dynamodb_client, table, statement, answer):
+    statement = statement.replace("{t}", table)
+    if answer is None:
+        assert _items(dynamodb_client, statement) == []
+        return
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_statement(Statement=statement)
+    error = e.value.response["Error"]
+    assert answer in (error["Code"], error["Message"]), error
+
+
+@pytest.mark.parametrize("depth", [2000, 2001])
+def test_2000_parentheses_round_a_name_run_and_2001_are_refused(once, endpoint_url, table, depth):
+    statement = _where(table) + "pk = 'q' AND a = " + "(" * depth + "b" + ")" * depth
+    try:
+        answer = _items(once, statement)
+    except ClientError as e:
+        answer = e.response
+    if not endpoint_url:
+        # The service reads these depths on some connections and answers an
+        # internal error on others (measured 2026-11-28 and 2026-12-08), never
+        # a 400; docs/differences-from-dynamodb.md lists the difference.
+        assert answer == [] or answer["ResponseMetadata"]["HTTPStatusCode"] == 500, answer
+    elif depth == 2000:
+        assert answer == []
+    else:
+        assert answer["Error"]["Message"] == WF + "expression nesting depth exceeded", answer
 
 
 # --- literal nesting --------------------------------------------------------

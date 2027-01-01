@@ -19,7 +19,7 @@ use crate::console::html;
 use crate::management::CallerIdentity;
 
 use super::account_scope::{require_account_session, require_user_session};
-use super::{CsrfOnly, SessionData, identity_label, is_admin, op_error_message, require_csrf};
+use super::{CsrfOnly, SessionData, is_admin, op_error_message, require_csrf};
 
 /// GET /console/accounts/{id}/new-user
 pub async fn new_user_form(
@@ -35,7 +35,7 @@ pub async fn new_user_form(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let crumbs = html::breadcrumb(&[
         ("Dashboard", Some("/console")),
@@ -52,7 +52,7 @@ pub async fn new_user_form(
 <input id="user_name" name="user_name" type="text" required>
 <label for="password">Console Password (optional)</label>
 <input id="password" name="password" type="password" autocomplete="new-password">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -97,7 +97,7 @@ pub async fn create_user(
 
     // Validation stays in the server layer.
     if !crate::management::is_valid_path_name(&form.user_name) {
-        let nav = html::nav_bar(&identity_label(&session.identity));
+        let nav = session.nav_bar();
         let content = format!(
             "<h1>Create User</h1>{}",
             html::alert_error(
@@ -118,7 +118,7 @@ pub async fn create_user(
     if let Some(p) = pw
         && p.len() > 72
     {
-        let nav = html::nav_bar(&identity_label(&session.identity));
+        let nav = session.nav_bar();
         let content = format!(
             "<h1>Create User</h1>{}",
             html::alert_error("password must not exceed 72 bytes (bcrypt limit)")
@@ -137,7 +137,7 @@ pub async fn create_user(
             Ok(h) => Some(h),
             Err(e) => {
                 tracing::error!("create_user bcrypt hash: {e}");
-                let nav = html::nav_bar(&identity_label(&session.identity));
+                let nav = session.nav_bar();
                 let content = format!(
                     "<h1>Create User</h1>{}",
                     html::alert_error("Internal error")
@@ -154,18 +154,29 @@ pub async fn create_user(
         None => None,
     };
 
-    match state
+    let result = state
         .catalog_store
         .create_user(&account_id, &form.user_name, password_hash.as_deref())
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such user" left by a request signed before a
+    // delete would otherwise hide the new user's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_user_created_at(&account_id, &form.user_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/users/{}",
             account_id, form.user_name
         ))
         .into_response(),
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Create User</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -249,7 +260,7 @@ fn render_user_page(
     user_name: &str,
     detail: Option<&UserDetail>,
 ) -> Response {
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(account_id);
     let eun = html::escape(user_name);
     let crumbs = user_breadcrumb(&session.identity, account_id, user_name, None);
@@ -318,7 +329,7 @@ fn render_user_page(
     let _ = write!(content, "<h2>Policies ({})</h2>", detail.policies.len());
     let _ = write!(
         content,
-        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
     );
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {
@@ -427,10 +438,17 @@ pub async fn delete_user(
                 .auth_cache
                 .invalidate_user_tags(&account_id, &user_name)
                 .await;
+            // The creation time is an input to the user's aws:userid. A user
+            // created again under this name must not get the deleted user's
+            // (#787), as in management::iam_user::delete_user.
+            state
+                .auth_cache
+                .invalidate_user_created_at(&account_id, &user_name)
+                .await;
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Delete User</h1>{}",
                 html::alert_error(&op_error_message(e))

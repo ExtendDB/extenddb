@@ -29,13 +29,11 @@ use extenddb_storage::migrations::MigrationError;
 use sqlx::PgPool;
 
 use super::super::connect::{RUNNER_APPLICATION_PREFIX, STATUS_APPLICATION};
+use super::super::locks::{MIGRATE_APPLICATION, STARTUP_MIGRATION_APPLICATION};
 use super::db_error;
 
 /// Skips the check when set, to any value.
 pub(crate) const IGNORE_CONNECTIONS_ENV: &str = "EXTENDDB_MIGRATE_IGNORE_CONNECTIONS";
-
-/// `application_name` of the migration lock's session (`locks.rs`).
-const LOCK_APPLICATION: &str = "extenddb migrate";
 
 /// Whether the public schema of the database `pool` reaches has `table` and
 /// the table holds a row.
@@ -94,10 +92,11 @@ pub(crate) async fn other_sessions(pool: &PgPool, which: &str) -> Result<Vec<Str
                AND coalesce(backend_type, 'client backend') = 'client backend' \
                AND pid <> pg_backend_pid() \
                AND NOT starts_with(coalesce(application_name, ''), $1) \
-               AND coalesce(application_name, '') NOT IN ($2, $3)",
+               AND coalesce(application_name, '') NOT IN ($2, $3, $4)",
         )
         .bind(RUNNER_APPLICATION_PREFIX)
-        .bind(LOCK_APPLICATION)
+        .bind(MIGRATE_APPLICATION)
+        .bind(STARTUP_MIGRATION_APPLICATION)
         .bind(STATUS_APPLICATION)
         .fetch_all(pool)
         .await

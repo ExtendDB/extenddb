@@ -20,6 +20,7 @@ pub(super) fn context_with_key_info(
 ) -> OperationContext {
     OperationContext {
         storage: Arc::clone(&ctx.storage),
+        #[cfg(not(target_arch = "wasm32"))]
         backup: Arc::clone(&ctx.backup),
         limits: Arc::clone(&ctx.limits),
         region: Arc::clone(&ctx.region),

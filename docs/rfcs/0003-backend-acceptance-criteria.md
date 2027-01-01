@@ -1,3 +1,7 @@
+---
+description: "What a new storage backend must pass before it ships."
+---
+
 # RFC-0003: Backend Acceptance Criteria
 
 - Status: Draft
@@ -135,6 +139,8 @@ If implementing pushdown, numeric comparisons must be numeric (not string-lexico
 
 **10.3. UpdateTable idempotency.** Repeated `UpdateTable` calls with the same specification must not corrupt state (duplicate shards, broken ARNs, phantom index entries). Either reject the redundant call with the appropriate error, or make it a no-op.
 
+**10.4. Request correlation.** A log line the backend writes for a failure it returns as `StorageError::Internal`, `Connection` or `Transient` carries the request id from `extenddb_storage::request_scope` when one is current, so an operator can match the line to the `x-amzn-RequestId` the client received. See the Request Correlation section of the storage extension manual for the accessors and the cases where no scope is current.
+
 ## Conformance Verification
 
 ### Required test suites
@@ -164,7 +170,7 @@ The following scenarios expose the most common failure modes and should be teste
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

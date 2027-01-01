@@ -4,9 +4,10 @@
 //! `AT_TIMESTAMP` seek: the first stream record in a shard created at or
 //! after a point in time.
 
+use crate::data::stored::StoredDoc;
 use extenddb_storage::error::StorageError;
 use futures::TryStreamExt;
-use mongodb::bson::{DateTime as BsonDateTime, Document, doc};
+use mongodb::bson::{DateTime as BsonDateTime, doc};
 use mongodb::options::FindOptions;
 
 use crate::MongoEngine;
@@ -17,7 +18,7 @@ impl MongoEngine {
         shard_id: &str,
         at_ms: i64,
     ) -> Result<Option<String>, StorageError> {
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
         let opts = FindOptions::builder()
             .sort(doc! { "sequence_number": 1 })
             .limit(1)
@@ -31,7 +32,7 @@ impl MongoEngine {
             .with_options(opts)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        let docs: Vec<Document> = cursor
+        let docs: Vec<StoredDoc> = cursor
             .try_collect()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;

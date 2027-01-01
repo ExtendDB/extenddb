@@ -155,9 +155,15 @@ async fn init(status: CatalogStatus, admin: bool) -> (anyhow::Result<String>, Ve
     };
     let said = Arc::clone(&log);
     let mut say = move |line: &str| record(&said, &format!("say: {line}"));
-    let result = init_on_runner(&bootstrapper, &migrations, "1.0.0-test", &mut say)
-        .await
-        .map(|admin| admin.username);
+    let result = init_on_runner(
+        &bootstrapper,
+        &migrations,
+        "1.0.0-test",
+        (None, None),
+        &mut say,
+    )
+    .await
+    .map(|admin| admin.username);
     let calls = log.lock().unwrap().clone();
     (result, calls)
 }
@@ -248,4 +254,116 @@ async fn a_catalog_with_an_admin_user_or_pending_migrations_is_refused() {
     let message = result.expect_err("refused").to_string();
     assert!(message.contains("already initialized"), "{message}");
     assert_eq!(log, calls(&["lock", "status", CREATING], &["release"]));
+}
+
+mod admin_variables {
+    use std::ffi::OsString;
+
+    use super::super::admin_from_env;
+
+    fn os(value: &str) -> Option<OsString> {
+        Some(OsString::from(value))
+    }
+
+    fn refusal(user: Option<OsString>, password: Option<OsString>) -> String {
+        admin_from_env(user, password)
+            .expect_err("refused")
+            .to_string()
+    }
+
+    /// An unset or empty variable is no value, so `init` generates it.
+    #[test]
+    fn an_unset_or_empty_variable_is_no_value() {
+        assert_eq!(admin_from_env(None, None).unwrap(), (None, None));
+        assert_eq!(admin_from_env(os(""), os("")).unwrap(), (None, None));
+    }
+
+    /// A name and a password the management API accepts are passed on as given.
+    #[test]
+    fn a_valid_name_and_password_are_passed_on() {
+        let (user, password) = admin_from_env(os("ops-Admin_1"), os("Made-up-pw-1")).unwrap();
+        assert_eq!(user.as_deref(), Some("ops-Admin_1"));
+        assert_eq!(password.as_deref(), Some("Made-up-pw-1"));
+    }
+
+    /// The name rule is 1 to 64 letters, digits, `-` or `_`, as in the
+    /// management API: 64 characters pass, 65 and any other character fail.
+    #[test]
+    fn the_admin_name_follows_the_management_api_rule() {
+        assert!(admin_from_env(os(&"a".repeat(64)), None).is_ok());
+        assert!(admin_from_env(os("a"), None).is_ok());
+        for bad in [
+            "a".repeat(65),
+            "ops admin".to_owned(),
+            "ops.admin".to_owned(),
+            "ops/admin".to_owned(),
+            "opsé".to_owned(),
+            "ops\nadmin".to_owned(),
+        ] {
+            assert_eq!(
+                refusal(os(&bad), None),
+                "EXTENDDB_ADMIN_USER is not valid: admin_name must be 1-64 characters, \
+                 alphanumeric, hyphens, or underscores",
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The password limit is 72 bytes, the bcrypt limit, not 72 characters.
+    #[test]
+    fn the_admin_password_is_limited_to_72_bytes() {
+        assert!(admin_from_env(None, os(&"p".repeat(72))).is_ok());
+        // 36 two-byte characters are 72 bytes; 37 are 74.
+        assert!(admin_from_env(None, os(&"é".repeat(36))).is_ok());
+        for bad in ["p".repeat(73), "é".repeat(37)] {
+            assert_eq!(
+                refusal(None, os(&bad)),
+                "EXTENDDB_ADMIN_PASSWORD is not valid: password must not exceed 72 bytes \
+                 (bcrypt limit)"
+            );
+        }
+    }
+
+    /// A refusal names the variable and the rule and never the value.
+    #[test]
+    fn a_refusal_does_not_show_the_value() {
+        let long = "q".repeat(80);
+        let message = refusal(os("bad name"), os(&long));
+        assert!(
+            !message.contains("bad name") && !message.contains(&long),
+            "{message}"
+        );
+        let message = refusal(None, os(&long));
+        assert!(!message.contains(&long), "{message}");
+    }
+
+    /// A value that is not UTF-8 is refused, as `append_secret_arg` refuses
+    /// one for the other secrets of `init`. It is not read as unset.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || Some(OsString::from_vec(vec![b'a', 0xff, b'b']));
+        assert_eq!(
+            refusal(bad(), None),
+            "EXTENDDB_ADMIN_USER must contain valid UTF-8"
+        );
+        assert_eq!(
+            refusal(None, bad()),
+            "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"
+        );
+    }
+
+    /// The name and the password `init` generates when the variables are unset
+    /// pass the management API's checks, so the default path still works.
+    #[test]
+    fn the_generated_default_passes_the_checks() {
+        use extenddb_storage::admin_credentials::{validate_admin_name, validate_admin_password};
+        validate_admin_name("admin").unwrap();
+        for _ in 0..200 {
+            let generated = extenddb_storage::bootstrapper::helpers::generate_random_password();
+            validate_admin_password(&generated).unwrap();
+            admin_from_env(os("admin"), Some(OsString::from(generated))).unwrap();
+        }
+    }
 }
