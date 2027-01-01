@@ -31,7 +31,7 @@ pub mod search_params;
 mod semantics;
 mod syntax_error;
 #[cfg(test)]
-mod test_timeout;
+pub(crate) mod test_timeout;
 mod tokenizer;
 mod update_evaluator;
 mod update_parser;

@@ -66,26 +66,24 @@ fn anded_ors(k: usize, a: &str, b: &str) -> String {
 
 #[test]
 fn forty_anded_ors_return_at_once() {
-    let started = std::time::Instant::now();
-    assert_eq!(overlap(&anded_ors(40, "pk = 'a'", "pk = 'b'")), Ok(()));
-    // 2^40 disjuncts that read partition 'a', each one by key.
-    assert_eq!(
-        overlap(&anded_ors(40, "pk = 'a'", "pk = 'a'")),
-        Err(OVERLAP_MESSAGE)
-    );
-    let values = |n: usize| {
-        (0..n)
-            .map(|i| format!("'v{i}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let ins = format!("pk IN [{}] AND sk IN [{}]", values(40), values(40));
-    assert_eq!(overlap(&ins), Ok(()));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    // With the first MAX_BRANCHES disjuncts listed, these take less than a
+    // second on a loaded host. With all 2^40 listed, they do not finish.
+    within(Duration::from_secs(60), "forty ANDed ORs", || {
+        assert_eq!(overlap(&anded_ors(40, "pk = 'a'", "pk = 'b'")), Ok(()));
+        // 2^40 disjuncts that read partition 'a', each one by key.
+        assert_eq!(
+            overlap(&anded_ors(40, "pk = 'a'", "pk = 'a'")),
+            Err(OVERLAP_MESSAGE)
+        );
+        let values = |n: usize| {
+            (0..n)
+                .map(|i| format!("'v{i}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ins = format!("pk IN [{}] AND sk IN [{}]", values(40), values(40));
+        assert_eq!(overlap(&ins), Ok(()));
+    });
 }
 
 #[test]
