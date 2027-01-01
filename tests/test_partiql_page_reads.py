@@ -22,13 +22,13 @@ reads the last of the others does.
 
 An index read takes one Query for each disjunct, also when several name one
 partition of the index: each Query is one of the 10 of a page and reports
-its own capacity. A Query that stops at Limit before an item of its
-partition that it does not match is read to its end, so the next page does
-not read its disjunct again. Whether a page that ends in one of these
-Queries has a LastEvaluatedKey, and whether an empty page follows the last
-one, is the answer a Query gives at the end of a partition, which differs on
-the service by where the partition sits in its storage, so the tests assert
-neither.
+its own capacity. A Query with a sort condition that stops at Limit on the
+last item it matches is read to its end, so the next page does not read
+its disjunct again.
+Whether a page that ends in one of these Queries has a LastEvaluatedKey,
+and whether an empty page follows the last one, is the answer a Query gives
+at the end of a partition, which differs on the service by where the
+partition sits in its storage, so the tests assert neither.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The

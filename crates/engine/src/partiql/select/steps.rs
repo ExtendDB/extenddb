@@ -37,7 +37,8 @@ const PAGE_END: u64 = crate::read_helpers::PAGE_END_BYTES as u64;
 ///   NextToken, then an empty page with none);
 /// * any other disjunct is a Query with the units left; a Query that stops
 ///   at the limit ends the page, and a later page goes on inside it unless
-///   the next item of its partition is one the Query does not match (see
+///   the Query has a sort condition and matches no item after the one it
+///   stopped on (see
 ///   [`Reader::next_item_unmatched`]); a
 ///   Query that runs out leaves the units it did not evaluate to the next
 ///   disjunct in the same page (`(pk = 'b' AND sk = 'x') OR (pk = 'a' AND
@@ -266,15 +267,18 @@ impl Reader<'_> {
     }
 
     /// Whether the Query of `read` that stopped at the limit on `key`
-    /// matches no item after it while its partition holds one. The service
-    /// reads such a disjunct to its end (measured 2026-11-14 to 2026-11-19:
-    /// with r1 at a and r2 at b, `lsiSk = 'a' OR lsiSk = 'z'` with `Limit` 1
-    /// gives [r1] and a NextToken, then an empty page of 0.5, as the table
-    /// read `pk = 'lk' AND (sk < 'r2' OR sk = 'r9')` does on 2026-11-19).
-    /// At a partition's end the Query keeps `key` as before, so a later page
-    /// reads the disjunct again and charges that read. A later page skips
-    /// that read only when another item follows `key` in its partition.
-    /// Neither read made here is charged.
+    /// matches no item after it. The service reads such a disjunct to its
+    /// end (measured 2026-11-14 to 2026-11-19: with r1 at a and r2 at b,
+    /// `lsiSk = 'a' OR lsiSk = 'z'` with `Limit` 1 gives [r1] and a
+    /// NextToken, then an empty page of 0.5, as the table read `pk = 'lk'
+    /// AND (sk < 'r2' OR sk = 'r9')` does on 2026-11-19). When `key` is the
+    /// last item of its partition, the service reads the disjunct to its
+    /// end on most sends and reads it again on the others (measured
+    /// 2027-01-01: with r4 last at c, `lsiSk = 'c' OR lsiSk = 'z'` with
+    /// `Limit` 1 gives [r4] and a NextToken, then an empty page of 0.5 on 3
+    /// of 4 sends and of 1.0 on 1). A disjunct with no sort condition reads
+    /// its whole partition and keeps `key`. The read made here is not
+    /// charged.
     async fn next_item_unmatched(
         &self,
         read: &KeyRead<'_>,
@@ -288,14 +292,7 @@ impl Reader<'_> {
             limit: Some(1),
             ..Paging::default()
         };
-        if scanned_count(&self.query(read, next, false).await?) > 0 {
-            return Ok(false);
-        }
-        let partition = KeyRead {
-            sort: None,
-            ..read.clone()
-        };
-        Ok(scanned_count(&self.query(&partition, next, false).await?) > 0)
+        Ok(scanned_count(&self.query(read, next, false).await?) == 0)
     }
 
     /// Dispatch the Query of one disjunct, with its filter when `filtered`
