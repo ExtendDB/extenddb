@@ -21,15 +21,10 @@
 //! functions here, so the grouping, the status rule, the paging order and the
 //! refusal messages are written once.
 
-use extenddb_core::types::{
-    Item, KeySchemaElement, SequenceNumberRange, Shard, StreamDescription, StreamSpecification,
-    StreamStatus, StreamViewType,
-};
+use extenddb_core::types::{Item, StreamSpecification, StreamStatus, StreamViewType};
 
 use crate::error::StorageError;
-use crate::util::{
-    format_stream_label, shard_does_not_exist, stream_does_not_exist, stream_not_found,
-};
+use crate::util::format_stream_label;
 
 /// Fixed shards per stream (hash-based partition-key assignment).
 pub const SHARDS_PER_STREAM: u32 = 4;
@@ -466,8 +461,9 @@ pub fn open_shard_ids_before(table_id: &str, label: &str, shards: &[ShardRow]) -
 }
 
 /// A stream's status: only the table's newest stream, while its specification
-/// is enabled, is `ENABLED` (`DISABLING` once the table is being deleted);
-/// every other stream of the table is `DISABLED`.
+/// is enabled, is `ENABLED` (`ENABLING` while the table is still being
+/// created, `DISABLING` once it is being deleted); every other stream of the
+/// table is `DISABLED`.
 #[must_use]
 pub fn stream_status(table: &TableStreamRow, label: &str) -> StreamStatus {
     let current = table.stream_label.as_deref() == Some(label)
@@ -477,6 +473,8 @@ pub fn stream_status(table: &TableStreamRow, label: &str) -> StreamStatus {
             .is_some_and(|s| s.stream_enabled);
     if !current {
         StreamStatus::Disabled
+    } else if table.table_status == "CREATING" {
+        StreamStatus::Enabling
     } else if table.table_status == "DELETING" {
         StreamStatus::Disabling
     } else {
@@ -514,88 +512,6 @@ pub fn open_shard_ids(shards: &[ShardRow]) -> Vec<String> {
     ids
 }
 
-/// Build a `DescribeStream` answer from the table row and all its shard rows.
-///
-/// # Errors
-///
-/// `TableNotFound` with the stream-not-found message when the table has no
-/// stream with this label.
-#[allow(clippy::too_many_arguments)]
-pub fn describe_stream(
-    stream_arn: String,
-    table: &TableStreamRow,
-    key_schema: Vec<KeySchemaElement>,
-    label: String,
-    shards: &[ShardRow],
-    limit: Option<i64>,
-    exclusive_start_shard_id: Option<&str>,
-) -> Result<StreamDescription, StorageError> {
-    let stream = table_streams(table, shards)
-        .into_iter()
-        .find(|s| s.label == label)
-        .ok_or_else(|| stream_not_found(&stream_arn))?;
-    let limit = extenddb_core::limits::page_size(limit.unwrap_or(100));
-    let mut remaining: Vec<&ShardRow> = stream
-        .shards
-        .iter()
-        .filter(|r| exclusive_start_shard_id.is_none_or(|s| r.shard_id.as_str() > s))
-        .collect();
-    let last_evaluated_shard_id =
-        (remaining.len() > limit).then(|| remaining[limit - 1].shard_id.clone());
-    remaining.truncate(limit);
-    Ok(StreamDescription {
-        creation_request_date_time: None,
-        stream_status: stream_status(table, &label),
-        stream_view_type: stream.view_type,
-        stream_arn,
-        stream_label: label,
-        table_name: table.table_name.clone(),
-        key_schema,
-        shards: remaining
-            .into_iter()
-            .map(|r| Shard {
-                shard_id: r.shard_id.clone(),
-                parent_shard_id: r.parent_shard_id.clone(),
-                sequence_number_range: SequenceNumberRange {
-                    starting_sequence_number: r.starting_sequence_number.clone(),
-                    ending_sequence_number: r.ending_sequence_number.clone(),
-                },
-            })
-            .collect(),
-        last_evaluated_shard_id,
-    })
-}
-
-/// Check that `shard_id` is a shard of the stream `label` of `table`, and
-/// return its `EndingSequenceNumber` (`None` while the shard is open).
-///
-/// # Errors
-///
-/// [`crate::util::STREAM_DOES_NOT_EXIST`] when the table has no such stream,
-/// and [`crate::util::SHARD_DOES_NOT_EXIST`] when the stream exists but the
-/// shard is not one of its own (measured 2026-10-24 for a shard of the table's
-/// other stream and for a well-formed shard id the account never had).
-pub fn validate_shard(
-    table: Option<&TableStreamRow>,
-    label: &str,
-    shards: &[ShardRow],
-    shard_id: &str,
-) -> Result<Option<String>, StorageError> {
-    let stream = table
-        .and_then(|t| {
-            table_streams(t, shards)
-                .into_iter()
-                .find(|s| s.label == label)
-        })
-        .ok_or_else(stream_does_not_exist)?;
-    stream
-        .shards
-        .into_iter()
-        .find(|r| r.shard_id == shard_id)
-        .map(|r| r.ending_sequence_number)
-        .ok_or_else(shard_does_not_exist)
-}
-
 /// The sentence for an `ExclusiveStartStreamArn` that names a stream of a
 /// table other than `TableName` (measured 2026-10-24).
 #[must_use]
@@ -613,6 +529,14 @@ pub use labelled::{has_labelled_shard, labelled_shard_id_pattern, labelled_shard
 mod list;
 pub use list::list_streams;
 
+#[path = "stream_lineage_describe.rs"]
+mod describe;
+pub use describe::{describe_stream, validate_shard};
+
 #[cfg(test)]
 #[path = "stream_lineage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stream_lineage_enabling_tests.rs"]
+mod enabling_tests;

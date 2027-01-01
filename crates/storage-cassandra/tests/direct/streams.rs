@@ -473,6 +473,8 @@ async fn test_validate_shard_ok() {
 
     let engine = setup_engine().await;
     let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "ValidateShardOk").await;
+    // A CREATING table's stream is ENABLING and serves no shard.
+    crate::backup_engine::activate_tables(&engine).await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -698,6 +700,8 @@ async fn test_describe_stream_returns_shards() {
 
     let engine = setup_engine().await;
     let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "DescribeStream").await;
+    // A CREATING table's stream is ENABLING and serves no shard.
+    crate::backup_engine::activate_tables(&engine).await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
