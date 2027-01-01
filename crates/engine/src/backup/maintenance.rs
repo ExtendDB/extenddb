@@ -1480,6 +1480,8 @@ mod tests {
     /// confirmation with the beat in flight, after it the new confirmation.
     /// Read under two locks, the beat's end can fall between the two reads
     /// (the old confirmation, then no beat in flight), which reads lost.
+    /// The reader reads until ten beats ended, not for a fixed time, so a
+    /// hold of the test process does not cut the count.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_beat_that_confirms_is_never_read_lost_as_it_ends() {
         let period = Duration::from_millis(20);
@@ -1497,22 +1499,25 @@ mod tests {
         }
         let first = beats.load(std::sync::atomic::Ordering::SeqCst);
         let reader = Arc::clone(&held);
-        let reads = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + Duration::from_millis(1_500);
+        tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
             let mut reads = 0_u64;
-            while std::time::Instant::now() < until {
+            while beats.load(std::sync::atomic::Ordering::SeqCst) - first < 10 {
+                if std::time::Instant::now() >= until {
+                    return Err(format!(
+                        "fewer than ten beats ended in 30 s of {reads} reads"
+                    ));
+                }
                 if let Some(reason) = reader.lost() {
                     return Err(format!("read lost after {reads} reads: {reason}"));
                 }
                 reads += 1;
             }
-            Ok(reads)
+            Ok(())
         })
         .await
-        .expect("the reader");
-        let ended = beats.load(std::sync::atomic::Ordering::SeqCst) - first;
-        let reads = reads.unwrap_or_else(|e| panic!("{e}"));
-        assert!(ended >= 10, "only {ended} beats ended during {reads} reads");
+        .expect("the reader")
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Beat 1 stamps the record at its start and answers 0.99 period later;

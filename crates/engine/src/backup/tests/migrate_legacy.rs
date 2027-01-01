@@ -739,11 +739,11 @@ async fn a_signal_or_a_lost_claim_stops_the_run_before_the_next_backup() {
         Duration::from_millis(10),
     );
     *command.holder.lost.lock().unwrap() = true;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while lost.lost().is_none() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // The heartbeat's own record of the loss: `lost()` reads it before the
+    // two-period clause, whose reason a late beat would give instead.
+    tokio::time::timeout(Duration::from_secs(10), lost.lost_signal().cancelled())
+        .await
+        .expect("a heartbeat recorded the loss");
     let command = Command {
         claim: lost,
         ..command
@@ -2029,7 +2029,12 @@ async fn a_lost_claim_is_read_before_each_backup() {
         Duration::from_millis(20),
     );
     *command.holder.lost.lock().unwrap() = true;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        command.claim.lost_signal().cancelled(),
+    )
+    .await
+    .expect("a heartbeat recorded the loss");
     let (report, _) = run(&fake, &command, Selection::All).await;
     assert_eq!(
         report.stopped.as_deref(),
