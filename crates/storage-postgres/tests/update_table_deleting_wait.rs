@@ -343,7 +343,10 @@ async fn a_status_committed_during_the_lock_wait_is_refused_by_the_locked_read()
             "DELETING",
             StorageError::TableBeingDeleted(TABLE.to_owned()),
         ),
-        ("CREATING", StorageError::TableNotActive(TABLE.to_owned())),
+        (
+            "CREATING",
+            StorageError::TableBeingCreated(TABLE.to_owned()),
+        ),
     ];
     for (status, refusal) in rows {
         let s = scratch().await;

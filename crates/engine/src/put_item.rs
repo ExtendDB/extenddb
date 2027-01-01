@@ -41,21 +41,29 @@ pub(crate) async fn handle_put_item_with(
     ctx: &OperationContext,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
-    // Validate table name from raw body first (takes priority over enum errors)
-    if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
-        extenddb_core::validation::table_name_length::validate_item_table_name(
-            table_name,
-            &ctx.limits,
-        )?;
-    } else if body.get("TableName").is_none()
-        || body
-            .get("TableName")
-            .is_some_and(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'tableName' failed to satisfy constraint: Member must not be null".to_owned()
-        ));
+    // The service reads the JSON of the whole item before it checks any value
+    // for its content, so a value of the wrong JSON type, such as a set member
+    // that is not a string, is a SerializationException ahead of every other
+    // check: an empty value, the table name, an enum member (measured
+    // 2026-12-28, us-east-1; #1104).
+    // shortcut: the text is this reader's, not the service's own (#1012).
+    if let Some(Value::Object(item)) = body.get("Item") {
+        extenddb_core::types::read_request(|| {
+            item.values()
+                .filter(|value| !value.is_null())
+                .try_for_each(|value| {
+                    extenddb_core::serde_helpers::check_written_types(
+                        value,
+                        extenddb_core::types::decode_member,
+                    )
+                })
+        })
+        .map_err(crate::serialization_exception)?;
     }
+
+    // Validate table name from raw body first (takes priority over enum
+    // errors), after a value of the wrong JSON type.
+    crate::check_single_item_table_name("PutItem", &body, &ctx.limits)?;
 
     // Pre-validate enum fields (report all invalid enums together)
     // Aggregated, in the measured clause order (2026-08-24, us-east-1: three
@@ -88,7 +96,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_single_item_write(body, &["Item"])?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -112,8 +120,12 @@ pub(crate) async fn handle_put_item_with(
     // Numbers come first, as before this check; the service's order follows
     // the request body, which `Item` does not keep. An attribute name over
     // the size limit comes before both: the service answered either fault for
-    // one item holding both (measured 2026-11-11).
-    // The later `validate_put_item` repeats both and cannot fail after this.
+    // one item holding both (measured 2026-11-11). Beside a condition fault
+    // the Item's error comes first, with or without ExpressionAttributeValues
+    // (measured 2026-11-12). The faults measured are a syntax error, an
+    // undefined name or value, an unused value and a reserved word. They also
+    // include a path of 33 elements and BETWEEN bounds out of order. This is
+    // the one run of the two checks: `validate_put_item` does not repeat them.
     extenddb_core::validation::number::operations::put_item_item(&input)?;
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
@@ -134,9 +146,6 @@ pub(crate) async fn handle_put_item_with(
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -156,13 +165,15 @@ pub(crate) async fn handle_put_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
 
@@ -359,3 +370,7 @@ pub(crate) async fn handle_put_item_with(
         },
     })
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "put_item_type_tests.rs"]
+mod put_item_type_tests;

@@ -264,7 +264,8 @@ impl MongoEngine {
             "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
-            "status_transition_at": status_transition_at,
+            // Due once the indexes exist, below.
+            "status_transition_at": crate::worker_store::create_finish_due(&status_transition_at),
             "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
@@ -450,7 +451,13 @@ impl MongoEngine {
                     .transpose()
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let index_status = if defer_active { "CREATING" } else { "ACTIVE" };
+                // A GSI that CreateTable creates has the table's status, and
+                // becomes ACTIVE with the table in
+                // `process_control_plane_transitions`: the service reports it
+                // CREATING until the table is ACTIVE (measured in us-east-1 on
+                // 2026-12-18). A restore target's GSIs are CREATING until the
+                // restore's backfill fills them.
+                let index_status = table_status;
                 let backfill_mode = if defer_active { Some("restore") } else { None };
                 let (gsi_warm_record, gsi_warm_bson) =
                     crate::warm_throughput::warm_record_bson_for_create(
@@ -590,6 +597,25 @@ impl MongoEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
             }
+        }
+
+        // Every index document exists now, so the transition becomes due: a
+        // pass that activated the table before the last one was written
+        // would leave that GSI CREATING on an ACTIVE table
+        // (`worker_store::CREATE_FINISH_AFTER`). A table that a DeleteTable
+        // marked meanwhile keeps its mark.
+        if matches!(status_transition_at, bson::Bson::DateTime(_)) {
+            tables_coll
+                .update_one(
+                    doc! {
+                        "_id": { "account_id": account_id, "table_name": &input.table_name },
+                        "table_id": &table_id,
+                        "table_status": "CREATING",
+                    },
+                    doc! { "$set": { "status_transition_at": status_transition_at } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
         // A restore target's DDL is complete here: the data collection, its
@@ -961,10 +987,10 @@ impl MongoEngine {
         // accepted billing-mode, GSI, stream and deletion-protection changes
         // mid-copy and the finished table was not what the backup described.
         // This backend has no transaction around UpdateTable, so the check is
-        // repeated as an ACTIVE filter on the two catalog writes to the table
-        // document below (the metadata `$set` and the attribute-definitions
-        // `$set`): a table that leaves ACTIVE between this read and either
-        // write is refused there. The index inserts, the index collection
+        // repeated as an ACTIVE filter on the catalog writes to the table
+        // document below (the metadata `$set`, the on-demand ceilings and the
+        // attribute-definitions `$set`): a table that leaves ACTIVE between
+        // this read and any of these writes is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
         let table_doc = self
@@ -991,6 +1017,15 @@ impl MongoEngine {
         if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // A request that sets units writes only over the units it read, so of
+        // decreases sent at the same moment with no window (a delay of 0) each
+        // one counts.
+        let units_read = input.provisioned_throughput.is_some().then(|| {
+            table_doc
+                .get("provisioned_throughput")
+                .cloned()
+                .unwrap_or(bson::Bson::Null)
+        });
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that
         // names a TableClass matches only the value read, so of class changes
@@ -1146,11 +1181,6 @@ impl MongoEngine {
             update_doc.insert("table_class_updates", updates);
         }
 
-        if let Some(odt) = &input.on_demand_throughput {
-            let odt_bson = bson::to_bson(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
-            update_doc.insert("on_demand_throughput", odt_bson);
-        }
-
         // A stream change is decided on the specification and label the table
         // document carries, and written only if they are still those values:
         // this backend has no transaction around UpdateTable, so of two
@@ -1197,6 +1227,9 @@ impl MongoEngine {
                     transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
                 );
             }
+            if let Some(read) = &units_read {
+                filter.insert("provisioned_throughput", read.clone());
+            }
             if input.table_class.is_some() {
                 filter.insert(
                     "table_class_updates",
@@ -1223,6 +1256,14 @@ impl MongoEngine {
                     .await?;
                 let current_at = current.get_datetime("status_transition_at").ok().copied();
                 if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
+                if let Some(read) = &units_read
+                    && current
+                        .get("provisioned_throughput")
+                        .unwrap_or(&bson::Bson::Null)
+                        != read
+                {
                     return Err(capacity_change_in_window(&input.table_name));
                 }
                 if input.table_class.is_some()
@@ -1255,10 +1296,47 @@ impl MongoEngine {
             pending.apply(self, account_id, &input.table_name).await?;
         }
 
+        // The on-demand ceilings, merged over the stored ones by a write
+        // conditional on the value read (`merge_field`), so of two one-member
+        // updates sent at the same moment each keeps its member.
+        let ceilings = |read: &bson::Bson| {
+            input.on_demand_after(
+                stored.pay_per_request,
+                bson::from_bson(read.clone()).ok().as_ref(),
+            )
+        };
+        let on_demand_read = table_doc
+            .get("on_demand_throughput")
+            .cloned()
+            .unwrap_or(bson::Bson::Null);
+        if ceilings(&on_demand_read).is_some()
+            && let Err(e) = crate::warm_throughput::merge_field(
+                &tables_coll,
+                &active_table_filter(&table_filter),
+                "on_demand_throughput",
+                on_demand_read,
+                |read| {
+                    bson::to_bson(&ceilings(read))
+                        .map_err(|e| StorageError::Internal(e.to_string()))
+                },
+                || StorageError::TableNotActive(input.table_name.clone()),
+            )
+            .await
+        {
+            // Deleted or left ACTIVE since the first check: report which.
+            self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                .await?;
+            return Err(e);
+        }
+
         // WarmThroughput on the table and on updated indexes: stored as sent,
         // nothing acts on it. Validated by the engine against the current values.
-        self.store_warm_throughput_updates(account_id, &input)
-            .await?;
+        self.store_warm_throughput_updates(
+            account_id,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        )
+        .await?;
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll
@@ -1521,11 +1599,10 @@ impl MongoEngine {
     }
 
     /// The table's catalog document. `TableNotFound` when no catalog document
-    /// matches `filter`, `TableBeingDeleted` when one does and its
-    /// `table_status` is `DELETING`, `TableNotActive` when it is any other
-    /// status but `ACTIVE`. UpdateTable's guard; also used after a
-    /// conditional write matched nothing to report which of the three
-    /// happened.
+    /// matches `filter`, and `refuse_unless_active`'s refusal of its
+    /// `table_status` when that is not `ACTIVE`. UpdateTable's guard; also
+    /// used after a conditional write matched nothing to report which of
+    /// these happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
@@ -1537,11 +1614,12 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
-        match table_doc.get_str("table_status").unwrap_or("ACTIVE") {
-            "ACTIVE" => Ok(table_doc),
-            "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
-            _ => Err(StorageError::TableNotActive(table_name.to_owned())),
-        }
+        extenddb_storage::util::refuse_unless_active(
+            table_doc.get_str("table_status").unwrap_or("ACTIVE"),
+            table_doc.get_str("restore_source_backup_arn").is_ok(),
+            table_name,
+        )?;
+        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
@@ -1916,14 +1994,25 @@ impl MongoEngine {
                         .get("provisioned_throughput")
                         .and_then(|b| bson::from_bson::<ProvisionedThroughput>(b.clone()).ok());
 
+                    // A GSI with no `backfill_mode` on a CREATING table was
+                    // created with it (UpdateTable adds an index only to an
+                    // ACTIVE table), and reports the table's status: a
+                    // description that read the table document before the
+                    // activation committed and reads this document after it
+                    // reports both CREATING, as the service does. A restore
+                    // target's GSI reports its own status.
+                    let index_status = if table_status == TableStatus::Creating
+                        && idx_doc.get_str("backfill_mode").is_err()
+                    {
+                        "CREATING"
+                    } else {
+                        idx_doc.get_str("index_status").unwrap_or("ACTIVE")
+                    };
                     gsis.push(GsiDescription {
                         index_name: idx_name,
                         key_schema: idx_key_schema,
                         projection: idx_projection,
-                        index_status: idx_doc
-                            .get_str("index_status")
-                            .unwrap_or("ACTIVE")
-                            .to_string(),
+                        index_status: index_status.to_string(),
                         provisioned_throughput: Some(throughput_description(idx_pt.as_ref())),
                         index_size_bytes: 0,
                         item_count: 0,

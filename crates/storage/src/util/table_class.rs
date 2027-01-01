@@ -50,13 +50,14 @@ pub fn class_change_in_window(table_name: &str, class: Option<&str>) -> StorageE
 /// `TableClass` beside another member, a class outside its set, and a
 /// `TableClass` while another change applies, and none of these counts
 /// (measured in us-east-1 on 2026-12-16). Here a `TableClass` beside another
-/// member or outside the set is served as before and is not counted. Inside
-/// the window of a class change, the last change no older than the window, a
-/// `TableClass` gets the service's refusal, ahead of the limit. Inside a
-/// window that another change opened, it is counted and limited as outside
-/// one (the service refuses it while the table's capacity changes, #1091). A
-/// change dated after `now` counts from `now`, and a refusal at the limit
-/// stores it so.
+/// member is served as before and is not counted. The engine refuses a class
+/// outside the set before it calls the store, and this function does not
+/// count one. Inside the window of a class change, the last change no older
+/// than the window, a `TableClass` gets the service's refusal, ahead of the
+/// limit. Inside a window that another change opened, it is counted and
+/// limited as outside one (the service refuses it while the table's capacity
+/// changes, #1091). A change dated after `now` counts from `now`, and a
+/// refusal at the limit stores it so.
 ///
 /// # Errors
 ///

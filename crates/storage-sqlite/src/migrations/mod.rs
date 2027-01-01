@@ -240,6 +240,15 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "6c14c1c84d0f613324d5a30cb2a878cd9f0656f65a7382633af4fb0cf83c8e1c",
+        fingerprint: Some("0015_table_class_updates/sqlite/1"),
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -355,6 +364,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
                 m0015_table_class_updates::SOURCE,
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "SQLite stores tokens in a table with no TTL: the token check reads a token older \
+             than 10 minutes as absent and replaces it, and a worker deletes such tokens",
+        ),
     }
 }
 

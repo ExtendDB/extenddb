@@ -1135,6 +1135,9 @@ _MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
          _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
         (["UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b' "
           "AND b < attribute_exists(a)"], _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        # Measured 2026-12-18 (#1209).
+        (["UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND size(1) = 1"],
+         _positional(0, _OPERAND_TYPE.format("size", "N"))),
     ],
     ids=[
         "read-write-then-syntax",
@@ -1183,6 +1186,7 @@ _MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
         "call-as-an-ordering-operand-then-arithmetic",
         "list-append-then-arithmetic",
         "call-as-an-ordering-operand-then-list-append",
+        "size-of-a-number",
     ],
 )
 def test_the_first_member_that_fails_is_reported(dynamodb_client, gtable, templates, message):

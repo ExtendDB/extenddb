@@ -44,6 +44,7 @@ UNDERFLOW = (
     "range under "
 )
 PLUS = "Unsupported operator in Condition Expression. Operator: +"
+SIZE_N = "Incorrect operand type for operator or function; operator or function: size, operand type: N"
 LIKE = "Unsupported operator in Condition Expression. Operator: like"
 MISSING = "MISSING must be compared using IS operator"
 IS_LEFT_SIDE = "The left hand side argument to IS must be a Variable Reference, Literal, or Path"
@@ -85,6 +86,8 @@ def _message(client, statement: str, **kwargs) -> str:
         ("c = 1e126 AND d = 123456789012345678901234567890123456789", OVERFLOW + "root"),
         ("b = [1e126]", OVERFLOW + "root[0]"),
         ("b = {'k': 1e-131}", UNDERFLOW + "root.k"),
+        # Measured 2026-12-18 (#1209).
+        ("size(1) = 1", SIZE_N),
     ],
 )
 def test_the_first_problem_in_the_condition_comes_before_the_operator_count(

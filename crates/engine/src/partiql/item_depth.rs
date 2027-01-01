@@ -157,7 +157,7 @@ async fn evaluate_without_writing(
         true,
         ExpressionKind::Condition,
     )?;
-    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits)?;
+    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits, true)?;
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
     // The condition is evaluated against the stored item, or an empty one, and
@@ -296,8 +296,8 @@ async fn member_reason(
         },
     };
     Ok(Some(match super::bare_expression_error(err) {
-        DynamoDbError::ConditionalCheckFailedException(_, item) => {
-            CancellationReason::condition_check_failed_with_item(item)
+        DynamoDbError::ConditionalCheckFailedException(_, item, _) => {
+            CancellationReason::condition_check_failed_with_item(item.map(|item| *item))
         }
         DynamoDbError::ValidationException(message) => {
             CancellationReason::validation_error(message)
@@ -403,7 +403,7 @@ fn from_wire<T: serde::de::DeserializeOwned>(
 }
 
 /// Read back one map field of a translated member, empty when it is absent.
-pub(super) fn from_wire_field<T: serde::de::DeserializeOwned + Default>(
+fn from_wire_field<T: serde::de::DeserializeOwned + Default>(
     body: &Value,
     field: &str,
 ) -> Result<T, DynamoDbError> {

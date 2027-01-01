@@ -28,7 +28,7 @@ use super::kind::ExpressionKind;
 use super::parser_common;
 use super::reserved_words::validate_no_reserved_words;
 use super::semantics::check_update_call_name;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::syntax_error;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
@@ -45,14 +45,19 @@ struct Nesting {
     /// Report a reserved word written ahead of the crossing before the
     /// refusal of the crossing (see [`parse_update_sections_reserved`]).
     reserved_ahead: bool,
+    /// Let a group that is a function operand or an operand of `+` or `-`
+    /// hold a sum, as the `PartiQL` translation writes one (see
+    /// [`parse_single_operand`]).
+    sums_in_groups: bool,
 }
 
 impl Nesting {
-    fn new(max_depth: usize, reserved_ahead: bool) -> Self {
+    fn new(max_depth: usize, reserved_ahead: bool, sums_in_groups: bool) -> Self {
         Self {
             depth: 0,
             max_depth,
             reserved_ahead,
+            sums_in_groups,
         }
     }
 
@@ -136,6 +141,26 @@ pub fn parse_update_from(
     Ok(parsed.actions)
 }
 
+/// [`parse_update_from`] for an update translated from a `PartiQL`
+/// statement, where a group may hold a sum: the service runs
+/// `SET a = if_not_exists(q, (a + 1) + 1)` in a statement (measured
+/// 2026-11-06), and the translation writes the argument as
+/// `((a + 1) + 1)`. It runs `SET a = (n + 1) + 1` and `SET a = n + (1 + 1)`
+/// too (measured 2026-12-25).
+///
+/// # Errors
+///
+/// As [`parse_update_from`].
+pub fn parse_translated_update(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+) -> Result<Vec<UpdateAction>, DynamoDbError> {
+    let parsed = parse_update_sections_reserved(tokens, source, max_depth, false, true)?;
+    check_sections_unique(&parsed.sections)?;
+    Ok(parsed.actions)
+}
+
 /// Grammar pass over an `UpdateExpression`.
 ///
 /// Only syntax is checked here: the section keywords, the shape of each
@@ -162,13 +187,16 @@ pub fn parse_update_sections(
     source: &str,
     max_depth: usize,
 ) -> Result<ParsedUpdate, DynamoDbError> {
-    parse_update_sections_reserved(tokens, source, max_depth, false)
+    parse_update_sections_reserved(tokens, source, max_depth, false, false)
 }
 
 /// [`parse_update_sections`], and with `reserved_ahead` a reserved word
 /// written ahead of the call or parenthesis that crosses `max_depth` is
 /// reported instead of the crossing's own refusal (measured 2026-12-16:
 /// `SET out = :n, b = ` and 151 nested `list_append(b, ` report `out`).
+/// With `sums_in_groups` a group that is a function operand or an operand
+/// of `+` or `-` may hold a sum, as in an update translated from `PartiQL` (see
+/// [`parse_translated_update`]).
 ///
 /// # Errors
 ///
@@ -178,6 +206,7 @@ pub fn parse_update_sections_reserved(
     source: &str,
     max_depth: usize,
     reserved_ahead: bool,
+    sums_in_groups: bool,
 ) -> Result<ParsedUpdate, DynamoDbError> {
     parser_common::check_redundant_parens(tokens).map_err(|msg| {
         DynamoDbError::ValidationException(format!("Invalid UpdateExpression: {msg}"))
@@ -186,7 +215,7 @@ pub fn parse_update_sections_reserved(
     let mut pos = 0;
     let mut actions = Vec::new();
     let mut sections: Vec<UpdateSection> = Vec::new();
-    let mut nesting = Nesting::new(max_depth, reserved_ahead);
+    let mut nesting = Nesting::new(max_depth, reserved_ahead, sums_in_groups);
 
     while pos < tokens.len() {
         let start = actions.len();
@@ -249,18 +278,15 @@ pub(crate) fn repeated_section_err(keyword: &str) -> DynamoDbError {
 }
 
 /// Parse the path that starts an action. Input that ends here (`REMOVE`,
-/// `SET #v = :v,`) or an operator here (`SET = :v`) is a syntax error in the
-/// service's wording (measured 2026-10-25).
+/// `SET #v = :v,`) or any other token than a path here (`SET = :v`, `SET ,
+/// b = :v`) is a syntax error in the service's wording (measured 2026-10-25
+/// and 2026-12-24).
 fn parse_action_path(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
 ) -> Result<Vec<super::ast::PathElement>, DynamoDbError> {
-    match tokens.get(*pos) {
-        None => Err(syntax_error(KIND, src, tokens, *pos)),
-        Some(token) if is_operator_or_keyword(token) => Err(syntax_error(KIND, src, tokens, *pos)),
-        _ => parser_common::parse_path(tokens, pos),
-    }
+    parser_common::parse_path(KIND, tokens, src, pos)
 }
 
 fn parse_set_actions(
@@ -273,21 +299,8 @@ fn parse_set_actions(
     loop {
         let path = parse_action_path(tokens, src, pos)?;
         // `SET #v :v` answers token ":v", near "#v :v" (measured 2026-10-25);
-        // end of input and an operator or keyword here follow the same rule.
-        // Any other token keeps the previous text.
-        match tokens.get(*pos) {
-            Some(Token::Eq) => {}
-            None | Some(Token::Placeholder(_)) => {
-                return Err(syntax_error(KIND, src, tokens, *pos));
-            }
-            Some(token) if is_operator_or_keyword(token) => {
-                return Err(syntax_error(KIND, src, tokens, *pos));
-            }
-            Some(_) => {
-                parser_common::expect_token(tokens, pos, &Token::Eq, "=", "UpdateExpression")?;
-            }
-        }
-        *pos += 1;
+        // `SET a, b = :v` answers token ",", near "a, b" (measured 2026-12-24).
+        parser_common::expect(KIND, tokens, src, pos, &Token::Eq)?;
         let value = parse_value_expr(tokens, src, pos, nesting)?;
         actions.push(UpdateAction::Set { path, value });
 
@@ -320,6 +333,11 @@ fn parse_remove_actions(
 }
 
 /// Parse a SET value expression: `operand` or `operand +/- operand`.
+///
+/// A group that holds a sum is a whole SET value, never an operand of `+`
+/// or `-`: `SET a = (z + :v) + s` answers token "+", near ") + s", and
+/// `SET a = s + (z + :v)` answers token "+", near "z + :v" (measured
+/// 2026-12-25).
 fn parse_value_expr(
     tokens: &[Token],
     src: &str,
@@ -335,8 +353,12 @@ fn parse_value_expr(
             _ => None,
         };
         if let Some(op) = arith_op {
+            // Only a group yields an Arithmetic operand here.
+            if !nesting.sums_in_groups && matches!(left, Expr::Arithmetic { .. }) {
+                return Err(syntax_error(KIND, src, tokens, *pos));
+            }
             *pos += 1;
-            let right = parse_set_operand(tokens, src, pos, nesting)?;
+            let right = parse_single_operand(tokens, src, pos, nesting)?;
             return Ok(Expr::Arithmetic {
                 left: Box::new(left),
                 op,
@@ -377,7 +399,10 @@ fn parse_set_operand(
             Ok(expr)
         }
         Token::Ident(name) => {
-            if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
+            if *pos + 1 < tokens.len()
+                && tokens[*pos + 1] == Token::LParen
+                && parser_common::starts_like_a_name(name)
+            {
                 nesting.check_ahead(tokens, *pos)?;
                 if nesting.depth >= nesting.max_depth {
                     check_update_call_name(name)?;
@@ -387,31 +412,25 @@ fn parse_set_operand(
                 nesting.leave();
                 Ok(call)
             } else {
-                parser_common::parse_path(tokens, pos).map(Expr::Path)
+                parser_common::parse_path(KIND, tokens, src, pos).map(Expr::Path)
             }
         }
-        Token::NameRef(_) => parser_common::parse_path(tokens, pos).map(Expr::Path),
+        Token::NameRef(_) => parser_common::parse_path(KIND, tokens, src, pos).map(Expr::Path),
         Token::LParen => {
             *pos += 1; // consume '('
             nesting.check_ahead(tokens, *pos)?;
             nesting.enter()?;
             let expr = parse_value_expr(tokens, src, pos, nesting)?;
             nesting.leave();
-            if *pos >= tokens.len() || tokens[*pos] != Token::RParen {
-                return Err(validation_err(
-                    "Invalid UpdateExpression: expected closing ')'",
-                ));
-            }
-            *pos += 1; // consume ')'
+            // `SET a = (:v = :v)` answers token "=", near ":v = :v" (measured
+            // 2026-12-24).
+            parser_common::expect(KIND, tokens, src, pos, &Token::RParen)?;
             Ok(expr)
         }
-        // An operator where an operand is required: `SET #v = = :v` answers
-        // token "=", near "= = :v"; `SET #v = :v + + :v` answers token "+",
-        // near "+ + :v" (measured 2026-10-25).
-        token if is_operator_or_keyword(token) => Err(syntax_error(KIND, src, tokens, *pos)),
-        _ => Err(validation_err(
-            "Invalid UpdateExpression: expected path, placeholder, or function",
-        )),
+        // Any other token where an operand is required: `SET #v = = :v`
+        // answers token "=", near "= = :v"; `SET #v = :v + + :v` answers
+        // token "+", near "+ + :v" (measured 2026-10-25).
+        _ => Err(syntax_error(KIND, src, tokens, *pos)),
     }
 }
 
@@ -430,25 +449,45 @@ fn parse_set_function_call(
         }
     };
     *pos += 1;
-    parser_common::expect_token(tokens, pos, &Token::LParen, "(", "UpdateExpression")?;
+    parser_common::expect(KIND, tokens, src, pos, &Token::LParen)?;
 
     // The grammar requires at least one operand between the parentheses. A
     // call with an empty operand list, `foo()`, is a grammar error on the
-    // service, reported at the `)` with the text below, before the function
-    // name is looked at (measured 2026-10-14).
-    if *pos < tokens.len() && tokens[*pos] == Token::RParen {
-        return Err(validation_err(
-            "Invalid UpdateExpression: Syntax error; token: \")\", near: \"()\"",
-        ));
-    }
-    let mut args = vec![parse_set_operand(tokens, src, pos, nesting)?];
+    // service, reported at the `)` by `parse_set_operand`, before the
+    // function name is looked at (measured 2026-10-14).
+    let mut args = vec![parse_single_operand(tokens, src, pos, nesting)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Comma {
         *pos += 1;
-        args.push(parse_set_operand(tokens, src, pos, nesting)?);
+        args.push(parse_single_operand(tokens, src, pos, nesting)?);
     }
 
-    parser_common::expect_token(tokens, pos, &Token::RParen, ")", "UpdateExpression")?;
+    parser_common::expect(KIND, tokens, src, pos, &Token::RParen)?;
     Ok(Expr::Function { name, args })
+}
+
+/// Parse a function operand or the right operand of `+` or `-`. A group
+/// here holds one operand, never a sum: `if_not_exists(a, (:n + :n))`
+/// answers token "+", near ":n + :n", where `if_not_exists(a, (:n))` and
+/// `SET a = (:n + :n)` are accepted (measured 2026-12-24).
+fn parse_single_operand(
+    tokens: &[Token],
+    src: &str,
+    pos: &mut usize,
+    nesting: &mut Nesting,
+) -> Result<Expr, DynamoDbError> {
+    if nesting.sums_in_groups || tokens.get(*pos) != Some(&Token::LParen) {
+        return parse_set_operand(tokens, src, pos, nesting);
+    }
+    *pos += 1; // consume '('
+    nesting.check_ahead(tokens, *pos)?;
+    nesting.enter()?;
+    let expr = parse_single_operand(tokens, src, pos, nesting)?;
+    nesting.leave();
+    if tokens.get(*pos) != Some(&Token::RParen) {
+        return Err(syntax_error(KIND, src, tokens, *pos));
+    }
+    *pos += 1; // consume ')'
+    Ok(expr)
 }
 
 /// Parse ADD actions: `ADD path value (, path value)*`

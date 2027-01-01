@@ -29,10 +29,8 @@ answers ``Invalid KeySchema: Some index key attribute have no definition``
 ``One or more parameter values were invalid: AttributeDefinitions is not
 specified for index: <name>``).
 
-The service lists the names in the ``Keys:`` sentence in a different order
-from this server (#554 covers it). The rows that carry a
-list beside a second key or definition are checked up to ``Keys: [``; the
-row with one table key and one definition is exact.
+The rows that carry a list beside a second key or definition are checked up
+to ``Keys: [``; the row with one table key and one definition is exact.
 """
 
 from __future__ import annotations

@@ -34,7 +34,9 @@ ConditionExpression and FilterExpression:
     and `attribute_not_exists` take a document path; a `:value` operand of
     `begins_with` is a string or binary and a `size` call operand is refused
     as a number, the first operand checked first; the second operand of
-    `attribute_type` is a `:value` string naming a type (measured 2026-12-12).
+    `attribute_type` is a `:value` string naming a type (measured 2026-12-12);
+    a `:value` operand of `size` is not an N, BOOL or NULL, and a `size` call
+    operand is refused as a number (measured 2026-12-18).
 
 Query and Scan:
   - the FilterExpression, then the KeyConditionExpression, then the
@@ -507,6 +509,16 @@ class TestConditionFunctions:
             ("#x = :v AND begins_with(pk, :n)", {":n": N, ":v": S}, UNDEF_NAME.format("#x")),
             ("pk > :l AND #x = :v", {":l": L, ":v": S}, OPERAND_TYPE.format(">", "L")),
             ("size(pk) BETWEEN :l AND :n", {":l": L, ":n": N}, OPERAND_TYPE.format("BETWEEN", "L")),
+            # Measured in us-east-1 on 2026-12-18 (#1209): a size() operand of the
+            # wrong type, in written order with an undefined value, after the
+            # position and the operand count, ahead of an unused value and of the
+            # operand types of the comparison around it.
+            ("size(:b) = :v OR :q = :v", {":b": {"BOOL": True}, ":v": S}, OPERAND_TYPE.format("size", "BOOL")),
+            (":q = :v OR size(:b) = :v", {":b": {"BOOL": True}, ":v": S}, UNDEF_VALUE.format(":q")),
+            ("size(:b)", {":b": {"BOOL": True}}, NOT_THIS_WAY.format("size")),
+            ("size(:b, :v) = :v", {":b": {"BOOL": True}, ":v": S}, OPERAND_COUNT.format("size", 2)),
+            ("size(:b) = :v", {":b": {"BOOL": True}, ":v": S, ":u": N}, OPERAND_TYPE.format("size", "BOOL")),
+            ("size(:b) < :l", {":b": {"BOOL": True}, ":l": L}, OPERAND_TYPE.format("size", "BOOL")),
         ],
     )
     def test_put_item_refuses_with_the_prefix(self, dynamodb_client, table, condition, values, message):
@@ -529,6 +541,14 @@ class TestConditionFunctions:
             ("attribute_type(info.label, s)", None, OPERAND_TYPE.format("attribute_type", ANY_TYPE)),
             ("attribute_type(:t, s)", {":t": {"S": "S"}}, OPERAND_TYPE.format("attribute_type", ANY_TYPE)),
             ("attribute_type(s, size(s))", None, OPERAND_TYPE.format("attribute_type", "N")),
+            # Measured on 2026-12-18 (#1209): an N, BOOL or NULL :value or a size()
+            # call as the operand of size().
+            *[("size(:v) = :n", {":v": value, ":n": N}, OPERAND_TYPE.format("size", code))
+              for code, value in (("N", N), ("BOOL", {"BOOL": True}), ("NULL", {"NULL": True}))],
+            ("size(:tier) = :tier", {":tier": N}, OPERAND_TYPE.format("size", "N")),
+            ("size(size(s)) = :n", {":n": N}, OPERAND_TYPE.format("size", "N")),
+            ("attribute_type(size(size(s)), :t)", {":t": {"S": "N"}}, OPERAND_TYPE.format("size", "N")),
+            ("begins_with(size(:n), :v)", {":n": N, ":v": S}, OPERAND_TYPE.format("size", "N")),
         ],
     )
     def test_operand_types_on_every_operation(self, dynamodb_client, table, condition, values, message):
@@ -551,12 +571,22 @@ class TestConditionFunctions:
                 err = exc.response["Error"]
             assert (err.get("Code"), err.get("Message")) == ("ValidationException", prefix + message), operation
 
-    # Measured in us-east-1 on 2026-12-15 (#1861): a PartiQL WHERE clause gets
-    # the same refusal, with no label in ExecuteStatement and as the statement's
-    # error in BatchExecuteStatement.
-    def test_partiql_where_clause_gets_the_same_refusal(self, dynamodb_client, table):
-        statement = f"UPDATE \"{table}\" SET s = 'x' WHERE pk = 'w' AND begins_with(1, s)"
-        message = OPERAND_TYPE.format("begins_with", "N")
+    # Measured in us-east-1 on 2026-12-15 (#1861) and 2026-12-18 (#1209): a
+    # PartiQL WHERE clause gets the same refusal, with no label in
+    # ExecuteStatement and as the statement's error in BatchExecuteStatement.
+    @pytest.mark.parametrize(
+        ("call", "message"),
+        [
+            ("begins_with(1, s)", OPERAND_TYPE.format("begins_with", "N")),
+            ("size(1) = 1", OPERAND_TYPE.format("size", "N")),
+            ("size(true) = 1", OPERAND_TYPE.format("size", "BOOL")),
+            ("size(size(s)) = 1", OPERAND_TYPE.format("size", "N")),
+            # Ahead of a repeated first operand written after it.
+            ("size(1) = 1 AND d = d", OPERAND_TYPE.format("size", "N")),
+        ],
+    )
+    def test_partiql_where_clause_gets_the_same_refusal(self, dynamodb_client, table, call, message):
+        statement = f"UPDATE \"{table}\" SET s = 'x' WHERE pk = 'w' AND {call}"
         _expect(lambda: dynamodb_client.execute_statement(Statement=statement), message)
         response = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
         assert response["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": message}
@@ -597,6 +627,9 @@ class TestConditionFunctions:
             ("attribute_type(:v, :t)", {":v": S, ":t": {"S": "S"}}),
             ("attribute_type(pk, :t)", {":t": {"S": "S"}}),
             ("size(pk) > :n AND attribute_exists(pk)", {":n": N}),
+            # Measured on 2026-12-18 (#1209): size() of a :value of each type it takes.
+            *[("size(:v) = :n", {":v": value, ":n": N}) for value in (
+                S, {"B": b"x"}, {"L": [{"S": "a"}]}, {"M": {"a": {"S": "b"}}}, SS, {"NS": ["1"]}, {"BS": [b"a"]})],
         ],
     )
     def test_accepted_shapes(self, dynamodb_client, table, condition, values):

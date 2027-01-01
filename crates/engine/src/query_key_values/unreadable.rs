@@ -13,12 +13,12 @@ use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::QueryInput;
+use extenddb_core::types::{QueryInput, saturated_int32};
 use serde_json::{Map, Value};
 
 use super::{
     RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
-    validate_name_keys, validate_names, validate_no_parameter_mix,
+    validate_name_keys, validate_names,
 };
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
@@ -123,17 +123,29 @@ fn null_value() -> Value {
     Value::Object(Map::from_iter([("NULL".to_owned(), Value::Bool(true))]))
 }
 
+/// The members of `ConditionalOperator`, in the order the service lists them
+/// here, alone or beside other clauses (measured 2026-12-30, each request
+/// twice).
+const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
+
 /// The checks for a request whose `ExpressionAttributeValues` holds a value
 /// the service cannot read as one type. Measured 2026-11-11, the service then
 /// answers in this order:
 ///
-/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity` and a `Limit`
-///    below 1, reported together in that order, with the `Limit` text naming
-///    the value: `2 validation errors detected: Value 'bad' at
-///    'returnConsumedCapacity' failed to satisfy constraint: ...; Value '0' at
-///    'limit' failed to satisfy constraint: Member must have value greater
-///    than or equal to 1`;
-/// 2. the expression and non-expression parameter mix;
+/// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity`, an invalid
+///    `ConditionalOperator` and a `Limit` below 1, reported together in that
+///    order (a value outside 32 bits is named saturated, as `Value
+///    '2147483647'`), with the `Limit` text naming the value: `2 validation errors
+///    detected: Value 'bad' at 'returnConsumedCapacity' failed to satisfy
+///    constraint: ...; Value '0' at 'limit' failed to satisfy constraint:
+///    Member must have value greater than or equal to 1`. The set of the
+///    `ConditionalOperator` clause is `[OR, AND]` here. On `Scan` a
+///    `TotalSegments` out of range comes after `Select` and ahead of
+///    `ReturnConsumedCapacity`, and a `Segment` out of range comes after the
+///    `ConditionalOperator` (measured 2026-12-24 on both,
+///    each request twice);
+/// 2. the expression and non-expression parameter mix, which
+///    `validate_parameter_mix` checks with the operation's members;
 /// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
@@ -164,39 +176,71 @@ fn null_value() -> Value {
 /// "bob"}` beside `:z` with `{"X": "1"}` names `:z` in 28 of 28 requests, and
 /// twelve other shapes of `:z` beside that `:u` name `:z` too. Five shapes of
 /// `:a` beside that `:u` name `:a`. So the values the service cannot read are
-/// visited first, then the others, each group in placeholder order. Beside a
-/// null name, the others are visited in the order of [`hash_map_order`]
-/// instead (`:a` with `{"N": "bob"}` beside `:b` with a duplicate `NS` names
-/// `:b`, as four other bodies with the set fault in `:a` do). Three
-/// measured requests name another value than this order does. `:a` and `:b`
-/// with numbers that are not numbers beside `:z` with `{"X": "1"}` name `:b`.
-/// `:a` with `{"X": "1"}` beside `:b` with a null names `:b`, and `:a` with a
-/// null beside `:b` with `{"X": "1"}` names `:b`. This order names `:z`, `:a`
-/// and `:a` for them.
-pub(super) fn unreadable_value_checks(
+/// visited first, in the order of [`hash_map_order`], then the others in
+/// placeholder order. `:a` with `{"X": "1"}` beside `:b` with a null names
+/// `:b`, and so does `:a` with a null beside `:b` with `{"X": "1"}`. Measured
+/// 2026-12-18 on `Scan` and `Query`, each body twice: with `{}` in one value
+/// and `{"X": "1"}` in the other, `:a` beside `:b` names `:b` and `:a` beside
+/// `:z` names `:z`, and with `{}` in `:a`, `:b` and `:c` the service names
+/// `:b`. Beside a null name, the others are visited in the order of
+/// [`hash_map_order`] too (`:a` with `{"N": "bob"}` beside `:b` with a
+/// duplicate `NS` names `:b`, as four other bodies with the set fault in `:a`
+/// do). One measured request names another value than this order does: `:a`
+/// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
+/// name `:b`, where this order names `:z`.
+///
+/// The `Scan` request-time checks call this too, ahead of their range checks,
+/// which it makes itself (see `scan`).
+/// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
+/// `ReturnConsumedCapacity` beside `{}` answer both clauses in one message,
+/// and a null, `{"L": [null]}` or `{"S": null}` beside an invalid `Select`
+/// answers the `Select` text. `:a` with `{}` beside `:n` with `{"N": "bob"}`
+/// names `:n` there, where this order names `:a`.
+pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
+    validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
+    scan: bool,
 ) -> Result<(), DynamoDbError> {
-    let mut violations: Vec<String> = [
+    let range = |field: &str, api_name: &str, low: i64, high: i64| {
+        // The service drops a fraction and saturates a number outside 32 bits.
+        let value = i64::from(saturated_int32(body.get(field)?.as_number()?));
+        let bound = if value < low {
+            format!("greater than or equal to {low}")
+        } else if value > high {
+            format!("less than or equal to {high}")
+        } else {
+            return None;
+        };
+        Some(format!(
+            "Value '{value}' at '{api_name}' failed to satisfy constraint: Member must have \
+             value {bound}"
+        ))
+    };
+    // `Segment` and `TotalSegments` belong to `Scan` only; `Query` ignores them.
+    let segments =
+        |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
+    let violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
+        segments("TotalSegments", "totalSegments", 1, 1_000_000),
         enum_violation(
             body,
             "ReturnConsumedCapacity",
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
+        enum_violation(
+            body,
+            "ConditionalOperator",
+            "conditionalOperator",
+            CONDITIONAL_OPERATOR,
+        ),
+        segments("Segment", "segment", 0, 999_999),
+        range("Limit", "limit", 1, i64::MAX),
     ]
     .into_iter()
     .flatten()
     .collect();
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        violations.push(format!(
-            "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
-             greater than or equal to 1"
-        ));
-    }
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(
@@ -206,27 +250,27 @@ pub(super) fn unreadable_value_checks(
         )));
     }
 
-    validate_no_parameter_mix(body)?;
+    validate_parameter_mix(body)?;
     validate_name_keys(body)?;
 
-    // The values the service cannot read first, in placeholder order. Beside a
-    // null name, the values it can read follow in the order it walks the map
-    // (see [`hash_map_order`]); without one, in placeholder order. Measured
+    // The values the service cannot read first, in the order it walks the map
+    // (see [`hash_map_order`]). Beside a null name, the values it can read
+    // follow in that order too; without one, in placeholder order. Measured
     // 2026-12-09 by a reviewer of #1617: `{"#a": null}` with `:a` `{"N":
     // "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both value
     // orders, as do four other bodies with the set fault in `:a` and bob in
     // `:b`.
     let null_name = has_null_name(body);
-    let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = sorted_entries(values)
+    let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = hash_map_order(values)
         .into_iter()
         .partition(|(_, value)| unreadable(value));
     let readable_entries = if null_name {
-        hash_map_order(values)
+        readable_entries
+    } else {
+        sorted_entries(values)
             .into_iter()
             .filter(|(_, value)| !unreadable(value))
             .collect()
-    } else {
-        readable_entries
     };
     if let Some((key, fault)) = unreadable_entries
         .into_iter()

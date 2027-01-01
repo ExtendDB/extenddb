@@ -24,7 +24,8 @@
 //! 6. a LIMIT clause;
 //! 7. the first problem the walk of the WHERE condition meets (below);
 //! 8. the IN list limit and the operator count of the condition, whichever
-//!    the condition meets first;
+//!    the condition meets first, the operator count after the operand type
+//!    refusal of a `size` call met before it;
 //! 9. the refusals in an UPDATE's SET and REMOVE clauses and in an INSERT's
 //!    value, wherever they are written, then those after the condition. A
 //!    `set_add` or `set_delete` whose first argument is not its target is
@@ -136,6 +137,7 @@ use super::{
 };
 use crate::partiql::ast::Operand;
 use crate::partiql::from_path;
+use crate::partiql::values::{EMPTY_BAG, SetTokens, set_value_refusal};
 
 /// The refusals found while a statement is read, by the part of the
 /// statement they were found in.
@@ -156,9 +158,25 @@ pub(super) struct Findings {
     /// The refusal of the first IN list with too many members, when the
     /// condition meets it before its 301st operator.
     in_operands: Option<String>,
+    /// The operand type refusal of the first `size` call that
+    /// `Parser::call_fault` refuses, when the condition meets it before its
+    /// 301st operator. It comes ahead of the operator count (measured
+    /// 2026-12-18: `size(1) = 1` then 151 terms joined by OR names `size`).
+    /// Within the count, the checks of the condition report it.
+    size_operand_type: Option<String>,
     /// The first refusal in an UPDATE's SET and REMOVE clauses or an INSERT's
     /// value.
     values: Option<String>,
+    /// The first empty bag or call of a SET value, or the first empty bag of
+    /// an INSERT value, that the parser met in the written values ahead of
+    /// every number rule and of every refusal but a sign. It comes ahead of
+    /// the other refusals found in those values, hard or deferred, that the
+    /// parser meets after it (see [`Parser::note_first_value`]).
+    value_first: Option<String>,
+    /// Whether the condition has read a number set with a member twice in
+    /// value, which the service refuses ahead of an empty bag written after
+    /// it.
+    set_repeated_in_where: bool,
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
@@ -193,6 +211,10 @@ pub(super) struct Findings {
     /// service reports that refusal, so no repeat is kept after it (see
     /// `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
+    /// Set once a call has an operand type that the checks of the condition
+    /// refuse and the parse leaves to them (see `Parser::call_fault`). A
+    /// `size` call refused after it is left to them too.
+    pub(super) call_type_deferred: bool,
     /// In a member of an `ExecuteTransaction` request, the refusal of the
     /// first call with a fault of its own found where a repeat could be (see
     /// `Parser::call_fault`). It is reported where a repeat is.
@@ -345,6 +367,47 @@ impl Parser {
         }
     }
 
+    /// Note the refusal of an empty bag or of a call in a SET value, met in
+    /// the written values. The service reports it ahead of a sign in any
+    /// order (measured 2026-11-06), and ahead of the refusals the parser
+    /// keeps until the statement ends that are written after it. A number
+    /// rule or another such refusal written before it keeps its place.
+    pub(super) fn note_first_value(&mut self, refusal: String) {
+        let found = &mut self.found;
+        if found.value_first.is_none()
+            && !found.value_rule_number
+            && found.set_number.is_none()
+            && (found.values.is_none() || found.values_is_sign)
+        {
+            found.value_first = Some(refusal);
+        }
+    }
+
+    /// What [`Parser::note_first_value`] has kept, to hand back to
+    /// [`Parser::restore_first_value`].
+    pub(super) fn first_value_state(&self) -> (Option<String>, bool) {
+        (self.found.value_first.clone(), self.found.value_rule_number)
+    }
+
+    /// Forget what [`Parser::note_first_value`] kept since `state`: the
+    /// arguments of a call the statement refuses as a whole do not count.
+    pub(super) fn restore_first_value(&mut self, state: (Option<String>, bool)) {
+        if self.found.value_first != state.0 {
+            (self.found.value_first, self.found.value_rule_number) = state;
+        }
+    }
+
+    /// The first call or empty bag in the SET value just read, for
+    /// [`Parser::note_first_value`].
+    pub(super) fn note_set_value_call(&mut self, value: &Operand) {
+        let tokens = self
+            .set_tokens
+            .get_or_insert_with(|| SetTokens::from_tokens(&self.tokens));
+        if let Some(refusal) = set_value_refusal(tokens, &mut self.set_calls_seen, value) {
+            self.note_first_value(refusal);
+        }
+    }
+
     /// Keep the refusal of a clause the statement ends with.
     pub(super) fn refuse_clause(&mut self, message: String) {
         if self.found.clause.is_none() {
@@ -423,6 +486,27 @@ impl Parser {
         }
     }
 
+    /// Note a number set with a member twice in value, read at the place the
+    /// service refuses it. In the values it is the first of the bag refusals
+    /// in written order. In the WHERE condition the check of the literals
+    /// runs after the parse, so the set only keeps an empty bag written
+    /// after it from being reported ahead of it (see
+    /// [`Parser::walk_empty_bag`]).
+    pub(super) fn note_repeated_number_set(&mut self, refusal: String) {
+        if self.in_where {
+            self.found.set_repeated_in_where = true;
+        } else if self.in_values {
+            self.note_first_value(refusal);
+        }
+    }
+
+    /// Note an empty bag read in the WHERE condition, for the walk.
+    pub(super) fn walk_empty_bag(&mut self) {
+        if !self.found.set_repeated_in_where {
+            keep_first(&mut self.found.walk, EMPTY_BAG);
+        }
+    }
+
     /// Note a number literal read in the WHERE condition at `path` inside its
     /// value (`root`, `root[0]`, `root.k`), for the walk.
     pub(super) fn walk_number(&mut self, text: &str, path: &str) {
@@ -448,6 +532,14 @@ impl Parser {
         if members > MAX_IN_OPERANDS && self.within_operator_limit() {
             let refusal = too_many_in_operands(members);
             keep_first(&mut self.found.in_operands, &refusal);
+        }
+    }
+
+    /// Note the operand type refusal of a `size` call (see
+    /// [`Findings::size_operand_type`]).
+    pub(super) fn note_size_operand_type(&mut self, refusal: &str) {
+        if self.within_operator_limit() {
+            keep_first(&mut self.found.size_operand_type, refusal);
         }
     }
 
@@ -512,21 +604,25 @@ impl Parser {
             refusal = refusal.or(found.walk);
         }
         if reached > Part::Where && condition {
-            refusal = refusal
-                .or(found.in_operands)
-                .or_else(|| (!self.within_operator_limit()).then(too_many_operators));
+            refusal = refusal.or(found.in_operands).or_else(|| {
+                (!self.within_operator_limit())
+                    .then(|| found.size_operand_type.unwrap_or_else(too_many_operators))
+            });
         }
         let mut set_call = None;
         if reached >= Part::Values {
-            let values = match found.values {
-                Some(sign) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
+            // A refusal the parse stops at, or one the parser keeps, is
+            // reported after the first empty bag or call written ahead of it.
+            let values = match (found.value_first, found.values) {
+                (Some(first), values) if values.is_some() || result.is_err() => Some(first),
+                (_, Some(sign)) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
                 // A refusal that stopped the parse after the call comes after
                 // it; a syntax error was answered above.
-                Some(call) if found.values_is_set_call && result.is_ok() => {
+                (_, Some(call)) if found.values_is_set_call && result.is_ok() => {
                     set_call = Some(call);
                     None
                 }
-                values => values,
+                (_, values) => values,
             };
             refusal = refusal.or(values);
         }
@@ -549,6 +645,7 @@ impl Parser {
             update.operator_count_refused =
                 self.value_operators > MAX_OPERATORS && !found.arithmetic_type_first;
             update.set_call_refusal = set_call;
+            update.sets_within_operator_limit = self.sets_within_operator_limit;
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

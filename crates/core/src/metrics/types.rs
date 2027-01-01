@@ -14,7 +14,10 @@ pub enum MetricName {
     SuccessfulRequestLatency,
     SystemErrors,
     UserErrors,
-    /// Throttled request count. Recorded when token bucket rejects a request.
+    /// Throttled request count. Recorded when the token bucket rejects a
+    /// request and when a request answers a backend's throttle error, which a
+    /// batch does only when every entry was throttled. A partly served batch
+    /// records none.
     ThrottledRequests,
     /// Read throttle events. Recorded when a read operation is throttled.
     ReadThrottleEvents,

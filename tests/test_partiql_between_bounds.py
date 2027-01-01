@@ -82,6 +82,7 @@ SIZE_COUNT = (
     "number of operands: 2"
 )
 LESS_BOOL = "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL"
+SIZE_N = "Incorrect operand type for operator or function; operator or function: size, operand type: N"
 MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
@@ -218,6 +219,8 @@ AFTER_A_CALL = [
     ("SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
+    # Measured 2026-12-18 (#1209).
+    (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
 ]
 
 # Through BatchExecuteStatement: (statements, the answer of each). ITEM_READ

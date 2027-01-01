@@ -64,10 +64,29 @@ pub fn run(_args: &StopArgs) {
     std::process::exit(1);
 }
 
+/// The configuration `stop` reads its port and `run_dir` from. A config file
+/// that exists but does not load is reported and ends the command, rather than
+/// replaced by the defaults: with port 18443 and the default PID file, `stop`
+/// would miss the configured server or signal another one. Without a file,
+/// the defaults apply.
+#[cfg(unix)]
+fn load_config(path: &str) -> Option<config::AppConfig> {
+    if !std::path::Path::new(path).exists() {
+        return config::load(path).ok();
+    }
+    match config::load(path) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("Failed to load config '{path}': {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Stop the extenddb daemon by reading its PID file and sending SIGTERM.
 #[cfg(unix)]
 pub fn run(args: &StopArgs) {
-    let app_config = config::load(&args.config).ok();
+    let app_config = load_config(&args.config);
 
     let port = args
         .port
