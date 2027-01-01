@@ -21,11 +21,12 @@
 //!   creates an account with the same id, and reads that it has no
 //!   principals and no policies under the old names;
 //! - records failed logins under a user's sign-in name (`account_id/name`),
-//!   and reads that the user's delete, a create of that name and the
-//!   account's delete each clear them, that the user's delete also clears
-//!   them from the count of their source address, and that the account's
-//!   delete leaves the failures of another account whose id starts with the
-//!   same digits.
+//!   one of them without a source address, and reads that the user's
+//!   delete, a create of that name and the account's delete each clear
+//!   them, that the user's and the account's deletes also clear them from
+//!   the count of their source address, and that the account's delete
+//!   leaves the failures of another account whose id starts with the same
+//!   digits.
 //!
 //! The store methods do not check that a principal exists before a put
 //! (the management API does), which is what lets the check store rows under
@@ -299,6 +300,10 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
     let sign_in = format!("{account_id}/attempted-user");
     create(store, account_id, "user", "attempted-user").await;
     record_failures(attempts, &sign_in, &source, 3).await;
+    // A failure recorded without a source address counts from no address,
+    // so the counts below stay at 3. The user's delete reads it with the
+    // others and must still clear them.
+    attempts.record_failed_login(&sign_in, None).await;
     assert_eq!(
         failures(attempts, &sign_in, &source, "the user").await,
         3,
@@ -370,9 +375,15 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
             "failures of {label} after the account's delete"
         );
     }
-    assert!(
-        failures(attempts, &other_account, &source, "another account's user").await > 0,
+    assert_eq!(
+        failures(attempts, &other_account, &source, "another account's user").await,
+        1,
         "another account's failures after this account's delete"
+    );
+    assert_eq!(
+        source_failures(attempts, &source).await,
+        1,
+        "failures from the source after the account's delete, another account's only"
     );
     store
         .create_account(account_id, &format!("leftovers-again-{account_id}"))

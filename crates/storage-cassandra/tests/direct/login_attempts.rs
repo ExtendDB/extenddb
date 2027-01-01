@@ -13,13 +13,16 @@ mod tests {
     use cdrs_tokio::frame::message_response::ResponseBody;
     use cdrs_tokio::types::IntoRustByName;
     use cdrs_tokio::types::rows::Row;
+    use extenddb_storage::login_attempts_conformance::SERVER_AGE_SECONDS;
     use extenddb_storage::login_principal::stored_principal;
-    use extenddb_storage::management_store::RateLimitStore;
+    use extenddb_storage::management_store::{ManagementStore, RateLimitStore};
     use extenddb_storage::secret_keys::SecretKeys;
     use extenddb_storage_cassandra::engine::CassandraEngine;
+    use futures::StreamExt;
 
     use crate::helpers::{
-        create_catalog_store, is_one_node_cluster, isolated_engine, setup_engine, test_config,
+        create_catalog_store, is_one_node_cluster, isolated_engine, setup_engine, table_metric,
+        test_config,
     };
 
     async fn rows(engine: &CassandraEngine, query: String) -> Vec<Row> {
@@ -123,5 +126,112 @@ mod tests {
             assert_eq!((pair, source), (1, 1));
         }
         assert_eq!(range_reads(&isolated.engine, &keyspace).await, before);
+    }
+
+    /// The sweep reads the partition keys of each table, and that read
+    /// counts each tombstone younger than the table's `gc_grace_seconds`. A
+    /// delete of a principal leaves one in `login_attempts_by_source` for
+    /// each failure it clears. Past 100,000, Cassandra's
+    /// `tombstone_failure_threshold`, the read fails and the sweep deletes
+    /// nothing, so migration 17 gives both tables 960 s, the server's sweep
+    /// age, in place of the default 10 days. The test cannot wait 960 s:
+    /// after the delete it sets its own catalog's tables to 1 s, which
+    /// Cassandra applies to the tombstones already written, as the passing of
+    /// the 960 s would. The sweep then deletes a failure an hour old, and its
+    /// read of the source table counts fewer tombstones than
+    /// `tombstone_warn_threshold` (1,000).
+    #[tokio::test]
+    async fn a_sweep_after_a_delete_of_many_failures_deletes_an_old_failure() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = isolated_engine("login_sweep").await;
+        if !is_one_node_cluster(&isolated.engine).await {
+            eprintln!("skipped: tombstones_per_read is a view of one node");
+            return;
+        }
+        let engine = &isolated.engine;
+        let keyspace = engine.catalog_keyspace();
+        let tables = ["login_attempts_by_principal", "login_attempts_by_source"];
+        for table in tables {
+            let query = format!(
+                "SELECT gc_grace_seconds FROM system_schema.tables \
+                 WHERE keyspace_name = '{keyspace}' AND table_name = '{table}'"
+            );
+            let grace: i32 = rows(engine, query).await[0]
+                .get_r_by_name("gc_grace_seconds")
+                .expect("gc_grace_seconds");
+            assert_eq!(grace, 960, "gc_grace_seconds of {table}");
+        }
+
+        let store = create_catalog_store(engine, &isolated.config);
+        let account = "123456789012";
+        store
+            .create_account(account, "login-sweep")
+            .await
+            .expect("create the account");
+        let principal = format!("{account}/many-failures");
+        futures::stream::iter(0..1_002)
+            .for_each_concurrent(16, |i| {
+                let (store, principal) = (&store, &principal);
+                async move {
+                    let source = format!("sweep-source-{i}");
+                    store
+                        .record_failed_login(principal, Some(source.as_str()))
+                        .await;
+                }
+            })
+            .await;
+        store
+            .delete_account(account)
+            .await
+            .expect("delete the account");
+        for table in tables {
+            engine
+                .session_arc()
+                .query(format!(
+                    "ALTER TABLE {keyspace}.{table} WITH gc_grace_seconds = 1"
+                ))
+                .await
+                .expect("shorten the grace");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let old = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        let id = "6f0c1f44-8b55-4a63-9d2c-6a1a3b5e0f01";
+        for (table, key, other) in [
+            ("login_attempts_by_principal", "principal", "source_ip"),
+            ("login_attempts_by_source", "source_ip", "principal"),
+        ] {
+            engine
+                .session_arc()
+                .query(format!(
+                    "INSERT INTO {keyspace}.{table} ({key}, attempted_at, attempt_id, {other}) \
+                     VALUES ('old', {old}, {id}, 'old')"
+                ))
+                .await
+                .expect("write a failure an hour old");
+        }
+        store.cleanup_old_attempts(SERVER_AGE_SECONDS).await;
+        let max = table_metric::<f64>(
+            engine,
+            &keyspace,
+            "login_attempts_by_source",
+            "tombstones_per_read",
+            "max",
+        )
+        .await
+        .expect("the sweep read login_attempts_by_source");
+        assert!(max < 1_000.0, "one read counted {max} tombstones");
+        for (table, key) in [
+            ("login_attempts_by_principal", "principal"),
+            ("login_attempts_by_source", "source_ip"),
+        ] {
+            let query = format!("SELECT attempt_id FROM {keyspace}.{table} WHERE {key} = 'old'");
+            assert!(
+                rows(engine, query).await.is_empty(),
+                "the sweep deleted the old failure from {table}"
+            );
+        }
     }
 }

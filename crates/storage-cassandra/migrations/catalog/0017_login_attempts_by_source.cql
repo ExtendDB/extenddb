@@ -15,6 +15,16 @@
 -- the failures of the last 15 minutes only. IF NOT EXISTS and IF EXISTS make
 -- a second run change nothing. The runner writes the catalog keyspace in
 -- front of each table.
+--
+-- The cleanup sweep reads the partition keys of each table, and that read
+-- counts each tombstone younger than the table's gc_grace_seconds: one for
+-- each failure a delete of its principal clears, two for each partition the
+-- sweep empties. Past 100,000 (tombstone_failure_threshold) the read fails
+-- and the sweep deletes nothing. 960 s, the age past which the server's
+-- sweep deletes a failure, keeps the count to the tombstones of the last 16
+-- minutes. A failure that comes back after that, on a replica that missed
+-- its delete, is older than the 15 minutes the limiter counts, and the next
+-- sweep deletes it.
 
 CREATE TABLE IF NOT EXISTS login_attempts_by_principal (
     principal text,
@@ -22,7 +32,8 @@ CREATE TABLE IF NOT EXISTS login_attempts_by_principal (
     attempt_id uuid,
     source_ip text,
     PRIMARY KEY ((principal), attempted_at, attempt_id)
-) WITH CLUSTERING ORDER BY (attempted_at DESC, attempt_id ASC);
+) WITH CLUSTERING ORDER BY (attempted_at DESC, attempt_id ASC)
+  AND gc_grace_seconds = 960;
 
 CREATE TABLE IF NOT EXISTS login_attempts_by_source (
     source_ip text,
@@ -30,6 +41,7 @@ CREATE TABLE IF NOT EXISTS login_attempts_by_source (
     attempt_id uuid,
     principal text,
     PRIMARY KEY ((source_ip), attempted_at, attempt_id)
-) WITH CLUSTERING ORDER BY (attempted_at DESC, attempt_id ASC);
+) WITH CLUSTERING ORDER BY (attempted_at DESC, attempt_id ASC)
+  AND gc_grace_seconds = 960;
 
 DROP TABLE IF EXISTS login_attempts;
