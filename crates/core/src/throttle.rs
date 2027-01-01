@@ -368,8 +368,13 @@ impl ThrottleManager {
         }
 
         // A write the table's bucket allowed is held back by the first index,
-        // in the order registered, whose write bucket is empty.
+        // in the order registered, whose write bucket is empty. The write
+        // lock is taken only for a table with registered indexes.
         if is_write
+            && self
+                .indexes
+                .read()
+                .is_ok_and(|indexes| indexes.contains_key(&key))
             && let Ok(mut indexes) = self.indexes.write()
             && let Some(set) = indexes.get_mut(&key)
             && let Some(exhausted) = index::first_write_exhausted(set, now)

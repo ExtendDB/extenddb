@@ -31,7 +31,9 @@ pub struct IndexThroughput {
 impl IndexThroughput {
     /// Throughput of a provisioned index.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // CU values are small enough for f64
+    // f64 holds every unit up to 2^53 exactly; a larger one is rounded, and
+    // the bucket's rate is then that rounded figure.
+    #[allow(clippy::cast_precision_loss)]
     pub fn provisioned(index_name: impl Into<String>, rcu: i64, wcu: i64) -> Self {
         Self {
             index_name: index_name.into(),
