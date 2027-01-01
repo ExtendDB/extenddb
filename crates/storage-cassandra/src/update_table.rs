@@ -579,6 +579,135 @@ impl CassandraEngine {
         })
     }
 
+    /// Write the new `ProvisionedThroughput` of every index `Update` of
+    /// `input`, in the shape the create path writes, in one conditional batch
+    /// on the table's partition of the indexes table, so the request writes
+    /// the units of every index or of none. Each statement holds only while
+    /// its row is still a GSI with the units read just before it: an index
+    /// removed since then is `IndexNotFound`, and units another request wrote
+    /// in between are read again. Returns each index's name with the units
+    /// it held and the units written, for [`Self::restore_index_units`].
+    async fn write_index_units(
+        &self,
+        table_id: &str,
+        input: &UpdateTableInput,
+    ) -> Result<Vec<(String, Option<String>, String)>, StorageError> {
+        let mut wanted = Vec::new();
+        for action in input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.update.as_ref())
+        {
+            if let Some(pt) = action.provisioned_throughput_units() {
+                let json = serde_json::to_string(&pt)
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                wanted.push((action.index_name.as_str(), json));
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let catalog_ks = self.catalog_keyspace();
+        let read = format!(
+            "SELECT index_name, index_type, provisioned_throughput FROM {catalog_ks}.indexes \
+             WHERE table_id = ?"
+        );
+        let write = format!(
+            "UPDATE {catalog_ks}.indexes SET provisioned_throughput = ? \
+             WHERE table_id = ? AND index_name = ? \
+             IF index_type = 'GSI' AND provisioned_throughput = ?"
+        );
+        for attempt in 0..crate::warm_throughput::MERGE_ATTEMPTS {
+            let rows = crate::cassandra_util::query_rows_serial::<StorageError>(
+                &self.session,
+                &read,
+                cdrs_tokio::query_values!(table_id),
+                "update_table index units",
+            )
+            .await?;
+            let mut held = std::collections::HashMap::new();
+            for row in rows {
+                let name: Option<String> = row.get_by_name("index_name").ok().flatten();
+                let index_type: Option<String> = row.get_by_name("index_type").ok().flatten();
+                let units: Option<String> =
+                    row.get_by_name("provisioned_throughput").ok().flatten();
+                if let Some(name) = name
+                    && index_type.as_deref() == Some("GSI")
+                {
+                    held.insert(name, units);
+                }
+            }
+            if let Some((name, _)) = wanted.iter().find(|(name, _)| !held.contains_key(*name)) {
+                return Err(StorageError::IndexNotFound((*name).to_owned()));
+            }
+            if attempt == 0 {
+                crate::test_hooks::before_index_units(table_id).await;
+            }
+            let mut batch = crate::cassandra_util::batch();
+            for (name, json) in &wanted {
+                batch = batch.add_query(
+                    write.clone(),
+                    QueryValues::SimpleValues(vec![
+                        Value::from(json.as_str()),
+                        Value::from(table_id),
+                        Value::from(*name),
+                        crate::warm_throughput::condition_value(held[*name].as_deref()),
+                    ]),
+                );
+            }
+            let result = self
+                .session
+                .run_batch(
+                    batch
+                        .build()
+                        .map_err(|e| StorageError::Internal(e.to_string()))?,
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!("update_table index units batch: {e}");
+                    StorageError::Internal("Database error".to_owned())
+                })?;
+            if crate::cassandra_util::lwt_applied(&result)? {
+                return Ok(wanted
+                    .into_iter()
+                    .map(|(name, json)| (name.to_owned(), held[name].clone(), json))
+                    .collect());
+            }
+        }
+        Err(StorageError::Internal(
+            "index units: the index rows changed on every attempt to write them".to_owned(),
+        ))
+    }
+
+    /// Put back the units [`Self::write_index_units`] wrote, for a request
+    /// that fails before anything else of it is written. Each index gets its
+    /// own conditional write, which holds only while the index still has the
+    /// units this request wrote, so units a later request wrote stay. A
+    /// failed write is logged: the request answers its own error either way.
+    async fn restore_index_units(
+        &self,
+        table_id: &str,
+        written: &[(String, Option<String>, String)],
+    ) {
+        let query = format!(
+            "UPDATE {}.indexes SET provisioned_throughput = ? \
+             WHERE table_id = ? AND index_name = ? IF provisioned_throughput = ?",
+            self.catalog_keyspace()
+        );
+        for (name, before, units) in written {
+            let values = QueryValues::SimpleValues(vec![
+                crate::warm_throughput::condition_value(before.as_deref()),
+                Value::from(table_id),
+                Value::from(name.as_str()),
+                Value::from(units.as_str()),
+            ]);
+            if let Err(e) = crate::cassandra_util::query_lwt(&self.session, &query, values).await {
+                tracing::warn!(index = %name, "index units of a refused UpdateTable not put back: {e}");
+            }
+        }
+    }
+
     /// Apply the catalog batch and the post-batch DDL for `update_table`.
     ///
     /// Split out so the caller can hold the TTL control lease across it and
@@ -605,39 +734,10 @@ impl CassandraEngine {
     ) -> Result<TableDescription, StorageError> {
         let account_ks = self.account_keyspace(account_id);
 
-        // A provisioned index's new ProvisionedThroughput, in the shape the
-        // create path writes, before anything else is written. The engine has
-        // checked the units, that the table is PROVISIONED before and after
-        // the request, and that the index exists. A Cassandra UPDATE writes a
-        // row even when none exists, so the write is conditional on the
-        // index row, as the WarmThroughput write is: an index removed since
-        // the engine's check is IndexNotFound, and the Update writes nothing.
-        crate::test_hooks::before_index_units(table_id).await;
-        for update in input.global_secondary_index_updates.iter().flatten() {
-            if let Some(action) = &update.update
-                && let Some(pt) = action.provisioned_throughput_units()
-            {
-                let pt_json = serde_json::to_string(&pt)
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-                let result = crate::cassandra_util::query_lwt(
-                    &self.session,
-                    &format!(
-                        "UPDATE {}.indexes SET provisioned_throughput = ? \
-                         WHERE table_id = ? AND index_name = ? IF index_type = 'GSI'",
-                        self.catalog_keyspace()
-                    ),
-                    cdrs_tokio::query_values!(
-                        pt_json.as_str(),
-                        table_id,
-                        action.index_name.as_str()
-                    ),
-                )
-                .await?;
-                if !crate::cassandra_util::lwt_applied(&result)? {
-                    return Err(StorageError::IndexNotFound(action.index_name.clone()));
-                }
-            }
-        }
+        // Every index's new ProvisionedThroughput, in one conditional batch,
+        // before anything else is written. A request that fails before its
+        // next write puts them back, so a refused request writes no units.
+        let written_units = self.write_index_units(table_id, input).await?;
 
         // Take propagation holds for all new GSIs BEFORE the catalog batch
         // commits. This ensures no worker can apply a queued write to the index
@@ -667,6 +767,7 @@ impl CassandraEngine {
                             )
                             .await;
                         }
+                        self.restore_index_units(table_id, &written_units).await;
                         return Err(e);
                     }
                     taken_holds.push(index_id.clone());
@@ -687,7 +788,7 @@ impl CassandraEngine {
                 .position(|(col, _)| *col == "on_demand_throughput");
             let mut attempts = 0;
             let applied = loop {
-                let written = self
+                let written = match self
                     .write_tables_row(
                         account_id,
                         &input.table_name,
@@ -719,7 +820,13 @@ impl CassandraEngine {
                                 .await;
                             });
                         }
-                    })?;
+                    }) {
+                    Ok(written) => written,
+                    Err(e) => {
+                        self.restore_index_units(table_id, &written_units).await;
+                        return Err(e);
+                    }
+                };
                 if written {
                     break Ok(true);
                 }
@@ -833,7 +940,7 @@ impl CassandraEngine {
             // this gap (it only scans existing CREATING index rows). This is a
             // known atomicity gap — conditional batches cannot span tables in
             // Cassandra. Tracked in ADR-0021.
-            let applied = applied.inspect_err(|_e| {
+            let applied = match applied.inspect_err(|_e| {
                 for held_id in &taken_holds {
                     let session = self.session_arc();
                     let account_ks = account_ks.clone();
@@ -849,7 +956,13 @@ impl CassandraEngine {
                         .await;
                     });
                 }
-            })?;
+            }) {
+                Ok(applied) => applied,
+                Err(e) => {
+                    self.restore_index_units(table_id, &written_units).await;
+                    return Err(e);
+                }
+            };
             if !applied {
                 for held_id in &taken_holds {
                     let session = self.session_arc();
@@ -866,6 +979,7 @@ impl CassandraEngine {
                         .await;
                     });
                 }
+                self.restore_index_units(table_id, &written_units).await;
                 if pending_stream.is_some() {
                     self.refuse_overlapping_stream_change(
                         account_id,
@@ -903,6 +1017,11 @@ impl CassandraEngine {
                     held_id,
                 )
                 .await;
+            }
+            // With no tables row change, nothing else of the request is
+            // written yet.
+            if table_cols.is_empty() {
+                self.restore_index_units(table_id, &written_units).await;
             }
             return Err(e);
         }
