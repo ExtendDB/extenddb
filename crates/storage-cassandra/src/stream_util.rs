@@ -340,6 +340,8 @@ pub fn stream_record_statement(
     retention_seconds: u32,
 ) -> Option<(String, UnstoredSequence)> {
     let source = new_item.or(old_item)?;
+    // A write that changes no item takes no sequence number.
+    StreamEventName::of_write(old_item, new_item)?;
     let (identity, unstored) = take_sequence(hlc, &record_shard_id(table_id, key_info, source));
     let statement = stream_record_statement_with_identity(
         account_keyspace,
@@ -388,12 +390,7 @@ pub fn stream_record_statement_with_identity(
 ) -> Option<String> {
     let source = new_item.or(old_item)?;
 
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        (None, None) => return None,
-    };
+    let event = StreamEventName::of_write(old_item, new_item)?;
 
     let keys: std::collections::BTreeMap<String, AttributeValue> = key_info
         .key_schema

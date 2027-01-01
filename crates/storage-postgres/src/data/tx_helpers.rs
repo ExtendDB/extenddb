@@ -269,10 +269,11 @@ pub(super) async fn delete_item_in_tx(
 ///
 /// The event type is determined from the old/new items:
 /// - old=None, new=Some → Insert
-/// - old=Some, new=Some → Modify
+/// - old=Some, new=Some, not equal → Modify
 /// - old=Some, new=None → Remove
 ///
-/// For Delete operations where the item didn't exist, no stream record is written.
+/// A write that changes no item (a delete of an item that did not exist, or a
+/// write that leaves the item as it was) gets no stream record.
 pub(super) async fn write_stream_record_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key_info: &TableKeyInfo,
@@ -288,7 +289,8 @@ pub(super) async fn write_stream_record_in_tx(
 
 /// The open shard that receives the stream record of a write. `None` when
 /// the write records nothing: no item changed (a delete of an item that did
-/// not exist), or the table has no open shard. This reads the shard rows in
+/// not exist, or a write that leaves the item as it was), or the table has no
+/// open shard. This reads the shard rows in
 /// the caller's transaction without a lock.
 /// [`write_stream_record_to_shard_in_tx`] locks the chosen shard and checks
 /// that it is still open.
@@ -298,8 +300,11 @@ pub(super) async fn stream_record_shard_in_tx(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<Option<String>, StorageError> {
-    // No stream record if nothing changed (e.g., delete of non-existent item).
-    let Some(source) = new_item.or(old_item) else {
+    // No stream record when no item changed.
+    let (Some(_), Some(source)) = (
+        StreamEventName::of_write(old_item, new_item),
+        new_item.or(old_item),
+    ) else {
         return Ok(None);
     };
 
@@ -366,19 +371,15 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
     new_item: Option<&Item>,
     shard_id: &str,
 ) -> Result<(), StorageError> {
-    // No stream record if nothing changed (e.g., delete of non-existent item).
+    // No stream record when no item changed.
     let source_item = new_item.or(old_item);
     let Some(source) = source_item else {
         return Ok(());
     };
 
     // Determine the correct event type from old/new state.
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        // Unreachable: early return above handles (None, None).
-        (None, None) => return Ok(()),
+    let Some(event) = StreamEventName::of_write(old_item, new_item) else {
+        return Ok(());
     };
 
     // Extract key attributes.

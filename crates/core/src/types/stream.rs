@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::attribute_value::AttributeValue;
-use super::item::item_size_bytes;
+use super::item::{Item, item_size_bytes};
 use super::table::StreamViewType;
 
 /// Event type for a stream record.
@@ -18,6 +18,23 @@ pub enum StreamEventName {
     Insert,
     Modify,
     Remove,
+}
+
+impl StreamEventName {
+    /// The record a write from `old` to `new` gets, or `None` when it gets
+    /// none: a write that finds and leaves no item, or one that leaves the
+    /// item as it was. The service writes no record for a write that leaves
+    /// the item unchanged, in every view type and through every write
+    /// operation (measured 2026-12-28, us-east-1).
+    #[must_use]
+    pub fn of_write(old: Option<&Item>, new: Option<&Item>) -> Option<Self> {
+        match (old, new) {
+            (None, Some(_)) => Some(Self::Insert),
+            (Some(old), Some(new)) if old != new => Some(Self::Modify),
+            (Some(_), None) => Some(Self::Remove),
+            _ => None,
+        }
+    }
 }
 
 /// Shard iterator type for `GetShardIterator`.
@@ -268,6 +285,38 @@ pub struct GetRecordsOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_leaves_the_item_unchanged_gets_no_record() {
+        let item = |v: &str| -> Item { [("a".to_owned(), AttributeValue::S(v.to_owned()))].into() };
+        let (x, y) = (item("x"), item("y"));
+        let of = StreamEventName::of_write;
+        assert_eq!(of(None, Some(&x)), Some(StreamEventName::Insert));
+        assert_eq!(of(Some(&x), Some(&y)), Some(StreamEventName::Modify));
+        assert_eq!(of(Some(&x), None), Some(StreamEventName::Remove));
+        assert_eq!(of(Some(&x), Some(&x.clone())), None);
+        assert_eq!(of(None, None), None);
+
+        let one = |v: AttributeValue| -> Item { [("a".to_owned(), v)].into() };
+        let n = |v: &str| AttributeValue::N(v.to_owned());
+        let changes = [
+            (n("1"), n("2")),
+            (AttributeValue::B(vec![0, 1]), AttributeValue::B(vec![0, 2])),
+            (
+                AttributeValue::L(vec![n("1"), n("2")]),
+                AttributeValue::L(vec![n("2"), n("1")]),
+            ),
+            (
+                AttributeValue::M([("x".to_owned(), n("1"))].into()),
+                AttributeValue::M([("x".to_owned(), n("2"))].into()),
+            ),
+        ];
+        for (old, new) in changes {
+            let (old, new) = (one(old), one(new));
+            assert_eq!(of(Some(&old), Some(&new)), Some(StreamEventName::Modify));
+            assert_eq!(of(Some(&old), Some(&old.clone())), None);
+        }
+    }
 
     #[test]
     fn user_identity_serializes_correctly() {
