@@ -27,7 +27,7 @@ import boto3
 import pytest
 import requests
 from botocore.config import Config
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError
 
 from conftest import _is_real_dynamodb, _poll_interval, wait_for_active, wait_for_deleted
 
@@ -1090,41 +1090,38 @@ def _table_appears(client, name: str, timeout: float) -> bool:
 def test_restore_survives_a_client_that_disconnects_before_the_response(
     dynamodb_client, large_backup
 ):
-    """A client that sends RestoreTableFromBackup and closes its connection
-    before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: no target appears, or the target reaches ACTIVE with every item.
-    A target that stays CREATING or reaches ACTIVE with fewer items fails.
+    """A client writes a signed RestoreTableFromBackup whole and resets the
+    connection once the server acknowledged every byte, with no read. That
+    leaves no half-made state: no target appears, or the target reaches
+    ACTIVE with every item. A target that stays CREATING or reaches ACTIVE
+    with fewer items fails.
 
-    DynamoDB does either, measured with this client: the target was CREATING
-    within 1 s and then ACTIVE with every item in 2 of 2 runs on 9 Dec 2026,
-    and appeared in 1 of 6 runs on 20 Dec 2026. A server that runs the
-    request creates the target before it answers, after a wait of up to 30 s
-    for a backup job slot, so the test waits 60 s for the target before it
-    accepts that the server did not run the request.
+    The server does not run such a request when it reads the reset together
+    with the request. DynamoDB does not always run a restore whose client
+    closed the connection early either. It created no target for 12
+    restores whose client closed the connection right after the send (20
+    Dec 2026). With a client whose 1 ms read timeout closed the connection,
+    it created the target in 2 of 2 runs on 9 Dec 2026. Both targets
+    reached ACTIVE with every item. On 20 Dec 2026 it created the target in
+    1 of 6 runs. A server that runs the request creates the target before
+    it answers, after a wait of up to 30 s for a backup job slot. So the
+    test waits 60 s for the target before it accepts that the server did
+    not run the request.
 
     Once the server starts a request, it runs it to its end on a task of its
     own, so a disconnect does not stop it part way. Before the copy was
     detached, PostgreSQL lost a restore whose client went away mid-copy and
     SQLite left its target CREATING until restart.
     """
-    gone = _new_client(
-        read_timeout=0.001,
-        connect_timeout=5,
-        retries={"total_max_attempts": 1, "mode": "standard"},
-    )
+    from test_request_outlives_client import _send_and_reset
+
     target = f"{large_backup['source']}-d"
     try:
-        try:
-            gone.restore_table_from_backup(
-                TargetTableName=target, BackupArn=large_backup["backup_arn"]
-            )
-        except ReadTimeoutError:
-            pass
-        else:
-            pytest.fail(
-                "the response arrived within 1 ms, so the client never disconnected "
-                "and this test checked nothing"
-            )
+        _send_and_reset(
+            dynamodb_client,
+            "RestoreTableFromBackup",
+            {"TargetTableName": target, "BackupArn": large_backup["backup_arn"]},
+        )
         ran = _table_appears(dynamodb_client, target, timeout=60)
         if ran:
             _wait_for_restore(
