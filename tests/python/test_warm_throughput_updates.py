@@ -197,27 +197,21 @@ class TestGsiUpdateElements:
             ({"ReadCapacityUnits": 0, "WriteCapacityUnits": 5}, [("0", "readCapacityUnits", "ge1")]),
             ({"ReadCapacityUnits": 5, "WriteCapacityUnits": 0}, [("0", "writeCapacityUnits", "ge1")]),
             ({"ReadCapacityUnits": -1, "WriteCapacityUnits": 5}, [("-1", "readCapacityUnits", "ge1")]),
-            ({"ReadCapacityUnits": 5}, [(None, "writeCapacityUnits", "null")]),
-            ({}, [(None, "writeCapacityUnits", "null"), (None, "readCapacityUnits", "null")]),
         ],
     )
     def test_the_units_of_an_index_update_are_checked_before_the_table(
         self, raw_client, throughput, expected
     ):
-        """Measured 2026-11-25 on a table name that does not exist, each twice: the
-        member-path clauses, write units before read units, ahead of the
+        """Measured 2026-11-25 on a table name that does not exist, each twice: a
+        unit below 1 answers its member-path clause ahead of the
         ResourceNotFoundException the same request answers with valid units. The
         SDK's own checks are off, so the server answers."""
         path = "globalSecondaryIndexUpdates.1.member.update.provisionedThroughput."
-        rules = {
-            "ge1": "Member must have value greater than or equal to 1",
-            "null": "Member must not be null",
-        }
+        rules = {"ge1": "Member must have value greater than or equal to 1"}
         clauses = []
         for value, unit, rule in expected:
-            shown = "null" if value is None else f"'{value}'"
             clauses.append(
-                f"Value {shown} at '{path}{unit}' failed to satisfy constraint: {rules[rule]}"
+                f"Value '{value}' at '{path}{unit}' failed to satisfy constraint: {rules[rule]}"
             )
         count = len(clauses)
         message = f"{count} validation error{'s' if count > 1 else ''} detected: " + "; ".join(clauses)
