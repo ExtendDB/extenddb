@@ -180,7 +180,13 @@ impl CassandraEngine {
         // LWT UPDATE to avoid mixing plain/LWT writes on a row
         // created with IF NOT EXISTS. See ADR-0021.
         let mut table_cols: Vec<(&'static str, Value)> = Vec::new();
-        // Separate plain batch for `indexes` (plain INSERT/DELETE, no LWT mixing issue).
+        // Separate batch for `indexes`: an INSERT per Create, and a DELETE per
+        // Delete conditional on the index the request read. An index row also
+        // takes conditional writes (the units batch, the warm throughput, the
+        // backfill claim), and Cassandra does not order a plain write against
+        // a Paxos one: a plain DELETE can land under such a write's later
+        // commit and leave a row with only that write's column. The condition
+        // puts a batch with a Delete through Paxos too.
         let mut indexes_batch = crate::cassandra_util::batch();
         let mut indexes_batch_has_statements = false;
 
@@ -453,11 +459,12 @@ impl CassandraEngine {
                     add_index_op!(
                         format!(
                             "DELETE FROM {catalog_ks}.indexes \
-                             WHERE table_id = ? AND index_name = ?"
+                             WHERE table_id = ? AND index_name = ? IF index_id = ?"
                         ),
                         QueryValues::SimpleValues(vec![
                             Value::from(table_id.as_str()),
                             Value::from(delete.index_name.as_str()),
+                            Value::from(index_id.as_str()),
                         ])
                     );
                     gsi_deletes.push(index_id);
@@ -706,6 +713,70 @@ impl CassandraEngine {
                 tracing::warn!(index = %name, "index units of a refused UpdateTable not put back: {e}");
             }
         }
+    }
+
+    /// Run the indexes batch of `update_table`. Each Delete in it holds only
+    /// while its row still has the index the request read (`gsi_deletes`, in
+    /// the order of the Deletes of `input`). When one does not, the batch
+    /// writes nothing and the answer is `IndexNotFound` for the first Delete
+    /// whose row is gone or holds another index.
+    async fn write_index_rows(
+        &self,
+        table_id: &str,
+        input: &UpdateTableInput,
+        gsi_deletes: &[String],
+        mut batch: BatchQueryBuilder,
+    ) -> Result<(), StorageError> {
+        if let Some(at) = crate::test_hooks::index_rows_timestamp(table_id).await {
+            batch = batch.with_timestamp(at);
+        }
+        let result = self
+            .session
+            .run_batch(
+                batch
+                    .build()
+                    .map_err(|e| StorageError::Internal(e.to_string()))?,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("update_table indexes batch: {e}");
+                StorageError::Internal("Database error".to_owned())
+            })?;
+        if crate::cassandra_util::lwt_applied(&result)? {
+            return Ok(());
+        }
+        let rows = crate::cassandra_util::query_rows_serial::<StorageError>(
+            &self.session,
+            &format!(
+                "SELECT index_name, index_id FROM {}.indexes WHERE table_id = ?",
+                self.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(table_id),
+            "update_table deleted index",
+        )
+        .await?;
+        let held: std::collections::HashMap<String, String> = rows
+            .into_iter()
+            .filter_map(|row| {
+                Some((
+                    row.get_by_name("index_name").ok().flatten()?,
+                    row.get_by_name("index_id").ok().flatten()?,
+                ))
+            })
+            .collect();
+        let gone = input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.delete.as_ref())
+            .zip(gsi_deletes)
+            .find(|(delete, id)| held.get(&delete.index_name) != Some(*id));
+        Err(match gone {
+            Some((delete, _)) => StorageError::IndexNotFound(delete.index_name.clone()),
+            None => StorageError::Internal(
+                "update_table indexes batch: not applied, with every index as read".to_owned(),
+            ),
+        })
     }
 
     /// Apply the catalog batch and the post-batch DDL for `update_table`.
@@ -994,20 +1065,13 @@ impl CassandraEngine {
             crate::test_hooks::after_update_table_write(account_id).await;
         }
 
-        // Execute indexes batch (plain INSERT/DELETE — no LWT mixing issue).
+        // Execute the indexes batch: conditional when it holds a Delete (see
+        // `indexes_batch` above), so it cannot land under a later commit of
+        // the units, the warm throughput or the backfill claim of the index.
         if indexes_batch_has_statements
             && let Err(e) = self
-                .session
-                .run_batch(
-                    indexes_batch
-                        .build()
-                        .map_err(|e| StorageError::Internal(e.to_string()))?,
-                )
+                .write_index_rows(table_id, input, gsi_deletes, indexes_batch)
                 .await
-                .map_err(|e| {
-                    tracing::error!("update_table indexes batch: {e}");
-                    StorageError::Internal("Database error".to_owned())
-                })
         {
             for held_id in &taken_holds {
                 let _ = crate::propagation_hold::release_propagation_hold(
@@ -1077,13 +1141,19 @@ impl CassandraEngine {
                             index_name,
                             input.table_name,
                         );
-                        let _ = crate::cassandra_util::execute::<StorageError>(
+                        // Conditional, as the Delete of the batch is.
+                        let _ = crate::cassandra_util::apply_lwt::<StorageError>(
                             &self.session,
                             &format!(
-                                "DELETE FROM {}.indexes WHERE table_id = ? AND index_name = ?",
+                                "DELETE FROM {}.indexes \
+                                 WHERE table_id = ? AND index_name = ? IF index_id = ?",
                                 self.catalog_keyspace()
                             ),
-                            cdrs_tokio::query_values!(table_id, index_name.as_str()),
+                            cdrs_tokio::query_values!(
+                                table_id,
+                                index_name.as_str(),
+                                index_id.as_str()
+                            ),
                             "cleanup_failed_gsi",
                         )
                         .await;

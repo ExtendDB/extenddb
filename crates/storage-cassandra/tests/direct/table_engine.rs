@@ -838,6 +838,86 @@ mod tests {
         assert_eq!(indexes, [("gup".to_owned(), 5, 5)], "gup keeps its units");
     }
 
+    /// An index Delete whose write is timestamped before an index units
+    /// Update commits, and reaches Cassandra after that commit, removes the
+    /// whole row. A coordinator timestamps a write when it takes it, so two
+    /// requests in flight together can land this way, and a coordinator
+    /// whose clock is behind gives the same order. A plain DELETE then
+    /// removed every column older than its timestamp and kept the units the
+    /// Update's Paxos commit wrote: a row with no `index_type` or
+    /// `index_status`, which the Delete and every later DescribeTable failed
+    /// to read. A test hook takes the Delete's timestamp and holds the write
+    /// while the Update runs. The Delete that lands before the Update's
+    /// write is `an_index_deleted_before_its_units_are_written_stays_deleted`.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn an_index_delete_timestamped_before_a_units_update_removes_the_row() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use cdrs_tokio::types::IntoRustByName;
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+        use std::time::Duration;
+        let (_isolated, engine, account_id, table_id) =
+            indexed_table("idx_units_del", &["gup"]).await;
+        let pause = extenddb_storage_cassandra::test_hooks::pause_before_index_rows(&table_id);
+        let deleting = tokio::spawn({
+            let engine = std::sync::Arc::clone(&engine);
+            let account_id = account_id.clone();
+            let input = update_of(serde_json::json!({
+                "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gup"}}]
+            }));
+            async move { engine.update_table(&account_id, input).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the Delete reaches its write");
+        let nine = serde_json::json!({"ReadCapacityUnits": 9, "WriteCapacityUnits": 9});
+        engine
+            .update_table(
+                &account_id,
+                update_of(serde_json::json!({"GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gup", "ProvisionedThroughput": nine}}
+                ]})),
+            )
+            .await
+            .expect("the Update commits first");
+        pause.release();
+        let deleted = tokio::time::timeout(Duration::from_secs(30), deleting)
+            .await
+            .expect("the Delete answers")
+            .expect("delete task");
+        let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
+            &engine.session_arc(),
+            &format!(
+                "SELECT index_name, index_type, index_status, provisioned_throughput \
+                 FROM {}.indexes WHERE table_id = ?",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(table_id.as_str()),
+            "index rows",
+        )
+        .await
+        .expect("read the index rows");
+        let left: Vec<[Option<String>; 4]> = rows
+            .iter()
+            .map(|row| {
+                [
+                    "index_name",
+                    "index_type",
+                    "index_status",
+                    "provisioned_throughput",
+                ]
+                .map(|column| row.get_by_name(column).ok().flatten())
+            })
+            .collect();
+        assert!(left.is_empty(), "index rows left: {left:?}");
+        let (table, indexes) = units_of(&engine, &account_id).await;
+        assert_eq!((table, indexes), ((5, 5), Vec::new()));
+        deleted.expect("the Delete answers the table");
+    }
+
     /// An Update of the table's and an index's units whose tables row write
     /// does not apply, because another UpdateTable changed the table's units
     /// after the request read them, puts the index's units back: the refused
