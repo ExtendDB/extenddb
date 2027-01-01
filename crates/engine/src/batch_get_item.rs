@@ -516,8 +516,12 @@ pub(crate) async fn batch_get_item(
 /// tables and key members) stays, the others become readable, and the
 /// returned flag is set, as the service answers that fault and refuses no
 /// key value of type NULL (measured 2026-12-15, 2026-12-17 and 2027-01-01).
-/// A value that holds `"NULL": false` beside another member stays as
-/// `{"NULL": false}`, whose text the service gives it. The deserializer reads
+/// A kept fault that holds `"NULL": false` beside another member, or whose
+/// [`fault`] is the one of `{"NULL": false}`, such as
+/// `{"L": [{"NULL": false, "S": "a"}]}`, becomes `{"NULL": false}`, whose
+/// text the service gives it beside `"S": "a"` or `"X": "1"` (measured
+/// 2027-01-01). shortcut: beside a member with a fault of its own, such as
+/// `"NS": []`, the service names that fault. The deserializer reads
 /// the body as written, so it refuses a value of the wrong JSON type, a null
 /// key and a string `NULL` or `BOOL` (#984) where the body writes them.
 /// Inside an `L` or `M`, `{"NULL": false}` stays (#2143).
@@ -576,8 +580,9 @@ fn null_false_keys_as_null(body: Cow<'_, Value>) -> (Cow<'_, Value>, bool) {
     for (is_fault, set, value) in values {
         if is_fault && keep {
             keep = false;
-            if null_false(value) {
-                *value = serde_json::json!({ "NULL": false });
+            let null_false_form = serde_json::json!({ "NULL": false });
+            if null_false(value) || fault(value) == fault(&null_false_form) {
+                *value = null_false_form;
             }
         } else if set {
             make_sets_readable(value);

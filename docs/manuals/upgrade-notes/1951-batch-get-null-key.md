@@ -6,7 +6,7 @@
 - `Null attribute value types must have the value of true` for `{"NULL": false}`.
 - The text of a duplicate key, a malformed number, or a set that is empty or holds a member twice, when the request held one.
 
-DynamoDB reads some bodies in a later pass, for example a body with the key value `{"S": "a", "X": "1"}` or the `B` text `_w==`. In such a body it does not refuse `{"NULL": true}`, and it answers `{"NULL": false}` with `Null attribute value types must have the value of true`. BatchGetItem now answers these bodies in the same way (measured 2027-01-01).
+DynamoDB reads some bodies in a later pass, for example a body with the key value `{"S": "a", "X": "1"}` or the `B` text `_w==`. In such a body it does not refuse `{"NULL": true}`, and it answers `{"NULL": false}` with `Null attribute value types must have the value of true`. BatchGetItem now does the same (measured 2027-01-01). For example, `[{"pk": {"NULL": true}}, {"pk": {"S": "a", "X": "1"}}]` gets `ResourceNotFoundException`. `[{"pk": {"L": [{"NULL": false, "S": "a"}]}}, {"pk": {"NULL": true}}]` gets `Null attribute value types must have the value of true`. Before this change, BatchGetItem answered both with `Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes`. Some other faults in such a body still get another answer than the one DynamoDB gives. One of them is an empty set beside a member that is not a type descriptor.
 
 BatchGetItem also checks the length of each table name right after the table and key counts. A name of a bad length now answers ahead of the parameter, projection, duplicate key, NULL key and number checks of every table. Before this change, it answered those faults first.
 

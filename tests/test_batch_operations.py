@@ -1152,8 +1152,9 @@ _E, _H = "extenddb-test-absent-e", "extenddb-test-absent-h"
 # type descriptor, which the service reads as that type (#980), and ahead of a
 # key that is a JSON null, {"NULL": false} gets its own text too. Beside such
 # a type, or a B text that only the service's second reading decodes, such as
-# _w==, {"NULL": true} is not refused. A value that
-# holds "NULL": false beside another member gets that text wherever it is. A
+# _w==, {"NULL": true} is not refused. A value that holds "NULL": false
+# beside a string or a member that is not a type descriptor gets that text
+# wherever it is, and beside a string also inside an L or M. A
 # key that is a string, a value of the wrong JSON type, and a NULL or BOOL
 # given as another string are refused while the body is read. Each body is
 # posted as written, since boto3 cannot send these values. A None message is
@@ -1277,6 +1278,27 @@ _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
                  id="null_false_then_null_false_beside_a_type_in_a_table_read_first"),
     pytest.param({_F: [{"pk": _NUL}, {"pk": {"NULL": False, "S": "a"}}]},
                  "ValidationException", _NULL_NOT_TRUE, id="null_then_null_false_beside_a_type"),
+    pytest.param({_E: [{"pk": _NUL_FALSE}], _H: [{"pk": {"L": [{"NULL": False, "S": "a"}]}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_null_false_beside_a_type_in_a_list_in_a_table_read_first"),
+    pytest.param({_E: [{"pk": _NUL_FALSE}], _H: [{"pk": {"M": {"a": {"NULL": False, "S": "a"}}}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_null_false_beside_a_type_in_a_map_in_a_table_read_first"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"L": [{"NULL": False, "S": "a"}]}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_pk_then_null_false_beside_a_type_in_a_list_x"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"M": {"a": {"NULL": False, "S": "a"}}}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_pk_then_null_false_beside_a_type_in_a_map_x"),
+    pytest.param({_F: [{"pk": {"L": [{"NULL": False, "S": "a"}]}}, {"pk": _NUL_FALSE}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_beside_a_type_in_a_list_then_null_false"),
+    pytest.param({_F: [{"pk": {"L": [{"NULL": False, "S": "a"}]}}, {"pk": _NUL}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_beside_a_type_in_a_list_then_null"),
+    pytest.param({_F: [{"pk": {"M": {"a": {"NULL": False, "S": "a"}}}}, {"pk": _NUL}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_beside_a_type_in_a_map_then_null"),
     pytest.param({_F: [{"pk": _NUL}, {"pk": {"S": "a", "X": "1"}}]},
                  "ResourceNotFoundException", "Requested resource not found",
                  id="null_then_a_type_beside_an_unknown_member"),
