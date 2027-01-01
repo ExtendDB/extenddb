@@ -717,6 +717,10 @@ _RCC = _enum("returnConsumedCapacity", "INDEXES, TOTAL, NONE")
 _SYNTAX = _invalid('Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b"')
 _NUMBER = _invalid("The parameter cannot be converted to a numeric value: abc")
 _NULL_AV = "The supplied Item contains a null AttributeValue"
+_NULL_NOT_TRUE = (
+    "One or more parameter values were invalid: "
+    "Null attribute value types must have the value of true"
+)
 
 
 def _type_fault(service: str, extenddb: str) -> tuple[str, str]:
@@ -786,10 +790,11 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # gives the count, so no row pins it. A BatchGetItem key with a number the
 # service cannot read got the number text or the count from one set of table
 # names to the next, so no row pins it either. A key value of type NULL is
-# refused ahead of the total, but _w== beside it still gets the count. Beside
-# {"NULL": false}, an unknown enum value and a B value that the service does
-# not read answer first. Measured in us-east-1 on 2026-12-09, 2026-12-17 and,
-# for the rows with a NULL key value, 2026-12-18, each body twice.
+# refused ahead of the total, but _w== beside it still gets the count, and
+# {"NULL": false} beside it gets its own text. Beside {"NULL": false}, an
+# unknown enum value and a B value that the service does not read answer
+# first. Measured in us-east-1 on 2026-12-09, 2026-12-17 and, for the rows
+# with a NULL key value, 2026-12-18 and 2027-01-01, each body twice.
 _TOTAL_ORDER_ROWS = [
     _row("get_projection_syntax", "BatchGetItem",
          {"Keys": _s_keys(51), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _SYNTAX),
@@ -972,6 +977,9 @@ _TOTAL_ORDER_ROWS = [
     _row("get_null_key_then_binary_url_safe", "BatchGetItem",
          {"Keys": [{"pk": {"NULL": True}}] + _s_keys(49) + [{"pk": {"B": "_w=="}}]},
          {"Keys": _n_keys(50)}, _GET_COUNT, raw=True),
+    _row("get_null_false_key_then_binary_url_safe", "BatchGetItem",
+         {"Keys": [{"pk": {"NULL": False}}] + _s_keys(49) + [{"pk": {"B": "_w=="}}]},
+         {"Keys": _n_keys(50)}, _invalid(_NULL_NOT_TRUE), raw=True),
 ]
 
 
@@ -1020,10 +1028,6 @@ class TestBatchTotalCountOrder:
 
 # ── BatchGetItem: a key value of type NULL ────────────────────────────
 _DUPLICATES = "Provided list of item keys contains duplicates"
-_NULL_NOT_TRUE = (
-    "One or more parameter values were invalid: "
-    "Null attribute value types must have the value of true"
-)
 _EMPTY_VALUE = (
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
 )
@@ -1143,13 +1147,19 @@ _E, _H = "extenddb-test-absent-e", "extenddb-test-absent-h"
 # reads them, with the text of that value. A set that is empty or holds a
 # member twice is one of these values too, and beside {"NULL": true} the
 # first of such a set and such a value answers. A set with a null member is
-# one of these values too. Beside a NULL or BOOL given as a
-# string (#984), and ahead of a key that is a JSON null, {"NULL": false} gets
-# its own text too. A key that is a string, and a value of the wrong JSON
-# type, are refused while the body is read. Each body is posted as written,
-# since boto3 cannot send these values. A None message is not compared
-# (#1012). Measured in us-east-1 on 2026-12-15, and the rows with a set on
-# 2026-12-17, each body twice with the same answer both times.
+# one of these values too. Beside a NULL or BOOL given as a string that the
+# service reads as a boolean (#984), beside a type with a member that is not a
+# type descriptor, which the service reads as that type (#980), and ahead of a
+# key that is a JSON null, {"NULL": false} gets its own text too. Beside such
+# a type, or a B text that only the service's second reading decodes, such as
+# _w==, {"NULL": true} is not refused. A value that
+# holds "NULL": false beside another member gets that text wherever it is. A
+# key that is a string, a value of the wrong JSON type, and a NULL or BOOL
+# given as another string are refused while the body is read. Each body is
+# posted as written, since boto3 cannot send these values. A None message is
+# not compared (#1012). Measured in us-east-1 on 2026-12-15, the rows with a
+# set on 2026-12-17, and the rows with a second member or another string on
+# 2027-01-01, each body twice with the same answer both times.
 _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
     pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_empty"),
@@ -1240,6 +1250,40 @@ _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
                  _NULL_NOT_TRUE, id="null_set_member_pk_then_null_false_x"),
     pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"SS": ["a", None]}}]}, "ValidationException",
                  _SS_NULL_MEMBER, id="null_false_pk_then_null_set_member_x"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"S": "a", "X": "1"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_pk_then_a_type_beside_an_unknown_member_x"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "sk": {"S": "a", "X": "1"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_pk_then_a_type_beside_an_unknown_member_sk"),
+    pytest.param({_F: [{"pk": {"S": "a", "X": "1"}}, {"pk": _NUL_FALSE}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="a_type_beside_an_unknown_member_then_null_false"),
+    pytest.param({_E: [{"pk": _NUL_FALSE}], _H: [{"pk": {"S": "a", "X": "1"}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_a_type_beside_an_unknown_member_in_a_table_read_first"),
+    pytest.param({_F: [{"pk": _A}, {"pk": {"S": "a", "X": "1"}}, {"pk": _NUL}]},
+                 "ValidationException", _DUPLICATES,
+                 id="a_string_then_the_string_beside_an_unknown_member_then_null"),
+    pytest.param({_F: [{"pk": {"NULL": False, "S": "a"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_beside_a_type"),
+    pytest.param({_F: [{"pk": {"S": "a", "NULL": False}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="a_type_beside_null_false"),
+    pytest.param({_F: [{"pk": {"NULL": False, "X": "1"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_beside_an_unknown_member"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"NULL": False, "S": "a"}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_pk_then_null_false_beside_a_type_x"),
+    pytest.param({_E: [{"pk": _NUL_FALSE}], _H: [{"pk": {"NULL": False, "S": "a"}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_null_false_beside_a_type_in_a_table_read_first"),
+    pytest.param({_F: [{"pk": _NUL}, {"pk": {"NULL": False, "S": "a"}}]},
+                 "ValidationException", _NULL_NOT_TRUE, id="null_then_null_false_beside_a_type"),
+    pytest.param({_F: [{"pk": _NUL}, {"pk": {"S": "a", "X": "1"}}]},
+                 "ResourceNotFoundException", "Requested resource not found",
+                 id="null_then_a_type_beside_an_unknown_member"),
+    pytest.param({_F: [{"pk": _NUL}, {"pk": {"B": "_w=="}}]}, "ResourceNotFoundException",
+                 "Requested resource not found", id="null_then_a_binary_of_the_second_reading"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"B": "_w=="}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_a_binary_of_the_second_reading"),
 ]
 
 

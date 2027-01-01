@@ -83,7 +83,7 @@ pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
 /// (measured 2026-11-11: `{"L": [{"S": "a", "N": "1"}, "x"]}` and `{"S": "a",
 /// "N": 1}` answer `SerializationException`). A
 /// value of another JSON type is left for the deserializer to report.
-fn make_readable(value: &mut Value) {
+pub(crate) fn make_readable(value: &mut Value) {
     let replacement = match value {
         Value::Null => Some(null_value()),
         Value::Object(map) => {
