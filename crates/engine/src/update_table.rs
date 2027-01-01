@@ -180,7 +180,7 @@ pub async fn handle_update_table(
     // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
-    crate::gsi_updates::validate_gsi_updates(&input)?;
+    crate::gsi_updates::validate_gsi_updates_with(&input, enum_faults.null_projections())?;
 
     // A switch to PROVISIONED beside a vector index Create or Delete gets the
     // text the stores give for a table with vector indexes, before the table
@@ -199,9 +199,13 @@ pub async fn handle_update_table(
     // ProjectionType and projection count rules, element by element, after the
     // billing, throughput and index update rules above and before the stream
     // rules below (measured 2026-12-15 and 2026-12-17).
-    extenddb_core::validation::validate_vector_index_updates(
+    // A null or missing ProjectionType of a Create answers after that
+    // element's other rules and before the next element (measured
+    // 2026-12-28).
+    extenddb_core::validation::validate_vector_index_updates_with(
         input.vector_index_updates.as_ref(),
         input.attribute_definitions.as_deref().unwrap_or_default(),
+        enum_faults.null_projections(),
     )?;
 
     validate_stream_specification(&input)?;

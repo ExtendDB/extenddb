@@ -66,8 +66,8 @@
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, validate_gsi_key_schema_list, validate_index_key_definitions,
-    validate_local_index_faults,
+    IndexList, NullProjectionType, check_projection, null_fault, validate_gsi_key_schema_list,
+    validate_index_key_definitions, validate_local_index_faults,
 };
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
@@ -85,6 +85,7 @@ pub(super) fn validate_gsi_throughput_specified(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::Provisioned {
         return Ok(());
@@ -104,19 +105,26 @@ pub(super) fn validate_gsi_throughput_specified(
 
     validate_vector_index_member_constraints(input)?;
 
-    validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+    validate_local_index_faults(
+        input,
+        limits,
+        refuse_repeated_key_attribute,
+        null_projections,
+    )?;
 
     // Each GSI listed before it, in turn: its key schema shape, its key
     // definitions, its projection.
     let recorded = !refuse_repeated_key_attribute;
-    for gsi in &gsis[..position] {
+    for (earlier, gsi) in gsis[..position].iter().enumerate() {
         validate_gsi_key_schema_list(
             input,
             limits,
             std::slice::from_ref(gsi),
             refuse_repeated_key_attribute,
+            null_projections,
         )?;
         validate_index_key_definitions(&gsi.key_schema, &input.attribute_definitions, recorded)?;
+        null_fault(null_projections, IndexList::Global, earlier)?;
         check_projection(&gsi.projection)?;
     }
 
