@@ -36,6 +36,8 @@ mod consistency_shape;
 mod delete_item;
 #[path = "direct/deleting_window.rs"]
 mod deleting_window;
+#[path = "direct/dropped_data_table.rs"]
+mod dropped_data_table;
 #[path = "direct/groups.rs"]
 mod groups;
 #[path = "direct/gsi_worker_pass.rs"]
@@ -133,6 +135,8 @@ mod stream_ownership;
 #[path = "direct/stream_split_record_batch.rs"]
 #[cfg(feature = "test-hooks")]
 mod stream_split_record_batch;
+#[path = "direct/stream_stale_capture.rs"]
+mod stream_stale_capture;
 #[path = "direct/stream_unstored_number.rs"]
 #[cfg(feature = "test-hooks")]
 mod stream_unstored_number;

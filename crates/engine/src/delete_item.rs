@@ -28,6 +28,7 @@ pub async fn handle_delete_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("DeleteItem", &body, &ctx.limits)?;
     // Aggregated, in the measured clause order (2026-08-24, us-east-1: both
     // invalid enums answer "2 validation errors detected", RCC's named clause
     // first, then ReturnValues' bare clause). A member merely disallowed for
@@ -49,7 +50,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
-    let input: DeleteItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: DeleteItemInput = crate::read_single_item_write(body, &["Key"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -83,8 +84,8 @@ pub async fn handle_delete_item(
     // A value of 33 wrappers or more and the numbers in
     // ExpressionAttributeValues follow the mixed-parameter check and precede
     // the other expression checks (measured 2026-10-27 and 2026-12-14). A
-    // value of 32 wrappers is checked after a condition path into a key
-    // attribute.
+    // value of 32 wrappers that only the condition reads is served (measured
+    // 2026-12-19).
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // Values over the size limit come next (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -104,13 +105,15 @@ pub async fn handle_delete_item(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),
@@ -156,25 +159,17 @@ pub async fn handle_delete_item(
     )?;
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
+    // A map or list value over the item size limit follows the key checks and
+    // comes ahead of every condition result (measured 2026-12-24).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
     // A condition path into a key attribute comes after the key checks
-    // (measured 2026-12-12) and before a value of 32 wrappers (measured
-    // 2026-12-14).
+    // (measured 2026-12-12).
     if let Some(ref condition) = condition {
         refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
     }
-    // The nesting-depth limit applies to every ExpressionAttributeValue on the
-    // single-item write paths, condition-only placeholders included: measured
-    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
-    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
-    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
-    // NOT get this check: the same 32-level condition-only value is accepted
-    // inside a transaction on every sub-op shape (also measured).
-    extenddb_core::validation::number::operations::single_write_values_nesting(
-        input
-            .expression_attribute_values
-            .iter()
-            .flat_map(std::collections::HashMap::values),
-    )?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
 

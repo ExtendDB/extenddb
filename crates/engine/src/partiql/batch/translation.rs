@@ -44,8 +44,7 @@ use serde_json::{Map, Value};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
-use extenddb_core::partiql::ast::WhereExpr;
-use extenddb_core::types::{AttributeValue, TableKeyInfo};
+use extenddb_core::types::TableKeyInfo;
 
 use crate::OperationContext;
 use crate::partiql::{SingleRequest, common, write};
@@ -124,19 +123,23 @@ pub(super) async fn translate_write(
         ));
     };
     let refusal = match (&request, stmt) {
-        (Request::Update(parts), Statement::Update(update)) => {
+        // An UPDATE gets the refusal of a path into a key attribute among
+        // its other conditions after the refusals of its `UpdateItem`
+        // request (measured 2026-11-05: `SET pk = 'z'` and a `SET` of an
+        // index key to a value of the wrong type are refused first).
+        (Request::Update(parts), _) => {
             write::update_refusal(&ctx.limits, parts, key_info).map(|refusal| {
                 refusal.or_else(|| {
-                    condition_key_refusal(update.where_clause.as_ref(), key_info, params)
+                    let refusal = parts.condition_key_refusal.clone();
+                    refusal.map(DynamoDbError::ValidationException)
                 })
             })
         }
         (Request::Insert(parts), _) => write::insert_refusal(parts, key_info),
-        (_, Statement::Delete(delete)) => Ok(condition_key_refusal(
-            Some(&delete.where_clause),
-            key_info,
-            params,
-        )),
+        (_, Statement::Delete(delete)) => {
+            let refusal = common::condition_key_refusal(&delete.where_clause, key_info, params);
+            Ok(refusal.map(DynamoDbError::ValidationException))
+        }
         _ => Ok(None),
     };
     match refusal {
@@ -204,23 +207,6 @@ impl Request {
             Self::Insert(_) => Ok(()),
         }
     }
-}
-
-/// The refusal of a write whose WHERE pins its item and reads a path into a
-/// key attribute among its other conditions (see
-/// `common::condition_key_refusal`). An UPDATE gets it after the refusals
-/// of its `UpdateItem` request (measured 2026-11-05: `SET pk = 'z'` and a
-/// `SET` of an index key to a value of the wrong type are refused first).
-fn condition_key_refusal(
-    where_clause: Option<&WhereExpr>,
-    key_info: &TableKeyInfo,
-    params: &[AttributeValue],
-) -> Option<DynamoDbError> {
-    let (Some(pk), sk) = common::key_names(&key_info.key_schema) else {
-        return None;
-    };
-    common::condition_key_refusal(where_clause?, pk, sk, params)
-        .map(DynamoDbError::ValidationException)
 }
 
 #[cfg(test)]

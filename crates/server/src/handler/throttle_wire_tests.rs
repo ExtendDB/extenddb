@@ -55,15 +55,25 @@ fn cache_cfg(name: &'static str) -> extenddb_cache::SwrCacheConfig {
 /// catalog, the stub auth bound to the default account, throttling on, and
 /// `dev_mode` on. Returns the state and the account id the stub answers with,
 /// so the expected ARN can be formed.
-async fn build_state() -> (Arc<AppState>, String) {
-    build_state_on(None).await
+pub(super) async fn build_state() -> (Arc<AppState>, String) {
+    build_state_with(None, stub_auth, None).await
+}
+
+/// The stub auth provider bound to `account_id`: `build_state`'s provider,
+/// and the one for a test that replaces the storage but not the auth.
+pub(super) fn stub_auth(account_id: String) -> Arc<dyn AuthProvider> {
+    Arc::new(StubAuth { account_id })
 }
 
 /// `build_state` with `storage`, when given, in place of the SQLite engine
-/// for the table and item calls. The catalog and the authorization stores
-/// stay on SQLite.
-async fn build_state_on(
+/// for the table and item calls (the catalog and the authorization stores
+/// stay on SQLite), with the auth provider built by `auth` from the
+/// bootstrapped default account id, and with an optional request observer,
+/// for a test that needs its own provider or observer.
+pub(super) async fn build_state_with(
     storage: Option<Arc<dyn extenddb_storage::StorageEngine>>,
+    auth: impl FnOnce(String) -> Arc<dyn AuthProvider>,
+    request_observer: Option<Arc<dyn crate::extensions::RequestObserver>>,
 ) -> (Arc<AppState>, String) {
     let _ = extenddb_storage::set_backend(extenddb_storage_sqlite::backend());
     let config = extenddb_storage_sqlite::SqliteConfig {
@@ -111,9 +121,7 @@ async fn build_state_on(
     let state = Arc::new(AppState {
         storage: engine,
         backup_runtime: Arc::new(extenddb_engine::BackupRuntime::new(1)),
-        auth: Arc::new(StubAuth {
-            account_id: account_id.clone(),
-        }),
+        auth: auth(account_id.clone()),
         throttle,
         limits,
         region: Arc::from("us-east-1"),
@@ -132,12 +140,18 @@ async fn build_state_on(
         table_key_info_cache,
         config_entries: Vec::new(),
         docs_store: None,
+        request_observer,
         admission: crate::registration::Admission::default(),
     });
     (state, account_id)
 }
 
-async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Value) {
+pub(super) async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Value) {
+    call_raw(state, operation, body.to_string()).await
+}
+
+/// `call` with the body sent as the JSON text `body`.
+pub(super) async fn call_raw(state: &Arc<AppState>, operation: &str, body: String) -> (u16, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -145,13 +159,15 @@ async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Valu
             .parse()
             .expect("target header"),
     );
-    let response = super::handle_request(
+    // Boxed: the request future is too large for a test thread's stack in a
+    // debug build once a test holds a few of them.
+    let response = Box::pin(super::handle_request(
         State(state.clone()),
         "/".parse().expect("uri"),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers,
-        Ok(Bytes::from(body.to_string())),
-    )
+        Ok(Bytes::from(body)),
+    ))
     .await;
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -164,7 +180,7 @@ async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Valu
 /// Create `table` with the given billing fields and wait for ACTIVE. No
 /// worker runs in this test, so the CREATING to ACTIVE transition is driven
 /// here.
-async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
+pub(super) async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
     let mut create = json!({
         "TableName": table,
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
@@ -447,8 +463,10 @@ mod failing_store;
 /// carries the table when the batch names one table, and no table when it
 /// names two (measured 2026-12-05 on BatchGetItem). A batch that answers
 /// another error keeps the dimensions it had: a `BatchWriteItem` with one
-/// throttled and one conflicted request answers 503, counts in
-/// `SystemErrors` with no table and records no throttle point. Each row: the
+/// throttled and one transient request answers 503, counts in
+/// `SystemErrors` with no table and records no throttle point. One throttled
+/// and one conflicted request answer the throttle error, as on the service
+/// (measured 2026-12-30). Each row: the
 /// operation, the reason the backend's throttle names, the request, the
 /// status, and the (sum, data points) expected for each metric,
 /// `ThrottledRequests` and `SystemErrors` both for every table and for
@@ -522,6 +540,13 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             "BatchWriteItem",
             table,
             json!({"RequestItems": {"TTT": puts(&["k2", "c1"])}}),
+            400,
+            [z, (1.0, 1), (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"TTT": puts(&["k2", "t1"])}}),
             503,
             [z, z, z, z, z, (1.0, 1), z],
         ),
@@ -533,8 +558,12 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             .failing_storage(
                 "c1",
                 extenddb_storage::error::StorageError::TransactionConflict("held".to_owned()),
+            )
+            .failing_storage(
+                "t1",
+                extenddb_storage::error::StorageError::Transient("lost".to_owned()),
             );
-        let (state, account_id) = build_state_on(Some(Arc::new(store))).await;
+        let (state, account_id) = build_state_with(Some(Arc::new(store)), stub_auth, None).await;
         let (got, body) = call(&state, operation, request).await;
         assert_eq!(got, status, "{operation}: {body}");
         for ((metric, table), want) in [

@@ -168,13 +168,14 @@ class TestNulInNames:
 class TestNulInNestedTableNames:
     """Table names carried inside RequestItems or TransactItems.
 
-    Measured 2026-10-24. For the batch operations the service renders its own
-    dump of the whole RequestItems map inside ``Value '...'`` (a Java-style
-    object dump for BatchWriteItem, the JSON of the map for BatchGetItem), so
-    the value is not compared byte for byte: the sentence from
-    ``at 'requestItems'`` onward is, and the offending key must appear in the
-    value (with the U+0000 normalised, since the BatchGetItem dump carries it as
-    the six characters ``\\u0000``). ExtendDB renders the offending key alone.
+    Measured 2026-10-24 and 2026-12-24. For the batch operations the service
+    quotes the whole RequestItems map inside ``Value '...'`` as compact JSON,
+    which ExtendDB does too for a key outside the pattern (see
+    ``test_batch_map_key_quote.py``). These tests compare the sentence from
+    ``at 'requestItems'`` onward, and the offending key must appear in the
+    value (with the U+0000 normalised, since the value carries it as the six
+    characters ``\\u0000``). A key of a bad length inside the pattern is
+    still quoted alone by the engine (#1056).
     """
 
     @staticmethod
@@ -279,6 +280,7 @@ class TestNulInTableArn:
 
 
 N256 = "n" * 256
+E256 = "\u00e9" * 256
 K256 = "k" * 256
 LEN3 = "Member must have length greater than or equal to 3"
 LEN255 = "Member must have length less than or equal to 255"
@@ -398,6 +400,29 @@ LENGTH_ROWS = [
         f"{_at('ab', 'transactItems.1.member.put.tableName', LEN3)}; "
         f"{_at('bad name', 'transactItems.2.member.delete.tableName', PATTERN)}",
         id="TransactWriteItems-short-and-pattern",
+    ),
+    # Issue #1488, measured 2026-11-18 and 2026-12-28: a name that fails both
+    # constraints lists the pattern clause first in every action.
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[{"Delete": {"TableName": "a*", "Key": _key("c")}}]
+        ),
+        "2 validation errors detected: "
+        f"{_at('a*', 'transactItems.1.member.delete.tableName', PATTERN)}; "
+        f"{_at('a*', 'transactItems.1.member.delete.tableName', LEN3)}",
+        id="TransactWriteItems-pattern-then-short",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[_put("ab", "a"), _put(E256, "b"), _put("b*", "c")]
+        ),
+        "5 validation errors detected: "
+        f"{_at('ab', 'transactItems.1.member.put.tableName', LEN3)}; "
+        f"{_at(E256, 'transactItems.2.member.put.tableName', PATTERN)}; "
+        f"{_at(E256, 'transactItems.2.member.put.tableName', LEN255)}; "
+        f"{_at('b*', 'transactItems.3.member.put.tableName', PATTERN)}; "
+        f"{_at('b*', 'transactItems.3.member.put.tableName', LEN3)}",
+        id="TransactWriteItems-pattern-then-length-in-member-order",
     ),
     pytest.param(
         lambda c, t: c.batch_get_item(RequestItems={"ab": {"Keys": [{"pk": {"S": "a"}}]}}),

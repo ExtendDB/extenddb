@@ -142,7 +142,7 @@ def test_a_contended_request_is_returned_unprocessed_and_the_rest_is_not_resent(
 
     The batch deletes A and puts B, which is held past the deadline. Five
     seconds in, another client puts A again. The batch client keeps the SDK's
-    default retry mode, which resends a whole batch that answered 503. The
+    default retry mode, which resends a whole batch that answered 500 or 503. The
     batch must answer 200 with only the put of B unprocessed, so the delete of
     A is not sent again and the other client's A stays.
     """

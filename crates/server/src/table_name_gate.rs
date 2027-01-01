@@ -20,15 +20,21 @@
 //! - A bare name outside `[a-zA-Z0-9_.-]+`: `Value '<name>' at '<location>'
 //!   failed to satisfy constraint: Member must satisfy regular expression
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
-//!   characters the message lists both clauses, the length first, joined by
+//!   characters, or UTF-16 code units in the operations of `UTF16_LENGTH`,
+//!   the message lists both clauses, the length first, joined by
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
+//!   TransactWriteItems lists the pattern clause first for each member, and
+//!   the faults of each member in request order, up to the first refused
+//!   table ARN (#1487). It skips an own-account ARN whose table segment has a
+//!   bad length, which the service lists as a third fault (measured
+//!   2026-11-18, 2026-12-28 and 2026-12-30).
 //!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
 //!   `tableCreationParameters.tableName`, `exclusiveStartTableName`,
-//!   `indexName` for `Query`, `Scan` and `SearchVectors`, and
+//!   `indexName` for `Query` and `Scan`, and
 //!   `transactItems.<n>.member.<op>.tableName` (1-based, `put`, `get`,
 //!   `delete`, `update`, `conditionCheck`). A name inside the pattern but of a
 //!   bad length is left to the engine handlers, for the reason given in
@@ -40,9 +46,10 @@
 //!   the text of `extenddb_engine::check_index_name_length` and no pattern
 //!   clause, ahead of the `TableName` pattern and ARN checks and after a
 //!   member of the wrong JSON type (measured 2026-12-10). A
-//!   `SearchVectors` request leaves it to the request checks the handler
-//!   runs next, which answer a missing member ahead of it, as the service
-//!   does.
+//!   `SearchVectors` request gets its member bounds and name checks from the
+//!   request checks the handler runs first
+//!   (`extenddb_engine::check_search_vectors_request`), so a request that
+//!   reaches this gate passes them.
 //! - `ListStreams` has its own validator: `TableName must be at least 3
 //!   characters long and at most 255 characters long`, measured for a U+0000
 //!   name, and on 2026-11-04 for a table ARN and for `abc:def`; applied to
@@ -66,10 +73,11 @@
 //!   storage, which binds only the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
-//!   map inside `Value '...'`; the first offending key the parsed map yields
-//!   is rendered alone here, which is the first in request order: this crate
-//!   turns on `serde_json`'s `preserve_order` feature. A key that is an ARN
-//!   takes the ARN constraint list (`arn_gate::MAP_KEYS_ARN`).
+//!   map inside `Value '...'`, as compact JSON (`request_items_quote`). The
+//!   first offending key the parsed map yields decides the sentence, which is
+//!   the first in request order: this crate turns on `serde_json`'s
+//!   `preserve_order` feature. A key that is an ARN takes the ARN constraint
+//!   list (`arn_gate::MAP_KEYS_ARN`).
 //! - ARN-shaped values: see `arn_gate`.
 //! - A RestoreTableFromBackup `TargetTableName` outside the pattern gets the
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
@@ -80,9 +88,12 @@
 //!   `BackupArn` of another account (the cross-account refusal) are answered
 //!   before it (measured on 2026-11-20, 2026-11-21 and 2026-11-25, on
 //!   2026-12-03 for an account that exists, and on 2026-12-10 for
-//!   `VectorIndexOverride` and the entries of the index lists). The kind
-//!   check accepts a `ProvisionedThroughputOverride` list of two integers
-//!   and a `BillingModeOverride` object whose one key is `PROVISIONED` or
+//!   `VectorIndexOverride` and the entries of the index lists), and so are
+//!   the account and the shape of the `BackupArn`
+//!   (`extenddb_engine::check_restore_backup_arn`: an absent or malformed one
+//!   is `Invalid Backup ARN`, measured 2026-11-21). The kind check accepts a
+//!   `ProvisionedThroughputOverride` list of two integers and a
+//!   `BillingModeOverride` object whose one key is `PROVISIONED` or
 //!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
@@ -108,7 +119,9 @@
 //! `ExclusiveStartTableName` and the `ListStreams` `TableName` as names, never
 //! as ARNs; the service model gives each the `TableName` shape. For an ARN in
 //! `ImportTable` it answers with the authorization of
-//! `table/<value as written>` (measured 2026-11-03), and for an ARN in
+//! `table/<value as written>` (measured 2026-11-03), a name the service reads
+//! as a sub-resource path (a table ARN among them) with a denial for every
+//! caller (`authz_resource::sub_resource_name`, #797), and for an ARN in
 //! `SourceTableName` with the pattern sentence at `sourceTableName` for a
 //! caller allowed every action (measured 2026-11-04). So the ARN rules do not
 //! apply in these members: a value that starts with `arn:` and carries no
@@ -118,12 +131,14 @@
 
 use extenddb_core::error::{DynamoDbError, validation_error, validation_errors};
 use extenddb_core::validation::table_name_length::{
-    MAP_KEYS_NAME, length_clause, transact_name_location,
+    MAP_KEYS_NAME, count_clause, length_clause, transact_name_location,
 };
 use serde_json::Value;
 
 use crate::arn_gate::{self, PATTERN, in_pattern};
 use crate::authz_resource::cross_account;
+use crate::authz_resource::sub_resource_name::is_denied_name;
+use crate::request_items_quote;
 
 const LIST_STREAMS_NAME: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
@@ -132,6 +147,27 @@ const LIST_STREAMS_NAME: &str =
 /// beside a pattern fault, and that request is refused whatever the
 /// deployment's bounds.
 const NAME_BOUNDS: (usize, usize) = (3, 255);
+
+/// The operations that count a table name in UTF-16 code units when they
+/// choose its length clause, so a character above U+FFFF counts twice
+/// (measured 2026-11-14 and 2026-11-18, and on 2026-12-24 for the time to
+/// live and backup operations). The gate counts characters for every other
+/// operation. The service counts characters on GetItem and PutItem with
+/// their `Key` or `Item`, Query, Scan and TransactWriteItems (measured
+/// 2026-11-18), on ListTables (measured 2026-11-25), and on DeleteItem and
+/// UpdateItem with their `Key` (measured 2026-12-24).
+const UTF16_LENGTH: [&str; 10] = [
+    "CreateTable",
+    "DeleteTable",
+    "DescribeTable",
+    "UpdateTable",
+    "DescribeTimeToLive",
+    "UpdateTimeToLive",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "CreateBackup",
+    "ListBackups",
+];
 
 /// Refuse a table name outside the service's character pattern, in any field
 /// the operation carries one, before the name is used in any lookup. A
@@ -157,8 +193,20 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // An absent or null list comes ahead of a bad stream ARN
+                // (measured 2026-12-24).
+                // An ARN of another account keeps its earlier answer; the
+                // service denies access before it reads the list (#2817).
+                let foreign = cross_account::find(operation, input, account_id).is_some();
+                if !foreign && arn_gate::check_stream_arn(arn).is_err() {
+                    crate::request_tags::refuse_null_tag_list(operation, input)?;
+                }
                 arn_gate::check_tag_resource_arn(arn, || {
-                    crate::request_tags::validate_request_tags(operation, input)
+                    if foreign {
+                        crate::request_tags::validate_tag_contents(operation, input)
+                    } else {
+                        crate::request_tags::validate_request_tags(operation, input)
+                    }
                 })
             })
         }
@@ -168,6 +216,16 @@ pub(crate) fn check_table_name_chars(
         "DescribeBackup" | "DeleteBackup" => {
             string_member(input, "BackupArn")?;
             with_str(input, "BackupArn", arn_gate::check_backup_arn)
+        }
+        "CreateBackup" => {
+            extenddb_engine::check_create_backup_member_types(input)?;
+            check_name(
+                input.get("TableName"),
+                "tableName",
+                operation,
+                account_id,
+                region,
+            )
         }
         "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
             string_member(input, "TableName")?;
@@ -194,6 +252,14 @@ pub(crate) fn check_table_name_chars(
                 if cross_account::find(operation, input, account_id).is_some() {
                     return Ok(());
                 }
+                // The account and the shape of the `BackupArn` come before the
+                // name, an absent one included (measured on 21 Nov 2026).
+                extenddb_engine::check_restore_backup_arn(input, account_id)?;
+                // The authorization layer denies this name after the backup (see
+                // the ImportTable arm below for the invariant this relies on).
+                if is_denied_name(operation, input) {
+                    return Ok(());
+                }
                 let name = target.and_then(Value::as_str).unwrap_or_default();
                 extenddb_engine::check_restore_table_name(name, "targetTableName", (3, 255))
             })
@@ -210,6 +276,9 @@ pub(crate) fn check_table_name_chars(
         "ExportTableToPointInTime" => with_str(input, "TableArn", |a| {
             arn_gate::check_table_arn_field(operation, a)
         }),
+        // Safe only while `authorize_request` always reaches `denied_name` for
+        // ImportTable and RestoreTableFromBackup: add no early return before it.
+        "ImportTable" if is_denied_name(operation, input) => Ok(()),
         "ImportTable" => check_name_member(
             input
                 .get("TableCreationParameters")
@@ -260,9 +329,9 @@ pub(crate) fn check_table_name_chars(
         "Query" | "Scan" | "SearchVectors" => {
             let index = input.get("IndexName").and_then(Value::as_str);
             if index.is_some_and(|i| extenddb_engine::check_index_name_length(i).is_err()) {
-                // SearchVectors leaves a bad length to its request checks,
-                // which answer a missing or wrong-typed member first, as the
-                // service does, and then this length.
+                // The SearchVectors request checks run ahead of this gate
+                // and refuse a bad length, so this branch and the name checks
+                // below only repeat them for SearchVectors.
                 if operation == "SearchVectors" {
                     return Ok(());
                 }
@@ -358,7 +427,12 @@ fn check_name(
     if in_pattern(name) && !(name.is_empty() && operation == "DescribeTable") {
         return Ok(());
     }
-    Err(bare_name_error(name, location))
+    let utf16 = UTF16_LENGTH.contains(&operation);
+    Err(bare_names_error(
+        &[(name, location.to_owned())],
+        utf16,
+        false,
+    ))
 }
 
 /// A member the service reads as a name (see the module docs): a value
@@ -380,19 +454,30 @@ fn check_name_member(value: Option<&Value>, location: &str) -> Result<(), Dynamo
 /// The service lists every failed constraint of a member in one message, the
 /// length clause before the pattern clause.
 fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
-    bare_names_error(&[(name, location.to_owned())])
+    bare_names_error(&[(name, location.to_owned())], false, false)
 }
 
 /// [`bare_name_error`] for several members, in the order given. A name inside
-/// the pattern contributes its length clause alone.
-fn bare_names_error(names: &[(&str, String)]) -> DynamoDbError {
+/// the pattern contributes its length clause alone. With `pattern_first`, a
+/// name that fails both lists the pattern clause before the length clause, as
+/// TransactWriteItems does (measured 2026-11-18 and 2026-12-28).
+fn bare_names_error(names: &[(&str, String)], utf16: bool, pattern_first: bool) -> DynamoDbError {
     let pattern = pattern_clause();
     let mut faults: Vec<(&str, &str, &str)> = Vec::new();
     for (name, location) in names {
-        if let Some(clause) = length_clause(name, NAME_BOUNDS) {
+        let length = if utf16 {
+            count_clause(name.encode_utf16().count(), NAME_BOUNDS)
+        } else {
+            length_clause(name, NAME_BOUNDS)
+        };
+        let outside = name.is_empty() || !in_pattern(name);
+        if pattern_first && outside {
+            faults.push((name, location, &pattern));
+        }
+        if let Some(clause) = length {
             faults.push((name, location, clause));
         }
-        if name.is_empty() || !in_pattern(name) {
+        if !pattern_first && outside {
             faults.push((name, location, &pattern));
         }
     }
@@ -401,9 +486,9 @@ fn bare_names_error(names: &[(&str, String)]) -> DynamoDbError {
 
 /// A `RequestItems` key outside the pattern, or an ARN key that the ARN rules
 /// refuse. The sentence from `at 'requestItems'` onward is the service's; the
-/// offending key alone is rendered where the service renders the whole map.
-/// The engine handlers give a key of a bad length the same sentence, after
-/// the request is read.
+/// whole map is quoted as the service quotes it. The engine handlers give a
+/// key of a bad length the same sentence, after the request is read, and
+/// quote the key alone (#1056).
 ///
 /// `BatchWriteItem` refuses a `table/` ARN key for its account segment only
 /// when the segment carries U+0000; any other bad account segment is passed on to the
@@ -428,10 +513,23 @@ fn check_request_items_keys(
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
     };
+    // An empty key comes ahead of every other key fault, the enum members and
+    // the projections, with the service's bounds, but after a value the
+    // handler's typed read refuses (measured 2026-12-24). Each empty
+    // BatchGetItem AttributesToGet is listed with it (measured 2026-12-31).
+    if map.contains_key("") && !extenddb_engine::is_serialization_fault(operation, input) {
+        extenddb_core::validation::table_name_length::check_request_items_member_bound(
+            map.iter().map(|(key, entry)| {
+                let list = entry.get("AttributesToGet").and_then(Value::as_array);
+                (
+                    key,
+                    operation == "BatchGetItem" && list.is_some_and(Vec::is_empty),
+                )
+            }),
+            NAME_BOUNDS.1,
+        )?;
+    }
     for key in map.keys() {
-        if key.is_empty() {
-            continue;
-        }
         if key.starts_with("arn:") {
             if arn_gate::length_left_to_engine(key, account_id) {
                 continue;
@@ -451,10 +549,20 @@ fn check_request_items_keys(
                 Some(_) => true,
             };
             if refused {
-                return Err(one_error(key, "requestItems", arn_gate::MAP_KEYS_ARN));
+                return Err(request_items_quote::refusal(
+                    operation,
+                    input,
+                    map,
+                    arn_gate::MAP_KEYS_ARN,
+                ));
             }
         } else if !in_pattern(key) {
-            return Err(one_error(key, "requestItems", MAP_KEYS_NAME));
+            return Err(request_items_quote::refusal(
+                operation,
+                input,
+                map,
+                MAP_KEYS_NAME,
+            ));
         }
     }
     Ok(())
@@ -500,7 +608,11 @@ fn check_transact_items(
                     continue;
                 }
                 if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
-                    return Err(if outside { bare_names_error(&names) } else { e });
+                    return Err(if outside {
+                        bare_names_error(&names, false, list_lengths)
+                    } else {
+                        e
+                    });
                 }
             } else if !in_pattern(name) {
                 if !list_lengths {
@@ -514,32 +626,47 @@ fn check_transact_items(
         }
     }
     if outside {
-        return Err(bare_names_error(&names));
+        return Err(bare_names_error(&names, false, list_lengths));
     }
     Ok(())
 }
 
-/// The names over 1024 characters in the `TransactItems` members `subs`. The
-/// service answers them alone, ahead of a name outside the pattern and an ARN
-/// that the ARN rules refuse (measured 2026-12-03), so they replace the
+/// The names that are empty or over 1024 characters in the `TransactItems`
+/// members `subs`. The service answers them alone, ahead of a name outside the
+/// pattern and an ARN that the ARN rules refuse (measured 2026-12-03 and
+/// 2026-12-24), so they replace the
 /// answer of [`check_transact_items`] when it refuses the request. As there,
 /// the bounds are the service's.
 fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbError> {
-    let items = input.get("TransactItems").and_then(Value::as_array);
     extenddb_core::validation::table_name_length::check_transact_member_bound(
-        items
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .flat_map(|(i, item)| {
-                subs.iter().filter_map(move |sub| {
-                    let name = item.get(sub)?.get("TableName")?.as_str()?;
-                    Some((i, *sub, name))
-                })
-            }),
+        transact_names(input, subs),
         NAME_BOUNDS.1,
     )
 }
+
+/// Each string `TableName` of the `TransactItems` members `subs`, as
+/// `(action index, member, name)`, in action order and then in the order of
+/// `subs`.
+fn transact_names<'a>(
+    input: &'a Value,
+    subs: &'a [&'a str],
+) -> impl Iterator<Item = (usize, &'a str, &'a str)> + 'a {
+    let items = input.get("TransactItems").and_then(Value::as_array);
+    items
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .flat_map(move |(i, item)| {
+            subs.iter().filter_map(move |sub| {
+                let name = item.get(sub)?.get("TableName")?.as_str()?;
+                Some((i, *sub, name))
+            })
+        })
+}
+
+#[cfg(test)]
+#[path = "table_name_gate_empty_tests.rs"]
+mod empty_tests;
 
 #[cfg(test)]
 mod tests {
@@ -549,6 +676,9 @@ mod tests {
     const NUL: &str = "t367\u{0}name";
     const ARN: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/t367\u{0}name";
     const PAT: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+    /// The caller's `BackupArn`: a restore's target name is checked after it.
+    const BACKUP: &str =
+        "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
 
     fn chars(op: &str, input: &Value) -> Result<(), DynamoDbError> {
         check_table_name_chars(op, input, "123456789012", "us-east-1")
@@ -632,7 +762,7 @@ mod tests {
         let cases = [
             (
                 "RestoreTableFromBackup",
-                json!({ "TargetTableName": NUL }),
+                json!({ "TargetTableName": NUL, "BackupArn": BACKUP }),
                 "targetTableName",
             ),
             (
@@ -680,7 +810,11 @@ mod tests {
         );
         // A restore's target name gets the restore's length text first.
         assert_eq!(
-            message("RestoreTableFromBackup", json!({ "TargetTableName": "a*" })).unwrap(),
+            message(
+                "RestoreTableFromBackup",
+                json!({ "TargetTableName": "a*", "BackupArn": BACKUP })
+            )
+            .unwrap(),
             "TableName must be at least 3 characters long and at most 255 characters long"
         );
     }
@@ -765,24 +899,65 @@ mod tests {
                 "exclusiveStartTableName",
             ),
         ];
+        // The other operations do not read `BackupArn`.
         for (op, member, location) in cases {
             for passed in [good, index.as_str(), "arn:aws:s3:::bucket"] {
                 assert!(
-                    message(op, json!({ member: passed })).is_none(),
+                    message(op, json!({ member: passed, "BackupArn": BACKUP })).is_none(),
                     "{op} {passed}"
                 );
             }
+            // A new table name of two pieces is denied by authorization, NUL
+            // included (measured 2026-12-18, #797).
+            let expected = (op != "RestoreTableFromBackup").then(|| one(ARN, location, PAT));
             assert_eq!(
-                message(op, json!({ member: ARN })).as_deref(),
-                Some(one(ARN, location, PAT).as_str()),
+                message(op, json!({ member: ARN, "BackupArn": BACKUP })),
+                expected,
                 "{op}"
             );
         }
         let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
         assert!(message("ImportTable", import(good)).is_none());
+        assert!(message("ImportTable", import(ARN)).is_none());
+    }
+
+    /// A new table name the authorization layer denies to every caller (#797)
+    /// is not refused by the gate, and one it does not deny still is.
+    #[test]
+    fn a_new_table_name_that_authorization_denies_passes_the_gate() {
+        let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
+        let restore = |name: &str| json!({ "TargetTableName": name, "BackupArn": BACKUP });
+        for name in ["a/b", "abc/d/e/f", "abc/d/", "///"] {
+            assert!(message("ImportTable", import(name)).is_none(), "{name}");
+            assert!(
+                message("RestoreTableFromBackup", restore(name)).is_none(),
+                "{name}"
+            );
+            // A bad or absent `BackupArn` is answered before the denial.
+            for backup in [json!("notarn"), Value::Null] {
+                let input = json!({ "TargetTableName": name, "BackupArn": backup });
+                assert_eq!(
+                    message("RestoreTableFromBackup", input).unwrap(),
+                    "Invalid Backup ARN",
+                    "{name}"
+                );
+            }
+        }
+        for name in ["a/b/c", "abc/", "a b"] {
+            assert_eq!(
+                message("ImportTable", import(name)).unwrap(),
+                one(name, "tableCreationParameters.tableName", PAT),
+                "{name}"
+            );
+            assert!(
+                message("RestoreTableFromBackup", restore(name)).is_some(),
+                "{name}"
+            );
+        }
+        // Another operation keeps the pattern answer for a slash name.
         assert_eq!(
-            message("ImportTable", import(ARN)).unwrap(),
-            one(ARN, "tableCreationParameters.tableName", PAT)
+            message("CreateTable", json!({ "TableName": "a/b" })).unwrap(),
+            one("a/b", "tableName", PAT)
         );
     }
 
@@ -916,16 +1091,84 @@ mod tests {
             "Invalid Backup ARN"
         );
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
+            let tagged = json!({
+                "ResourceArn": ARN,
+                "Tags": [{"Key": "k", "Value": "v"}],
+                "TagKeys": ["k"],
+            });
             assert_eq!(
-                message(op, json!({ "ResourceArn": ARN })).unwrap(),
+                message(op, tagged).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
-            assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).unwrap(),
-                "Invalid StreamArn"
-            );
+            // With no tags, the empty list comes first (measured 2026-12-24).
+            if op != "ListTagsOfResource" {
+                assert!(
+                    message(op, json!({ "ResourceArn": ARN }))
+                        .unwrap()
+                        .starts_with("Atleast one Tag")
+                );
+            }
+            let tagged_stream = json!({
+                "ResourceArn": stream,
+                "Tags": [],
+                "TagKeys": [],
+            });
+            assert_eq!(message(op, tagged_stream).unwrap(), "Invalid StreamArn");
+            // An absent list comes ahead of the bad stream ARN (measured
+            // 2026-12-24).
+            let bare = message(op, json!({ "ResourceArn": stream })).unwrap();
+            if op == "ListTagsOfResource" {
+                assert_eq!(bare, "Invalid StreamArn");
+            } else {
+                assert!(bare.contains("Value null at 'tag"), "{op}: {bare}");
+            }
             assert!(message(op, json!({ "ResourceArn": format!("{ARN}/index/i") })).is_none());
             assert!(message(op, json!({})).is_none());
+        }
+    }
+
+    /// A `TagResource` ARN with a bad table segment gets the count of more than
+    /// 50 keys ahead of `Invalid TableArn`, also for a caller the policy would
+    /// deny (measured 2026-12-24 for 51 and 50 keys).
+    #[test]
+    fn tag_resource_counts_the_request_keys_before_a_bad_table_segment() {
+        let tags = |n: usize| -> Value {
+            (0..n)
+                .map(|i| json!({"Key": format!("k{i:02}"), "Value": "v"}))
+                .collect()
+        };
+        assert_eq!(
+            message("TagResource", json!({"ResourceArn": ARN, "Tags": tags(51)})).unwrap(),
+            "Number of Tags exceed the current limit for the provided ResourceArn"
+        );
+        assert_eq!(
+            message("TagResource", json!({"ResourceArn": ARN, "Tags": tags(50)})).unwrap(),
+            format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
+        );
+    }
+
+    /// Another account's ARN keeps the gate's earlier answer for every list
+    /// form (measured 2026-12-27: the service denies access first).
+    #[test]
+    fn a_tag_list_refusal_is_skipped_for_another_accounts_arn() {
+        let foreign = ARN.replace("123456789012", "111111111111");
+        let stream = format!("{foreign}/stream/2026-10-24T00:00:00.000");
+        for op in ["TagResource", "UntagResource"] {
+            let member = if op == "TagResource" {
+                "Tags"
+            } else {
+                "TagKeys"
+            };
+            for list in [None, Some(json!(null)), Some(json!([]))] {
+                let mut table = json!({ "ResourceArn": foreign });
+                let mut strm = json!({ "ResourceArn": stream });
+                if let Some(l) = list {
+                    table[member] = l.clone();
+                    strm[member] = l;
+                }
+                assert!(message(op, table).unwrap().starts_with("Invalid TableArn"));
+                assert_eq!(message(op, strm).unwrap(), "Invalid StreamArn");
+            }
         }
     }
 
@@ -983,19 +1226,50 @@ mod tests {
         }
     }
 
+    /// Measured on DynamoDB on 25 Dec 2026: a `CreateBackup` `TableName` or
+    /// `BackupName` of another JSON type is answered ahead of a name outside
+    /// the pattern and of a table ARN of another account or region.
+    #[test]
+    fn a_create_backup_member_of_another_json_type_is_answered_first() {
+        let number = "NUMBER_VALUE cannot be converted to String";
+        for input in [
+            json!({ "TableName": "a!", "BackupName": 5 }),
+            json!({ "TableName": "", "BackupName": 5 }),
+            json!({ "TableName": format!("{ARN}x"), "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/abc", "BackupName": 5 }),
+            json!({ "TableName": "arn:aws:dynamodb:us-west-9:123456789012:table/abc", "BackupName": 5 }),
+            json!({ "TableName": 5, "BackupName": "a!" }),
+        ] {
+            match chars("CreateBackup", &input) {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, number, "{input}"),
+                other => panic!("{input}: unexpected answer {other:?}"),
+            }
+        }
+        // A string pair is left to the name checks.
+        assert!(matches!(
+            chars(
+                "CreateBackup",
+                &json!({ "TableName": "a!", "BackupName": "bk" })
+            ),
+            Err(DynamoDbError::ValidationException(_))
+        ));
+    }
+
     /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
     /// `VectorIndexOverride` and the entries of the index lists:
     /// with a target name the gate refuses, an override member of another JSON
     /// kind is answered first, and a `BackupArn` of another account is passed
-    /// on to the cross-account refusal. Any other override fault keeps the
-    /// name's answer. Each body has the caller's `BackupArn` unless the row
-    /// gives one. Only the type of a `SerializationException` is checked
-    /// (#1012).
+    /// on to the cross-account refusal. Then the account and the shape of the
+    /// `BackupArn` are answered (a null one stands for an absent one); its id
+    /// is answered after the name. Any other override fault keeps the name's
+    /// answer. Each body has the caller's `BackupArn` unless the row gives
+    /// one. Only the type of a `SerializationException` is checked (#1012).
     #[test]
     fn a_refused_restore_target_name_is_answered_after_the_types_and_the_account() {
         let own =
             "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
         let other = own.replace("123456789012", "111122223333");
+        let invalid = "Invalid Backup ARN";
         let gsi = "GlobalSecondaryIndexOverride";
         let pt = "ProvisionedThroughputOverride";
         let sse = "SSESpecificationOverride";
@@ -1033,6 +1307,24 @@ mod tests {
                 "a*",
                 ser,
             ),
+            (json!({ "BackupArn": null }), "a*", invalid),
+            (json!({ "BackupArn": "x" }), "a*", invalid),
+            (
+                json!({ "BackupArn": own.split("/backup/").next() }),
+                "a*",
+                invalid,
+            ),
+            (
+                json!({ "BackupArn": "arn:aws:s3:::b" }),
+                "a*",
+                "Access is denied",
+            ),
+            (
+                json!({ "BackupArn": own.replace("01700000000000-abcdef12", "bad") }),
+                "a*",
+                len,
+            ),
+            (json!({ "BackupArn": "x" }), "ab", "passed"),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
@@ -1084,7 +1376,9 @@ mod tests {
             let answer = match chars("RestoreTableFromBackup", &input) {
                 Ok(()) => "passed".to_owned(),
                 Err(DynamoDbError::SerializationException(_)) => ser.to_owned(),
-                Err(DynamoDbError::ValidationException(m)) => m,
+                Err(
+                    DynamoDbError::ValidationException(m) | DynamoDbError::AccessDeniedException(m),
+                ) => m,
                 Err(other) => panic!("unexpected error {other:?}"),
             };
             assert_eq!(answer, expected, "{input}");
@@ -1274,14 +1568,22 @@ mod tests {
                     json!({ "RequestItems": { k.as_str(): {} } })
                 )
                 .unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN)
+                one(
+                    &json!({ k.as_str(): {} }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                )
             );
         }
         let k = key("1234\u{0}");
         for op in ["BatchWriteItem", "BatchGetItem"] {
             assert_eq!(
                 message(op, json!({ "RequestItems": { k.as_str(): [] } })).unwrap(),
-                one(&k, "requestItems", arn_gate::MAP_KEYS_ARN),
+                one(
+                    &json!({ k.as_str(): [] }).to_string(),
+                    "requestItems",
+                    arn_gate::MAP_KEYS_ARN
+                ),
                 "{op}"
             );
         }
@@ -1304,7 +1606,11 @@ mod tests {
             for op in ["BatchGetItem", "BatchWriteItem"] {
                 assert_eq!(
                     message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
-                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    one(
+                        &json!({ key: {} }).to_string(),
+                        "requestItems",
+                        arn_gate::MAP_KEYS_ARN
+                    ),
                     "{op} {key}"
                 );
             }
@@ -1314,10 +1620,14 @@ mod tests {
     #[test]
     fn batch_request_items_keys_are_refused_at_request_items() {
         for op in ["BatchWriteItem", "BatchGetItem"] {
+            // The service quoted the two keys in either order (measured 2026-12-24);
+            // the request's order is ExtendDB's choice.
             let m = message(op, json!({ "RequestItems": { "ok": {}, NUL: {} } })).expect("refused");
-            assert_eq!(m, one(NUL, "requestItems", MAP_KEYS_NAME));
+            let whole = json!({ "ok": {}, NUL: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", MAP_KEYS_NAME));
             let m = message(op, json!({ "RequestItems": { ARN: {} } })).expect("refused");
-            assert_eq!(m, one(ARN, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ ARN: {} }).to_string();
+            assert_eq!(m, one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             assert!(message(op, json!({ "RequestItems": { "ok": {} } })).is_none());
             assert!(message(op, json!({ "RequestItems": [] })).is_none());
         }
@@ -1356,7 +1666,8 @@ mod tests {
         ];
         for (row, (account, segment, get_refused, write_refused)) in rows.into_iter().enumerate() {
             let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
-            let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let whole = json!({ key.as_str(): {} }).to_string();
+            let refused = Some(one(&whole, "requestItems", arn_gate::MAP_KEYS_ARN));
             let input = json!({ "RequestItems": { key.as_str(): {} } });
             assert_eq!(
                 message("BatchGetItem", input.clone()),
@@ -1477,6 +1788,110 @@ mod tests {
         );
     }
 
+    /// A TransactWriteItems name that fails both constraints lists the pattern
+    /// clause first, in every action, and TransactWriteItems lists the faults
+    /// of all members in request order (measured 2026-11-18 and 2026-12-28,
+    /// with the members each action requires: without them the service
+    /// answers the null member constraints alone).
+    #[test]
+    fn transact_write_lists_the_pattern_clause_before_the_length_clause() {
+        const SHORT: &str = "Member must have length greater than or equal to 3";
+        const LONG: &str = "Member must have length less than or equal to 255";
+        let at = |v: &str, l: &str, c: &str| {
+            format!("Value '{v}' at '{l}' failed to satisfy constraint: {c}")
+        };
+        let key = json!({ "pk": { "S": "a" } });
+        let action = |sub: &str, name: &str| match sub {
+            "Put" => json!({ "Put": { "TableName": name, "Item": key } }),
+            "Delete" => json!({ "Delete": { "TableName": name, "Key": key } }),
+            "Update" => json!({ "Update": {
+                "TableName": name, "Key": key, "UpdateExpression": "SET v = :v" } }),
+            _ => json!({ "ConditionCheck": {
+                "TableName": name, "Key": key,
+                "ConditionExpression": "attribute_exists(pk)" } }),
+        };
+        let over = format!("{}\u{1F600}", "a".repeat(255));
+        let e256 = "\u{e9}".repeat(256);
+        for (sub, member) in [
+            ("Put", "put"),
+            ("Delete", "delete"),
+            ("Update", "update"),
+            ("ConditionCheck", "conditionCheck"),
+        ] {
+            let loc = format!("transactItems.1.member.{member}.tableName");
+            for (name, length) in [
+                ("a*", SHORT),
+                ("\u{1F600}", SHORT),
+                (over.as_str(), LONG),
+                (e256.as_str(), LONG),
+            ] {
+                let m = message(
+                    "TransactWriteItems",
+                    json!({ "TransactItems": [ action(sub, name) ] }),
+                )
+                .expect("refused");
+                assert_eq!(
+                    m,
+                    format!(
+                        "2 validation errors detected: {}; {}",
+                        at(name, &loc, PAT),
+                        at(name, &loc, length)
+                    ),
+                    "{sub} {name:?}"
+                );
+            }
+        }
+        // A name of a bad length alone before one that fails both.
+        let m = message(
+            "TransactWriteItems",
+            json!({ "TransactItems": [
+                action("Put", "ab"),
+                action("Delete", "a*"),
+                action("Put", "b*"),
+            ] }),
+        )
+        .expect("refused");
+        let loc = |i: u8, op: &str| format!("transactItems.{i}.member.{op}.tableName");
+        assert_eq!(
+            m,
+            format!(
+                "5 validation errors detected: {}; {}; {}; {}; {}",
+                at("ab", &loc(1, "put"), SHORT),
+                at("a*", &loc(2, "delete"), PAT),
+                at("a*", &loc(2, "delete"), SHORT),
+                at("b*", &loc(3, "put"), PAT),
+                at("b*", &loc(3, "put"), SHORT),
+            )
+        );
+        // A table ARN that the ARN rules refuse, after a name that fails both:
+        // the list ends there and keeps the pattern clause first. The service
+        // also lists the ARN's own fault, which this gate leaves out (#1487).
+        let arn = "arn:aws:dynamodb:us-east-1:12:table/abc";
+        let m = message(
+            "TransactWriteItems",
+            json!({ "TransactItems": [ action("Put", "a*"), action("Put", arn) ] }),
+        )
+        .expect("refused");
+        assert_eq!(
+            m,
+            format!(
+                "2 validation errors detected: {}; {}",
+                at("a*", &loc(1, "put"), PAT),
+                at("a*", &loc(1, "put"), SHORT),
+            )
+        );
+        // Every other operation keeps the length clause first.
+        let m = message("DescribeTable", json!({ "TableName": "a*" })).expect("refused");
+        assert_eq!(
+            m,
+            format!(
+                "2 validation errors detected: {}; {}",
+                at("a*", "tableName", SHORT),
+                at("a*", "tableName", PAT)
+            )
+        );
+    }
+
     /// Issue #1056 rows the gate answers (measured 2026-11-13, 2026-11-14 and
     /// 2026-11-18). A name of a bad length alone passes on to the engine, and
     /// every operation but `DescribeTable` passes an empty name on.
@@ -1566,6 +1981,61 @@ mod tests {
             "DescribeTimeToLive",
         ] {
             assert_eq!(message(op, json!({ "TableName": "" })), None, "{op}");
+        }
+    }
+
+    /// Issues #1019 (measured 2026-11-14 and 2026-11-18) and #1128 (measured
+    /// 2026-12-24), with Query and Scan as operations that keep the character
+    /// count. U+1F600 followed by `a` (3 code units) and 127 U+1F600 followed
+    /// by `a` (255 code units) sit on the two bounds, and 254 `a` followed by
+    /// U+1F600 (255 characters) is one code unit over.
+    #[test]
+    fn utf16_operations_count_a_name_in_code_units() {
+        let long = Some("Member must have length less than or equal to 255");
+        // Written out rather than read from `UTF16_LENGTH`, so an operation
+        // dropped from the list fails here.
+        let utf16 = [
+            "CreateTable",
+            "DescribeTable",
+            "DeleteTable",
+            "UpdateTable",
+            "DescribeTimeToLive",
+            "UpdateTimeToLive",
+            "DescribeContinuousBackups",
+            "UpdateContinuousBackups",
+            "CreateBackup",
+            "ListBackups",
+        ];
+        let (emoji, e_acute) = ("\u{1F600}", "\u{e9}");
+        // (operations, name, the clause listed before the pattern clause)
+        let rows = [
+            (&utf16[..], emoji.repeat(2), None),
+            (&utf16[..], format!("{emoji}a"), None),
+            (&utf16[..], format!("a{emoji}"), None),
+            (&utf16[..], format!("{emoji}\u{0}"), None),
+            (&utf16[..], format!("{}a", emoji.repeat(127)), None),
+            (&utf16[..], emoji.repeat(128), long),
+            (&utf16[..], format!("{}{emoji}", "a".repeat(254)), long),
+            (&utf16[..], e_acute.repeat(200), None),
+            (&["Query", "Scan"][..], emoji.repeat(128), None),
+        ];
+        for (ops, name, length) in rows {
+            let expected = match length {
+                Some(clause) => format!(
+                    "2 validation errors detected: Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {clause}; Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {PAT}"
+                ),
+                None => one(&name, "tableName", PAT),
+            };
+            for op in ops {
+                assert_eq!(
+                    message(op, json!({ "TableName": name })).as_deref(),
+                    Some(expected.as_str()),
+                    "{op} {} characters",
+                    name.chars().count()
+                );
+            }
         }
     }
 }

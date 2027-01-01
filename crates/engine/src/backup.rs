@@ -18,19 +18,22 @@
 
 use std::sync::Arc;
 
-use extenddb_core::backup_format::{BackupArn, check_store_prefix_table_name, is_region};
+use extenddb_core::backup_format::{
+    BackupArn, BackupArnParts, check_store_prefix_table_name, is_region,
+};
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
-    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
-    StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, BillingModeSummary, GlobalSecondaryIndexInfo,
+    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
+    SseDescription, StreamSpecification, TableDescription, TableStatus,
 };
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
     BackupKey, BackupRow, BackupStatus, DeleteStart, is_backup_not_found,
 };
 use extenddb_storage::error::StorageError;
+use extenddb_storage::util::BackupArnError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, DataEngine, LegacyBackupReader, MetadataEngine,
     RestoreEngine, RestoreRequest, RestoreSource, RestoreTableOverrides, SnapshotEngine,
@@ -50,22 +53,19 @@ pub use runtime::{
 pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
-    canonical_backup_arn, check_backup_arn, create_backup_table_name, pitr, required_str,
-    storage_err_to_dynamo, table_name_bounds,
+    backup_arn_refusal, canonical_backup_arn, check_partition, create_backup_table_name, pitr,
+    required_str, storage_err_to_dynamo, table_name_bounds,
 };
-use crate::{OperationContext, serialize_output};
+use crate::{OperationContext, is_missing_table, serialize_output};
 
 /// Resolve the `BackupArn` field to the ARNs the engine tries, in order.
 ///
-/// Order, matching the service (measured on DynamoDB):
-/// a missing member is a `ValidationException`; a string that is not a backup
-/// ARN (see [`check_backup_arn`]) is a `ValidationException` with the
-/// service's text for its class; one in a partition other than `aws` is a
-/// `ValidationException` too; a well-formed ARN naming another account is an
-/// `AccessDeniedException`, not reported as absent, because the service
-/// authorizes on the ARN's account before resolving the backup. A caller can
-/// therefore tell "my backup does not exist" (`BackupNotFoundException`, from
-/// the backend) from "that ARN belongs to another account".
+/// The checks and their order are [`backup_arn_member`]'s. An ARN naming
+/// another account is an `AccessDeniedException`, not reported as absent,
+/// because the service authorizes on the ARN's account before resolving the
+/// backup. A caller can therefore tell "my backup does not exist"
+/// (`BackupNotFoundException`, from the backend) from "that ARN belongs to
+/// another account".
 ///
 /// The service ignores one trailing line terminator and resolves an ARN
 /// naming another region of the caller's account (measured on DynamoDB). The
@@ -84,23 +84,58 @@ fn backup_arn_field(
     account_id: &str,
     region: &str,
 ) -> Result<BackupArnSpellings, DynamoDbError> {
+    let parts = backup_arn_member(body, account_id)??;
+    Ok(BackupArnSpellings::new(&parts, region))
+}
+
+/// `BackupArn` checked in the service's order (measured on DynamoDB in
+/// us-east-1 on 21 Nov 2026), an absent member as an empty one. The outer
+/// error is what a restore answers before its `TargetTableName`: an ARN whose
+/// account field is not the caller's, an empty one included, is
+/// `AccessDeniedException` whatever the rest of it, and a string
+/// [`BackupArnError::Invalid`] refuses is `Invalid Backup ARN`. The inner
+/// result is answered after the name: `BackupNotFoundException` for the
+/// service's id shape in upper-case hex in this server's partition, which no
+/// build issues, or the rest of [`crate::backup_requests::check_backup_arn`].
+fn backup_arn_member<'a>(
+    body: &'a Value,
+    account_id: &str,
+) -> Result<Result<BackupArnParts<'a>, DynamoDbError>, DynamoDbError> {
     let backup_arn = body
         .get("BackupArn")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            DynamoDbError::ValidationException(
-                "1 validation error detected: Value null at 'backupArn' \
-                 failed to satisfy constraint: Member must not be null"
-                    .to_owned(),
-            )
-        })?;
-    let parts = check_backup_arn(backup_arn)?;
-    if parts.account_id != account_id {
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let trimmed = extenddb_core::backup_format::trim_backup_arn(backup_arn);
+    let fields = extenddb_core::arn::fields(trimmed);
+    if fields.is_some_and(|f| f.account != account_id) {
         return Err(DynamoDbError::AccessDeniedException(
             "Access is denied".to_owned(),
         ));
     }
-    Ok(BackupArnSpellings::new(&parts, region))
+    Ok(match extenddb_storage::util::check_backup_arn(backup_arn) {
+        Err(e @ BackupArnError::Invalid) => return Err(backup_arn_refusal(e)),
+        // In another partition the service answers the upper-case id as not
+        // valid (measured on DynamoDB in us-east-1 on 25 Nov 2026 for `aws-cn`).
+        Err(BackupArnError::Id)
+            if fields.is_some_and(|f| f.partition == extenddb_storage::util::ARN_PARTITION)
+                && extenddb_storage::util::backup_id_epoch_millis(
+                    &trimmed.to_ascii_lowercase(),
+                )
+                .is_some() =>
+        {
+            // Named as the request wrote it, as `named_as_requested` does.
+            Err(backup_not_found(backup_arn))
+        }
+        checked => checked
+            .map_err(backup_arn_refusal)
+            .and_then(check_partition),
+    })
+}
+
+/// The `BackupArn` answers a restore gives before its `TargetTableName`
+/// ([`backup_arn_member`]). Reads no storage.
+pub fn check_restore_backup_arn(body: &Value, account_id: &str) -> Result<(), DynamoDbError> {
+    backup_arn_member(body, account_id).map(drop)
 }
 
 /// The spellings of one `BackupArn` the engine looks a backup up under:
@@ -506,7 +541,7 @@ fn check_store_prefix_fits(
 /// backend's payload, which differs by backend.
 fn create_backup_storage_err_to_dynamo(e: StorageError, table_name: &str) -> DynamoDbError {
     match e {
-        StorageError::TableNotFound(_) | StorageError::TableNotActive(_) => {
+        e if is_missing_table(&e) || matches!(e, StorageError::TableNotActive(_)) => {
             DynamoDbError::TableNotFoundException(format!("Table not found: {table_name}"))
         }
         other => storage_err_to_dynamo(other),
@@ -895,7 +930,10 @@ async fn delete_catalog_backup<S: BackupCatalog + ?Sized>(
             return Err(refusal);
         }
         if let StoreProblem::Catalog(e) = &problem {
-            tracing::error!("DeleteBackup {arn_text}: the catalog id could not be read: {e}");
+            log_storage_fault!(
+                e,
+                "DeleteBackup {arn_text}: the catalog id could not be read"
+            );
             return Err(DynamoDbError::InternalServerError(
                 "Internal server error".to_owned(),
             ));
@@ -1211,7 +1249,7 @@ pub(crate) async fn handle_restore_table_from_backup(
 /// drops only the wait, so the restore is not cancelled part-way. Without
 /// this, a disconnect while the backup was being read (step 4 below) dropped
 /// the request before the backend registered the restore, and no restore ran.
-async fn restore_table_from_backup_detached<S, F, Fut>(
+pub(crate) async fn restore_table_from_backup_detached<S, F, Fut>(
     storage: Arc<S>,
     runtime: Arc<BackupRuntime>,
     account_id: Arc<str>,
@@ -1233,13 +1271,21 @@ where
     F: FnOnce(Arc<str>, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    tokio::spawn(async move {
-        let (target_table_name, response) =
-            restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
-                .await?;
-        after(account_id, target_table_name).await;
-        Ok(response)
-    })
+    // The restore runs in a task of its own so a client disconnect does not
+    // cancel it part-way. A spawned task does not inherit the request scope,
+    // so it is carried across by hand: the task's fault lines then name the
+    // request id the client received.
+    let scope = extenddb_storage::request_scope::current();
+    tokio::spawn(extenddb_storage::request_scope::with_scope_opt(
+        scope,
+        async move {
+            let (target_table_name, response) =
+                restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
+                    .await?;
+            after(account_id, target_table_name).await;
+            Ok(response)
+        },
+    ))
     .await
     .map_err(|e| {
         tracing::error!("RestoreTableFromBackup task failed: {e}");
@@ -1249,12 +1295,12 @@ where
 
 /// One restore, returning the target name and the response body. Steps, in
 /// order: (1) parse the overrides and check their shape, with no storage
-/// read; (2) check `BackupArn`: missing or malformed is a
-/// `ValidationException`, another account's is an `AccessDeniedException`;
-/// (3) check `TargetTableName`'s syntax, then the `IndexName` of each index
-/// override ([`overrides::IndexOverrides::check_index_names`]); (4) read the
-/// backup: the catalog index's row first ([`check_catalog_row_status`]: a
-/// CREATING row is `BackupInUseException`, a DELETING, DELETED or FAILED row
+/// read; (2) check `BackupArn`'s account and shape ([`backup_arn_member`]);
+/// (3) check `TargetTableName`'s syntax, then the rest of the `BackupArn`
+/// checks, then the `IndexName` of each index override
+/// ([`overrides::IndexOverrides::check_index_names`]); (4) read the backup:
+/// the catalog index's row first ([`check_catalog_row_status`]: a CREATING
+/// row is `BackupInUseException`, a DELETING, DELETED or FAILED row
 /// `BackupNotFoundException`), else the legacy reader's restore source, a
 /// missing backup being `BackupNotFoundException` whatever the target
 /// name's state; (5) check the target name under the account through
@@ -1313,14 +1359,25 @@ where
 {
     // 1. The overrides, parsed and shape-checked: no storage I/O, so a
     // malformed request is refused before a missing backup can take
-    // precedence over the request's own error.
-    let overrides = parse_restore_table_overrides(body)?;
-    validate_override_shape(&overrides)?;
-    let index_overrides = overrides::IndexOverrides::parse(body)?;
+    // precedence over the request's own error. An enum value outside its set
+    // is answered in step 3, so the parse reads a valid value in its place.
+    let mut checked = body.clone();
+    let enum_faults = crate::nested_enums::EnumFaults::restore_overrides(&mut checked)?;
+    let body = &checked;
+    // With a record, the parse's faults wait behind it: the record answers
+    // first, and the service skips a null override entry the parse refuses
+    // (measured 2026-12-25: `[null, entry]` answers the entry's clause).
+    let mut overrides = parse_restore_table_overrides(body);
+    let mut index_overrides = overrides::IndexOverrides::parse(body);
+    if enum_faults.is_empty() {
+        overrides = Ok(overrides?);
+        index_overrides = Ok(index_overrides?);
+    }
 
-    // 2. The ARN before the target name: the service checks the ARN's account
-    // first (measured on DynamoDB with two invalid inputs).
-    let backup_arn = backup_arn_field(body, account_id, region)?;
+    // 2. The ARN's account and shape before the target name, its partition,
+    // service, region and id after (measured on DynamoDB on 21 Nov and
+    // 19 Dec 2026; `backup_arn_member`).
+    let backup_arn = backup_arn_member(body, account_id)?;
 
     // 3. The names' syntax, before the backup is read: the target name with
     // the restore's checks, not CreateTable's, then each index override's
@@ -1332,6 +1389,12 @@ where
         "targetTableName",
         table_name_bounds(limits),
     )?;
+    enum_faults.check()?;
+    let (overrides, index_overrides) = (overrides?, index_overrides?);
+    let backup_arn = BackupArnSpellings::new(&backup_arn?, region);
+    // A PROVISIONED override without throughput answers after the member
+    // faults and the backup ARN checks (measured 2026-12-25).
+    validate_override_shape(&overrides)?;
     index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
@@ -1399,7 +1462,6 @@ where
     // rules `validate_recorded_table` names, which earlier releases did not
     // apply, so a table CreateTable or UpdateTable accepted restores.
     extenddb_core::validation::validate_recorded_table(&input, limits)?;
-    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above
     // needs no slot, and the request holds nothing while it waits for one.
@@ -1441,7 +1503,7 @@ where
         Err(e) => return Err(restore_storage_err_to_dynamo(e)),
     };
 
-    let response = restore_response(desc, &RestoreSource::from(&source), on_demand)?;
+    let response = restore_response(desc, &RestoreSource::from(&source))?;
     Ok((target_table_name.to_owned(), response))
 }
 
@@ -1574,7 +1636,7 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
                 None => StorageError::TableAlreadyExists(target_table_name.to_owned()),
             }))
         }
-        Err(StorageError::TableNotFound(_)) => Ok(()),
+        Err(e) if is_missing_table(&e) => Ok(()),
         Err(e) => Err(storage_err_to_dynamo(e)),
     }
 }
@@ -1587,15 +1649,26 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
 /// GSI and each vector index (the vector index measured on 2026-12-12), and
-/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
-/// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
-/// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
-/// ground-truth runs of 2026-08-24).
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`
+/// and `TableThroughputModeSummary` (all measured on DynamoDB;
+/// `SourceBackupArn` and `RestoreInProgress` also by the ground-truth runs of
+/// 2026-08-24). It sends `BillingModeSummary` with the target's mode in both
+/// modes. A PROVISIONED target carries `NumberOfDecreasesToday` 0 in the
+/// `ProvisionedThroughput` of the table and of each GSI; an on-demand target
+/// carries it in neither (measured in us-east-1 on 2026-12-24, two restores
+/// each of a PROVISIONED and an on-demand backup, with and without a
+/// `BillingModeOverride`).
 fn restore_response(
     mut desc: TableDescription,
     source: &RestoreSource,
-    on_demand: bool,
 ) -> Result<Value, DynamoDbError> {
+    // The mode is the target's as the backend describes it (every backend
+    // gives an on-demand table a PAY_PER_REQUEST summary), not the request's:
+    // a retry that meets a registration in flight may carry another override.
+    let on_demand = desc
+        .billing_mode_summary
+        .as_ref()
+        .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
     desc.table_status = TableStatus::Creating;
     if on_demand {
         // Backends may retain catalog capacity fields while creating an
@@ -1611,9 +1684,15 @@ fn restore_response(
         restore_date_time: source.backup_creation_date_time,
         restore_in_progress: true,
     });
-    if let Some(summary) = desc.billing_mode_summary.as_mut() {
-        summary.last_update_to_pay_per_request_date_time = None;
-    }
+    // Backends describe a PROVISIONED table with no summary.
+    desc.billing_mode_summary = Some(BillingModeSummary {
+        billing_mode: if on_demand {
+            BillingMode::PayPerRequest
+        } else {
+            BillingMode::Provisioned
+        },
+        last_update_to_pay_per_request_date_time: None,
+    });
 
     // The readiness invariant is applied on every path that hands a
     // description to a client: a legacy restore's target has no vector
@@ -1625,21 +1704,28 @@ fn restore_response(
     desc.prepare_for_response();
 
     let mut out = serialize_output(&json!({ "TableDescription": desc }))?;
-    // Members the service omits from this response (measured on DynamoDB):
-    // the table's DeletionProtectionEnabled and its ProvisionedThroughput's
-    // NumberOfDecreasesToday. DescribeTable reports both. A GSI's
-    // NumberOfDecreasesToday is kept; what the service sends there was not
-    // measured.
+    // Members the service omits from this response.
     if let Some(td) = out
         .get_mut("TableDescription")
         .and_then(Value::as_object_mut)
     {
         td.remove("DeletionProtectionEnabled");
-        if let Some(pt) = td
-            .get_mut("ProvisionedThroughput")
-            .and_then(Value::as_object_mut)
-        {
-            pt.remove("NumberOfDecreasesToday");
+        td.remove("TableThroughputModeSummary");
+        if on_demand {
+            let strip = |pt: Option<&mut Value>| {
+                if let Some(pt) = pt.and_then(Value::as_object_mut) {
+                    pt.remove("NumberOfDecreasesToday");
+                }
+            };
+            strip(td.get_mut("ProvisionedThroughput"));
+            for gsi in td
+                .get_mut("GlobalSecondaryIndexes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                strip(gsi.get_mut("ProvisionedThroughput"));
+            }
         }
     }
     crate::describe_table::remove_index_status(

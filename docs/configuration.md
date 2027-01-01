@@ -13,7 +13,7 @@ The keys below are static: a change takes effect at the next server start. Setti
 
 ## Top-level keys
 
-These keys sit at the top level and must appear before the first [section] header of the file. A top-level key placed after a header lands inside that section. Every section except [storage] and the sections of the other backends then refuses to start the server with "unknown field" and the key named. [storage] reads only `backend` and the section of the binary's own backend, and drops any other key without an error. A binary does not read the sections of the other backends.
+These keys sit at the top level and must appear before the first [section] header of the file. A top-level key placed after a header lands inside that section. Every section except the sections of the other backends then refuses to start the server with "unknown field" and the key named; [storage] refuses it with "unknown key". A binary does not read the sections of the other backends.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -50,7 +50,7 @@ Transport Layer Security (TLS) is mandatory. `extenddb init` generates a self-si
 
 ## `[storage]`
 
-Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
+Each ExtendDB binary contains exactly one storage backend and reads the [storage.&lt;backend&gt;] section with that backend's name. The other [storage.\*] sections are ignored, so one file can carry all four. Any key or table under [storage] other than `backend` and the four backend sections, such as [storage.tls] written for [storage.cassandra.tls], is refused with "unknown key" and the key named. ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -153,7 +153,7 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_partition_key_size_bytes` | `2048` | Maximum size of a partition key value in bytes. |
 | `max_sort_key_size_bytes` | `1024` | Maximum size of a sort key value in bytes. |
 | `max_tables_per_account` | `2500` | Shown on the console settings page. CreateTable and ImportTable refuse a new table with LimitExceededException when the account already holds this many tables. RestoreTableFromBackup does not check it. |
-| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. |
+| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. CreateTable and an UpdateTable GSI Create count the table's vector indexes in it too. A restore counts only the GSIs, and an UpdateTable vector index Create is not checked against it. |
 | `max_lsis_per_table` | `5` | Maximum number of local secondary indexes per table. |
 | `list_tables_max_per_page` | `100` | Largest Limit value ListTables accepts, and its page size when Limit is absent. |
 | `max_table_name_length` | `255` | Maximum length of a table name in characters. |

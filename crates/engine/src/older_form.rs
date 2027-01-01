@@ -11,7 +11,7 @@ use std::iter::once;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::serde_helpers::check_types;
+use extenddb_core::serde_helpers::check_written_types;
 use extenddb_core::types::{
     AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput, UpdateItemInput,
     decode_padded_base64,
@@ -25,6 +25,7 @@ use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::query_key_values::reads_as_boolean;
 use crate::request_limits::Found;
 
 /// A member that the older form checks, or the members of the entries of a
@@ -109,9 +110,9 @@ pub(crate) const COMPARISON_OPERATORS: &[&str] = &[
     "CONTAINS",
 ];
 
-/// The values of an `AttributeUpdates` entry's `Action`, in the order of
-/// this form.
-const UPDATE_ACTIONS: &[&str] = &["ADD", "DELETE", "PUT"];
+/// The values of an `AttributeUpdates` entry's `Action`, in the order that
+/// both forms list them.
+pub(crate) const UPDATE_ACTIONS: &[&str] = &["ADD", "DELETE", "PUT"];
 
 /// The members whose value the typed read refuses when it is outside the
 /// member's value set.
@@ -124,6 +125,21 @@ const ENUM_MEMBERS: &[&str] = &[
 ];
 
 const TABLE_NAME: &str = "tableName";
+
+/// How a `B` text or a `BS` member is decoded.
+pub(crate) type Decode = fn(&str) -> Result<Vec<u8>, String>;
+
+/// The members beside `Item` or `Key` whose attribute values the type walk
+/// reads through [`value_fault`].
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Walk {
+    /// None: `GetItem`.
+    Key,
+    /// `ExpressionAttributeValues` and `Expected`: `PutItem` and `DeleteItem`.
+    Conditions,
+    /// Those and `AttributeUpdates`: `UpdateItem`.
+    Updates,
+}
 
 /// Check the members of a `PutItem`, `UpdateItem` or `DeleteItem` body that
 /// the service reads in its older form. Any other operation passes.
@@ -229,9 +245,13 @@ pub fn check_older_form_members(
     });
     if answer.is_err() {
         let fault = match operation {
-            "PutItem" => type_fault::<PutItemInput>(body, "Item", false),
-            "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key", true),
-            _ => type_fault::<DeleteItemInput>(body, "Key", false),
+            "PutItem" => {
+                type_fault::<PutItemInput>(body, "Item", Walk::Conditions, decode_padded_base64)
+            }
+            "UpdateItem" => {
+                type_fault::<UpdateItemInput>(body, "Key", Walk::Updates, decode_padded_base64)
+            }
+            _ => type_fault::<DeleteItemInput>(body, "Key", Walk::Conditions, decode_padded_base64),
         };
         if let Some(fault) = fault {
             return Err(fault);
@@ -268,10 +288,11 @@ fn entries(
 /// type. The service gives that exception ahead of the member faults (measured
 /// 2026-12-17 for a number or a string in place of a string or a map, at the
 /// top level and in an attribute value, and for a `B` value that does not
-/// decode). With `updates` (`UpdateItem`), the entries of `AttributeUpdates`
-/// are read too. The other two operations have no such member, and the
-/// service lists the member faults beside it (measured 2026-12-17 on
-/// `DeleteItem` and `PutItem` for an `Action` of 5).
+/// decode). `walk` names the members read through [`value_fault`] beside
+/// `values`. With [`Walk::Updates`] (`UpdateItem`), the entries of
+/// `AttributeUpdates` are read too. `PutItem` and `DeleteItem` have no such
+/// member, and the service lists the member faults beside it (measured
+/// 2026-12-17 on `DeleteItem` and `PutItem` for an `Action` of 5).
 ///
 /// The read takes one member at a time from the parsed body, and the
 /// attribute values of a member through [`value_fault`], so it holds the
@@ -279,11 +300,13 @@ fn entries(
 /// check lists are left out when they are strings, and a null member is left
 /// out, as a missing one is. A `TableName`, `Item` or `Key` that the member
 /// read needs is an empty one.
-fn type_fault<T: DeserializeOwned>(
+pub(crate) fn type_fault<T: DeserializeOwned>(
     body: &Value,
     values: &str,
-    updates: bool,
+    walk: Walk,
+    decode: Decode,
 ) -> Option<DynamoDbError> {
+    let conditions = walk != Walk::Key;
     let name = Value::String(String::new());
     let empty = Value::Object(Map::new());
     let fillers = [("TableName", &name), ("Item", &empty), ("Key", &empty)];
@@ -291,13 +314,18 @@ fn type_fault<T: DeserializeOwned>(
         let member = member.as_str();
         match (member, value.as_object()) {
             _ if value.is_null() || (ENUM_MEMBERS.contains(&member) && value.is_string()) => None,
-            (_, Some(map)) if member == values || member == "ExpressionAttributeValues" => {
-                map.values().find_map(value_fault)
+            ("ConsistentRead", _) if value.as_str().is_some_and(reads_as_boolean) => None,
+            (_, Some(map))
+                if member == values || (conditions && member == "ExpressionAttributeValues") =>
+            {
+                map.values().find_map(|value| value_fault(value, decode))
             }
-            ("Expected", Some(map)) => map.values().find_map(entry_fault::<ExpectedAttributeValue>),
-            ("AttributeUpdates", Some(map)) if updates => {
-                map.values().find_map(entry_fault::<AttributeValueUpdate>)
-            }
+            ("Expected", Some(map)) if conditions => map
+                .values()
+                .find_map(|entry| entry_fault::<ExpectedAttributeValue>(entry, decode)),
+            ("AttributeUpdates", Some(map)) if walk == Walk::Updates => map
+                .values()
+                .find_map(|entry| entry_fault::<AttributeValueUpdate>(entry, decode)),
             _ => {
                 let others = fillers.into_iter().filter(|(filler, _)| *filler != member);
                 read_fault::<T>(MapDeserializer::new(once((member, value)).chain(others)))
@@ -317,22 +345,26 @@ fn read_fault<'de, T: Deserialize<'de>>(
         .filter(|fault| matches!(fault, DynamoDbError::SerializationException(_)))
 }
 
-/// The `SerializationException` of [`check_types`] for the attribute value
-/// `value`, or `None`. It decodes a `B` text or `BS` member with its `=`
-/// padding, as for a `PartiQL` parameter: the service refuses `YQ` and `YQ=`
-/// in this form (measured 2026-12-17). It finds a payload of the wrong JSON
+/// The `SerializationException` of [`check_written_types`] for the attribute value
+/// `value`, or `None`. It decodes a `B` text or `BS` member with `decode`.
+/// The older form decodes it with its `=` padding, as for a `PartiQL`
+/// parameter: the service refuses `YQ` and `YQ=` in that form (measured
+/// 2026-12-17). It finds a payload of the wrong JSON
 /// type anywhere in `value`, the first in the order of the body. It reads a
 /// null `value`, a null value of an `M` and a null item of an `L` as no
 /// fault, and a type descriptor with a null payload as absent, and passes
 /// over a type descriptor that it does not know. The service lists the
 /// member faults beside these, and gives the exception for a payload of the
 /// wrong JSON type before or after them in one value, in a list, in a set,
-/// or two maps deep (measured 2026-12-17).
-fn value_fault(value: &Value) -> Option<DynamoDbError> {
+/// or two maps deep (measured 2026-12-17). A `BOOL` or `NULL` text that
+/// reads as a boolean ([`reads_as_boolean`]) is no fault, at any depth and
+/// beside a valid or refused name and in the older form (measured
+/// 2026-12-24). It reads the value in place, with no copy.
+fn value_fault(value: &Value, decode: Decode) -> Option<DynamoDbError> {
     if value.is_null() {
         return None;
     }
-    check_types(value, decode_padded_base64)
+    check_written_types(value, decode)
         .err()
         .map(crate::serialization_exception)
 }
@@ -341,8 +373,9 @@ fn value_fault(value: &Value) -> Option<DynamoDbError> {
 /// `AttributeUpdates` read as `E`, or `None`. Its `Value` and each item of its
 /// `AttributeValueList` go through [`value_fault`], and each other field is
 /// read alone. A null entry or field is left out, as a missing one is
-/// (measured 2026-12-17).
-fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
+/// (measured 2026-12-17), and so is an `Exists` text that reads as a boolean
+/// (measured 2026-12-24).
+fn entry_fault<E: DeserializeOwned>(entry: &Value, decode: Decode) -> Option<DynamoDbError> {
     if entry.is_null() {
         return None;
     }
@@ -353,8 +386,11 @@ fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
         .iter()
         .find_map(|(field, value)| match (field.as_str(), value) {
             (_, Value::Null) => None,
-            ("Value", value) => value_fault(value),
-            ("AttributeValueList", Value::Array(list)) => list.iter().find_map(value_fault),
+            ("Exists", Value::String(text)) if reads_as_boolean(text) => None,
+            ("Value", value) => value_fault(value, decode),
+            ("AttributeValueList", Value::Array(list)) => {
+                list.iter().find_map(|value| value_fault(value, decode))
+            }
             (field, value) => read_fault::<E>(MapDeserializer::new(once((field, value)))),
         })
 }

@@ -55,6 +55,7 @@ pub(crate) async fn handle_update_item_with(
     finished_item_sizing: bool,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("UpdateItem", &body, &ctx.limits)?;
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
     // aggregate all of theirs. Measured 2026-08-24 (us-east-1): ReturnValues
@@ -76,7 +77,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput = crate::read_single_item_write(body, &["Key", "AttributeUpdates"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -191,10 +192,22 @@ pub(crate) async fn handle_update_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input.expected.as_ref().map_or(0, HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
+
+    // An `AttributeUpdates` value nested past the limit comes ahead of an
+    // `Expected` field fault and of the table lookup (measured 2026-12-31: a
+    // PUT of 33 or 62 maps beside `{"Exists": true}` gets the nesting text on
+    // a table that does not exist). The `Key` depth of #2499 stays after.
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::number::operations::single_write_values_nesting(
+            updates.values().filter_map(|u| u.value.as_ref()),
+        )?;
+    }
 
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
@@ -218,8 +231,14 @@ pub(crate) async fn handle_update_item_with(
     // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
-        crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
-            .map_err(single_item_write_prefix)?
+        // `finished_item_sizing` is set for a PartiQL `UPDATE` alone.
+        crate::expression_helpers::parse_update_expr_checked(
+            update_expr,
+            &maps,
+            &ctx.limits,
+            finished_item_sizing,
+        )
+        .map_err(single_item_write_prefix)?
     } else {
         Vec::new()
     };
@@ -256,6 +275,12 @@ pub(crate) async fn handle_update_item_with(
     )?;
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
+    // A map or list value over the item size limit follows the key checks and
+    // comes ahead of every condition result (measured 2026-12-24).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
 
     // Most vector and search-schema validation happens in storage via
     // `expression::apply_update_validated` once the actions are evaluated
@@ -322,20 +347,18 @@ pub(crate) async fn handle_update_item_with(
         return Err(refusal);
     }
 
-    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
-    // ExpressionAttributeValue, condition-only placeholders included: a
-    // 32-level value referenced solely by a ConditionExpression answers the
-    // nesting ValidationException rather than evaluating the condition.
-    // An earlier measurement had condition-only values exempt, and some
-    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
-    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
-    // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally. A value of 33 wrappers or more is refused ahead of
-    // the table lookup (`update_item_values`). Beside a path into a key
-    // attribute, a value of 32 wrappers answers the path (measured
+    // A value of 32 wrappers that a SET names is refused with a shorter text
+    // than a value of 33 wrappers or more gets ahead of the table lookup
+    // (`update_item_values`), as the service refuses one that a SET stores.
+    // The service serves an `if_not_exists` operand that the item does not
+    // take, which this check refuses (#813). A value of 32 wrappers that only
+    // the condition reads is served (measured 2026-12-19). Beside a path into
+    // a key attribute, a value of 32 wrappers answers the path (measured
     // 2026-12-14).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
+    if crate::transact_write_helpers::set_values_past_the_item_limit(&actions, &maps) {
+        return Err(DynamoDbError::ValidationException(
+            crate::transact_write_helpers::STORED_VALUE_NESTING_MESSAGE.to_owned(),
+        ));
     }
 
     let return_old = matches!(
@@ -623,7 +646,8 @@ fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }

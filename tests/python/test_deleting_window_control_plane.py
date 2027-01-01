@@ -16,7 +16,7 @@ answers ``ResourceNotFoundException`` while ``DescribeTable`` still reads
 after ``DeleteTable``. ExtendDB serves them for the whole window.
 
 ``TagResource`` and ``UntagResource`` on the table ARN answer that same
-sentence in the window and ``ListTagsOfResource`` is served with the tags; on
+sentence in the window when they change a tag (a call that changes none is served with 200), and ``ListTagsOfResource`` is served with the tags; on
 the table's stream ARN all three are served (measured 2026-10-26). The
 table-ARN answers hold for the first 0.6 to 2.3 s after ``DeleteTable``
 returns; after that the service answers all three with
@@ -104,7 +104,12 @@ def _skip_unless_window_can_be_held(dynamodb_client, name: str) -> None:
 
 
 def _open_window(
-    dynamodb_client, is_extenddb: bool, name: str, with_index: bool = False, stream: bool = False
+    dynamodb_client,
+    is_extenddb: bool,
+    name: str,
+    with_index: bool = False,
+    stream: bool = False,
+    tags: list | None = None,
 ) -> _HeldLock | None:
     """Create the table (with a GSI ``gsi1`` on ``gk`` when ``with_index``, with a
     stream when ``stream`` is set) and, on ExtendDB, hold the lock that keeps it
@@ -122,6 +127,8 @@ def _open_window(
         ]
     if stream:
         extra["StreamSpecification"] = {"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"}
+    if tags:
+        extra["Tags"] = tags
     dynamodb_client.create_table(
         TableName=name,
         AttributeDefinitions=attributes,
@@ -216,6 +223,70 @@ class TestDeletingWindowControlPlane:
             assert_validation(exc.value, "One or more parameter values were invalid")
             with pytest.raises(ClientError) as exc:
                 dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["k1"])
+            _assert_in_use(exc.value, name)
+            listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
+            assert listed == [{"Key": "k1", "Value": "v1"}]
+        finally:
+            if lock is not None:
+                lock.release()
+            if not deleted:
+                _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
+    def test_tag_count_comes_before_being_deleted(self, dynamodb_client, is_extenddb):
+        """A TagResource that would leave a DELETING table with more than 50 tags gets the
+        count error; a key the table holds gets the DELETING sentence (measured 2026-12-24,
+        two tables). Off PostgreSQL the engine test
+        ``a_deleting_table_counts_new_keys_and_refuses_held_ones`` carries this row for
+        SQLite; MongoDB and Cassandra have no row for it."""
+        name = unique_name("del-window")
+        held = [{"Key": f"k{i:02d}", "Value": "v"} for i in range(50)]
+        lock = _open_window(dynamodb_client, is_extenddb, name, tags=held)
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            _delete_table_after_tag_write(dynamodb_client, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "new", "Value": "x"}])
+            assert_validation(
+                exc.value, "Number of Tags exceed the current limit for the provided ResourceArn"
+            )
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k00", "Value": "z"}])
+            _assert_in_use(exc.value, name)
+        finally:
+            if lock is not None:
+                lock.release()
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
+    def test_tag_writes_that_change_no_tag_are_served(self, dynamodb_client, is_extenddb):
+        """In the first seconds of the window the service answers 200 to an UntagResource of a key
+        the table does not carry (8 of 8 calls) and to a TagResource of a pair it holds (2 of 2),
+        and ResourceInUseException to a call that changes a tag (measured in us-east-1 on
+        2026-11-20 and again on 2026-12-24, each row on four tables, including the mixed rows
+        and the key case rows). The served rows go first and the table is its own, so a run
+        against the service meets them inside the window."""
+        name = unique_name("del-window")
+        lock = _open_window(dynamodb_client, is_extenddb, name)
+        deleted = False
+        try:
+            arn = dynamodb_client.describe_table(TableName=name)["Table"]["TableArn"]
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            _delete_table_after_tag_write(dynamodb_client, name)
+            deleted = True
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent"])
+            dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["K1"])
+            dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k1", "Value": "v1"}])
+            for tags in (
+                [{"Key": "k1", "Value": "other"}],
+                [{"Key": "K1", "Value": "v1"}],
+                [{"Key": "k1", "Value": "V1"}],
+                [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}],
+            ):
+                with pytest.raises(ClientError) as exc:
+                    dynamodb_client.tag_resource(ResourceArn=arn, Tags=tags)
+                _assert_in_use(exc.value, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["absent", "k1"])
             _assert_in_use(exc.value, name)
             listed = dynamodb_client.list_tags_of_resource(ResourceArn=arn)["Tags"]
             assert listed == [{"Key": "k1", "Value": "v1"}]

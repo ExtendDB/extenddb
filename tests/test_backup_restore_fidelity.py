@@ -386,6 +386,7 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
         assert "NumberOfDecreasesToday" not in resp["TableDescription"]["ProvisionedThroughput"]
+        assert resp["TableDescription"]["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}
         _assert_restore_summary(
             resp["TableDescription"]["RestoreSummary"], backup_arn, source_arn, created_at
         )
@@ -717,7 +718,7 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PROVISIONED",
@@ -725,7 +726,11 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
                 "ReadCapacityUnits": 5,
                 "WriteCapacityUnits": 5,
             },
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PROVISIONED"}, resp
+        assert resp["ProvisionedThroughput"]["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -759,11 +764,15 @@ def test_restore_override_provisioned_to_pay_per_request(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PAY_PER_REQUEST",
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}, resp
+        assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"], resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -1083,13 +1092,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: the restore runs to its end, and the target appears within 30 s
-    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
+    state: no target appears, or the target reaches ACTIVE with every item.
+    A target that stays CREATING or reaches ACTIVE with fewer items fails.
 
-    The server runs each request to its end on a task of its own, so a
-    disconnect after the request was sent does not cancel it. Before the
-    copy was detached, PostgreSQL lost a restore whose client went away
-    mid-copy and SQLite left its target CREATING until restart.
+    DynamoDB does either, measured with this client: the target was CREATING
+    within 1 s and then ACTIVE with every item in 2 of 2 runs on 9 Dec 2026,
+    and appeared in 1 of 6 runs on 20 Dec 2026. A server that runs the
+    request creates the target before it answers, after a wait of up to 30 s
+    for a backup job slot, so the test waits 60 s for the target before it
+    accepts that the server did not run the request.
+
+    Once the server starts a request, it runs it to its end on a task of its
+    own, so a disconnect does not stop it part way. Before the copy was
+    detached, PostgreSQL lost a restore whose client went away mid-copy and
+    SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1109,17 +1125,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        assert _table_appears(dynamodb_client, target, timeout=30), (
-            f"the restore into {target} did not appear within 30 s of the disconnect"
+        ran = _table_appears(dynamodb_client, target, timeout=60)
+        if ran:
+            _wait_for_restore(
+                dynamodb_client,
+                target,
+                large_backup["backup_arn"],
+                large_backup["source_arn"],
+                large_backup["created_at"],
+            )
+            assert _count(dynamodb_client, target) == LARGE_ITEMS
+        print(
+            "disconnected restore: "
+            + ("ran, ACTIVE with every item" if ran else "not run, no target in 60 s")
         )
-        _wait_for_restore(
-            dynamodb_client,
-            target,
-            large_backup["backup_arn"],
-            large_backup["source_arn"],
-            large_backup["created_at"],
-        )
-        assert _count(dynamodb_client, target) == LARGE_ITEMS
     finally:
         _cleanup(dynamodb_client, None, target)
 
@@ -1917,12 +1936,19 @@ def test_index_overrides_listing_the_backups_indexes_restore_them(dynamodb_clien
             GlobalSecondaryIndexOverride=gsi_override,
             LocalSecondaryIndexOverride=lsi_override,
         )["TableDescription"]
-        # The CREATING response omits these (measured on DynamoDB for an
-        # on-demand restore; the PROVISIONED case is ExtendDB's contract).
-        assert "ProvisionedThroughput" in resp, resp
-        if on_demand or not _is_real_dynamodb():
-            assert "DeletionProtectionEnabled" not in resp
-            assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"]
+        # The CREATING response names the target's mode, and carries
+        # NumberOfDecreasesToday only on a PROVISIONED target (measured on
+        # DynamoDB on 2026-12-24 for both modes).
+        assert "DeletionProtectionEnabled" not in resp
+        mode = "PAY_PER_REQUEST" if on_demand else "PROVISIONED"
+        assert resp["BillingModeSummary"] == {"BillingMode": mode}, resp
+        for pt in [resp["ProvisionedThroughput"]] + [
+            g["ProvisionedThroughput"] for g in resp["GlobalSecondaryIndexes"]
+        ]:
+            if on_demand:
+                assert "NumberOfDecreasesToday" not in pt, resp
+            else:
+                assert pt["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         src = client.describe_table(TableName=source)["Table"]
         got = client.describe_table(TableName=restored)["Table"]
@@ -2471,8 +2497,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # A BackupArn of another JSON type is answered before the target name, a
-        # missing target and the overrides (measured 21 Nov 2026). A null one is an
-        # absent member, whose text is #1272, so only its type is checked.
+        # missing target and the overrides (measured 21 Nov 2026).
         restored = f"{source}-r"
         for arn in (5, True, {}, [], ["a"], 5.5):
             cases.append(("RestoreTableFromBackup",
@@ -2487,9 +2512,6 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": 5, "TargetTableName": restored, "GlobalSecondaryIndexOverride": [{}]},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
-        invalid = "ValidationException"
-        cases.append(("RestoreTableFromBackup",
-                      {"BackupArn": None, "TargetTableName": restored}, invalid))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
         # override fault after the name (measured 20 Nov 2026, on 25 Nov 2026 for
@@ -2537,12 +2559,55 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # A service field other than dynamodb, a partition with a character
+        # outside [a-zA-Z0-9-], ":x" after the id, and an id of two characters
+        # and 3 or 4 UTF-16 code units are "not valid" after the target name.
+        # An empty service or partition field is "Invalid Backup ARN" before it
+        # (measured on 19 Dec 2026).
+        prefix = missing.rsplit("/", 1)[0]
+        not_valid = [missing.replace(":dynamodb:", f":{s}:", 1)
+                     for s in ("DYNAMODB", "DynamoDB", "dynamodbx", "s3", "dynamo db")]
+        not_valid += [missing.replace("arn:aws:", f"arn:{p}:", 1)
+                      for p in ("aws_cn", "aws.cn", "aws cn")]
+        not_valid += [missing + ":x"]
+        not_valid += [f"{prefix}/{i}" for i in (emoji, e + "\u00e9", "\u00e9" + e, e + "\n")]
+        empty = [missing.replace(":dynamodb:", "::", 1), missing.replace("arn:aws:", "arn::", 1)]
+        for arn in not_valid + empty:
+            text = _ARN_NOT_VALID if arn in not_valid else _INVALID_BACKUP_ARN
+            for operation in ("DescribeBackup", "DeleteBackup"):
+                cases.append((operation, {"BackupArn": arn}, text))
+            for name in (restored, "ab"):
+                expected = length if name == "ab" and arn in not_valid else text
+                cases.append(("RestoreTableFromBackup",
+                              {"BackupArn": arn, "TargetTableName": name}, expected))
+        # An absent or null BackupArn on the three operations, an upper-case
+        # backup id, an S3 ARN, and the order of two malformed BackupArns
+        # against a short target name (measured on 3 Dec 2026).
+        invalid_arn = _INVALID_BACKUP_ARN
+        for operation in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            extra = {"TargetTableName": restored} if operation.startswith("Restore") else {}
+            for body in ({}, {"BackupArn": None}):
+                cases.append((operation, {**body, **extra}, invalid_arn))
+        upper = missing[:-len("abcdef12")] + "ABCDEF12"
+        cases += [
+            ("RestoreTableFromBackup", {"BackupArn": upper, "TargetTableName": restored},
+             ("BackupNotFoundException", f"Backup not found: {upper}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": "arn:aws:s3:::restore-names-bucket", "TargetTableName": restored},
+             denied),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "ab"}, invalid_arn),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
-            if expected in (serialization, invalid):
+            if expected == serialization:
                 assert code == expected, (operation, body, resp.text)
+                continue
+            if isinstance(expected, tuple):
+                assert (code, message) == expected, (operation, body, resp.text)
                 continue
             if expected == denied:
                 assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
@@ -2582,14 +2647,15 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
 
 def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
     """BackupArn shapes the service refuses as ValidationException "Invalid
-    Request: BackupArn is not valid" (not an ARN, oversize, control
-    characters, a slash in the region) or "Invalid Backup ARN" (an id suffix
-    of the wrong length or not hex, a wildcard), on DescribeBackup,
-    DeleteBackup, RestoreTableFromBackup and as ExclusiveStartBackupArn; a
-    trailing newline is trimmed and an ARN naming another region of the
-    caller's account resolves (all measured on DynamoDB).
-    Which text goes with which input was not captured; the pairing here is
-    ExtendDB's and is checked on ExtendDB only.
+    Request: BackupArn is not valid" (control characters in the id, a slash
+    in the region, an id suffix of the wrong length or not hex) or "Invalid
+    Backup ARN" (oversize, a wildcard id), on DescribeBackup, DeleteBackup
+    and RestoreTableFromBackup (measured on DynamoDB in us-east-1 on
+    21 Nov 2026; the restore answers the region with its cross-region text).
+    ExtendDB gives ExclusiveStartBackupArn the same texts; the service's
+    are its own. A trailing newline is trimmed and an ARN naming another
+    region of the caller's account resolves (measured on DynamoDB). The
+    texts are checked on ExtendDB only.
     """
     client = dynamodb_client
     source = f"restore-arnshape-{uuid.uuid4().hex[:10]}"
@@ -2610,16 +2676,16 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
             assert desc["BackupDetails"]["BackupArn"] == backup_arn, resolving
             assert desc["BackupDetails"]["BackupStatus"] == "AVAILABLE"
 
-        not_valid, invalid_id = _ARN_NOT_VALID, _INVALID_BACKUP_ARN
+        not_valid, invalid_arn = _ARN_NOT_VALID, _INVALID_BACKUP_ARN
         bad = [
             (f"{prefix}/{backup_id}\x00", not_valid),
             (f"{prefix}/{backup_id}\x07", not_valid),
             (backup_arn.replace(f":{region}:", f":{region}/..:"), not_valid),
-            (backup_arn.replace(f"table/{source}", "table/" + "x" * 1000), not_valid),
-            (f"{prefix}/*", invalid_id),
-            (f"{prefix}/{backup_id[:-1]}", invalid_id),
-            (f"{prefix}/{backup_id}0", invalid_id),
-            (f"{prefix}/{backup_id[:-2]}zz", invalid_id),
+            (backup_arn.replace(f"table/{source}", "table/" + "x" * 1000), invalid_arn),
+            (f"{prefix}/*", invalid_arn),
+            (f"{prefix}/{backup_id[:-1]}", not_valid),
+            (f"{prefix}/{backup_id}0", not_valid),
+            (f"{prefix}/{backup_id[:-2]}zz", not_valid),
         ]
         for arn, expected in bad:
             for operation, body in (
@@ -2635,7 +2701,7 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
                 if not _is_real_dynamodb():
                     assert message == expected, (operation, arn, message)
                 else:
-                    assert message in (not_valid, invalid_id), (operation, arn, message)
+                    assert message in (not_valid, invalid_arn), (operation, arn, message)
         # A BackupArn of another JSON type is a SerializationException (measured
         # 21 Nov 2026). Only its type is checked (#1012).
         for operation in ("DescribeBackup", "DeleteBackup"):

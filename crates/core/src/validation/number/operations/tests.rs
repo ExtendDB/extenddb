@@ -162,8 +162,7 @@ fn put_batch_and_transact_paths_read_a_number_alike() {
     // Measured in us-east-1 on 2026-11-11, each value twice on PutItem,
     // BatchWriteItem, TransactWriteItems and TransactGetItems with the same
     // answer on each path. The service puts `1 validation error detected: `
-    // ahead of the PutItem message, and ExtendDB's PutItem item errors carry
-    // no prefix. `1E125` is accepted on each path.
+    // ahead of the PutItem message. `1E125` is accepted on each path.
     let convert = |n: &str| format!("{NUMERIC}: {n}");
     let forty = "1234567890123456789012345678901234567890";
     for (n, want) in [
@@ -212,6 +211,10 @@ fn put_batch_and_transact_paths_read_a_number_alike() {
         .into_iter()
         .zip(four_paths(&n))
         {
+            let want = match &want {
+                Err(message) if path == "PutItem" => Err(format!("{SINGLE_WRITE_PREFIX}{message}")),
+                _ => want.clone(),
+            };
             assert_eq!(got, want, "{n} on {path}");
         }
     }
@@ -327,7 +330,10 @@ fn put_item_values_carry_the_prefix_and_follow_the_item() {
         "ConditionExpression": "n = :v",
         "ExpressionAttributeValues": {":v": {"N": "abc"}},
     }));
-    assert_eq!(refused(put_item_item(&input)), format!("{NUMERIC}: xyz"));
+    assert_eq!(
+        refused(put_item_item(&input)),
+        format!("{SINGLE_WRITE_PREFIX}{NUMERIC}: xyz")
+    );
     assert_eq!(
         refused(put_item_values(&input)),
         format!("1 validation error detected: {NUMERIC}: abc")
@@ -604,8 +610,8 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // PutItem and DeleteItem condition values answer it too at 33 wrappers,
     // the order they answered before this check; the service answered the
     // nesting on one send and the number on the other there. At 32 wrappers
-    // they answer the number: the handlers check that depth after the table
-    // lookup and a condition path (measured 2026-12-14).
+    // they answer the number (measured 2026-12-14), and a value of 32
+    // wrappers that only a condition reads is served (measured 2026-12-19).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
@@ -622,19 +628,9 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
         refused(put_item_values(&condition(33))),
         format!("1 validation error detected: {NESTING}")
     );
-    let values = condition(32);
     assert_eq!(
-        refused(put_item_values(&values)),
+        refused(put_item_values(&condition(32))),
         format!("1 validation error detected: {NUMERIC}: abc")
-    );
-    assert_eq!(
-        refused(single_write_values_nesting(
-            values
-                .expression_attribute_values
-                .iter()
-                .flat_map(HashMap::values)
-        )),
-        format!("1 validation error detected: {NESTING}")
     );
 
     let batch_input = batch(json!([
@@ -659,12 +655,16 @@ fn the_put_item_item_reports_a_malformed_number_before_a_value_nested_too_deep()
     // The order `validate_put_item` checks them in, and so what PutItem
     // answered before this check. The service follows the request body,
     // which `Item` does not keep: a malformed `n` ahead of a 33-level `d`
-    // answered the number on both sends (measured 2026-10-27).
+    // answered the number on both sends (measured 2026-10-27), and either
+    // answer across two sends on 2026-12-24.
     let item = put(json!({
         "TableName": "t",
         "Item": {"pk": {"S": "a"}, "n": {"N": "abc"}, "d": deep(33)},
     }));
-    assert_eq!(refused(put_item_item(&item)), format!("{NUMERIC}: abc"));
+    assert_eq!(
+        refused(put_item_item(&item)),
+        format!("{SINGLE_WRITE_PREFIX}{NUMERIC}: abc")
+    );
     let item = put(json!({
         "TableName": "t",
         "Item": {"pk": {"S": "a"}, "d": deep(33)},
@@ -681,7 +681,33 @@ fn put_item_checks_its_item_without_expression_attribute_values() {
         "TableName": "t",
         "Item": {"pk": {"S": "a"}, "n": {"N": "abc"}},
     }));
-    assert_eq!(refused(put_item_item(&input)), format!("{NUMERIC}: abc"));
+    assert_eq!(
+        refused(put_item_item(&input)),
+        format!("{SINGLE_WRITE_PREFIX}{NUMERIC}: abc")
+    );
+}
+
+#[test]
+fn put_item_item_numbers_carry_the_prefix_and_an_empty_one_the_colon() {
+    // Measured 2026-12-24 (us-east-1), each item twice with the same answer.
+    for (n, want) in [
+        (json!({"N": ""}), format!("{NUMERIC}: ")),
+        (json!({"N": "abc"}), format!("{NUMERIC}: abc")),
+        (json!({"N": "1E126"}), OVERFLOW.to_owned()),
+        (json!({"NS": ["1", "abc"]}), format!("{NUMERIC}: abc")),
+        (json!({"NS": [""]}), format!("{NUMERIC}: ")),
+        (json!({"L": [{"N": "bob"}]}), format!("{NUMERIC}: bob")),
+        (json!({"L": [{"N": ""}]}), format!("{NUMERIC}: ")),
+        (json!({"M": {"a": {"N": "1E126"}}}), OVERFLOW.to_owned()),
+        (json!({"M": {"a": {"N": ""}}}), format!("{NUMERIC}: ")),
+    ] {
+        let input = put(json!({"TableName": "t", "Item": {"pk": {"S": "a"}, "n": n}}));
+        assert_eq!(
+            refused(put_item_item(&input)),
+            format!("{SINGLE_WRITE_PREFIX}{want}"),
+            "{n}"
+        );
+    }
 }
 
 #[test]
