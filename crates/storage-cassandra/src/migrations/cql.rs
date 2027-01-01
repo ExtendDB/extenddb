@@ -156,16 +156,16 @@ fn unterminated(file: &str, text: &str, at: usize, what: &str) -> MigrationError
 /// `statement` with its table written as `keyspace.table`. Recognises
 /// `CREATE TABLE [IF NOT EXISTS] t`, `CREATE INDEX [IF NOT EXISTS] [name]
 /// ON t`, `ALTER TABLE [IF EXISTS] t`, `DROP TABLE IF EXISTS t`,
-/// `INSERT INTO t` and `DELETE FROM t`, each naming an unquoted table
-/// without a keyspace.
+/// `TRUNCATE [TABLE] t`, `INSERT INTO t` and `DELETE FROM t`, each naming
+/// an unquoted table without a keyspace.
 fn qualify(keyspace: &str, file: &str, statement: &str) -> Result<Statement, MigrationError> {
     let first_line = statement.lines().next().unwrap_or_default();
     let refuse = || {
         MigrationError::Store(format!(
             "Migration file {file} has a statement the runner cannot qualify with a keyspace: \
              {first_line}. The runner supports CREATE TABLE, CREATE INDEX, ALTER TABLE, \
-             DROP TABLE IF EXISTS, INSERT INTO and DELETE FROM, each naming an unquoted table \
-             without a keyspace."
+             DROP TABLE IF EXISTS, TRUNCATE, INSERT INTO and DELETE FROM, each naming an \
+             unquoted table without a keyspace."
         ))
     };
     let (at, ddl) = table_offset(statement).ok_or_else(refuse)?;
@@ -240,6 +240,11 @@ fn table_offset(statement: &str) -> Option<(usize, bool)> {
             return None;
         }
         return at(4).map(|o| (o, true));
+    }
+    if is(0, "TRUNCATE") {
+        // `TABLE` is optional. A TRUNCATE removes rows and changes no schema.
+        let i = if is(1, "TABLE") { 2 } else { 1 };
+        return at(i).map(|o| (o, false));
     }
     if (is(0, "INSERT") && is(1, "INTO")) || (is(0, "DELETE") && is(1, "FROM")) {
         return at(2).map(|o| (o, false));
@@ -336,6 +341,12 @@ mod tests {
                 "DROP TABLE IF EXISTS ks.continuous_backups",
                 true,
             ),
+            (
+                "TRUNCATE login_attempts",
+                "TRUNCATE ks.login_attempts",
+                false,
+            ),
+            ("truncate table t", "truncate table ks.t", false),
         ];
         for (input, want, ddl) in cases {
             assert_eq!(
@@ -365,6 +376,7 @@ mod tests {
             "DROP TABLE t",
             "DROP TABLE IF t",
             "DROP TABLE IF EXISTS other.t",
+            "TRUNCATE TABLE other.t",
         ] {
             let error = one(sql).expect_err(sql);
             assert!(
@@ -395,8 +407,8 @@ mod tests {
                 Err(format!(
                     "Migration file f.cql has a statement the runner cannot qualify with a \
                      keyspace: {first_line}. The runner supports CREATE TABLE, CREATE INDEX, \
-                     ALTER TABLE, DROP TABLE IF EXISTS, INSERT INTO and DELETE FROM, each \
-                     naming an unquoted table without a keyspace."
+                     ALTER TABLE, DROP TABLE IF EXISTS, TRUNCATE, INSERT INTO and DELETE FROM, \
+                     each naming an unquoted table without a keyspace."
                 )),
                 "{sql}"
             );

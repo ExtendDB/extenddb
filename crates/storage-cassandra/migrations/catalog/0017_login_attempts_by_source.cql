@@ -11,10 +11,13 @@
 -- partitioned by the principal and login_attempts_by_source by the source
 -- address. A failure from a source is written to both, and a failure without
 -- one to the first only. A primary key cannot be changed, so the tables are
--- new. The rows of login_attempts are dropped, not copied: the limiter counts
--- the failures of the last 15 minutes only. IF NOT EXISTS and IF EXISTS make
--- a second run change nothing. The runner writes the catalog keyspace in
--- front of each table.
+-- new. The rows of login_attempts are not copied: the limiter counts the
+-- failures of the last 15 minutes only. TRUNCATE empties login_attempts and
+-- keeps the table, which no release reads. A drop needs the DROP
+-- permission, which init does not grant the application role under
+-- CassandraAuthorizer, and migrate --yes and serve --migrate run as that
+-- role. IF NOT EXISTS makes a second run of the creates change nothing. The
+-- runner writes the catalog keyspace in front of each table.
 --
 -- The cleanup sweep reads the partition keys of each table, and that read
 -- counts each tombstone younger than the table's gc_grace_seconds: one for
@@ -44,4 +47,4 @@ CREATE TABLE IF NOT EXISTS login_attempts_by_source (
 ) WITH CLUSTERING ORDER BY (attempted_at DESC, attempt_id ASC)
   AND gc_grace_seconds = 960;
 
-DROP TABLE IF EXISTS login_attempts;
+TRUNCATE login_attempts;

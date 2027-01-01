@@ -139,11 +139,12 @@ migration_ids! {
     /// `login_attempts_by_principal` and `login_attempts_by_source`, which
     /// hold one row for each failed login: two failures in one millisecond
     /// are two rows (#2089), and the count of a source address reads one
-    /// partition (#696). The rows of `login_attempts` are dropped, not
-    /// copied: the limiter counts the failures of the last 15 minutes only.
-    /// A later migration must not create a table named `login_attempts` on
-    /// Cassandra: `--reconverge` runs migration 1, which creates it, and then
-    /// this drop again before the later one.
+    /// partition (#696). The rows of `login_attempts` are not copied: the
+    /// limiter counts the failures of the last 15 minutes only. TRUNCATE
+    /// empties `login_attempts` and keeps the table, which no release reads:
+    /// under `CassandraAuthorizer` the application role may not drop it. A
+    /// later migration must not give `login_attempts` a use on Cassandra:
+    /// `--reconverge` runs this TRUNCATE again.
     LoginAttemptsBySource = 17, "login_attempts_by_source",
         "replace the Cassandra login_attempts table with one row per failed login, keyed by \
          principal and by source address; drops the recorded failures";

@@ -27,7 +27,7 @@ pub const CATALOG_MIGRATION_10: &str =
 
 /// The columns of `login_attempts_by_principal` and
 /// `login_attempts_by_source`, which migration 17 creates in the catalog
-/// keyspace in place of `login_attempts`, which it drops.
+/// keyspace in place of `login_attempts`, which it empties and keeps.
 pub const CATALOG_MIGRATION_17: &str =
     include_str!("../fixtures/0017_login_attempts_by_source.expected.json");
 
@@ -37,7 +37,7 @@ pub const CATALOG_MIGRATION_17: &str =
 /// `warm_throughput` column migration 9 adds to `tables` and `indexes`,
 /// `account_metrics` in place of `metrics` (migration 10), the
 /// `table_class_updates` column migration 15 adds to `tables`, and the two
-/// tables of failed logins in place of `login_attempts` (migration 17).
+/// tables of failed logins that migration 17 adds.
 ///
 /// # Panics
 ///
@@ -65,9 +65,6 @@ pub fn expected_definitions(dir: &str) -> postcheck::Definitions {
             serde_json::from_str(CATALOG_MIGRATION_10).expect("migration 10");
         expected.columns.extend(added.columns);
         expected.indexes.extend(added.indexes);
-        expected
-            .columns
-            .retain(|name, _| !name.starts_with("login_attempts."));
         let added: postcheck::Definitions =
             serde_json::from_str(CATALOG_MIGRATION_17).expect("migration 17");
         expected.columns.extend(added.columns);

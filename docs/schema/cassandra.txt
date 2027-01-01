@@ -21,6 +21,7 @@ table iam_user_tags
 table iam_users
 table idempotency_tokens_by_account
 table indexes
+table login_attempts
 table login_attempts_by_principal
 table login_attempts_by_source
 table schema_history
@@ -178,6 +179,10 @@ column indexes.projection: text regular
 column indexes.propagation_delay_ms: int regular
 column indexes.provisioned_throughput: text regular
 column indexes.warm_throughput: text regular
+column login_attempts.principal: text partition_key 0
+column login_attempts.attempted_at: timestamp clustering 0 desc
+column login_attempts.source_ip: text regular
+column login_attempts.success: boolean regular
 column login_attempts_by_principal.principal: text partition_key 0
 column login_attempts_by_principal.attempted_at: timestamp clustering 0 desc
 column login_attempts_by_principal.attempt_id: uuid clustering 1 asc
