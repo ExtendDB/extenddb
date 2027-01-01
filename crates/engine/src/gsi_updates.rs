@@ -54,7 +54,9 @@
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{BillingMode, BillingModeSummary, UpdateTableInput};
+use extenddb_core::types::{
+    BillingMode, BillingModeSummary, TableDescription, UpdateGsiAction, UpdateTableInput,
+};
 
 /// Row V1a and V1b, whole.
 pub const ONE_ACTION_PER_ELEMENT: &str = "One or more parameter values were invalid: Only one \
@@ -151,6 +153,88 @@ pub(crate) fn refuse_bare_updates(
         } else {
             "UpdateGlobalSecondaryIndex is not yet supported".to_owned()
         }));
+    }
+    Ok(())
+}
+
+/// The `Update` elements of `input` that carry `ProvisionedThroughput`.
+fn throughput_updates(input: &UpdateTableInput) -> impl Iterator<Item = &UpdateGsiAction> {
+    input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.update.as_ref())
+        .filter(|u| u.provisioned_throughput.is_some())
+}
+
+/// Refuse an `Update` carrying `ProvisionedThroughput` that names a local
+/// secondary index of `existing`. Measured 2027-01-01 on a PAY_PER_REQUEST
+/// table, where it answers ahead of the PAY_PER_REQUEST sentence of
+/// [`refuse_bare_updates`], so `UpdateTable` checks it first.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such index.
+pub(crate) fn refuse_updates_of_local_indexes(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    let is_lsi = |name: &str| {
+        existing
+            .local_secondary_indexes
+            .iter()
+            .flatten()
+            .any(|l| l.index_name == name)
+    };
+    match throughput_updates(input).find(|u| is_lsi(&u.index_name)) {
+        Some(upd) => Err(DynamoDbError::ValidationException(format!(
+            "Cannot update an index that is not a GlobalSecondaryIndex: {}",
+            upd.index_name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an `Update` whose `ProvisionedThroughput` holds the units the
+/// global secondary index of `existing` holds now, so a request that also
+/// changes another index applies nothing. The sentence was measured
+/// 2027-01-01 on an index at 1/1.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such index.
+pub(crate) fn refuse_unchanged_index_units(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    for upd in throughput_updates(input) {
+        let Some(units) = upd.provisioned_throughput_units() else {
+            continue;
+        };
+        let current = existing
+            .global_secondary_indexes
+            .iter()
+            .flatten()
+            .find(|g| g.index_name == upd.index_name)
+            .and_then(|g| g.provisioned_throughput.as_ref());
+        if let Some(now) = current
+            && now.read_capacity_units == units.read_capacity_units
+            && now.write_capacity_units == units.write_capacity_units
+        {
+            let (name, read, write) = (
+                &upd.index_name,
+                now.read_capacity_units,
+                now.write_capacity_units,
+            );
+            return Err(DynamoDbError::ValidationException(format!(
+                "The provisioned throughput for the index {name} will not change. The requested \
+                 value equals the current value. Current ReadCapacityUnits provisioned for index \
+                 {name}: {read}. Requested ReadCapacityUnits: {read}. Current WriteCapacityUnits \
+                 provisioned for index {name}: {write}. Requested WriteCapacityUnits: {write}. \
+                 Refer to the Amazon DynamoDB Developer Guide for current limits and how to \
+                 request higher limits."
+            )));
+        }
     }
     Ok(())
 }
@@ -650,6 +734,89 @@ mod tests {
                 "{throughput}"
             );
         }
+    }
+
+    /// A provisioned table `t` with the GSI `gsi` at `read`/`write` and the
+    /// LSI `lsi1`.
+    fn table_with_indexes(read: i64, write: i64) -> TableDescription {
+        let index = |name: &str| {
+            json!({
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" },
+                "IndexSizeBytes": 0,
+                "ItemCount": 0,
+                "IndexArn": "",
+            })
+        };
+        let mut gsi = index("gsi");
+        gsi["IndexStatus"] = json!("ACTIVE");
+        gsi["ProvisionedThroughput"] = json!({
+            "ReadCapacityUnits": read,
+            "WriteCapacityUnits": write,
+            "NumberOfDecreasesToday": 0,
+        });
+        TableDescription {
+            table_name: "t".to_owned(),
+            global_secondary_indexes: Some(vec![serde_json::from_value(gsi).unwrap()]),
+            local_secondary_indexes: Some(vec![serde_json::from_value(index("lsi1")).unwrap()]),
+            ..Default::default()
+        }
+    }
+
+    fn units_update(name: &str, read: i64, write: i64) -> Value {
+        json!({ "Update": {
+            "IndexName": name,
+            "ProvisionedThroughput": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
+        }})
+    }
+
+    /// Measured 2027-01-01: an Update carrying ProvisionedThroughput that
+    /// names an LSI is refused with the LSI's name.
+    #[test]
+    fn an_update_of_a_local_index_is_refused() {
+        let existing = table_with_indexes(1, 1);
+        assert_eq!(
+            message(refuse_updates_of_local_indexes(
+                &input(json!([
+                    units_update("gsi", 2, 2),
+                    units_update("lsi1", 5, 5)
+                ])),
+                &existing
+            )),
+            "Cannot update an index that is not a GlobalSecondaryIndex: lsi1"
+        );
+        refuse_updates_of_local_indexes(&input(json!([units_update("gsi", 2, 2)])), &existing)
+            .expect("a GSI");
+    }
+
+    /// Measured 2027-01-01 on an index at 1/1: an Update to the index's
+    /// current units is refused, beside a change of another index too; a
+    /// change of one unit is accepted.
+    #[test]
+    fn an_update_to_the_current_units_is_refused() {
+        let existing = table_with_indexes(1, 1);
+        assert_eq!(
+            message(refuse_unchanged_index_units(
+                &input(json!([units_update("gsi", 1, 1)])),
+                &existing
+            )),
+            "The provisioned throughput for the index gsi will not change. The requested value \
+             equals the current value. Current ReadCapacityUnits provisioned for index gsi: 1. \
+             Requested ReadCapacityUnits: 1. Current WriteCapacityUnits provisioned for index \
+             gsi: 1. Requested WriteCapacityUnits: 1. Refer to the Amazon DynamoDB Developer \
+             Guide for current limits and how to request higher limits."
+        );
+        refuse_unchanged_index_units(
+            &input(json!([
+                units_update("other", 2, 2),
+                units_update("gsi", 1, 1)
+            ])),
+            &existing,
+        )
+        .expect_err("the unchanged index refuses the request");
+        refuse_unchanged_index_units(&input(json!([units_update("gsi", 1, 2)])), &existing)
+            .expect("a change");
     }
 
     /// Measured 2027-01-01 on a table name that does not exist: the unit

@@ -378,6 +378,7 @@ pub async fn handle_update_table(
             .as_ref()
             .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
         let stays_provisioned = !pay_per_request && !stored_on_demand;
+        crate::gsi_updates::refuse_updates_of_local_indexes(&input, &existing)?;
         if bare_update {
             crate::gsi_updates::refuse_bare_updates(
                 &input,
@@ -387,6 +388,7 @@ pub async fn handle_update_table(
             )?;
         }
         crate::warm_throughput::refuse_updates_of_missing_indexes(&input, &existing)?;
+        crate::gsi_updates::refuse_unchanged_index_units(&input, &existing)?;
         refuse_past_the_gsi_limit(&input, &existing, ctx.limits.max_gsis_per_table)?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
