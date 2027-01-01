@@ -52,8 +52,9 @@ to crates.io.
   `ACTIVE` when `CreateTable` answers, a change that `CreateTable` or
   `UpdateTable` makes is complete when it answers, and a write has updated
   every index of the table when it answers. A server with the SQLite backend
-  uses 0.25 s and 10 ms while the settings are not set, and then answers
-  differently in the cases below. A request that it refuses in one of them
+  uses 0.25 s and 0 ms while the settings are not set, and then answers
+  differently in the cases below, apart from the write case, which differs
+  only with a positive index propagation delay. A request that it refuses in one of them
   leaves its tables as they were, where this build makes the change. The
   corpus cases whose names start with "control plane:" record this build's
   answers.
@@ -97,7 +98,8 @@ to crates.io.
       `WarmThroughputRecord::reported` (in
       `crates/core/src/types/warm_throughput.rs`) gives while it is `UPDATING`.
       This build gives `Status` `ACTIVE` and the values after the request.
-    - **A write.** The server's background worker applies a write to a global
+    - **A write.** With `index_propagation_delay_ms` set to a positive value
+      such as 10, the server's background worker applies a write to a global
       secondary index or a vector index no sooner than 6 ms after the write (it
       waits a random 6 to 10 ms, from just over half of the 10 ms delay to all of
       it), so a `Query` or `Scan` of that global secondary index, or a
