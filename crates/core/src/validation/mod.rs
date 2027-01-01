@@ -2561,7 +2561,8 @@ fn attribute_value_type_tag(v: &AttributeValue) -> &'static str {
 }
 
 /// The scalar type tag (`S`, `N`, or `B`) for a declared attribute type.
-fn scalar_type_tag(t: ScalarAttributeType) -> &'static str {
+#[must_use]
+pub fn scalar_type_tag(t: ScalarAttributeType) -> &'static str {
     match t {
         ScalarAttributeType::S => "S",
         ScalarAttributeType::N => "N",

@@ -77,8 +77,9 @@ pub use table::{
     VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
     VECTOR_SEARCH_SCHEMA_UNDECLARED, VECTOR_TABLE_REQUIRES_PAY_PER_REQUEST_MODE, VectorAttribute,
     VectorIndexDescription, VectorIndexSpecification, VectorIndexUpdate,
-    vector_attribute_conflicting_definition, vector_attribute_redefines_key,
-    vector_attribute_redefines_vector, vector_index_delete_in_allocation_phase,
+    key_attribute_redefines_key, vector_attribute_conflicting_definition,
+    vector_attribute_redefines_key, vector_attribute_redefines_vector,
+    vector_index_delete_in_allocation_phase,
 };
 pub use transaction::{
     CancellationReason, ItemResponse, TransactConditionCheck, TransactDelete, TransactGet,

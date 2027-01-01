@@ -429,6 +429,134 @@ fn a_gsi_create_past_the_limit_is_refused() {
     assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
 }
 
+/// An index `Create` whose key attribute or vector attribute the table has
+/// with another type gets the service's redefinition text, whether or not an
+/// index of the table holds its name (measured in us-east-1 on 2026-12-20 and
+/// 2027-01-01 for a GSI `Create`, on 2026-12-20 and 2026-12-15 (#2300) for a
+/// vector index `Create`). A changed definition that the created index does
+/// not use, the same type, and a new attribute are left to the later checks,
+/// and so is a table that is not ACTIVE.
+#[test]
+fn an_index_create_that_redefines_a_key_attribute_is_refused() {
+    use extenddb_core::types::{TableDescription, TableStatus};
+    use serde_json::{from_value, json};
+    // Keyed on pk and sk, with the GSI gsi on g and gs and the LSI lsi on pk
+    // and l, every attribute S.
+    let existing = |status| TableDescription {
+        table_status: status,
+        key_schema: from_value(json!([{"AttributeName": "pk", "KeyType": "HASH"},
+                                      {"AttributeName": "sk", "KeyType": "RANGE"}]))
+        .unwrap(),
+        attribute_definitions: ["pk", "sk", "g", "gs", "l"]
+            .map(|a| from_value(json!({"AttributeName": a, "AttributeType": "S"})).unwrap())
+            .to_vec(),
+        global_secondary_indexes: from_value(json!([{"IndexName": "gsi", "IndexStatus": "ACTIVE",
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"},
+                          {"AttributeName": "gs", "KeyType": "RANGE"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"}]))
+        .unwrap(),
+        local_secondary_indexes: from_value(json!([{"IndexName": "lsi",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                          {"AttributeName": "l", "KeyType": "RANGE"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"}]))
+        .unwrap(),
+        ..TableDescription::default()
+    };
+    let definitions = |defs: &str| -> Vec<serde_json::Value> {
+        let definition = |d: &str| {
+            let (a, t) = d.split_once(':').unwrap();
+            json!({"AttributeName": a, "AttributeType": t})
+        };
+        defs.split(' ').map(definition).collect()
+    };
+    // A GSI Create of `name` keyed on `keys` ("a b": a HASH, b RANGE), with
+    // the definitions `defs` ("a:N b:S").
+    let gsi = |name: &str, keys: &str, defs: &str| -> UpdateTableInput {
+        let keys: Vec<_> = keys
+            .split(' ')
+            .zip(["HASH", "RANGE"])
+            .map(|(a, k)| json!({"AttributeName": a, "KeyType": k}))
+            .collect();
+        from_value(json!({
+            "TableName": "t", "AttributeDefinitions": definitions(defs),
+            "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": name, "KeySchema": keys,
+                "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+        }))
+        .unwrap()
+    };
+    let vector = |name: &str, attribute: &str| -> UpdateTableInput {
+        from_value(json!({
+            "TableName": "t",
+            "VectorIndexUpdates": [{"Create": {"IndexName": name,
+                "VectorAttribute": {"AttributeName": attribute}, "Dimensions": 3,
+                "DistanceFunction": "COSINE", "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+        }))
+        .unwrap()
+    };
+    let redefined = |old: &str, new: &str| {
+        format!(
+            "One or more parameter values were invalid: Attributes cannot be redefined. Please \
+             check that your attribute has the same type as previously defined. Existing schema: \
+             Schema:[SchemaElement: key{{{old}}}] New schema: {new}"
+        )
+    };
+    let refusal = |input: UpdateTableInput, status| {
+        refuse_redefined_key_attributes(&input, &existing(status))
+            .err()
+            .map(|e| match e {
+                DynamoDbError::ValidationException(m) => m,
+                other => panic!("expected ValidationException, got {other:?}"),
+            })
+    };
+    let mut wrong = Vec::new();
+    // GSI rows: the index name, its keys, the definitions, and the existing
+    // and the new element of the text, or "" where the check passes.
+    for [name, keys, defs, want] in [
+        ["gsi", "g", "g:N", "g:S:HASH g:N:HASH"],
+        ["new", "g", "g:N", "g:S:HASH g:N:HASH"],
+        ["gsi", "g gs", "g:N gs:S", "g:S:HASH g:N:HASH"],
+        ["gsi", "g gs", "g:S gs:N", "gs:S:RANGE gs:N:RANGE"],
+        ["gsi", "g gs", "g:N gs:N", "g:S:HASH g:N:HASH"],
+        ["gsi", "pk", "pk:N", "pk:S:HASH pk:N:HASH"],
+        ["gsi", "sk", "sk:N", "sk:S:RANGE sk:N:HASH"],
+        ["gsi", "g r", "g:N r:S", "g:S:HASH g:N:HASH"],
+        ["gsi", "pk g", "pk:S g:N", "g:S:HASH g:N:RANGE"],
+        ["gsi", "pk", "pk:S g:N", ""],
+        ["gsi", "g", "g:S", ""],
+        ["new", "x", "x:N", ""],
+    ] {
+        let want = want
+            .split_once(' ')
+            .map(|(old, new)| redefined(old, &format!("Schema:[SchemaElement: key{{{new}}}]")));
+        let got = refusal(gsi(name, keys, defs), TableStatus::Active);
+        if got != want {
+            wrong.push((name, keys, defs, got));
+        }
+    }
+    // Vector index rows: the index name, the vector attribute, and the
+    // existing element of the text, or "" where the check passes.
+    for [name, attribute, old] in [
+        ["gsi", "g", "g:S:HASH"],
+        ["new", "g", "g:S:HASH"],
+        ["new", "pk", "pk:S:HASH"],
+        ["new", "l", "l:S:RANGE"],
+        ["new", "emb", ""],
+    ] {
+        let new = format!("VectorIndexSchema:[VectorAttribute: key{{{attribute}:L:3}}]");
+        let want = (!old.is_empty()).then(|| redefined(old, &new));
+        let got = refusal(vector(name, attribute), TableStatus::Active);
+        if got != want {
+            wrong.push((name, attribute, "", got));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
+    // A table that is not ACTIVE is left to the stores.
+    assert_eq!(refusal(gsi("gsi", "g", "g:N"), TableStatus::Creating), None);
+    assert_eq!(refusal(vector("gsi", "g"), TableStatus::Deleting), None);
+}
+
 /// On a `PAY_PER_REQUEST` table with 20 GSIs that project 100 attributes, an
 /// index `Update` that carries nothing answers before a GSI `Create` past the
 /// limit, one past the limit and the budget, and an index `Update` with

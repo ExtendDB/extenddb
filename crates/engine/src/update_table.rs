@@ -306,10 +306,18 @@ pub async fn handle_update_table(
         .iter()
         .flatten()
         .any(|u| u.create.is_some());
+    // A created vector index's attribute is checked against the table's key
+    // attributes (`refuse_redefined_key_attributes`), so it needs the table.
+    let creates_vector_index = input
+        .vector_index_updates
+        .iter()
+        .flatten()
+        .any(|u| u.create.is_some());
     let mut gsis_before = Vec::new();
     if companion.is_some()
         || index_limit.is_err()
         || creates_gsi
+        || creates_vector_index
         || touches_warm
         || bare_update
         || switches_to_on_demand
@@ -391,6 +399,14 @@ pub async fn handle_update_table(
         }
         if bare_update {
             crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, false)?;
+        }
+        // Ahead of every answer to a name that an index of the table holds:
+        // the stores' and `refuse_ahead_of_the_maxima`'s. Beside a table
+        // `ProvisionedThroughput` the service answers the IOPS sentence
+        // first, which ExtendDB does not give (#1742), so such a request
+        // keeps the answer it had.
+        if input.provisioned_throughput.is_none() {
+            refuse_redefined_key_attributes(&input, &existing)?;
         }
         if switches_to_on_demand {
             // After every validation: the client cannot send WarmThroughput
@@ -780,6 +796,86 @@ fn refuse_past_the_gsi_limit(
              limit of {limit}"
         )
     }))
+}
+
+/// Refuse an index `Create` whose key attribute, or whose vector attribute,
+/// the table already has with another type. The service answers this ahead
+/// of a name that an index of the table holds, for a GSI `Create` and for a
+/// vector index `Create` (#2472, measured in us-east-1 on 2026-12-20 and
+/// 2027-01-01). It checks the key attributes of a created GSI in the order of
+/// its key schema, a table key and a GSI key alike, and answers the first one
+/// whose type differs. A vector attribute, which is type `L`, differs from
+/// any key attribute, an LSI key included (measured 2026-12-15, #2300). A
+/// changed definition that the created index does not use is not refused
+/// here. The existing element has the key type of the table's key schema,
+/// else of the first LSI or GSI that holds the attribute (not measured for an
+/// attribute that two of them hold with different key types). A table that is
+/// not ACTIVE is left to the stores, as in `refuse_past_the_gsi_limit`.
+fn refuse_redefined_key_attributes(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::{KeyType, ScalarAttributeType, TableStatus};
+    use extenddb_core::validation::scalar_type_tag;
+    if existing.table_status != TableStatus::Active {
+        return Ok(());
+    }
+    let key_type_tag = |k: KeyType| match k {
+        KeyType::Hash => "HASH",
+        KeyType::Range => "RANGE",
+    };
+    // The type the table defines for `name`, and the key type of the first
+    // key schema that holds it.
+    let held = |name: &str| -> Option<(ScalarAttributeType, KeyType)> {
+        let defined = existing
+            .attribute_definitions
+            .iter()
+            .find(|d| d.attribute_name == name)?;
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        let gsis = existing.global_secondary_indexes.iter().flatten();
+        let key = std::iter::once(&existing.key_schema)
+            .chain(lsis.map(|l| &l.key_schema))
+            .chain(gsis.map(|g| &g.key_schema))
+            .flatten()
+            .find(|k| k.attribute_name == name)?;
+        Some((defined.attribute_type, key.key_type))
+    };
+    let definitions = input.attribute_definitions.as_deref().unwrap_or_default();
+    let gsi_creates = input.global_secondary_index_updates.iter().flatten();
+    for create in gsi_creates.filter_map(|u| u.create.as_ref()) {
+        for key in &create.key_schema {
+            let name = key.attribute_name.as_str();
+            let new = definitions.iter().find(|d| d.attribute_name == name);
+            if let (Some(new), Some((old_type, old_key))) = (new, held(name))
+                && new.attribute_type != old_type
+            {
+                return Err(DynamoDbError::ValidationException(
+                    extenddb_core::types::key_attribute_redefines_key(
+                        name,
+                        scalar_type_tag(old_type),
+                        key_type_tag(old_key),
+                        scalar_type_tag(new.attribute_type),
+                        key_type_tag(key.key_type),
+                    ),
+                ));
+            }
+        }
+    }
+    let vector_creates = input.vector_index_updates.iter().flatten();
+    for create in vector_creates.filter_map(|u| u.create.as_ref()) {
+        let name = create.vector_attribute.attribute_name.as_str();
+        if let Some((old_type, old_key)) = held(name) {
+            return Err(DynamoDbError::ValidationException(
+                extenddb_core::types::vector_attribute_redefines_key(
+                    name,
+                    scalar_type_tag(old_type),
+                    key_type_tag(old_key),
+                    create.dimensions,
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Map a backend failure from `update_table` onto the wire error.

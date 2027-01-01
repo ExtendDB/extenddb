@@ -11,8 +11,12 @@ same answer both times, and DescribeTable unchanged after each. The rows added
 on 2026-12-13 were measured the same way, the pay-per-request row on a
 PROVISIONED table of the same shape with 5 and 5 on the table and each GSI.
 The rows of a Create of GsiOne added on 2026-12-18 were measured the same
-way, the row with index throughput on the PROVISIONED table. The last row
-runs on ExtendDB only.
+way, the row with index throughput on the PROVISIONED table. The rows of a
+Create whose key attribute the table defines with another type were measured
+twice per request on 2026-12-20, on a table with a GSI on one key, and on
+2027-01-01, on a table with a GSI on a partition key and a sort key: the
+service answers the redefinition ahead of the taken name, and for a new name.
+The last row runs on ExtendDB only.
 """
 
 from __future__ import annotations
@@ -40,6 +44,26 @@ def _create(name: str, **extra) -> dict:
             **extra,
         }
     }
+
+
+def _defined_as(name: str, attribute_type: str) -> list:
+    """GSI_DEFINITIONS with `name` defined as `attribute_type`."""
+    return [
+        dict(d, AttributeType=attribute_type) if d["AttributeName"] == name else d
+        for d in GSI_DEFINITIONS
+    ]
+
+
+def _redefined(old: str, new: str) -> str:
+    """The service's text for a key attribute defined as `old` and created as
+    `new` (name:type:key type), with its braces doubled for the format() of
+    test_the_answer_is_the_services."""
+    text = (
+        "One or more parameter values were invalid: Attributes cannot be redefined. Please "
+        "check that your attribute has the same type as previously defined. Existing schema: "
+        f"Schema:[SchemaElement: key{{{old}}}] New schema: Schema:[SchemaElement: key{{{new}}}]"
+    )
+    return text.replace("{", "{{").replace("}", "}}")
 
 
 DELETE_MISSING_INDEX = {"Delete": {"IndexName": "GsiMissing"}}
@@ -107,6 +131,35 @@ REFUSED_INDEX_ACTIONS = {
         },
         "ValidationException",
         INDEX_EXISTS,
+        None,
+    ),
+    "create-of-an-existing-index-redefining-its-partition-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiPk", "N"),
+            "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
+        },
+        "ValidationException",
+        _redefined("gsiPk:S:HASH", "gsiPk:N:HASH"),
+        None,
+    ),
+    "create-of-an-existing-index-redefining-its-sort-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiSk", "N"),
+            "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
+        },
+        "ValidationException",
+        _redefined("gsiSk:S:RANGE", "gsiSk:N:RANGE"),
+        None,
+    ),
+    "create-of-a-new-index-redefining-a-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiPk", "N"),
+            "GlobalSecondaryIndexUpdates": [
+                _create("GsiNewFour", KeySchema=[{"AttributeName": "gsiPk", "KeyType": "HASH"}])
+            ],
+        },
+        "ValidationException",
+        _redefined("gsiPk:S:HASH", "gsiPk:N:HASH"),
         None,
     ),
     "billing-mode": (
