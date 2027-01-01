@@ -725,16 +725,17 @@ fn set_intermediate_map_path_missing_fails() {
 /// missing map key is. So is a path through an element that another SET
 /// clause of the update appends, and the item is unchanged. `k` is `[4, 5]`,
 /// `e` is `[]`, `m` is `{x: 1}`, `n` is `[{k: [4, 5]}]`, `q` is
-/// `{k: [4, 5]}`, the item has no `zz`, `:m` is `{}` and `:L` is `[p]`
-/// (measured 2026-11-20, 2026-12-13 for `k[2]` and `e[0]`, 2026-12-18 for
-/// two clauses, and 2027-01-01 for `zz`, `n` and `q`, us-east-1,
-/// `UpdateItem`, each request twice). The ADD form is in
-/// `update_add_parent_tests.rs`.
+/// `{k: [4, 5]}`, `w` is `[1, <x, y>]` (a number and a string set), the item
+/// has no `zz`, `:m` is `{}`, `:L` is `[p]` and `:sx` is `<x>` (measured
+/// 2026-11-20, 2026-12-13 for `k[2]` and `e[0]`, 2026-12-18 for two clauses,
+/// and 2027-01-01 for `zz`, `n`, `q` and `w`, us-east-1, `UpdateItem`, each
+/// request twice). The ADD form is in `update_add_parent_tests.rs`.
 #[test]
 fn a_path_through_a_list_index_past_the_end() {
     const INVALID: &str =
         "The document path provided in the update expression is invalid for update";
     let n = |v: &str| AttributeValue::N(v.to_owned());
+    let ss = |v: &[&str]| AttributeValue::SS(v.iter().map(ToString::to_string).collect());
     let k = || AttributeValue::L(vec![n("4"), n("5")]);
     let holds_k = || AttributeValue::M(BTreeMap::from([("k".to_owned(), k())]));
     let stored = BTreeMap::from([
@@ -746,14 +747,20 @@ fn a_path_through_a_list_index_past_the_end() {
         ),
         ("n".to_owned(), AttributeValue::L(vec![holds_k()])),
         ("q".to_owned(), holds_k()),
+        (
+            "w".to_owned(),
+            AttributeValue::L(vec![n("1"), ss(&["x", "y"])]),
+        ),
     ]);
     let values = HashMap::from([
         ("v".to_owned(), n("1")),
+        ("one".to_owned(), n("1")),
         ("m".to_owned(), AttributeValue::M(BTreeMap::new())),
         (
             "L".to_owned(),
             AttributeValue::L(vec![AttributeValue::S("p".to_owned())]),
         ),
+        ("sx".to_owned(), ss(&["x"])),
     ]);
     let refused = |expression: &str| {
         let mut item = stored.clone();
@@ -786,6 +793,10 @@ fn a_path_through_a_list_index_past_the_end() {
     ] {
         assert_eq!(refused(expression), stored, "`{expression}`");
     }
+    // An ADD and a DELETE at list indexes make the SET of `k[5]` run before
+    // the check of `k[2].x`, so the image holds `k[2]`. The callers discard
+    // the image on an error.
+    refused("SET k[5] = :m, k[2].x = zz ADD w[0] :one DELETE w[1] :sx");
     // The value of an appending clause is read before the path of a later
     // clause is checked.
     let expression = "SET k[5] = zz, k[2].x = :v";

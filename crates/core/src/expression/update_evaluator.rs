@@ -55,10 +55,11 @@ pub(crate) fn apply_update(
             appends.push((idx, position));
         }
     }
-    // Without an ADD, the service reads the value of a SET past the end in
-    // written order, before the path of a later SET: `SET k[5] = zz,
-    // k[2].x = :v` on `k = [4, 5]` answers that `zz` does not exist
-    // (measured 2027-01-01).
+    // Without an ADD, the SET loop below reads the value of a SET past the end
+    // at its written position (`SET k[5] = zz, k[2].x = :v`, measured
+    // 2027-01-01). With an ADD, the code keeps the order of #2696, where an
+    // ADD path comes before that value (`update_add_parent_tests.rs`). #3200
+    // tracks the requests with an ADD where the service reads the value first.
     let has_add = actions
         .iter()
         .any(|a| matches!(a, UpdateAction::Add { .. }));
