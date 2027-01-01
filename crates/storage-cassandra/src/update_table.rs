@@ -227,8 +227,8 @@ impl CassandraEngine {
             updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
         );
         if let Some(record) = &units_record {
-            let pt_json = serde_json::to_string(record)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let pt_json =
+                serde_json::to_string(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());
         }
 
