@@ -10,7 +10,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    table_class_updates, warm_throughput_record_for_create,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -98,21 +98,10 @@ async fn ensure_index_name_free(
     Ok(())
 }
 
-/// The refusal `UpdateTable` gives a table whose catalog status is not
-/// `ACTIVE`. Both status reads in `update_table_impl` (the unlocked pre-read
-/// and the `FOR UPDATE` read) call this, so a status that gets its own sentence
-/// gets it from both reads by construction.
-fn refuse_unless_active(status: &str, table_name: &str) -> Result<(), StorageError> {
-    if status == "ACTIVE" {
-        return Ok(());
-    }
-    // A DELETING table has its own sentence on the service (measured
-    // 2026-10-24); every other non-ACTIVE status keeps the existing one.
-    if status == "DELETING" {
-        return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
-    }
-    Err(StorageError::TableNotActive(table_name.to_owned()))
-}
+/// Whether the `tables` row a statement reads is a restore target, in that
+/// statement's own snapshot.
+const RESTORE_TARGET: &str =
+    "EXISTS (SELECT 1 FROM table_restores r WHERE r.table_id = tables.table_id)";
 
 impl PostgresEngine {
     /// Core implementation of `update_table` (REQ-CTRL-003).
@@ -161,16 +150,17 @@ impl PostgresEngine {
         // lock. A CREATING row that becomes ACTIVE is refused here, where the
         // locked read would apply the request. A DELETING row that is removed
         // is refused here, where the locked read would report TableNotFound.
-        let early_status: Option<String> = sqlx::query_scalar(
-            "SELECT table_status FROM tables WHERE account_id = $1 AND table_name = $2",
-        )
+        let early_status: Option<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT table_status, {RESTORE_TARGET} FROM tables \
+             WHERE account_id = $1 AND table_name = $2"
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
-        if let Some(status) = early_status.as_deref() {
-            refuse_unless_active(status, &input.table_name)?;
+        if let Some((status, restore_target)) = &early_status {
+            refuse_unless_active(status, *restore_target, &input.table_name)?;
         }
 
         // Lock the row and fetch table_id, key_schema, attribute_definitions,
@@ -195,12 +185,14 @@ impl PostgresEngine {
             Option<bool>,
             f64,
             Option<String>,
-        )> = sqlx::query_as(
+            Option<serde_json::Value>,
+            bool,
+        )> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates \
-             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
-        )
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates, on_demand_throughput, \
+             {RESTORE_TARGET} FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE"
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&mut *tx)
@@ -218,8 +210,10 @@ impl PostgresEngine {
             in_window,
             now,
             stored_class_updates,
+            stored_on_demand,
+            restore_target,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-        refuse_unless_active(&status, &input.table_name)?;
+        refuse_unless_active(&status, restore_target, &input.table_name)?;
 
         // A table holding vector indexes cannot leave PAY_PER_REQUEST. Same
         // message as CreateTable's rejection, and the same rule seen from the
@@ -253,12 +247,10 @@ impl PostgresEngine {
                 // with deleting the last vector index, which the service refuses
                 // even though the net state would carry none.
                 //
-                // Only those two shapes are measured. Which of the two fires for a
-                // switch combined with a vector index CREATE is unmapped, and that
-                // shape is refused earlier here anyway, so it cannot reach this
-                // choice. If the trigger turns out to be the delete specifically
-                // rather than the presence of updates, this condition is where that
-                // changes.
+                // `handle_update_table` answers a switch beside a vector index
+                // Create or Delete with the second text before the table is read
+                // (measured 2026-12-15), so only a direct call of this store
+                // reaches this choice with VectorIndexUpdates.
                 let message = if input
                     .vector_index_updates
                     .as_ref()
@@ -501,10 +493,13 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
-        // Apply on-demand throughput change.
-        if let Some(odt) = &input.on_demand_throughput {
+        // Apply on-demand throughput change, merged over the ceilings read
+        // under the row lock, as the description parses them.
+        let stored_on_demand = stored_on_demand.and_then(|v| serde_json::from_value(v).ok());
+        if let Some(odt) = input.on_demand_after(stored.pay_per_request, stored_on_demand.as_ref())
+        {
             let odt_json =
-                serde_json::to_value(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                serde_json::to_value(&odt).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query(
                 "UPDATE tables SET on_demand_throughput = $1 \
                  WHERE account_id = $2 AND table_name = $3",
@@ -722,9 +717,10 @@ impl PostgresEngine {
         // leave the index CREATING for recovery rather than to publish it.
         // Wrapped so a failure anywhere in this block gives the holds back.
         //
-        // `take_hold` writes to the data database, a different database from the
-        // catalog, so it commits on its own and the catalog rollback cannot undo it.
-        // Any error between the first hold and the commit below would leave a hold
+        // With a separate data database, `take_hold` writes to a different database
+        // from the catalog, so it commits on its own and the catalog rollback cannot
+        // undo it; on one shared database it joins the catalog transaction and rolls
+        // back with it. Any error between the first hold and the commit below would leave a hold
         // with no catalog row to release it, and a hold stops the propagation queue
         // claiming anything for that table: an ordinary 400, such as one create
         // paired with a delete of an index that does not exist, would silently freeze
@@ -816,8 +812,19 @@ impl PostgresEngine {
                         // The hold goes in BEFORE the CREATING row commits, so there is
                         // no instant where a writer can enqueue against an index the
                         // propagation queue does not yet know to hold back.
-                        crate::data::vector_index::take_hold(&self.data_pool, &table_id, &index_id)
+                        // On one shared database the hold joins the catalog transaction,
+                        // which holds a connection already and commits it with the row.
+                        if self.shared_data_pool {
+                            crate::data::vector_index::take_hold(&mut *tx, &table_id, &index_id)
+                                .await?;
+                        } else {
+                            crate::data::vector_index::take_hold(
+                                &self.data_pool,
+                                &table_id,
+                                &index_id,
+                            )
                             .await?;
+                        }
                         taken_holds.push(index_id.clone());
 
                         // `backfilling` starts false rather than absent or true: the
@@ -907,7 +914,12 @@ impl PostgresEngine {
         }
         .await;
         if let Err(e) = vector_updates {
-            release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name).await;
+            // On one shared database the holds are in the catalog transaction and
+            // roll back with it; a release here would wait for a second connection.
+            if !self.shared_data_pool {
+                release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name)
+                    .await;
+            }
             return Err(e);
         }
 
@@ -964,41 +976,60 @@ impl PostgresEngine {
                         input.table_name,
                     );
                 }
-                let made = async {
-                    let mut data_tx = self
-                        .data_pool
-                        .begin()
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let made = if self.shared_data_pool {
+                    // One database: the table is created in the catalog transaction,
+                    // which holds a connection already, and commits with the row.
                     Self::create_index_data_table(
-                        &mut data_tx,
+                        &mut tx,
                         index_id,
                         &create.key_schema,
                         &effective_attr_defs,
                         &base_key_schema,
                         &base_attr_defs,
                     )
-                    .await?;
-                    data_tx
-                        .commit()
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))
-                }
-                .await;
+                    .await
+                } else {
+                    async {
+                        let mut data_tx = self
+                            .data_pool
+                            .begin()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
+                        Self::create_index_data_table(
+                            &mut data_tx,
+                            index_id,
+                            &create.key_schema,
+                            &effective_attr_defs,
+                            &base_key_schema,
+                            &base_attr_defs,
+                        )
+                        .await?;
+                        data_tx
+                            .commit()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))
+                    }
+                    .await
+                };
                 if let Err(e) = made {
                     tracing::error!(
                         "Failed to create data table for GSI '{}' on '{}': {e}",
                         create.index_name,
                         input.table_name,
                     );
-                    drop_gsi_tables(&self.data_pool, &gsi_builds).await;
-                    release_taken_holds(
-                        &self.data_pool,
-                        &table_id,
-                        &taken_holds,
-                        &input.table_name,
-                    )
-                    .await;
+                    // On one shared database the tables and holds roll back with the
+                    // catalog transaction; cleaning up here would wait for a second
+                    // connection.
+                    if !self.shared_data_pool {
+                        drop_gsi_tables(&self.data_pool, &gsi_builds).await;
+                        release_taken_holds(
+                            &self.data_pool,
+                            &table_id,
+                            &taken_holds,
+                            &input.table_name,
+                        )
+                        .await;
+                    }
                     return Err(e);
                 }
                 gsi_builds.push(GsiBuild {
@@ -1027,8 +1058,10 @@ impl PostgresEngine {
             // GSI's data table only if its catalog row really is absent: a CREATING
             // row with no table would fail every synchronous write to the table
             // until recovery re-created it.
+            // On one shared database the tables and holds were in the transaction
+            // that just failed to commit, so they are as present as the row is.
             let mut uncommitted = Vec::new();
-            for b in gsi_builds {
+            for b in gsi_builds.into_iter().filter(|_| !self.shared_data_pool) {
                 let present: Option<(i32,)> =
                     sqlx::query_as("SELECT 1 FROM indexes WHERE table_id = $1 AND index_id = $2")
                         .bind(&table_id)
@@ -1041,7 +1074,10 @@ impl PostgresEngine {
                 }
             }
             drop_gsi_tables(&self.data_pool, &uncommitted).await;
-            release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name).await;
+            if !self.shared_data_pool {
+                release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name)
+                    .await;
+            }
             return Err(e);
         }
 

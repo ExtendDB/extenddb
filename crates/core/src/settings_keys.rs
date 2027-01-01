@@ -22,8 +22,8 @@ pub const INDEX_PROPAGATION_DELAY_MS: &str = "index_propagation_delay_ms";
 /// Two reasons this cannot simply be deleted. A catalog created before the rename
 /// holds the operator's value under the old name, and no catalog migration rewrites
 /// that row yet, though one could. Silently reading past that row would reset a
-/// deliberately configured delay to the default, and a delay of 0 means synchronous,
-/// so the silent change would be from strict to eventually consistent.
+/// deliberately configured delay to the default, which on Cassandra is a different
+/// consistency model from a configured 0.
 ///
 /// Reads therefore prefer the canonical key and fall back to this one; writes to this
 /// name are redirected to the canonical key so a deployment converges on one row

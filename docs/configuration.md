@@ -153,7 +153,7 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_partition_key_size_bytes` | `2048` | Maximum size of a partition key value in bytes. |
 | `max_sort_key_size_bytes` | `1024` | Maximum size of a sort key value in bytes. |
 | `max_tables_per_account` | `2500` | Shown on the console settings page. CreateTable and ImportTable refuse a new table with LimitExceededException when the account already holds this many tables. RestoreTableFromBackup does not check it. |
-| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. |
+| `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. CreateTable and an UpdateTable GSI Create count the table's vector indexes in it too. A restore counts only the GSIs, and an UpdateTable vector index Create is not checked against it. |
 | `max_lsis_per_table` | `5` | Maximum number of local secondary indexes per table. |
 | `list_tables_max_per_page` | `100` | Largest Limit value ListTables accepts, and its page size when Limit is absent. |
 | `max_table_name_length` | `255` | Maximum length of a table name in characters. |

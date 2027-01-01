@@ -559,7 +559,10 @@ class TestWarmThroughputAcrossBillingChanges:
                 except ClientError as exc:
                     if not late(start):
                         raise
-                    _validation(exc, _sentence("ReadUnitsPerSecond", "table", DECREASE))
+                    _validation(
+                        pytest.ExceptionInfo.from_exception(exc),
+                        _sentence("ReadUnitsPerSecond", "table", DECREASE),
+                    )
                     answer = None
             answered_late = late(start)
             described = dynamodb_client.describe_table(TableName=name)["Table"]

@@ -6,11 +6,12 @@
 //! `DynamoDB` resolves every REMOVE path against the item as it was before
 //! the update: `REMOVE l[0], l[1]` on a list of two empties it, and
 //! `SET l[5] = :x REMOVE l[3]` on a list of three keeps the appended element.
-//! It refuses a REMOVE, ADD or DELETE through an element that only a SET of
-//! the same update appended, at any depth below that element:
+//! It refuses a SET, REMOVE, ADD or DELETE through an element that only a
+//! SET of the same update appended, at any depth below that element:
 //! `SET l[3] = :m ADD l[1].n :one`, `SET l[5] = :m REMOVE l[1].n` and
 //! `SET l[5] = :m REMOVE l[1].a.b` on a list of one (measured 2026-12-11 and
-//! 2026-12-12).
+//! 2026-12-12), and `SET k[5] = :m, k[2].x = :v` on `k = [4, 5]` (measured
+//! 2026-12-18).
 
 use std::collections::BTreeMap;
 
@@ -21,8 +22,8 @@ use super::super::ast::{PathElement, UpdateAction};
 use super::super::resolver::ExpressionMaps;
 use super::{remove_path, resolve_attr_name, resolve_path_to_value};
 
-/// Refuse a REMOVE, ADD or DELETE with a proper prefix that is absent from
-/// `snapshot`, the pre-update item, but present in `item` because a SET
+/// Refuse a SET, REMOVE, ADD or DELETE with a proper prefix that is absent
+/// from `snapshot`, the pre-update item, but present in `item` because a SET
 /// appended it. A prefix absent from both is left to the later steps.
 pub(super) fn refuse_parent_added_by_set(
     path: &[PathElement],

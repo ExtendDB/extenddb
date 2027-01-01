@@ -45,6 +45,7 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::transact_write_members::check_transact_write_members(&body, &ctx.limits)?;
     handle_compared_transact_write_items(body, None, ctx, true).await
 }
 
@@ -55,7 +56,9 @@ pub async fn handle_transact_write_items(
 /// (see `partiql::write::compared_member`).
 ///
 /// Classic writes check the exact decimal vector bound. PartiQL checks for
-/// finite `f32` components, with or without a request token.
+/// finite `f32` components, with or without a request token. A false
+/// `strict_vector_bound` also marks a PartiQL write, whose `Update` members
+/// are sized on the finished item and not by their statement.
 ///
 /// # Errors
 ///
@@ -67,23 +70,22 @@ pub(crate) async fn handle_compared_transact_write_items(
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactWriteItemsInput =
-        serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
+        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
-    request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
+    request_limits::check_transact_count(input.transact_items.len())?;
 
-    // The client request token's length is checked after the item count and
-    // the enum members read during deserialization, and ahead of the table
-    // names, the one-operation check and each item's own checks (measured
+    // The client request token's length is checked ahead of the table names,
+    // the one-operation check and each item's own checks (measured
     // 2026-10-27: a 37-character token is reported ahead of a missing table,
     // a condition syntax error and a malformed key number; measured
     // 2026-11-11: ahead of an attribute name over the size limit and a
     // number the service cannot read; measured 2026-12-03: ahead of a table
-    // name of 2 characters and an action with two members). DynamoDB checks
-    // it ahead of the count and the enum members too, and lists it with a
-    // count fault or a table name over 1024 characters in one message
-    // (measured 2026-11-24 and 2026-12-03).
+    // name of 2 characters and an action with two members). A classic
+    // request had it checked already, with the count and the names the
+    // service lists beside it (see `transact_write_members`); an
+    // `ExecuteTransaction` write is checked here.
     if let Some(ref token) = input.client_request_token {
         validate_client_request_token(token)?;
     }
@@ -121,10 +123,12 @@ pub(crate) async fn handle_compared_transact_write_items(
     //   1. per item, in order, with no table needed: the attribute name sizes
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
-    //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues (with the same
-    //      exception), expression grammar, the semantic walk, unused names
-    //      and values, then for a Put the item size and the item nesting
+    //      Delete, only with a ConditionExpression) and of its key or item, a
+    //      Put's item nesting, the nesting of the item's
+    //      ExpressionAttributeValues (with the same exception), expression
+    //      grammar, the semantic walk, the operator count of each condition,
+    //      the UpdateExpression, unused names and values, the size of the
+    //      condition with its names and values, then for a Put the item size
     //      (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
@@ -132,8 +136,10 @@ pub(crate) async fn handle_compared_transact_write_items(
     //      schema, a key attribute named in an Update or a path into a key
     //      attribute (TransactionCanceledException with a ValidationError
     //      reason on the first offending item and None on every other;
-    //      conditions are not evaluated when any item fails here), then an
-    //      empty key value (top-level ValidationException),
+    //      conditions are not evaluated when any item fails here), with an
+    //      Update statement over the item size limit after the item's key
+    //      schema fault, then an empty key value (top-level
+    //      ValidationException each),
     //   5. duplicate targets (top-level ValidationException),
     //   6. a value an Update stores that is as deep as an item may not hold
     //      (ValidationError reason on that item).
@@ -142,12 +148,20 @@ pub(crate) async fn handle_compared_transact_write_items(
     let parsed: Vec<ParsedExpressions> = input
         .transact_items
         .iter()
-        .map(|twi| parse_write_expressions(twi, &ctx.limits))
+        // Only an ExecuteTransaction passes `strict_vector_bound` false, and its
+        // members are updates translated from PartiQL.
+        .map(|twi| parse_write_expressions(twi, &ctx.limits, !strict_vector_bound))
         .collect::<Result<_, _>>()?;
 
     let mut prepared: Vec<PreparedOp> = Vec::with_capacity(input.transact_items.len());
     for (twi, exprs) in input.transact_items.iter().zip(parsed) {
-        prepared.push(prepare_write_op(twi, exprs, ctx).await?);
+        let mut op = prepare_write_op(twi, exprs, ctx).await?;
+        // A PartiQL UPDATE member is sized by its finished item alone, as in
+        // ExecuteStatement (measured 2026-12-23).
+        if !strict_vector_bound && let PreparedOp::Update { maps, .. } = &mut op {
+            maps.finished_item_sizing = true;
+        }
+        prepared.push(op);
     }
 
     // The 4 MB request total comes after every table is looked up and before
@@ -577,9 +591,13 @@ struct ParsedExpressions {
 ///
 /// Runs for every item before any table is looked up, so a malformed
 /// expression on item three is reported ahead of a missing table on item one.
+///
+/// `translated` is set for the members of an `ExecuteTransaction` (see
+/// [`crate::expression_helpers::parse_update_expr_checked`]).
 fn parse_write_expressions(
     twi: &TransactWriteItem,
     limits: &LimitsConfig,
+    translated: bool,
 ) -> Result<ParsedExpressions, DynamoDbError> {
     use extenddb_core::expression::ExpressionKind;
 
@@ -637,6 +655,17 @@ fn parse_write_expressions(
         ));
     };
 
+    // A Put's Item nesting comes before every check of the item's expressions
+    // and before the item's size (measured 2026-11-12). An Item attribute 33
+    // maps deep answers the nesting error beside a condition fault. The
+    // faults measured are a syntax error, an undefined name or value, an
+    // unused value and a reserved word. They also include a path of 33
+    // elements and BETWEEN bounds out of order. The Item also answers the
+    // nesting error beside an item over the size limit.
+    if let Some(put) = &twi.put {
+        validate_item_nesting_depth(&put.item)?;
+    }
+
     // The nesting of every ExpressionAttributeValues value, used or not, is
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
@@ -656,13 +685,14 @@ fn parse_write_expressions(
     // The service answers a fault of an Update item's ConditionExpression (a
     // syntax error, a reserved word, an undefined name or value, an operand
     // type) ahead of any fault of its UpdateExpression, as on UpdateItem
-    // (measured 2026-12-09); then the unused names and values;
-    // then, for a Put, the item's size and the item's nesting (measured: an
-    // oversize Put with an unused value reports the value, an oversize item
-    // one reports its size ahead of the next item's defects, and one item with
-    // a long attribute name, an oversize item and a deep item reports the name
-    // first and the nesting last). An empty ConditionExpression is refused by
-    // the condition parse (see `expression_helpers::empty`).
+    // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
+    // in the condition also beat an UpdateExpression path of 33 elements and
+    // an overlap (measured 2026-11-12, each request twice). The unused names
+    // and values come next. Then, for a Put, comes the item's size. Measured:
+    // an oversize Put with an unused value reports the value. An oversize item
+    // reports its size ahead of the next item's defects. An empty
+    // ConditionExpression is refused by the condition parse (see
+    // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
     let condition = match condition_expression {
         Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
@@ -674,11 +704,18 @@ fn parse_write_expressions(
         )?),
         None => None,
     };
-    // Then the size of the condition with its names and values. A member's
-    // operator count is missing (#1045). The service counts the operators
-    // first, so until the count lands this check answers a member that the
-    // service refuses for its operator count (measured 2026-12-15).
-    if let Some(expr) = condition_expression {
+    // Then the operator count, as on PutItem: after the semantic pass, so an
+    // undefined value anywhere in a condition over the cap answers the value,
+    // and ahead of the UpdateExpression, the unused names and values, the
+    // condition size and every table lookup (measured 2026-12-24, each
+    // request twice). Then the size of the condition with its names and
+    // values (measured 2026-12-15).
+    if let (Some(cond), Some(expr)) = (&condition, condition_expression) {
+        extenddb_core::expression::validate_operator_count(
+            cond,
+            ExpressionKind::Condition,
+            limits.max_expression_operators,
+        )?;
         extenddb_core::expression::check_resolved_expression_size(
             expr,
             &maps,
@@ -688,7 +725,7 @@ fn parse_write_expressions(
     }
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
-            expr, &maps, limits,
+            expr, &maps, limits, translated,
         )?),
         None => None,
     };
@@ -708,7 +745,6 @@ fn parse_write_expressions(
     }
     if let Some(put) = &twi.put {
         validate_item_size(&put.item, limits.max_item_size_bytes)?;
-        validate_item_nesting_depth(&put.item)?;
     }
     Ok(ParsedExpressions {
         maps,

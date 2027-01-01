@@ -565,6 +565,24 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
     }
 }
 
+// The shard lookup delegates a shard id within the length bound to
+// `storage_to_dynamo`, so a backend-classified error reaches the client as that
+// mapping gives it (`service_error_log_tests`).
+#[test]
+fn a_service_error_reaches_the_client_as_classified_through_the_shard_lookup() {
+    for (error, body) in crate::service_error_log_tests::rows() {
+        let got = super::shard_lookup_error(
+            65,
+            extenddb_storage::error::StorageError::Service(error.clone()),
+        );
+        assert_eq!(
+            crate::service_error_log_tests::client_body(&got),
+            body,
+            "{error:?}"
+        );
+    }
+}
+
 /// `ListStreams` lists every failed member constraint in one message, `limit`
 /// first (measured 2026-11-21 for `Limit` 0 beside a start ARN under 37
 /// characters), and refuses a start ARN over 1024 characters with the maximum
@@ -618,4 +636,33 @@ fn list_streams_member_clauses_join_in_one_message() {
         extenddb_core::error::validation_errors_detected(&clauses(Some(0), x(3))),
         format!("2 validation errors detected: {LIMIT}; {MIN}")
     );
+}
+
+/// The `SizeBytes` of an answer is the size of `Keys` plus each image the
+/// record carries, whatever size the writer stored (the item size).
+#[test]
+fn the_answer_size_counts_keys_and_each_image_the_record_carries() {
+    use extenddb_core::types::{AttributeValue, StreamRecordData, StreamViewType};
+    use std::collections::BTreeMap;
+    type Image = BTreeMap<String, AttributeValue>;
+    let key: Image = BTreeMap::from([("pk".to_owned(), AttributeValue::S("k".to_owned()))]);
+    let mut item = key.clone();
+    item.insert("v".to_owned(), AttributeValue::S("abc".to_owned()));
+    let sized = |new: Option<&Image>, old: Option<&Image>| {
+        let mut d = StreamRecordData {
+            approximate_creation_date_time: 0,
+            keys: key.clone(),
+            new_image: new.cloned(),
+            old_image: old.cloned(),
+            sequence_number: "1".to_owned(),
+            size_bytes: 999,
+            stream_view_type: StreamViewType::NewAndOldImages,
+        };
+        super::report_size_bytes(&mut d);
+        d.size_bytes
+    };
+    assert_eq!(sized(None, None), 3);
+    assert_eq!(sized(Some(&item), None), 3 + 7);
+    assert_eq!(sized(None, Some(&item)), 3 + 7);
+    assert_eq!(sized(Some(&item), Some(&item)), 3 + 7 + 7);
 }
