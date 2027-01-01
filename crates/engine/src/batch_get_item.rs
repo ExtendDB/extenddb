@@ -25,8 +25,8 @@ use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
-use crate::query_key_values::is_set_fault;
 use crate::query_key_values::unreadable::{make_readable, null_value};
+use crate::query_key_values::{is_set_fault, reads_as_boolean};
 use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
@@ -510,8 +510,8 @@ pub(crate) async fn batch_get_item(
 /// ([`holds_unreadable_value`]) that have a fault there ([`fault`]). A type
 /// beside a member that is not a type descriptor has none (#980). The
 /// service reads the body in its later pass beside such a value, a null key,
-/// a `NULL` or `BOOL` string, or a `B` text that only its second reading
-/// decodes ([`second_reading`]). Then the first fault
+/// a `NULL` or `BOOL` string that it reads as a boolean, or a `B` text that
+/// only its second reading decodes ([`second_reading`]). Then the first fault
 /// in the order the service reads the key values ([`hash_map_order`] for
 /// tables and key members) stays, the others become readable, and the
 /// returned flag is set, as the service answers that fault and refuses no
@@ -610,9 +610,12 @@ fn refused_set(tag: &str, payload: &Value) -> bool {
         && payload.as_array().is_some_and(|set| is_set_fault(tag, set))
 }
 
-/// A `NULL` or `BOOL` given as a JSON string.
+/// A `NULL` or `BOOL` given as a JSON string that the service reads as a
+/// boolean ([`reads_as_boolean`]). The service refuses any other string with
+/// `SerializationException` ahead of the other faults, as the deserializer
+/// does (measured 2027-01-01).
 fn boolean_string(tag: &str, payload: &Value) -> bool {
-    matches!((tag, payload), ("NULL" | "BOOL", Value::String(_)))
+    matches!(tag, "NULL" | "BOOL") && payload.as_str().is_some_and(reads_as_boolean)
 }
 
 /// A `B` text or `BS` member that the standard decoder refuses and the

@@ -1284,6 +1284,19 @@ _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
                  "Requested resource not found", id="null_then_a_binary_of_the_second_reading"),
     pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"B": "_w=="}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_a_binary_of_the_second_reading"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"BOOL": "x"}}]}, "SerializationException",
+                 None, id="null_false_then_bool_as_another_string"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"NULL": "x"}}]}, "SerializationException",
+                 None, id="null_false_then_null_as_another_string"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"L": [{"BOOL": "x"}]}}]},
+                 "SerializationException", None,
+                 id="null_false_then_bool_as_another_string_in_a_list"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"BOOL": "on"}}]}, "SerializationException",
+                 None, id="null_false_then_bool_as_on"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"BOOL": "TRUE"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_bool_as_true_in_capitals"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"BOOL": "1"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_bool_as_one"),
 ]
 
 
