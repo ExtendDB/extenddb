@@ -367,18 +367,18 @@ ROWS = [
     # A Scan bills more on DynamoDB than the sizes of its items add up to, on
     # a table with no vector index too (#2298). These rows hold DynamoDB's
     # answer and ExtendDB's: the lsa copy of r4 is read by its 4,150 stored
-    # bytes, and the page of the Scan of pages ends after 12 items by their
-    # stored size.
+    # bytes, and the Scan of pages ends by the stored size of its items,
+    # after 12 items on DynamoDB and after 13 on ExtendDB (#3160).
     ("lsi-scan-all-projection", "lsi", "Scan",
      lambda t: {"TableName": t, "IndexName": "lsa", "ConsistentRead": True,
                 "ReturnConsumedCapacity": "TOTAL"},
      lambda t: capacity(t, 5.0 if _is_real_dynamodb() else 2.0), None),
     ("scan-page-consistent", "pages", "Scan",
      lambda t: {"TableName": t, "ConsistentRead": True, "ReturnConsumedCapacity": "TOTAL"},
-     lambda t: capacity(t, 50.0 if _is_real_dynamodb() else 49.0), None),
+     lambda t: capacity(t, 50.0 if _is_real_dynamodb() else 53.0), None),
     ("scan-page-eventual", "pages", "Scan",
      lambda t: {"TableName": t, "ReturnConsumedCapacity": "TOTAL"},
-     lambda t: capacity(t, 25.0 if _is_real_dynamodb() else 24.5), None),
+     lambda t: capacity(t, 25.0 if _is_real_dynamodb() else 26.5), None),
 ]
 
 
