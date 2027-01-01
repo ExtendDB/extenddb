@@ -181,8 +181,8 @@ def xyz(dynamodb_client):
 def ltable(dynamodb_client):
     """A table keyed on string pk and sk with the local index lsi-all keyed on
     pk and lsiSk and the GSI gix keyed on g and gs, both projecting every
-    attribute. Partition lk holds r1 at a, and r2 and r3 at b, on both
-    indexes."""
+    attribute. Partition lk holds r1 at a, r2 and r3 at b, and r4 at c, on
+    both indexes."""
     attributes = ("pk", "sk", "lsiSk", "g", "gs")
     with scoped_table(
         dynamodb_client,
@@ -212,12 +212,12 @@ def ltable(dynamodb_client):
             }
         ],
     ) as name:
-        for sk, at in [("r1", "a"), ("r2", "b"), ("r3", "b")]:
+        for sk, at in [("r1", "a"), ("r2", "b"), ("r3", "b"), ("r4", "c")]:
             item = {"pk": "lk", "sk": sk, "lsiSk": at, "g": "lk", "gs": at}
             dynamodb_client.put_item(
                 TableName=name, Item={k: {"S": v} for k, v in item.items()}
             )
-        _wait_for_index(dynamodb_client, name, 3)
+        _wait_for_index(dynamodb_client, name, 4)
         yield name
 
 
@@ -529,35 +529,135 @@ def test_queries_of_one_index_partition_add_up_their_capacity(
 # ---- a Query that stops before an item it does not match --------------------
 
 
+# Walks of `ltable` and the pages the service gives, each page as the sort
+# keys of its items, its capacity, and `next` when it has a NextToken. The
+# index is None for the table. r4 follows each item a Query stops on, so no
+# walk stops on the last item of the partition (measured 2026-11-14 to
+# 2026-11-25, and 2027-01-01 with r4).
+STOPPED_WALKS = [
+    ("lsi-all", "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'z')", 1, False, "[r1] 0.5 next | [] 0.5"),
+    ("lsi-all", "pk = 'lk' AND (lsiSk = 'z' OR lsiSk = 'a')", 1, False, "[r1] 0.5 next | [] 0.5"),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'y' OR lsiSk = 'z')",
+        1,
+        False,
+        "[r1] 0.5 next | [] 1.0",
+    ),
+    ("lsi-all", "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'z')", 1, True, "[r1] 1.0 next | [] 1.0"),
+    ("gix", "g = 'lk' AND (gs = 'a' OR gs = 'z')", 1, False, "[r1] 0.5 next | [] 0.5"),
+    (None, "pk = 'lk' AND (sk < 'r2' OR sk = 'r9')", 1, False, "[r1] 0.5 next | [] 0.5"),
+    (None, "pk = 'lk' AND (sk < 'r2' OR sk = 'r9')", 1, True, "[r1] 1.0 next | [] 1.0"),
+    (
+        None,
+        "pk = 'lk' AND (sk <= 'r2' OR sk = 'r9')",
+        1,
+        False,
+        "[r1] 0.5 next | [r2] 0.5 next | [] 0.5",
+    ),
+    (None, "pk = 'lk' AND (sk <= 'r2' OR sk = 'r9')", 2, False, "[r1 r2] 0.5 next | [] 0.5"),
+    (None, "pk = 'lk' AND (sk <= 'r2' OR sk = 'r9')", 100, False, "[r1 r2] 1.0"),
+    (
+        None,
+        "pk = 'lk' AND (sk > 'r3' OR sk = 'r0') ORDER BY sk DESC",
+        1,
+        False,
+        "[r4] 0.5 next | [] 0.5",
+    ),
+    (
+        None,
+        "pk = 'lk' AND (sk >= 'r3' OR sk = 'r0') ORDER BY sk DESC",
+        1,
+        False,
+        "[r4] 0.5 next | [r3] 0.5 next | [] 0.5",
+    ),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk = 'b' OR lsiSk = 'z')",
+        1,
+        False,
+        "[r2] 0.5 next | [r3] 0.5 next | [] 0.5",
+    ),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk = 'b' OR lsiSk = 'z')",
+        2,
+        False,
+        "[r2 r3] 0.5 next | [] 0.5",
+    ),
+    ("lsi-all", "pk = 'lk' AND (lsiSk = 'b' OR lsiSk = 'z')", 100, False, "[r2 r3] 1.0"),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk <= 'b' OR lsiSk = 'z')",
+        2,
+        False,
+        "[r1 r2] 0.5 next | [r3] 1.0",
+    ),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk <= 'b' OR lsiSk = 'z')",
+        3,
+        False,
+        "[r1 r2 r3] 0.5 next | [] 0.5",
+    ),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'b')",
+        1,
+        False,
+        "[r1] 0.5 next | [r2] 0.5 next | [r3] 0.5",
+    ),
+    (
+        "lsi-all",
+        "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'b') ORDER BY lsiSk DESC",
+        2,
+        False,
+        "[r3 r2] 0.5 next | [r1] 0.5",
+    ),
+    ("lsi-all", "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'z')", 100, False, "[r1] 1.0"),
+]
+
+
 @pytest.mark.parametrize(
-    ("index", "condition", "consistent", "units"),
-    [
-        ("lsi-all", "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'z')", False, [0.5, 0.5]),
-        ("lsi-all", "pk = 'lk' AND (lsiSk = 'z' OR lsiSk = 'a')", False, [0.5, 0.5]),
-        (
-            "lsi-all",
-            "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'y' OR lsiSk = 'z')",
-            False,
-            [0.5, 1.0],
-        ),
-        ("lsi-all", "pk = 'lk' AND (lsiSk = 'a' OR lsiSk = 'z')", True, [1.0, 1.0]),
-        ("gix", "g = 'lk' AND (gs = 'a' OR gs = 'z')", False, [0.5, 0.5]),
+    ("index", "condition", "limit", "consistent", "pages"),
+    STOPPED_WALKS,
+    ids=[
+        "lsi",
+        "lsi-reversed",
+        "lsi-three-keys",
+        "lsi-consistent",
+        "gsi",
+        "table",
+        "table-consistent",
+        "table-next-matches",
+        "table-limit-2",
+        "table-limit-100",
+        "table-desc",
+        "table-desc-next-matches",
+        "lsi-next-matches",
+        "lsi-next-matches-limit-2",
+        "lsi-next-matches-limit-100",
+        "lsi-range-limit-2",
+        "lsi-range-limit-3",
+        "lsi-both-found",
+        "lsi-both-found-desc-limit-2",
+        "lsi-limit-100",
     ],
-    ids=["lsi", "lsi-reversed", "lsi-three-keys", "lsi-consistent", "gsi"],
 )
 def test_a_query_that_stops_before_an_item_it_does_not_match_is_read_to_its_end(
-    dynamodb_client, ltable, index, condition, consistent, units
+    dynamodb_client, ltable, index, condition, limit, consistent, pages
 ):
-    statement = f'SELECT * FROM "{ltable}"."{index}" WHERE {condition}'
+    target = f'"{ltable}"' if index is None else f'"{ltable}"."{index}"'
     got = _read(
         dynamodb_client,
-        statement,
+        f"SELECT * FROM {target} WHERE {condition}",
         key=lambda item: item["sk"]["S"],
-        Limit=1,
+        Limit=limit,
         ConsistentRead=consistent,
         ReturnConsumedCapacity="TOTAL",
     )
-    assert [(keys, more, capacity) for keys, _, more, capacity in got] == [
-        (["r1"], True, units[0]),
-        ([], False, units[1]),
+    walked = [
+        f"[{' '.join(keys)}] {float(units)}{' next' if more else ''}"
+        for keys, _, more, units in got
     ]
+    assert " | ".join(walked) == pages
