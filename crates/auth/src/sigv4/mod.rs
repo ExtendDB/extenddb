@@ -10,5 +10,6 @@
 pub mod canonical;
 pub mod parse;
 pub mod presigned_query;
+pub mod signed_host;
 pub mod signing_key;
 pub mod verify;

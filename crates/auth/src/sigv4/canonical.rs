@@ -63,6 +63,21 @@ pub fn string_to_sign(timestamp: &str, scope: &str, canonical_request: &str) -> 
     format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{hashed}")
 }
 
+/// The `SignedHeaders` names in lower case, sorted, once each and without
+/// empty names, as the service signs them where it reads the parts by key
+/// (measured 2026-12-29).
+#[must_use]
+pub fn sorted_names(signed_headers: &str) -> String {
+    let mut names: Vec<String> = signed_headers
+        .split(';')
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.join(";")
+}
+
 /// Build canonical headers from the signed header list.
 ///
 /// Per the `SigV4` spec, header names are lowercased, values are trimmed with
@@ -72,14 +87,22 @@ pub fn string_to_sign(timestamp: &str, scope: &str, canonical_request: &str) -> 
 /// handle clients that send mixed-case `SignedHeaders` values.
 fn build_canonical_headers(headers: &HeaderMap, signed_headers: &str) -> String {
     let mut result = String::new();
-    // signed_headers is already sorted and semicolon-delimited.
+    // The names are semicolon-delimited, in the order the caller passes them.
     // N-1: The caller (`canonical_request`) already lowercases `signed_headers`,
     // but we lowercase again here as defense-in-depth — this function's contract
     // does not require pre-lowercased input.
     for name in signed_headers.split(';') {
         let lower = name.to_ascii_lowercase();
-        let mut value = headers
-            .get_all(lower.as_str())
+        // The HTTP/2 pseudo-header `:authority` is never in the header map;
+        // the service signs it with the Host value (measured 2026-12-25), and
+        // handler.rs injects Host from the URI authority on HTTP/2.
+        let lookup = if lower == ":authority" {
+            "host"
+        } else {
+            lower.as_str()
+        };
+        let value = headers
+            .get_all(lookup)
             .iter()
             // A value that is not visible ASCII cannot have been signed as
             // anything; it contributes an empty value rather than disappearing,
@@ -90,17 +113,6 @@ fn build_canonical_headers(headers: &HeaderMap, signed_headers: &str) -> String 
             .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join(",");
-        // HTTP/2 uses :authority instead of Host. If the host header is empty
-        // or missing, fall back to the :authority pseudo-header value.
-        // Defense-in-depth: handler.rs injects Host from URI authority for
-        // HTTP/2 requests, so this fallback should rarely activate.
-        if lower == "host" && value.is_empty() {
-            value = headers
-                .get(":authority")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default();
-        }
         result.push_str(&lower);
         result.push(':');
         result.push_str(&value);
@@ -136,6 +148,62 @@ mod tests {
         assert_eq!(lines[5], ""); // trailing newline from canonical headers
         assert_eq!(lines[6], "host;x-amz-date");
         assert_eq!(lines[7], sha256_hex(b"{}"));
+    }
+
+    /// A signed `:authority` carries the Host value, in any letter case of the
+    /// name: the service serves a request signed that way and refuses one
+    /// signed with an empty value (measured 2026-12-25).
+    #[test]
+    fn authority_is_canonicalized_with_the_host_value() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:18443".parse().unwrap());
+        headers.insert("x-amz-date", "20260415T120000Z".parse().unwrap());
+        for signed in [":authority;x-amz-date", ":AUTHORITY;x-amz-date"] {
+            let creq = canonical_request("POST", "/", "", &headers, signed, b"{}");
+            let lines: Vec<&str> = creq.split('\n').collect();
+            assert_eq!(lines[3], ":authority:localhost:18443", "{signed}");
+            assert_eq!(lines[4], "x-amz-date:20260415T120000Z", "{signed}");
+        }
+        let creq = canonical_request("POST", "/", "", &headers, ":authority;host", b"{}");
+        let lines: Vec<&str> = creq.split('\n').collect();
+        assert_eq!(lines[3], ":authority:localhost:18443");
+        assert_eq!(lines[4], "host:localhost:18443");
+    }
+
+    /// Where the parts are read by key, the service lists the names sorted,
+    /// once each, without empty names (measured 2026-12-29).
+    #[test]
+    fn sorted_names_are_sorted_once_each() {
+        for signed in [
+            "host;x-amz-date",
+            "x-amz-date;host",
+            "host;HOST;x-amz-date",
+            ";host;x-amz-date;",
+            "x-amz-date;;Host;x-amz-date",
+        ] {
+            assert_eq!(sorted_names(signed), "host;x-amz-date", "{signed}");
+        }
+    }
+
+    /// The canonical request lists the names in the order passed, as the
+    /// service does on the operations that read the parts by position for a
+    /// valid body (measured 2026-12-30 on GetItem and BatchWriteItem).
+    #[test]
+    fn canonical_names_keep_the_order_passed() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:18443".parse().unwrap());
+        headers.insert("x-amz-date", "20260415T120000Z".parse().unwrap());
+        let creq = canonical_request("POST", "/", "", &headers, "X-Amz-Date;host", b"{}");
+        let lines: Vec<&str> = creq.split('\n').collect();
+        assert_eq!(
+            lines[3..7],
+            [
+                "x-amz-date:20260415T120000Z",
+                "host:localhost:18443",
+                "",
+                "x-amz-date;host"
+            ]
+        );
     }
 
     #[test]

@@ -153,6 +153,7 @@ fn sign(
     let mut names = vec!["content-type", "host", "x-amz-date", "x-amz-target"];
     if token.is_some() {
         names.push("x-amz-security-token");
+        names.sort_unstable();
     }
     let signed = names.join(";");
     let creq = sigv4::canonical::canonical_request("POST", "/", "", &headers, &signed, body);

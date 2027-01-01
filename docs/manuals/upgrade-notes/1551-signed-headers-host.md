@@ -1,0 +1,7 @@
+### The `SignedHeaders` host check runs before the key lookup
+
+**What changed** (fixes #1551 and #3017). A request whose `SignedHeaders` names neither `host` nor `:authority` now gets `InvalidSignatureException` with the text `'Host' or ':authority' must be a 'SignedHeader' in the AWS Authorization.`, as DynamoDB sends it (measured 2026-12-25). 1.3.0 sent `"Host" must be a "SignedHeader" in the AWS Authorization.` The check now runs after the request date check and before the key lookup. So a request signed with an unknown access key and no signed host gets this error, where 1.3.0 sent `UnrecognizedClientException`. A signed `:authority` now counts as the host, and its value in the signature is the `Host` value.
+
+Where DynamoDB reads the `Authorization` parts by name, ExtendDB now signs the `SignedHeaders` names in lower case, sorted and once each, as DynamoDB does (measured 2026-12-29). A request signed over the names in another order, or with a name two times, now gets the signature mismatch. 1.3.0 served it. PutItem, GetItem, DeleteItem, UpdateItem, Query, Scan, BatchGetItem, TransactGetItems, TransactWriteItems and BatchWriteItem sign the names in the order sent, as 1.3.0 did.
+
+**Who is affected.** Clients that sign without `host`, sign the names out of order or two times, or compare the text of the host error. The AWS SDKs sign `host` and send the names sorted and once each, so their requests get the same answers. No catalog migration or configuration change is required.

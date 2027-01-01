@@ -32,7 +32,34 @@ pub struct ParsedAuthorization {
     pub signature: String,
 }
 
+/// The parts of an `Authorization` header that passed the checks DynamoDB
+/// runs before the request date, before the algorithm and the `Credential`
+/// form are checked.
+#[derive(Debug)]
+pub struct AuthorizationParts {
+    algorithm: String,
+    credential: String,
+    /// The `SignedHeaders` value as sent.
+    pub signed_headers: String,
+    signature: String,
+}
+
 /// Parse a `SigV4` `Authorization` header value.
+///
+/// This runs [`split_authorization`] and then [`AuthorizationParts::finish`].
+///
+/// # Errors
+///
+/// Returns the errors of both steps.
+pub fn parse_authorization(
+    header: &[u8],
+    has_date: bool,
+    by_position: bool,
+) -> Result<ParsedAuthorization, DynamoDbError> {
+    split_authorization(header, has_date, by_position)?.finish()
+}
+
+/// Split a `SigV4` `Authorization` header value into its parts.
 ///
 /// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
 /// header. With `by_position`, the first part is read as `Credential`, the
@@ -44,12 +71,17 @@ pub struct ParsedAuthorization {
 /// `AWS4-` nor `Bearer` and a space, ignoring ASCII case, or if it is a
 /// well-formed `Bearer` value. Returns `IncompleteSignature` if it is otherwise
 /// malformed.
+/// With `by_position`, another algorithm is refused here; otherwise
+/// [`AuthorizationParts::finish`] refuses it (measured 2026-12-25: on
+/// DescribeTable and ListTables the request date and the `SignedHeaders` host
+/// check come before the algorithm, and on GetItem and PutItem the algorithm
+/// comes first).
 /// S-2: Rejects headers exceeding 8 KB to prevent heap abuse.
-pub fn parse_authorization(
+pub fn split_authorization(
     header: &[u8],
     has_date: bool,
     by_position: bool,
-) -> Result<ParsedAuthorization, DynamoDbError> {
+) -> Result<AuthorizationParts, DynamoDbError> {
     // S-2: Cap Authorization header length to prevent heap abuse from oversized headers.
     const MAX_AUTH_HEADER_LEN: usize = 8 * 1024;
     if header.len() > MAX_AUTH_HEADER_LEN {
@@ -136,8 +168,11 @@ pub fn parse_authorization(
         }
     } else {
         // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
-        // tabs.
-        for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
+        // tabs, and at the bytes A0 and 85 (measured 2026-12-25).
+        for part in rest
+            .split([',', ' ', '\t', '\u{a0}', '\u{85}'])
+            .filter(|part| !part.is_empty())
+        {
             match part.split_once('=') {
                 Some(("Credential", val)) => credential = Some(val),
                 Some(("SignedHeaders", val)) => signed_headers = Some(val),
@@ -192,30 +227,58 @@ pub fn parse_authorization(
             "Missing Authentication Token".to_owned(),
         ));
     }
-    // Measured 2026-11-21: then another algorithm is refused.
-    if algorithm != "AWS4-HMAC-SHA256" {
-        return Err(incomplete(&format!(
-            "Unsupported AWS 'algorithm': '{algorithm}'. "
-        )));
-    }
-
-    // Credential = access_key/date/region/service/aws4_request
-    let parts: Vec<&str> = credential.splitn(5, '/').collect();
-    if parts.len() != 5 || parts[4] != "aws4_request" {
-        // Measured 2026-09-16: the service names the rule and echoes the value.
-        return Err(incomplete(&format!(
-            "Credential must have exactly 5 slash-delimited elements, e.g. keyid/date/region/service/term, got '{credential}'"
-        )));
-    }
-
-    Ok(ParsedAuthorization {
-        access_key_id: parts[0].to_owned(),
-        date: parts[1].to_owned(),
-        region: parts[2].to_owned(),
-        service: parts[3].to_owned(),
+    let parts = AuthorizationParts {
+        algorithm: algorithm.to_owned(),
+        credential: credential.to_owned(),
         signed_headers: signed_headers.to_owned(),
         signature: signature.to_owned(),
-    })
+    };
+    if by_position {
+        parts.check_algorithm()?;
+    }
+    Ok(parts)
+}
+
+impl AuthorizationParts {
+    /// Measured 2026-11-21: another algorithm is refused.
+    pub(crate) fn check_algorithm(&self) -> Result<(), DynamoDbError> {
+        if self.algorithm == "AWS4-HMAC-SHA256" {
+            Ok(())
+        } else {
+            Err(incomplete(&format!(
+                "Unsupported AWS 'algorithm': '{}'. ",
+                self.algorithm
+            )))
+        }
+    }
+
+    /// Check the algorithm and the `Credential` form, and read the scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IncompleteSignature` for another algorithm or a `Credential`
+    /// that is not five `/` separated elements ending in `aws4_request`.
+    pub fn finish(self) -> Result<ParsedAuthorization, DynamoDbError> {
+        self.check_algorithm()?;
+        let credential = self.credential.as_str();
+        // Credential = access_key/date/region/service/aws4_request
+        let parts: Vec<&str> = credential.splitn(5, '/').collect();
+        if parts.len() != 5 || parts[4] != "aws4_request" {
+            // Measured 2026-09-16: the service names the rule and echoes the value.
+            return Err(incomplete(&format!(
+                "Credential must have exactly 5 slash-delimited elements, e.g. keyid/date/region/service/term, got '{credential}'"
+            )));
+        }
+
+        Ok(ParsedAuthorization {
+            access_key_id: parts[0].to_owned(),
+            date: parts[1].to_owned(),
+            region: parts[2].to_owned(),
+            service: parts[3].to_owned(),
+            signed_headers: self.signed_headers,
+            signature: self.signature,
+        })
+    }
 }
 
 /// Whether the request is one of the nine operations whose `Authorization`
