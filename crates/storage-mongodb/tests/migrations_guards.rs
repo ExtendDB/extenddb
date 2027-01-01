@@ -286,7 +286,7 @@ async fn an_upgrade_stopped_at_any_request_finishes_on_the_next_run() {
 /// could land after a short lease ended. This test does not check that the
 /// abandoned holder stops renewing: under `Timing::PRODUCTION` its first
 /// renewal comes after 15 s.
-/// `the_holder_keeps_the_lock_for_three_leases_and_a_killed_one_is_replaced_within_a_lease`
+/// `the_holder_renews_for_three_leases_and_a_killed_one_is_replaced_when_its_lease_ends`
 /// in `migrations_locks.rs` checks it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lock_left_by_a_killed_holder_is_taken_once_it_expires() {

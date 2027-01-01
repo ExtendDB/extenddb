@@ -33,6 +33,11 @@ use migrations_support::{Deployment, fixture, server};
 /// process's CPU. A lease of 4 s acted on for 2.4 s gave the two answers
 /// 1.4 s and failed there (#2615). The holder of the three-lease test makes
 /// no progress for 30 s, so the idle limit is longer than that.
+///
+/// The margin of 1 s breaks the rule of the lock module that the margin is
+/// longer than a request may take, which is 10 s (`REQUEST_TIMEOUT`): a
+/// request sent just before the deadline can still run when the lease ends.
+/// No test here depends on that rule.
 const SHORT: Timing = Timing {
     lease: Duration::from_secs(10),
     renew_every: Duration::from_secs(1),
@@ -44,6 +49,46 @@ const SHORT: Timing = Timing {
     registration_retry_every: Duration::from_millis(100),
     retry_every: Duration::from_millis(100),
 };
+
+/// A deployment whose catalog has the `settings` collection, for the tests
+/// that hold the lock under `SHORT`. With mongod at 40 write IOPS, a claim
+/// that created the collection took up to 6.5 s of the 8 s that two answers
+/// in a row have.
+async fn with_settings(uri: &str, tag: &str) -> Deployment {
+    let d = Deployment::new(uri, tag).await;
+    d.catalog()
+        .create_collection("settings")
+        .await
+        .expect("create settings");
+    d
+}
+
+/// The values of the lock document's `expires_at` over `window`, read every
+/// 100 ms, in order and without repeats, each with the milliseconds it had
+/// left by the server's clock when it was first read.
+async fn lock_expiries(d: &Deployment, window: Duration) -> Vec<(bson::DateTime, i64)> {
+    let settings = d.catalog().collection::<Document>("settings");
+    let started = Instant::now();
+    let mut values: Vec<(bson::DateTime, i64)> = Vec::new();
+    while started.elapsed() < window {
+        let lock = settings
+            .find_one(doc! { "_id": "migration_lock" })
+            .projection(doc! {
+                "expires_at": 1,
+                "left": { "$subtract": ["$expires_at", "$$NOW"] },
+            })
+            .await
+            .expect("read the lock");
+        if let Some(l) = lock
+            && let (Ok(&at), Ok(left)) = (l.get_datetime("expires_at"), l.get_i64("left"))
+            && values.last().is_none_or(|&(last, _)| last != at)
+        {
+            values.push((at, left));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    values
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_migrators_started_together_apply_once_and_the_other_finds_nothing() {
@@ -78,28 +123,62 @@ async fn two_migrators_started_together_apply_once_and_the_other_finds_nothing()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_holder_keeps_the_lock_for_three_leases_and_a_killed_one_is_replaced_within_a_lease() {
+async fn the_holder_renews_for_three_leases_and_a_killed_one_is_replaced_when_its_lease_ends() {
     let Some(uri) = server() else { return };
-    let d = Deployment::new(&uri, "lease").await;
+    let d = with_settings(&uri, "lease").await;
     let holder = MigrationLock::acquire(&d.target, Duration::from_secs(5), SHORT)
         .await
         .expect("lock");
     let started = Instant::now();
-    let refused = MigrationLock::acquire(&d.target, SHORT.lease * 3, SHORT)
-        .await
-        .err()
-        .expect("refused for three leases");
+    let (refused, expiries) = tokio::join!(
+        MigrationLock::acquire(&d.target, SHORT.lease * 3, SHORT),
+        lock_expiries(&d, SHORT.lease * 3),
+    );
+    let refused = refused.err().expect("refused for three leases");
     assert!(matches!(refused, MigrationError::Locked(_)), "{refused}");
     assert!(started.elapsed() >= SHORT.lease * 3);
     holder.check().expect("the holder still holds it");
+    // A claim or renewal sets `expires_at` to the server's clock plus the
+    // lease, so no read finds more than a lease left.
+    let lease = i64::try_from(SHORT.lease.as_millis()).expect("lease");
+    assert!(
+        expiries.iter().all(|&(_, left)| left <= lease),
+        "{expiries:?}"
+    );
+    // Two values in a row are two of these writes that far apart, and the
+    // first value is the claim's. After the first renewal, each renewal goes
+    // out `renew_every` after the answer to the one before, and an answer can
+    // take seconds on a loaded host. So only the closest two of those
+    // renewals must be less than 35/15 of `renew_every` apart. Production's
+    // holder acts for 35 s after a renewal and renews every 15 s, so renewals
+    // 35/15 of its interval apart lose the lock there.
+    let apart: Vec<Duration> = expiries
+        .windows(2)
+        .map(|w| {
+            let ms = w[1].0.timestamp_millis() - w[0].0.timestamp_millis();
+            Duration::from_millis(u64::try_from(ms).expect("a later write"))
+        })
+        .collect();
+    assert!(
+        apart
+            .iter()
+            .skip(1)
+            .min()
+            .is_some_and(|&closest| closest < SHORT.renew_every * 35 / 15),
+        "renewals {apart:?} apart"
+    );
     let killed = Instant::now();
     holder.abandon();
     let next = MigrationLock::acquire(&d.target, SHORT.lease * 2, SHORT)
         .await
         .expect("acquired");
     let waited = killed.elapsed();
+    // The lease ends one lease after the holder's last renewal, and the claim
+    // that then takes the lock waits for write concern majority: with mongod
+    // at 40 write IOPS, the next claim got the lock up to 17.3 s after the kill. So the
+    // claim gets the time a holder acts after a claim, `lease - margin`.
     assert!(
-        waited <= SHORT.lease + SHORT.renew_every + Duration::from_millis(500),
+        waited <= SHORT.lease + SHORT.lease.saturating_sub(SHORT.margin),
         "acquired {waited:?} after the holder was killed"
     );
     next.release().await;
@@ -136,9 +215,9 @@ async fn a_holder_past_its_deadline_sends_nothing_and_records_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_holder_whose_lock_another_process_took_stops_at_its_next_renewal() {
+async fn a_holder_whose_lock_another_process_took_stops_at_a_renewal_within_a_lease() {
     let Some(uri) = server() else { return };
-    let d = Deployment::new(&uri, "taken").await;
+    let d = with_settings(&uri, "taken").await;
     let holder = MigrationLock::acquire(&d.target, Duration::from_secs(5), SHORT)
         .await
         .expect("lock");
