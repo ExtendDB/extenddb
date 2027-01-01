@@ -1481,10 +1481,14 @@ mod tests {
     /// Read under two locks, the beat's end can fall between the two reads
     /// (the old confirmation, then no beat in flight), which reads lost.
     /// The reader reads until ten beats ended, not for a fixed time, so a
-    /// hold of the test process does not cut the count.
+    /// hold of the test process does not cut the count. The period is
+    /// 200 ms: a hold that falls between a confirmation and the next
+    /// beat's start and outlasts 1.1 periods makes that beat late, and the
+    /// claim then reads lost, as the type's doc says for a process stopped
+    /// between beats.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_beat_that_confirms_is_never_read_lost_as_it_ends() {
-        let period = Duration::from_millis(20);
+        let period = Duration::from_millis(200);
         let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let held = Arc::new(HeldClaim::start(
             Box::new(ParkedThenConfirmed {
