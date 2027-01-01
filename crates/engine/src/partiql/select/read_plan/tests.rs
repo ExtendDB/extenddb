@@ -26,7 +26,6 @@ fn check_where<'a, 'b>(
         None,
         keys,
         key_info,
-        true,
         limits,
         params,
         value_of,

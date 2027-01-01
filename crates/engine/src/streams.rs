@@ -7,7 +7,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
+    stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -31,12 +32,21 @@ const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
 /// Returns [`DynamoDbError::ResourceNotFoundException`] if the stream does not exist.
 /// Returns [`DynamoDbError::ValidationException`] on invalid input, including
 /// a `Limit` below 1 or above 100 (above 100 only without a `ShardFilter`).
+/// An `ExclusiveStartShardId` over 65 characters that is not a shard of the
+/// stream is refused too ([`start_over_max`]).
 /// Returns HTTP 500 for a `ShardFilter` without `Type` or `ShardId`, as the
 /// service does (`streams/describe_filter.rs`).
 pub async fn handle_describe_stream(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // An absent or null StreamArn is answered as an empty one, after any
+    // member of the wrong type (measured 2026-12-18).
+    if let Some(members) = body.as_object_mut()
+        && members.get("StreamArn").is_none_or(Value::is_null)
+    {
+        members.insert("StreamArn".to_owned(), Value::String(String::new()));
+    }
     let filter = describe_filter::read(&body);
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
@@ -49,12 +59,27 @@ pub async fn handle_describe_stream(
     // found the stream (measured in us-east-1; the answers are quoted in
     // streams/describe_limit_tests.rs).
     let mut clauses = Vec::new();
-    if let Some(start) = &input.exclusive_start_shard_id
-        && start.chars().count() < SHARD_ID_MIN_LEN
-    {
+    let start_len = input
+        .exclusive_start_shard_id
+        .as_deref()
+        .map(|s| s.chars().count());
+    if start_len.is_some_and(|n| n < SHARD_ID_MIN_LEN) {
         clauses.push(clause(
             "exclusiveStartShardId",
             "have length greater than or equal to 28",
+        ));
+    } else if let Some(start) = input.exclusive_start_shard_id.as_deref()
+        && start_over_max(
+            ctx.storage.as_ref(),
+            &ctx.account_id,
+            &input.stream_arn,
+            start,
+        )
+        .await?
+    {
+        clauses.push(clause(
+            "exclusiveStartShardId",
+            "have length less than or equal to 65",
         ));
     }
     clauses.extend(describe_filter::clauses(filter.as_ref()));
@@ -329,7 +354,7 @@ pub async fn handle_get_shard_iterator(
 /// (measured 2026-11-20 and 2026-11-23, us-east-1). The `ShardId` maximum is
 /// applied once the shard is not found (`shard_lookup_error`): the shards a
 /// release before v0.1.14 wrote are named after the table, and a table name
-/// over 40 characters puts them past 65.
+/// over 40 characters (44 for v0.1.0 to v0.1.3) puts them past 65.
 fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
     if body
         .get("StreamArn")
@@ -438,7 +463,7 @@ pub(crate) async fn resolve_at_timestamp(
 /// constraint sentence (the service checks it before any lookup, and never has
 /// a shard that long); otherwise the storage layer's not-found answer. A shard
 /// that long and found passes, so a stream from before v0.1.14 on a table whose
-/// name is over 40 characters stays readable.
+/// name is over 40 characters (44 for v0.1.0 to v0.1.3) stays readable.
 fn shard_lookup_error(shard_len: usize, err: StorageError) -> DynamoDbError {
     if shard_len > SHARD_ID_MAX_LEN {
         return DynamoDbError::ValidationException(constraint(
@@ -447,6 +472,29 @@ fn shard_lookup_error(shard_len: usize, err: StorageError) -> DynamoDbError {
         ));
     }
     storage_to_dynamo(err)
+}
+
+/// Whether a `DescribeStream` `ExclusiveStartShardId` gets the 65 character
+/// maximum clause. The service has no shard that long and refuses the id
+/// before any lookup. A stream from before v0.1.14 on a table whose name is
+/// over 40 characters (44 for v0.1.0 to v0.1.3) has such shards and returns
+/// them as `LastEvaluatedShardId`, so a long id that is a shard of the stream
+/// passes, as in [`shard_lookup_error`]. Only an id over the maximum is looked
+/// up, and only a shard not found refuses it: a storage fault is the fault.
+pub(crate) async fn start_over_max(
+    streams: &dyn extenddb_storage::StreamEngine,
+    account_id: &str,
+    stream_arn: &str,
+    start: &str,
+) -> Result<bool, DynamoDbError> {
+    if start.chars().count() <= SHARD_ID_MAX_LEN {
+        return Ok(false);
+    }
+    match streams.validate_shard(account_id, stream_arn, start).await {
+        Ok(_) => Ok(false),
+        Err(StorageError::TableNotFound(_)) => Ok(true),
+        Err(e) => Err(storage_to_dynamo(e)),
+    }
 }
 
 /// Shard iterator expiration: 15 minutes (900 seconds), matching real `DynamoDB`.
@@ -667,10 +715,23 @@ pub async fn handle_get_records(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // Before the typed parse and the Limit checks, so a Limit of any JSON
+    // number gets the iterator's answer (measured 2026-12-18 and 2026-12-23).
+    if body
+        .as_object()
+        .is_some_and(|members| members.get("ShardIterator").is_none_or(Value::is_null))
+    {
+        return Err(get_records_iterator_fault(&body));
+    }
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    let Some(shard_iterator) = input.shard_iterator.as_deref() else {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::MISSING_SHARD_ITERATOR.to_owned(),
+        ));
+    };
 
-    let it = decode_shard_iterator(&input.shard_iterator)
+    let it = decode_shard_iterator(shard_iterator)
         .ok_or_else(|| DynamoDbError::ValidationException("Invalid ShardIterator".to_owned()))?;
 
     // Check iterator expiration (15 minutes).
@@ -705,7 +766,7 @@ pub async fn handle_get_records(
         return Err(no_stream_arn_error(&it));
     };
 
-    let limit = get_records_limit(input.limit, &input.shard_iterator)?;
+    let limit = get_records_limit(input.limit, shard_iterator)?;
 
     // All iterator types are resolved to AFTER_SEQUENCE_NUMBER at
     // GetShardIterator time. Empty seq means "read from beginning".
@@ -778,6 +839,7 @@ pub async fn handle_get_records(
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {
         r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
+        report_size_bytes(&mut r.dynamodb);
     }
 
     let output = GetRecordsOutput {
@@ -785,6 +847,14 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
+}
+
+/// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
+/// record carries. The stored value is the item size, which only the page
+/// total reads (`records_in_page`).
+fn report_size_bytes(data: &mut StreamRecordData) {
+    data.size_bytes =
+        stream_record_size_bytes(&data.keys, data.new_image.as_ref(), data.old_image.as_ref());
 }
 
 /// The answer for a token that carries no stream ARN, the same one
@@ -910,10 +980,15 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 }
 
 mod describe_filter;
+mod get_records_iterator;
+pub use get_records_iterator::get_records_iterator_fault;
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]
 mod tests;
 
-#[cfg(all(test, feature = "partiql"))]
+#[cfg(test)]
 mod describe_limit_tests;
+
+#[cfg(all(test, feature = "partiql"))]
+mod missing_member_tests;

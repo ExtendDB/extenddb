@@ -392,7 +392,10 @@ LEGACY_TYPE = INVALID_PARAMS + "ComparisonOperator {} is not valid for {} Attrib
 LEGACY_COUNT = INVALID_PARAMS + "Invalid number of argument(s) for the {} ComparisonOperator"
 LEGACY_SAME_TYPE = INVALID_PARAMS + "AttributeValues inside AttributeValueList must be of same type"
 LEGACY_RANGE = INVALID_PARAMS + "The BETWEEN condition was provided a range where the lower bound is greater than the upper bound"
-LEGACY_OPERATOR = INVALID_PARAMS + "Invalid comparison operator"
+LEGACY_OPERATOR = (
+    "Value '{}' at '{}.member.comparisonOperator' failed to satisfy constraint: Member must satisfy enum value set: "
+    "[IN, NULL, BETWEEN, LT, NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+)
 LEGACY_NOT_INDEXABLE = INVALID_PARAMS + "Attempted conditional constraint is not an indexable operation"
 KC_ABSENT = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "absent"}]}}
 S_A = {"S": "a"}
@@ -448,8 +451,6 @@ LEGACY_OTHER_ROWS = [
     ("IN", [S_A, L_E], LEGACY_SAME_TYPE),
     ("BETWEEN", [{"N": "2"}, N_1], LEGACY_RANGE),
     ("BETWEEN", [{"S": "b"}, S_A], LEGACY_RANGE),
-    ("FOO", [S_A], LEGACY_OPERATOR),
-    ("eq", [S_A], LEGACY_OPERATOR),
 ]
 
 
@@ -506,6 +507,45 @@ class TestLegacyFilterOperandType:
     def test_query_filter_mixed_types_ranges_and_operator_names(self, dynamodb_client_no_validation, empty_table, operator, values, message):
         msg = _legacy_error(lambda: dynamodb_client_no_validation.query(TableName=empty_table, KeyConditions=KC_ABSENT, QueryFilter={"f": _cond(operator, values)}))
         assert msg == message
+
+    @pytest.mark.parametrize("operator", ["FOO", "eq", " EQ", "", "\u00e9q"])
+    @pytest.mark.parametrize("values", [[S_A], [S_A, N_1], []])
+    def test_scan_filter_names_an_unknown_operator_in_the_enum_text(self, dynamodb_client_no_validation, empty_table, operator, values):
+        msg = _legacy_error(lambda: dynamodb_client_no_validation.scan(TableName=empty_table, ScanFilter={"f": _cond(operator, values)}))
+        assert msg == LEGACY_OPERATOR.format(operator, "scanFilter.f")
+
+    @pytest.mark.parametrize("operator", ["FOO", "eq", " EQ", "", "\u00e9q"])
+    @pytest.mark.parametrize("values", [[S_A], [S_A, N_1], [], None])
+    def test_query_filter_names_an_unknown_operator_in_the_enum_text(self, dynamodb_client_no_validation, empty_table, operator, values):
+        msg = _legacy_error(lambda: dynamodb_client_no_validation.query(TableName=empty_table, KeyConditions=KC_ABSENT, QueryFilter={"f": _cond(operator, values)}))
+        assert msg == LEGACY_OPERATOR.format(operator, "queryFilter.f")
+
+    @pytest.mark.parametrize("operator", ["FOO", "eq", " EQ", "", "\u00e9q"])
+    @pytest.mark.parametrize("key", ["pk", "sk"])
+    @pytest.mark.parametrize("values", [[S_A], [S_A, N_1], [], None])
+    def test_key_conditions_name_an_unknown_operator_in_the_enum_text(self, dynamodb_client_no_validation, empty_range_table, operator, key, values):
+        conditions = {"pk": KC_ABSENT["pk"], "sk": _cond("EQ", [S_A])}
+        conditions[key] = _cond(operator, values)
+        msg = _legacy_error(lambda: dynamodb_client_no_validation.query(TableName=empty_range_table, KeyConditions=conditions))
+        assert msg == LEGACY_OPERATOR.format(operator, f"keyConditions.{key}")
+
+    def test_an_unknown_operator_names_a_dotted_attribute_whole(self, dynamodb_client_no_validation, empty_table):
+        msg = _legacy_error(lambda: dynamodb_client_no_validation.scan(TableName=empty_table, ScanFilter={"a.b": _cond("FOO", [S_A])}))
+        assert msg == LEGACY_OPERATOR.format("FOO", "scanFilter.a.b")
+
+    def test_an_unknown_operator_follows_the_number_check_of_its_values(self, dynamodb_client_no_validation, empty_table):
+        msg = _legacy_error(lambda: dynamodb_client_no_validation.scan(TableName=empty_table, ScanFilter={"f": _cond("FOO", [{"N": "abc"}])}))
+        assert msg == "The parameter cannot be converted to a numeric value: abc"
+
+    def test_an_unknown_operator_is_refused_before_the_table_lookup(self, dynamodb_client_no_validation):
+        absent = f"absent_{uuid.uuid4().hex[:8]}"
+        bad = _cond("FOO", [S_A])
+        scan = _legacy_error(lambda: dynamodb_client_no_validation.scan(TableName=absent, ScanFilter={"f": bad}))
+        query_filter = _legacy_error(lambda: dynamodb_client_no_validation.query(TableName=absent, KeyConditions=KC_ABSENT, QueryFilter={"f": bad}))
+        key_conditions = _legacy_error(lambda: dynamodb_client_no_validation.query(TableName=absent, KeyConditions={"pk": bad}))
+        assert scan == LEGACY_OPERATOR.format("FOO", "scanFilter.f")
+        assert query_filter == LEGACY_OPERATOR.format("FOO", "queryFilter.f")
+        assert key_conditions == LEGACY_OPERATOR.format("FOO", "keyConditions.pk")
 
     def test_scan_filter_is_checked_before_the_table_lookup(self, dynamodb_client):
         msg = _legacy_error(lambda: dynamodb_client.scan(TableName=f"absent_{uuid.uuid4().hex[:8]}", ScanFilter={"f": _cond("BEGINS_WITH", [N_1])}))

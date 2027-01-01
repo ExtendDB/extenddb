@@ -18,9 +18,12 @@ transactions on replica sets).
 **Minimum MongoDB version:** 7.0 (multi-document transactions, snapshot reads).
 
 **Transaction read concern:** `storage.mongodb.transaction_read_concern`
-(default `"snapshot"`) controls the read concern applied to every
-multi-document transaction this backend opens (conditional writes,
-`TransactWriteItems`, `TransactGetItems`, idempotency-token checks). The only
+(default `"snapshot"`) controls the read concern of the multi-document
+transactions behind conditional writes, `TransactWriteItems`,
+`TransactGetItems` and idempotency-token checks. A restore's registration
+and the decision of `DeleteBackup` read the catalog at `"majority"`, which
+in a transaction reads the newest committed data, as `DescribeBackup` and
+`DescribeTable` do at `"local"`. The setting's only
 accepted values are `"snapshot"`, `"majority"`, and `"local"`. Snapshot is
 the default and fidelity-preserving mode. Some MongoDB-wire-compatible
 servers (e.g. DocumentDB) reject `readConcern: snapshot` transactions with
@@ -1007,8 +1010,13 @@ copies of CreateBackup and restore, so an acknowledged claim is not rolled
 back by a failover; a connection string that sets a weaker write concern
 (`w=0`, a numeric or tagged `w`, `journal=false`) is refused at startup. Persisting the connection string in
 `settings.data_connection_string` uses the raw string as-is; the bin
-layer redacts the password from it for display via the
-`OperationsEngine::redact_connection_string` hook.
+layer shows it through the `OperationsEngine::redact_connection_string`
+hook, which hides the password and every option value that may hold a
+secret, and the driver's error for a string it cannot read has the same
+values hidden (`crates/storage-mongodb/src/uri_redact.rs` says which). A
+string whose shown option value holds a `;`, `&` or `=` (raw or still
+percent-encoded after one decoding), or whose only `@` follows the first
+`?`, is refused before the driver reads it.
 
 ## 9. Bootstrapper Flow
 

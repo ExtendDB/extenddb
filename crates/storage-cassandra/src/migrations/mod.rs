@@ -50,7 +50,7 @@ use extenddb_storage::migrations::{
 };
 
 pub use agreement::AGREEMENT_TIMEOUT;
-pub(crate) use agreement::wait_for_agreement;
+pub(crate) use agreement::{table_listed_on_every_node, wait_for_agreement};
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use backend::stopped;
 pub use backend::{CassandraMigrations, CassandraStores};
@@ -227,6 +227,15 @@ pub(crate) const RELEASED: &[Released] = &[
         fingerprint: Some("0014_principal_creation_seconds/cassandra/1"),
         kind: Kind::Breaking,
         convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "45dcae440fd22e30c52bb2c7e0bb68dd871bd78e2a0ee356d0465bb7ff528ccb",
+        fingerprint: None,
+        kind: Kind::Breaking,
+        convergent: true,
         rebless: None,
     },
 ];

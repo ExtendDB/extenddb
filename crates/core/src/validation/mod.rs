@@ -28,7 +28,10 @@ pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
 };
-pub use tag::{validate_folded_tag_prefix, validate_tag_keys, validate_tags, validate_tags_member};
+pub use tag::{
+    empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_folded_tag_prefix,
+    validate_tag_keys, validate_tags, validate_tags_member,
+};
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,
     validate_vector_write_changed, validate_vector_write_strict, vector_components,
@@ -212,56 +215,13 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 #[cfg(test)]
 mod index_name_tests;
 
-/// The length bounds of an attribute name in a `KeySchema` or
-/// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
+#[cfg(test)]
+mod index_key_arithmetic_tests;
 
-/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
-/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
-/// `DynamoDB` lists them: the key schema of each global secondary index, the
-/// table's key schema, the attribute definitions, then the key schema of
-/// each local secondary index. These members have no pattern. The length is
-/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
-/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
-/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
-///
-/// Only `CreateTable` calls this. A restore does not, so that the backup of
-/// a table that an earlier release created with a longer name still
-/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
-/// it either, although `DynamoDB` refuses such a name in both (#2271).
-///
-/// # Errors
-///
-/// `ValidationException` with one clause per name outside the bounds, up to
-/// 10 (`CLAUSE_LIMIT`).
-pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    fn push_keys<'a>(
-        members: &mut Vec<(&'a str, String)>,
-        prefix: &str,
-        schema: &'a [KeySchemaElement],
-    ) {
-        members.extend(schema.iter().enumerate().map(|(n, key)| {
-            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
-            (key.attribute_name.as_str(), path)
-        }));
-    }
-    let mut members = Vec::new();
-    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &gsi.key_schema);
-    }
-    push_keys(&mut members, "", &input.key_schema);
-    for (n, definition) in input.attribute_definitions.iter().enumerate() {
-        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
-        members.push((definition.attribute_name.as_str(), path));
-    }
-    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
-        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
-        push_keys(&mut members, &prefix, &lsi.key_schema);
-    }
-    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
-}
+/// The length bounds of an attribute name in a `KeySchema` or
+/// `AttributeDefinitions` member, in characters. `CreateTable` checks them
+/// with its other member constraints, in the engine.
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 #[cfg(test)]
 mod key_attribute_name_length_tests;
@@ -283,16 +243,21 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except four, which
+/// It applies the rules of [`validate_create_table`] except six, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
-/// restore: the one that refuses a key schema naming an attribute twice
+/// restore: the projection limit of a vector index (`CreateTable` and
+/// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
+/// it), the one that refuses a key schema naming an attribute twice
 /// (1.0.0's `CreateTable` accepted three such global secondary index rows
 /// and an `UpdateTable` index `Create` accepted them too; the table's own
-/// repeated-name rule is skipped as well), a name defined twice in
+/// repeated-name rule is skipped as well), the one that
+/// refuses an index key schema whose HASH and RANGE elements name one
+/// attribute (#1073), a name defined twice in
 /// `AttributeDefinitions`, a key schema with more keys than there are
 /// definitions, and the count of its vector indexes in the budget of
-/// projected attributes, which 1.2.0 did not count them in. Every key of
-/// each key schema still needs a definition.
+/// projected attributes and in the count of global secondary indexes, which
+/// 1.2.0 did not count them in. Every key of each key schema still needs a
+/// definition.
 ///
 /// # Errors
 ///
@@ -406,7 +371,8 @@ fn validate_create_table_definition_with(
     // before its own shape checks. A GSI runs its billing checks first, then
     // the table's key definitions, then the rule. An LSI runs no billing
     // check: it runs the table's key definitions, then the rule. GSIs are
-    // checked before LSIs, as on main. A provisioned GSI with no throughput
+    // checked before LSIs, as on main, except that an LSI rule answers
+    // ahead of the GSI key schema faults (`validate_lsi_rule_before_gsis`). A provisioned GSI with no throughput
     // (`gsi_throughput`, measured 2026-12-09) answers before its own repeated
     // name, as it does before that index's other faults; the rule of an
     // earlier GSI or of an LSI still answers first. The other definition
@@ -417,9 +383,10 @@ fn validate_create_table_definition_with(
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_index_lists_not_empty(input, limits, !recorded)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    validate_gsi_key_schemas(input, !recorded)?;
-    validate_lsi_key_schemas(input, !recorded)?;
-    validate_gsi_provisioned_throughput(input)?;
+    validate_lsi_rule_before_gsis(input, limits, !recorded)?;
+    validate_gsi_key_schemas(input, limits, !recorded)?;
+    validate_lsi_key_schemas(input, limits, !recorded)?;
+    validate_gsi_provisioned_throughput(input, usize::MAX)?;
     validate_attribute_definitions(input, recorded)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -427,8 +394,9 @@ fn validate_create_table_definition_with(
     validate_index_projections(input)?;
     // The service answers the faults of the vector indexes, then the budget
     // of projected attributes, then an unused definition (measured
-    // 2026-12-17).
-    validate_vector_indexes(input)?;
+    // 2026-12-17). A recorded table (`validate_recorded_table`) skips the
+    // projection limit of a vector index.
+    validate_vector_indexes(input, !recorded)?;
     // A recorded table (`validate_recorded_table`) keeps its vector indexes
     // out of the budget, as 1.2.0 counted, so the backup of a table 1.2.0
     // created restores.
@@ -467,7 +435,7 @@ fn validate_create_table_definition_with(
     // count and the vector index count (measured 2026-12-17).
     validate_stream_specification(input)?;
     validate_vector_index_billing(input)?;
-    validate_gsi_count(input, limits)?;
+    validate_gsi_count(input, limits, recorded)?;
     validate_vector_index_count(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
@@ -532,6 +500,8 @@ fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
 #[cfg(test)]
 mod empty_index_list_tests;
 #[cfg(test)]
+mod hash_and_range_tests;
+#[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
@@ -547,7 +517,7 @@ fn validate_local_index_faults(
 ) -> Result<(), DynamoDbError> {
     validate_table_key_definitions(input)?;
     let recorded = !refuse_repeated_key_attribute;
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(input, limits, refuse_repeated_key_attribute)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
@@ -955,7 +925,7 @@ fn refuse_undeclared_search_schema(
 
 use vector_members::{
     validate_vector_attribute_named, validate_vector_index_dimensions_at_least_one,
-    validate_vector_index_projection_present,
+    validate_vector_index_members, validate_vector_index_projection_present,
 };
 
 /// `member_path` is the request-model path to the index element, without the
@@ -985,12 +955,42 @@ fn validate_one_vector_index(
     validate_vector_attribute_named(vi)
 }
 
+/// Most attributes one vector index may project.
+const MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES: usize = 20;
+
+/// Refuse a vector index that projects more than
+/// [`MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES`] attributes, as
+/// [`vector_index_projected_attributes`] counts them (measured in us-east-1 on
+/// 2026-12-15).
+fn validate_vector_index_projected_attributes(
+    vi: &crate::types::VectorIndexSpecification,
+) -> Result<(), DynamoDbError> {
+    let projected = vector_index_projected_attributes(
+        vi.projection.as_ref(),
+        &vi.vector_attribute.attribute_name,
+        vi.search_schema.as_deref(),
+    );
+    if projected > MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of {MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES}, number of \
+             projected attributes:{projected}"
+        )));
+    }
+    Ok(())
+}
+
 /// The vector index checks of `CreateTable` that the service makes before the
-/// budget of projected attributes: an empty list, then for each index its
-/// shape and its undefined `SearchSchema` attribute, then conflicting
-/// dimensions, then a vector attribute in `AttributeDefinitions` (measured in
-/// us-east-1 on 2026-12-17).
-fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+/// budget of projected attributes: an empty list, then the member constraints
+/// of every index, then for each index its shape, its undefined `SearchSchema`
+/// attribute and its projection limit, then conflicting dimensions, then a
+/// vector attribute in `AttributeDefinitions` (measured in us-east-1 on
+/// 2026-12-15 and 2026-12-17). `check_projected_attributes` is `false` for a
+/// recorded table, which [`validate_recorded_table`] restores.
+fn validate_vector_indexes(
+    input: &CreateTableInput,
+    check_projected_attributes: bool,
+) -> Result<(), DynamoDbError> {
     let Some(vis) = input.vector_indexes.as_ref() else {
         return Ok(());
     };
@@ -1000,9 +1000,13 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
             &["VectorIndexes"],
         )));
     }
+    vector_members::validate_vector_index_member_constraints(input)?;
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
         refuse_undeclared_search_schema(vi, &input.attribute_definitions)?;
+        if check_projected_attributes {
+            validate_vector_index_projected_attributes(vi)?;
+        }
     }
 
     // Several indexes may share one vector attribute, but they must agree on its
@@ -1072,6 +1076,33 @@ fn validate_vector_index_count(input: &CreateTableInput) -> Result<(), DynamoDbE
     Ok(())
 }
 
+/// The member constraints of each element of an `UpdateTable` request's
+/// `VectorIndexUpdates`, at `vectorIndexUpdates.<n>.member` from 1: those of a
+/// `Create`, and the index name of a `Delete`. The service checks every
+/// element's before its billing and index update rules, and before the rules of
+/// [`validate_vector_index_updates`] (measured 2026-12-15).
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed constraint.
+pub fn validate_vector_index_update_members(
+    updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+) -> Result<(), DynamoDbError> {
+    for (position, update) in updates.into_iter().flatten().enumerate() {
+        let member_path = format!("vectorIndexUpdates.{}.member", position + 1);
+        if let Some(create) = &update.create {
+            validate_vector_index_members(create, &format!("{member_path}.create"))?;
+        }
+        if let Some(delete) = &update.delete {
+            validate_index_name(
+                &delete.index_name,
+                &format!("{member_path}.delete.indexName"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate the vector index changes on an `UpdateTable` request.
 ///
 /// Deliberately limited to what core can decide from the request alone. It does
@@ -1083,15 +1114,28 @@ fn validate_vector_index_count(input: &CreateTableInput) -> Result<(), DynamoDbE
 /// it to the layer that knows. Those messages are recorded as
 /// [`VECTOR_INDEX_ALREADY_EXISTS`](crate::types::VECTOR_INDEX_ALREADY_EXISTS) and
 /// [`VECTOR_INDEX_CREATE_IN_USE_PREFIX`](crate::types::VECTOR_INDEX_CREATE_IN_USE_PREFIX)
-/// so both backends produce identical text. The rules that the service checks
-/// after the billing and index update rules are in
-/// [`validate_vector_index_actions`].
+/// so both backends produce identical text.
+///
+/// The caller checks [`validate_vector_index_update_members`] first. The
+/// service checks the rules here after its billing mode rules, its
+/// `GlobalSecondaryIndexUpdates` rules and its refusal of a switch to
+/// `PROVISIONED`, and before its stream rules: each element carries a
+/// `Create` or a `Delete`, and each `Create` has the shape `CreateTable`
+/// requires, its `SearchSchema` attributes defined, no vector attribute
+/// defined, a projection that passes the rule `CreateTable` applies, and at
+/// most 20 projected attributes. The service checks the elements in order and
+/// answers the first fault (measured 2026-12-17: `[{}, Create with an
+/// undefined SearchSchema attribute]` answers the element rule, and a
+/// `KEYS_ONLY` projection of an earlier element answers before an undefined
+/// attribute of a later one). The service checks [`online_index_limit`]
+/// later.
 ///
 /// # Errors
-/// Returns [`DynamoDbError::ValidationException`] if a create action carries a
-/// malformed index.
+/// Returns [`DynamoDbError::ValidationException`] for the first element with
+/// no action, or a create action that carries a malformed index.
 pub fn validate_vector_index_updates(
     updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+    attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
     let Some(updates) = updates else {
         return Ok(());
@@ -1108,48 +1152,6 @@ pub fn validate_vector_index_updates(
     // "N validation errors detected" message; single-fault reporting here is
     // the same deliberate divergence documented on validate_one_vector_index.)
     for (position, update) in updates.iter().enumerate() {
-        if let Some(create) = update.create.as_ref() {
-            validate_one_vector_index(
-                create,
-                &format!("vectorIndexUpdates.{}.member.create", position + 1),
-            )?;
-        }
-        if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(
-                &delete.index_name,
-                &format!(
-                    "vectorIndexUpdates.{}.member.delete.indexName",
-                    position + 1
-                ),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// The rules of an `UpdateTable` request's `VectorIndexUpdates` that the
-/// service checks after its billing mode rules, its
-/// `GlobalSecondaryIndexUpdates` rules and its refusal of a switch to
-/// `PROVISIONED`, and before its stream rules: each element carries a
-/// `Create` or a `Delete`, and each `Create` has its `SearchSchema` attributes
-/// defined, no vector attribute defined, and a projection that passes the
-/// rule `CreateTable` applies. The service checks the elements in order and
-/// answers the first fault (measured 2026-12-17: `[{}, Create with an
-/// undefined SearchSchema attribute]` answers the element rule, and a
-/// `KEYS_ONLY` projection of an earlier element answers before an undefined
-/// attribute of a later one). The service checks [`online_index_limit`]
-/// later.
-///
-/// # Errors
-///
-/// `ValidationException` for the first element with no action, an attribute
-/// definition fault or a projection fault.
-pub fn validate_vector_index_actions(
-    input: &crate::types::UpdateTableInput,
-) -> Result<(), DynamoDbError> {
-    let updates = input.vector_index_updates.as_deref().unwrap_or_default();
-    let attribute_definitions = input.attribute_definitions.as_deref().unwrap_or_default();
-    for update in updates {
         match (&update.create, &update.delete) {
             (None, None) => {
                 return Err(DynamoDbError::ValidationException(
@@ -1159,10 +1161,17 @@ pub fn validate_vector_index_actions(
                 ));
             }
             (Some(create), _) => {
+                validate_one_vector_index(
+                    create,
+                    &format!("vectorIndexUpdates.{}.member.create", position + 1),
+                )?;
                 validate_vector_index_attribute_definitions(create, attribute_definitions)?;
+                // The projection type, then the count, after the attribute
+                // definitions (measured 2026-12-15).
                 if let Some(projection) = &create.projection {
                     check_projection(projection)?;
                 }
+                validate_vector_index_projected_attributes(create)?;
             }
             (None, Some(_)) => {}
         }
@@ -1385,7 +1394,7 @@ fn validate_key_schema(
     {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         return Err(DynamoDbError::ValidationException(
-            "Second KeySchemaElement is not a RANGE type".to_owned(),
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
         ));
     }
     Ok(())
@@ -1441,14 +1450,38 @@ fn validate_multipart_key_schema(
     Ok(())
 }
 
+/// An LSI whose HASH and RANGE elements name one attribute answers ahead of
+/// the GSI key schema faults measured on 2026-12-24 (2 of 2 each), so its
+/// LSI checks run before [`validate_gsi_key_schemas`]. An empty GSI key
+/// schema still answers this rule where the service answers its length
+/// constraint (#1109). When no LSI repeats a name, the LSI faults keep their
+/// place after the GSIs (#1493).
+fn validate_lsi_rule_before_gsis(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let repeats = input
+        .local_secondary_indexes
+        .iter()
+        .flatten()
+        .any(|lsi| validate_hash_and_range_differ(&lsi.key_schema).is_err());
+    if refuse_repeated_key_attribute && repeats {
+        validate_lsi_key_schemas(input, limits, true)?;
+    }
+    Ok(())
+}
+
 /// Validate GSI key schemas: 1–4 HASH elements followed by 0–4 RANGE elements.
 /// Multi-part keys are always allowed on GSIs.
 fn validate_gsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     validate_gsi_key_schema_list(
         input,
+        limits,
         input
             .global_secondary_indexes
             .as_deref()
@@ -1460,15 +1493,34 @@ fn validate_gsi_key_schemas(
 /// [`validate_gsi_key_schemas`] for the given indexes of `input`.
 fn validate_gsi_key_schema_list(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     gsis: &[crate::types::GsiInput],
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    for gsi in gsis {
+    for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
-            validate_gsi_provisioned_throughput(input)?;
+            validate_gsi_provisioned_throughput(input, usize::MAX)?;
             validate_table_key_definitions(input)?;
             validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
             validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the faults of the
+        // LSIs, the GSI billing checks, and the key definitions and
+        // projection of each earlier GSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
+        {
+            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            key_definitions::validate_unique_lsi_names(input)?;
+            validate_gsi_provisioned_throughput(input, position + 1)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                gsis[..position]
+                    .iter()
+                    .map(|g| (&g.key_schema, &g.projection)),
+            )?;
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            return Err(refusal);
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
@@ -1491,16 +1543,34 @@ fn validate_gsi_key_schema_list(
 /// LSIs do not support multi-part keys (same as real `DynamoDB`).
 fn validate_lsi_key_schemas(
     input: &CreateTableInput,
+    limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
+    for (position, lsi) in lsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
             validate_table_key_definitions(input)?;
             validate_distinct_key_attributes(&lsi.key_schema)?;
+        }
+        // A HASH and a RANGE on one name answers after the LSI count, a
+        // table with no range key, and the key definitions and projection of
+        // each earlier LSI (measured 2026-12-24).
+        if refuse_repeated_key_attribute
+            && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
+        {
+            validate_table_key_definitions(input)?;
+            validate_lsi_count(input, limits)?;
+            validate_lsi_requires_range_key(input)?;
+            key_definitions::validate_earlier_indexes(
+                input,
+                lsis[..position]
+                    .iter()
+                    .map(|l| (&l.key_schema, &l.projection)),
+            )?;
+            return Err(refusal);
         }
         match lsi.key_schema.as_slice() {
             [hash, range] => {
@@ -1651,13 +1721,16 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
 /// Real `DynamoDB` returns: "One or more parameter values were invalid:
 /// `ProvisionedThroughput` should not be specified for index: <name> when
 /// `BillingMode` is `PAY_PER_REQUEST`"
-fn validate_gsi_provisioned_throughput(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+fn validate_gsi_provisioned_throughput(
+    input: &CreateTableInput,
+    through: usize,
+) -> Result<(), DynamoDbError> {
     let billing = input.billing_mode.unwrap_or(BillingMode::Provisioned);
     if billing != BillingMode::PayPerRequest {
         return Ok(());
     }
     if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
+        for gsi in gsis.iter().take(through) {
             if gsi.provisioned_throughput.is_some() {
                 return Err(DynamoDbError::ValidationException(format!(
                     "One or more parameter values were invalid: \
@@ -1671,15 +1744,26 @@ fn validate_gsi_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
     Ok(())
 }
 
+/// The count of a table's global secondary indexes, in which the service
+/// counts its vector indexes too (measured in us-east-1 on 2026-12-19). A
+/// recorded table (`validate_recorded_table`) keeps its vector indexes out of
+/// the count, as 1.2.0 counted.
 fn validate_gsi_count(
     input: &CreateTableInput,
     limits: &LimitsConfig,
+    recorded: bool,
 ) -> Result<(), DynamoDbError> {
-    if let Some(gsis) = &input.global_secondary_indexes
-        && gsis.len() > limits.max_gsis_per_table
+    let vector_indexes = input
+        .vector_indexes
+        .as_ref()
+        .filter(|_| !recorded)
+        .map_or(0, Vec::len);
+    if input.global_secondary_indexes.as_ref().map_or(0, Vec::len) + vector_indexes
+        > limits.max_gsis_per_table
     {
         return Err(DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: GlobalSecondaryIndexes count exceeds limit of {}",
+            "One or more parameter values were invalid: GlobalSecondaryIndex count exceeds the \
+             per-table limit of {}",
             limits.max_gsis_per_table
         )));
     }
@@ -2505,25 +2589,82 @@ fn literal_operand_type(
 /// `ADD` of a number onto a number key keeps the key's type and passes. `ADD`
 /// or `DELETE` of a set onto any index key, and `ADD` of a number onto a
 /// string or binary key, are type mismatches, because the result cannot be a
-/// scalar of the declared type. Indexes are checked in name order and actions
-/// in statement order.
+/// scalar of the declared type. The indexes are walked in byte order of their
+/// names and each index's key attributes in key schema order, whatever the
+/// order of the actions.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the index-key type
 /// mismatch wording naming the attribute, the expected and actual types and
-/// the alphabetically-first index that keys the attribute.
+/// the first index in that walk that keys the attribute.
 pub fn validate_index_key_literal_operands(
     actions: &[crate::expression::UpdateAction],
     indexes: &[IndexKeyRef<'_>],
     attr_defs: &[AttributeDefinition],
     maps: &crate::expression::ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    use crate::expression::{PathElement, UpdateAction};
+    let dialect = if maps.finished_item_sizing {
+        IndexKeyDialect::ExecuteStatement
+    } else {
+        IndexKeyDialect::UpdateExpression
+    };
+    validate_index_key_literal_operands_as(actions, indexes, attr_defs, maps, dialect)
+}
+
+/// The API a statement came in by, which decides the `Actual` text of an
+/// arithmetic value and the order in which the faults of several index keys
+/// are reported (measured 2026-12-18; the order of the names inside the
+/// braces varies on the service, so tests compare them as a set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyDialect {
+    /// `UpdateItem` and `TransactWriteItems`: `{N,HD,DOUBLE,FLOAT}`. The
+    /// indexes are walked in name order, each one's key attributes in key
+    /// schema order, whatever the order of the actions.
+    UpdateExpression,
+    /// `ExecuteStatement`: five names, no `DECIMAL`. The service names five or
+    /// six by table, whichever way a GSI was made; ExtendDB names five.
+    ExecuteStatement,
+    /// `ExecuteTransaction` and `BatchExecuteStatement`: six names.
+    PartiqlWrite,
+}
+
+impl IndexKeyDialect {
+    fn arithmetic_types(self) -> &'static str {
+        match self {
+            Self::UpdateExpression => "{N,HD,DOUBLE,FLOAT}",
+            Self::ExecuteStatement => "{HD, N, FLOAT, DOUBLE, INT}",
+            Self::PartiqlWrite => PARTIQL_WRITE_ARITHMETIC_TYPES,
+        }
+    }
+}
+
+/// The `Actual` text of an arithmetic value in `ExecuteTransaction` and
+/// `BatchExecuteStatement`.
+pub const PARTIQL_WRITE_ARITHMETIC_TYPES: &str = "{HD, DECIMAL, N, FLOAT, DOUBLE, INT}";
+
+/// [`validate_index_key_literal_operands`] for the dialect of the caller. A
+/// `PartiQL` statement walks its assignments in the order written, and for
+/// each one the indexes in name order, as `UpdateItem` did before. The order
+/// in which the service walks the indexes of a `PartiQL` statement is a
+/// function of the index names that is not their order (measured 2026-12-18),
+/// and is not copied.
+///
+/// # Errors
+///
+/// As [`validate_index_key_literal_operands`].
+pub fn validate_index_key_literal_operands_as(
+    actions: &[crate::expression::UpdateAction],
+    indexes: &[IndexKeyRef<'_>],
+    attr_defs: &[AttributeDefinition],
+    maps: &crate::expression::ExpressionMaps,
+    dialect: IndexKeyDialect,
+) -> Result<(), DynamoDbError> {
+    use crate::expression::{Expr, PathElement, UpdateAction};
     if indexes.is_empty() {
         return Ok(());
     }
-    let ordered = ordered_indexes(indexes);
+    let mut assigned = Vec::new();
     for action in actions {
         let (path, operand, is_set) = match action {
             UpdateAction::Set { path, value } => (path, value, true),
@@ -2546,54 +2687,76 @@ pub fn validate_index_key_literal_operands(
         let Some(actual) = literal_operand_type(operand, maps) else {
             continue;
         };
+        let arithmetic = is_set && matches!(operand, Expr::Arithmetic { .. });
+        assigned.push((attr, actual, is_set, arithmetic));
+    }
+    let ordered = ordered_indexes(indexes);
+    let fault_of = |idx: &IndexKeyRef<'_>, ks: &KeySchemaElement, assigned_one: usize| {
+        let (attr, actual, is_set, arithmetic) = assigned[assigned_one];
+        if ks.attribute_name != attr {
+            return None;
+        }
+        let expected = attr_defs
+            .iter()
+            .find(|ad| ad.attribute_name == attr)
+            .map(|ad| ad.attribute_type)?;
+        // SET must supply the declared type. ADD of a number onto a number
+        // key keeps the type and passes here (a string operand to ADD is an
+        // expression-level error the parser reports); ADD or DELETE of a
+        // set, or ADD of a number onto a string or binary key, cannot leave
+        // a scalar of the declared type.
+        let ok = if is_set {
+            scalar_type_tag(expected) == actual
+        } else {
+            match actual {
+                "N" => expected == ScalarAttributeType::N,
+                "SS" | "NS" | "BS" => false,
+                // Any other operand type is an expression-level operand
+                // error the evaluator reports.
+                _ => true,
+            }
+        };
+        let actual = if arithmetic {
+            dialect.arithmetic_types()
+        } else {
+            actual
+        };
+        (!ok).then(|| {
+            DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
+                attr,
+                scalar_type_tag(expected),
+                actual,
+                idx.index_name
+            ))
+        })
+    };
+    if dialect == IndexKeyDialect::UpdateExpression {
+        // The first fault by index, then by key schema order within the
+        // index, whatever the order of the actions and the kind of operand
+        // (measured 2026-12-18).
         for idx in &ordered {
             for ks in idx.key_schema {
-                if ks.attribute_name != attr {
-                    continue;
-                }
-                let Some(expected) = attr_defs
-                    .iter()
-                    .find(|ad| ad.attribute_name == attr)
-                    .map(|ad| ad.attribute_type)
-                else {
-                    continue;
-                };
-                // SET must supply the declared type. ADD of a number onto a
-                // number key keeps the type and passes here (a string operand
-                // to ADD is an expression-level error the parser reports);
-                // ADD or DELETE of a set, or ADD of a number onto a string or
-                // binary key, cannot leave a scalar of the declared type.
-                let ok = if is_set {
-                    scalar_type_tag(expected) == actual
-                } else {
-                    match actual {
-                        "N" => expected == ScalarAttributeType::N,
-                        "SS" | "NS" | "BS" => false,
-                        // Any other operand type is an expression-level
-                        // operand error the evaluator reports.
-                        _ => true,
+                for n in 0..assigned.len() {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
                     }
-                };
-                if !ok {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
-                        attr,
-                        scalar_type_tag(expected),
-                        actual,
-                        idx.index_name
-                    )));
+                }
+            }
+        }
+    } else {
+        for n in 0..assigned.len() {
+            for idx in &ordered {
+                for ks in idx.key_schema {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
+                    }
                 }
             }
         }
     }
     Ok(())
 }
-
-/// Readable flags for the `is_query` parameter of [`validate_select_projection`].
-/// Real DynamoDB prepends `1 validation error detected: ` to some rejections for
-/// Query but not for Scan, so callers pass one of these instead of a bare bool.
-pub const IS_QUERY: bool = true;
-pub const IS_SCAN: bool = false;
 
 /// Validate the `Select` value against `ProjectionExpression` / `AttributesToGet`
 /// presence and `IndexName`. Shared by Query and Scan so both reject the same
@@ -2614,7 +2777,6 @@ pub fn validate_select_projection(
     has_projection: bool,
     has_attributes_to_get: bool,
     has_index_name: bool,
-    is_query: bool,
 ) -> Result<(), DynamoDbError> {
     if has_projection {
         let incompatible = match select {
@@ -2624,33 +2786,20 @@ pub fn validate_select_projection(
             _ => None,
         };
         if let Some(what) = incompatible {
-            // Real DynamoDB prepends "1 validation error detected: " to this
-            // rejection for Query, but NOT for Scan.
-            let body =
-                format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            let msg = if is_query {
-                format!("1 validation error detected: {body}")
-            } else {
-                body
-            };
-            return Err(DynamoDbError::ValidationException(msg));
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get {what}"
+            )));
         }
     }
     if matches!(select, Some(Select::SpecificAttributes))
         && !has_projection
         && !has_attributes_to_get
     {
-        // Same envelope split as the incompatible-Select rejection above:
-        // Query carries the "1 validation error detected: " prefix, Scan does
-        // not (both measured, 2026-08-24 ground-truth runs).
-        let body = "Must specify the AttributesToGet or ProjectionExpression \
-                    when choosing to get SPECIFIC_ATTRIBUTES";
-        let msg = if is_query {
-            format!("1 validation error detected: {body}")
-        } else {
-            body.to_owned()
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(DynamoDbError::ValidationException(
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
+                .to_owned(),
+        ));
     }
     if matches!(select, Some(Select::AllProjectedAttributes)) && !has_index_name {
         return Err(DynamoDbError::ValidationException(
@@ -2893,6 +3042,30 @@ pub fn validate_update_item_size(
     Ok(())
 }
 
+/// Size a transacted `Update` by its statement alone, before the transaction
+/// opens: the figure of [`update_statement_size`] against `max_bytes`, with the
+/// update wording. The service refuses the whole call with this top-level
+/// error, ahead of every condition (measured 2026-12-23). An update translated
+/// from a PartiQL `UPDATE` (`maps.finished_item_sizing`) has no statement
+/// figure and passes.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the update wording when the
+/// statement figure exceeds `max_bytes`.
+pub fn validate_update_statement_size(
+    actions: &[crate::expression::UpdateAction],
+    maps: &crate::expression::ExpressionMaps,
+    max_bytes: usize,
+) -> Result<(), DynamoDbError> {
+    if !maps.finished_item_sizing && update_statement_size(actions, maps)? > max_bytes {
+        return Err(DynamoDbError::ValidationException(
+            ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The bytes of the value placeholders in the operand of a `SET` or `ADD`
 /// clause, each at its item size, once for each use. A document path operand
 /// and the value read through it count nothing, and a function or an
@@ -2946,8 +3119,8 @@ fn update_statement_size(
 /// update wording. Measured against the service (us-east-1, 2026-10-19): a
 /// transacted Update accepts a finished item of exactly the limit and cancels
 /// one byte over with this wording. The service also holds a transacted Update
-/// to the statement figure of [`update_statement_size`], which ExtendDB does
-/// not check here (#937).
+/// to the statement figure of [`update_statement_size`], which the engine
+/// checks before the transaction opens with [`validate_update_statement_size`].
 ///
 /// # Errors
 ///
@@ -2961,14 +3134,6 @@ pub fn validate_transact_update_item_size(
         return Err(DynamoDbError::ValidationException(
             ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
         ));
-    }
-    Ok(())
-}
-
-/// Validate all number values in an item are within `DynamoDB` limits.
-pub fn validate_item_numbers(item: &Item) -> Result<(), DynamoDbError> {
-    for value in item.values() {
-        validate_attribute_number(value)?;
     }
     Ok(())
 }
@@ -3153,15 +3318,15 @@ mod tests {
         };
 
         // None and empty are not changes, so an ordinary UpdateTable is unaffected.
-        assert!(validate_vector_index_updates(None).is_ok());
-        assert!(validate_vector_index_updates(Some(&Vec::new())).is_ok());
+        assert!(validate_vector_index_updates(None, &[]).is_ok());
+        assert!(validate_vector_index_updates(Some(&Vec::new()), &[]).is_ok());
 
         // Missing projection is caught here too, under this request's field name.
         let updates = vec![crate::types::VectorIndexUpdate {
             create: Some(spec(None)),
             delete: None,
         }];
-        let err = validate_vector_index_updates(Some(&updates))
+        let err = validate_vector_index_updates(Some(&updates), &[])
             .expect_err("a malformed create must be rejected on this path as well");
         match err {
             DynamoDbError::ValidationException(m) => assert!(
@@ -3179,7 +3344,7 @@ mod tests {
             }),
             delete: None,
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_err());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_err());
 
         // A well-formed single create passes, and a single delete passes; two
         // actions in one request are refused by the one-online-action rule
@@ -3189,14 +3354,14 @@ mod tests {
             create: Some(spec(all())),
             delete: None,
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_ok());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_ok());
         let updates = vec![VectorIndexUpdate {
             create: None,
             delete: Some(DeleteVectorIndexAction {
                 index_name: "other".to_owned(),
             }),
         }];
-        assert!(validate_vector_index_updates(Some(&updates)).is_ok());
+        assert!(validate_vector_index_updates(Some(&updates), &[]).is_ok());
         let updates = vec![
             VectorIndexUpdate {
                 create: Some(spec(all())),
@@ -3224,7 +3389,7 @@ mod tests {
         }
     }
 
-    /// The answers of `validate_vector_index_actions`, then `online_index_limit`,
+    /// The answers of `validate_vector_index_updates`, then `online_index_limit`,
     /// measured on the service on 2026-12-17 (the element with no action on 13
     /// to 20 Nov 2026). Global secondary index actions alone are not counted
     /// here (#1742). A GSI `Update` beside a vector `Create` and a table
@@ -3323,10 +3488,13 @@ mod tests {
                 .extend(members.as_object().unwrap().clone());
             let input: crate::types::UpdateTableInput =
                 serde_json::from_value(request.clone()).unwrap();
-            let answer = validate_vector_index_actions(&input)
-                .and_then(|()| online_index_limit(&input))
-                .err()
-                .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
+            let answer = validate_vector_index_updates(
+                input.vector_index_updates.as_ref(),
+                input.attribute_definitions.as_deref().unwrap_or_default(),
+            )
+            .and_then(|()| online_index_limit(&input))
+            .err()
+            .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
             let expected = expected.map(|(error, message)| (error.to_owned(), message));
             assert_eq!(answer, expected, "{request}");
         }
@@ -3381,7 +3549,10 @@ mod tests {
                 delete: None,
             }]);
             input.attribute_definitions = Some(definitions);
-            validate_vector_index_actions(&input)
+            validate_vector_index_updates(
+                input.vector_index_updates.as_ref(),
+                input.attribute_definitions.as_deref().unwrap_or_default(),
+            )
         };
         let create = || vi_spec_with_schema("vidx", "emb", &["tenant"]);
         let err = check(create(), vec![make_ad("pk", ScalarAttributeType::S)]).unwrap_err();
@@ -3433,7 +3604,7 @@ mod tests {
             vector_indexes: Some(vec![spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         assert!(
             format!("{err:?}").contains("vectorIndexes.1.member.projection"),
             "expected element 1 in the path: {err:?}"
@@ -3445,7 +3616,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         match err {
             DynamoDbError::ValidationException(m) => assert_eq!(
                 m,
@@ -3465,7 +3636,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(all())]),
             ..Default::default()
         };
-        assert!(validate_vector_indexes(&input).is_ok());
+        assert!(validate_vector_indexes(&input, true).is_ok());
     }
 
     use super::*;
@@ -3689,6 +3860,30 @@ mod tests {
                  per-table limit of {MAX_VECTOR_INDEXES_PER_TABLE}"
             )
         );
+    }
+
+    /// `CreateTable` refuses a vector index over the projection limit, and a
+    /// restore of a recorded table with such an index is not refused.
+    #[test]
+    fn a_restore_skips_the_vector_index_projection_limit() {
+        let mut input = base_input(
+            vec![make_ks("pk", KeyType::Hash)],
+            vec![make_ad("pk", ScalarAttributeType::S)],
+        );
+        let mut spec = vi_spec("vidx");
+        spec.projection = Some(Projection {
+            projection_type: ProjectionType::Include,
+            non_key_attributes: Some((0..20).map(|i| format!("a{i}")).collect()),
+        });
+        input.vector_indexes = Some(vec![spec]);
+        let limits = LimitsConfig::default();
+        let err = validate_create_table(&input, &limits).expect_err("21 projected attributes");
+        assert_eq!(
+            format!("{err}"),
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of 20, number of projected attributes:21"
+        );
+        validate_recorded_table(&input, &limits).expect("a recorded table restores");
     }
 
     #[test]
@@ -5161,80 +5356,51 @@ mod tests {
         for (select, what) in cases {
             let body =
                 format!("Cannot specify the ProjectionExpression when choosing to get {what}");
-            // Query prepends the "1 validation error detected: " prefix.
-            let q =
-                validate_select_projection(Some(select), true, false, true, IS_QUERY).unwrap_err();
+            let err = validate_select_projection(Some(select), true, false, true).unwrap_err();
             assert_eq!(
-                q.to_string(),
+                err.to_string(),
                 format!("1 validation error detected: {body}")
             );
-            // Scan does NOT prepend the prefix (matches real DynamoDB).
-            let s =
-                validate_select_projection(Some(select), true, false, true, IS_SCAN).unwrap_err();
-            assert_eq!(s.to_string(), body);
         }
     }
 
     #[test]
     fn select_specific_attributes_requires_projection() {
         // No projection and no AttributesToGet -> rejected.
-        assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_err()
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression \
+             when choosing to get SPECIFIC_ATTRIBUTES"
         );
+        let err = validate_select_projection(Some(Select::SpecificAttributes), false, false, true)
+            .unwrap_err();
+        assert!(err.to_string().starts_with("1 validation error detected: "));
         // A projection satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                true,
-                false,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), true, false, false)
+                .is_ok()
         );
         // Legacy AttributesToGet satisfies it.
         assert!(
-            validate_select_projection(
-                Some(Select::SpecificAttributes),
-                false,
-                true,
-                false,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::SpecificAttributes), false, true, false)
+                .is_ok()
         );
     }
 
     #[test]
     fn select_all_projected_requires_index() {
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            false,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, false)
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName"
         );
         assert!(
-            validate_select_projection(
-                Some(Select::AllProjectedAttributes),
-                false,
-                false,
-                true,
-                IS_QUERY
-            )
-            .is_ok()
+            validate_select_projection(Some(Select::AllProjectedAttributes), false, false, true)
+                .is_ok()
         );
     }
 
@@ -5309,14 +5475,9 @@ mod tests {
     fn select_projection_rule_precedes_index_rule() {
         // ALL_PROJECTED_ATTRIBUTES + ProjectionExpression + no IndexName: the
         // ProjectionExpression rule is reported, not the IndexName one.
-        let err = validate_select_projection(
-            Some(Select::AllProjectedAttributes),
-            true,
-            false,
-            false,
-            IS_QUERY,
-        )
-        .unwrap_err();
+        let err =
+            validate_select_projection(Some(Select::AllProjectedAttributes), true, false, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("ALL_PROJECTED_ATTRIBUTES")
                 && err
@@ -5592,7 +5753,10 @@ mod update_size_tests {
     //! These assert it at the function boundary so a developer can run them
     //! with `cargo test` and no server.
 
-    use super::{ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size};
+    use super::{
+        ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size,
+        validate_update_statement_size,
+    };
     use crate::expression::{ExpressionMaps, UpdateAction, parse_update, tokenize};
     use crate::types::{AttributeValue, Item};
 
@@ -5747,5 +5911,16 @@ mod update_size_tests {
         assert!(validate_update_item_size(&finished, &actions, &maps, 2).is_ok());
         let err = validate_update_item_size(&finished, &actions, &maps, 1).unwrap_err();
         assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+    }
+
+    #[test]
+    fn a_transacted_update_is_held_to_its_statement_before_the_transaction() {
+        let (actions, mut maps, _) = statement_over_a_small_item();
+        assert!(validate_update_statement_size(&actions, &maps, 11).is_ok());
+        let err = validate_update_statement_size(&actions, &maps, 10).unwrap_err();
+        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+        // A PartiQL UPDATE has no statement figure.
+        maps.finished_item_sizing = true;
+        assert!(validate_update_statement_size(&actions, &maps, 1).is_ok());
     }
 }
