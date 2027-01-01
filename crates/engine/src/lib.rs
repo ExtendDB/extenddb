@@ -367,6 +367,37 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     }
 }
 
+/// `fault`, a refusal of the read of a `BatchGetItem` body, or the table name
+/// fault of `name_check` when the service answers that first. It does for a
+/// value fault of the read: an empty or invalid `ExpressionAttributeNames`
+/// entry, an empty `AttributeValue` or one with two types, and a `NULL` of
+/// false (measured 2026-12-24). A `SerializationException` stays first, and
+/// a fault in the `N validation error(s) detected:` form keeps its answer
+/// (#2855). Only that prefix counts: a fault that quotes the phrase from the
+/// request does not (measured 2026-12-30).
+pub(crate) fn name_ahead_of_read_fault(
+    fault: DynamoDbError,
+    name_check: impl FnOnce() -> Result<(), DynamoDbError>,
+) -> DynamoDbError {
+    match fault {
+        DynamoDbError::ValidationException(ref msg) if !is_fault_list(msg) => {
+            name_check().err().unwrap_or(fault)
+        }
+        other => other,
+    }
+}
+
+/// Whether `msg` is a list of constraint faults: it starts with `N validation
+/// error detected:` or `N validation errors detected:`.
+pub(crate) fn is_fault_list(msg: &str) -> bool {
+    msg.split_once(' ').is_some_and(|(count, rest)| {
+        !count.is_empty()
+            && count.bytes().all(|b| b.is_ascii_digit())
+            && (rest.starts_with("validation error detected:")
+                || rest.starts_with("validation errors detected:"))
+    })
+}
+
 /// `serde_json::from_value` of a request body, in one
 /// [`extenddb_core::types::read_request`].
 pub(crate) fn read_body<T: serde::de::DeserializeOwned>(

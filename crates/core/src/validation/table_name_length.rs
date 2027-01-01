@@ -13,7 +13,8 @@
 //! request is read and before the first lookup. `GetItem`, `PutItem`,
 //! `UpdateItem` and `DeleteItem` run them after a walk of the body for a value
 //! of the wrong JSON type and before the rest of their checks (measured
-//! 2026-12-24). A name outside the pattern is
+//! 2026-12-24), and `BatchGetItem` also on the raw body when the read fails
+//! (see `name_ahead_of_read_fault` in the engine). A name outside the pattern is
 //! refused earlier, before authorization, by the server's table name gate,
 //! which writes its length clauses with [`length_clause`] and the service's
 //! bounds.
@@ -96,7 +97,7 @@ pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to
 
 /// The constraint list of a `BatchWriteItem` `RequestItems` key over the
 /// member's bound (measured 2026-12-03).
-const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
+pub const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 1024, \
     Member must have length greater than or equal to 1]";
 
@@ -215,7 +216,8 @@ fn over_member_bound(name: &str, max: usize) -> bool {
 /// upper bound too, as the service lists one beside an empty name (measured
 /// 2026-12-24). Alone, such an ARN is left to the code after these checks
 /// (#2768).
-fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static str> {
+#[must_use]
+pub fn member_bound_clause(name: &str, max: usize, arns: bool) -> Option<&'static str> {
     if name.is_empty() {
         Some(MEMBER_TOO_SHORT)
     } else if over_member_bound(name, max) || (arns && name.chars().count() > MEMBER_MAX.max(max)) {
@@ -296,14 +298,10 @@ fn member_error(clauses: impl IntoIterator<Item = (String, &'static str)>) -> Dy
 /// `ValidationException` for a name outside the member's bounds or one that
 /// [`validate_table_name`] refuses.
 pub fn validate_item_table_name(name: &str, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
-    let constraint = if name.is_empty() {
-        MEMBER_TOO_SHORT
-    } else if over_member_bound(name, limits.max_table_name_length) {
-        MEMBER_TOO_LONG
-    } else {
-        return validate_table_name(name, limits);
-    };
-    Err(member_error([("TableName".to_owned(), constraint)]))
+    match member_bound_clause(name, limits.max_table_name_length, false) {
+        Some(constraint) => Err(member_error([("TableName".to_owned(), constraint)])),
+        None => validate_table_name(name, limits),
+    }
 }
 
 /// A `RequestItems` key of a bad length in `operation`, `BatchGetItem` or

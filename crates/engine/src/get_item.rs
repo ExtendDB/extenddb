@@ -190,5 +190,9 @@ pub async fn handle_get_item(
 mod table_name_length_tests;
 
 #[cfg(all(test, feature = "partiql"))]
+#[path = "older_form_member_tests.rs"]
+mod older_form_member_tests;
+
+#[cfg(all(test, feature = "partiql"))]
 #[path = "empty_table_name_tests.rs"]
 mod empty_table_name_tests;

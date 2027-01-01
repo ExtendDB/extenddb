@@ -49,7 +49,7 @@ pub(crate) fn check_request(
     // tables, at most 25 requests per table, at least one request per table,
     // and the total, which comes last, below. The server runs them before
     // authorization.
-    let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
+    let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body, limits);
     // Outside the counts, the answer of the server's check before
     // authorization, so a build without that check (developer mode, the
     // WebAssembly build) answers the same.
@@ -76,9 +76,14 @@ pub(crate) fn check_request(
         .then(|| request_limits::reread_fault(values()))
         .flatten();
     let answer = |fault| match &total {
-        Err(count) => {
-            request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread.clone())
-        }
+        Err(count) => request_limits::over_total(
+            "BatchWriteItem",
+            fault,
+            &bounds,
+            count,
+            reread.clone(),
+            || Ok(()),
+        ),
         Ok(()) => fault,
     };
     // A value of the wrong JSON type is read ahead of every check of a value's

@@ -96,7 +96,7 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
         "transactItems",
         "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck",
     );
-    vec![
+    let mut rows = vec![
         (
             "TransactWriteItems",
             twi(json!([{}, put("ab")])),
@@ -201,7 +201,425 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
                 "ExpressionAttributeValues": { ":v": { "S": "a" } } }),
             Some(LIMIT_BELOW_ONE.to_owned()),
         ),
+    ];
+    rows.extend(read_order_rows());
+    rows
+}
+
+/// `GetItem` and `BatchGetItem` answer a name of a bad length ahead of a
+/// number the service cannot read, the expression mix, every projection
+/// fault and a duplicate key, in any table (measured 2026-12-24).
+fn read_order_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let n256 = "n".repeat(256);
+    let bad_number = json!({ "pk": { "N": "x" } });
+    let ab = one("ab", "tableName", LEN3);
+    let ab_key = one("ab", "requestItems", MAP_KEYS);
+    let get = |fields: Value| {
+        let mut body = json!({ "TableName": "ab", "Key": key("a") });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(fields.as_object().expect("an object").clone());
+        body
+    };
+    let bgi = |items: Value| json!({ "RequestItems": items });
+    let mut rows = vec![
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a,,b" })),
+            ab.clone(),
+        ),
+        ("GetItem", get(json!({ "Key": bad_number })), ab.clone()),
+        (
+            "GetItem",
+            get(json!({ "ExpressionAttributeNames": { "#a": "a" } })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a", "AttributesToGet": ["a"] })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "#x" })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a, a" })),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            get(json!({ "ProjectionExpression": "a", "ExpressionAttributeNames": { "#u": "u" } })),
+            ab,
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": n256, "Key": bad_number })),
+            one(&n256, "tableName", LEN255),
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": "", "ProjectionExpression": "a,,b" })),
+            member(
+                &["TableName"],
+                "Member must have length greater than or equal to 1",
+            ),
+        ),
+        (
+            "GetItem",
+            get(json!({ "TableName": "a".repeat(1025), "Key": bad_number })),
+            member(&["TableName"], LEN1024),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [bad_number] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a"), key("a")] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a,,b" } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a",
+                "AttributesToGet": ["a"] } }),
+            ),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ExpressionAttributeNames": { "#a": "a" } } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "okname": { "Keys": [bad_number] }, "ab": { "Keys": [key("a")] } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "okname": { "Keys": [key("a"), key("a")] }, "ab": { "Keys": [key("a")] } }),
+            ),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ n256.as_str(): { "Keys": [bad_number] } })),
+            one(&n256, "requestItems", MAP_KEYS),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ ARN_AB: { "Keys": [bad_number] } })),
+            one(ARN_AB, "requestItems", MAP_KEYS_ARN),
+        ),
+        (
+            "BatchGetItem",
+            bgi(json!({ "ab": { "Keys": [key("a")], "ProjectionExpression": "a, a" } })),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            bgi(
+                json!({ "okname": { "Keys": [key("a")], "ProjectionExpression": "a,,b" },
+                "ab": { "Keys": [key("a")] } }),
+            ),
+            ab_key,
+        ),
+    ];
+    rows.extend(read_fault_rows());
+    rows.extend(member_form_rows());
+    rows
+}
+
+/// A value fault found while the body is read comes after a name of a bad
+/// length, and a `NULL` of false in another table too. An invalid Base64 `B`
+/// text gets `SerializationException` ahead of the name (measured
+/// 2026-12-24).
+fn read_fault_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let ab = one("ab", "tableName", LEN3);
+    let ab_key = one("ab", "requestItems", MAP_KEYS);
+    let null_false = json!({ "pk": { "NULL": false } });
+    let two_types = json!({ "pk": { "S": "a", "N": "1" } });
+    vec![
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": key("a"), "ExpressionAttributeNames": {} }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": key("a"), "ProjectionExpression": "a",
+                "ExpressionAttributeNames": { "a": "x" } }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": two_types }),
+            ab.clone(),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": null_false }),
+            ab,
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "ab": { "Keys": [key("a")], "ExpressionAttributeNames": {} } } }),
+            ab_key.clone(),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "okname": { "Keys": [null_false] },
+                "ab": { "Keys": [key("a")] } } }),
+            ab_key,
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "ab", "Key": { "pk": { "B": "!!!" } } }),
+            None,
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "ab": { "Keys": [{ "pk": { "B": "!!!" } }] } } }),
+            None,
+        ),
     ]
+}
+
+/// The `TableName` member's bounds and an empty `AttributesToGet` are listed
+/// together ahead of every other fault but a `SerializationException`, and
+/// beside a value with no type or two types they get the quoted form. A fault
+/// that quotes the phrase `validation error detected` from the request does
+/// not stop the name (measured in us-east-1 on 2026-12-30, each twice).
+fn member_form_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let len1 = "Member must have length greater than or equal to 1";
+    let long = "a".repeat(1025);
+    let two_types = json!({ "pk": { "S": "a", "N": "1" } });
+    let null_false = json!({ "pk": { "NULL": false } });
+    let ab = one("ab", "tableName", LEN3);
+    let get = |name: &str, key: Value, extra: Value| {
+        let mut body = json!({ "TableName": name, "Key": key });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        ("GetItem", body)
+    };
+    let batch = |name: &str, keys: Value, extra: Value| {
+        let mut entry = json!({ "Keys": keys });
+        entry
+            .as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        ("BatchGetItem", json!({ "RequestItems": { name: entry } }))
+    };
+    let atg = json!({ "AttributesToGet": [] });
+    let atg_clause = format!("Value at 'AttributesToGet' failed to satisfy constraint: {len1}");
+    let quoted_atg =
+        format!("Value '[]' at 'attributesToGet' failed to satisfy constraint: {len1}");
+    let list = |clauses: &[&str]| {
+        Some(extenddb_core::error::validation_errors_detected(
+            &clauses.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>(),
+        ))
+    };
+    let name_member =
+        |clause: &str| format!("Value at 'TableName' failed to satisfy constraint: {clause}");
+    let empty_name = [
+        at("", "tableName", LEN3),
+        at(
+            "",
+            "tableName",
+            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ),
+    ];
+    let long_quoted = at(&long, "tableName", LEN1024);
+    let batch_atg = |t: &str| {
+        format!(
+            "Value at 'RequestItems.{t}.member.AttributesToGet' failed to satisfy constraint: {len1}"
+        )
+    };
+    let batch_quoted_atg = |t: &str| {
+        format!(
+            "Value '[]' at 'requestItems.{t}.member.attributesToGet' failed to satisfy constraint: {len1}"
+        )
+    };
+    let map_member = |t: &str| at(t, "requestItems", MAP_KEYS_MEMBER);
+    // 120 keys in two tables go over the total: the name still comes first.
+    let many = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({ "pk": { "S": i.to_string() } }))
+            .collect()
+    };
+    let mut over_total_keys = many(59);
+    over_total_keys.push(json!({ "pk": { "NULL": false } }));
+    let over_total = (
+        "BatchGetItem",
+        json!({ "RequestItems": { "ab": { "Keys": over_total_keys }, "okname": { "Keys": many(60) } } }),
+    );
+    let rows: Vec<((&'static str, Value), Option<String>)> = vec![
+        (over_total, one("ab", "requestItems", MAP_KEYS)),
+        (
+            get("ab", json!({"pk": {"S": "a"}}), atg.clone()),
+            list(&[&atg_clause]),
+        ),
+        (
+            get("okname", json!({"pk": {"S": "a"}}), atg.clone()),
+            list(&[&atg_clause]),
+        ),
+        (
+            get(
+                "ab",
+                json!({"pk": {"S": "a"}}),
+                json!({ "AttributesToGet": [], "ProjectionExpression": "a,,b" }),
+            ),
+            list(&[&atg_clause]),
+        ),
+        (
+            get("", json!({"pk": {"S": "a"}}), atg.clone()),
+            list(&[&atg_clause, &name_member(len1)]),
+        ),
+        (
+            get(&long, json!({"pk": {"S": "a"}}), atg.clone()),
+            list(&[&atg_clause, &name_member(LEN1024)]),
+        ),
+        (
+            get("", null_false.clone(), atg.clone()),
+            list(&[&atg_clause, &name_member(len1)]),
+        ),
+        (
+            get("ab", two_types.clone(), atg.clone()),
+            list(&[&at("ab", "tableName", LEN3), &quoted_atg]),
+        ),
+        (
+            get("okname", two_types.clone(), atg.clone()),
+            list(&[&quoted_atg]),
+        ),
+        (
+            get("", two_types.clone(), atg),
+            list(&[&empty_name[0], &empty_name[1], &quoted_atg]),
+        ),
+        (
+            get("", json!({"pk": {}}), json!({})),
+            list(&[&empty_name[0], &empty_name[1]]),
+        ),
+        (
+            get("", json!({"pk": {"M": {"a": {}}}}), json!({})),
+            list(&[&empty_name[0], &empty_name[1]]),
+        ),
+        (
+            get("", two_types.clone(), json!({})),
+            list(&[&empty_name[0], &empty_name[1]]),
+        ),
+        (
+            get(&long, json!({"pk": {}}), json!({})),
+            list(&[&long_quoted]),
+        ),
+        (
+            get(&long, two_types.clone(), json!({})),
+            list(&[&long_quoted]),
+        ),
+        (
+            get(
+                "ab",
+                json!({"pk": {"SS": ["validation error detected", "validation error detected"]}}),
+                json!({}),
+            ),
+            ab.clone(),
+        ),
+        (
+            get(
+                "ab",
+                json!({"pk": {"S": "a"}}),
+                json!({ "ProjectionExpression": "#a", "ExpressionAttributeNames": { "validation error detected": "x", "#a": "a" } }),
+            ),
+            ab,
+        ),
+        (
+            batch(
+                "ab",
+                json!([{"pk": {"S": "a"}}]),
+                json!({ "AttributesToGet": [] }),
+            ),
+            list(&[&batch_atg("ab")]),
+        ),
+        (
+            batch(
+                "okname",
+                json!([{"pk": {"S": "a"}}]),
+                json!({ "AttributesToGet": [] }),
+            ),
+            list(&[&batch_atg("okname")]),
+        ),
+        (
+            batch(
+                "",
+                json!([{"pk": {"S": "a"}}]),
+                json!({ "AttributesToGet": [] }),
+            ),
+            list(&[
+                &format!("Value at 'RequestItems.' failed to satisfy constraint: {len1}"),
+                &batch_atg(""),
+            ]),
+        ),
+        (
+            batch("", json!([null_false.clone()]), json!({})),
+            list(&[&format!(
+                "Value at 'RequestItems.' failed to satisfy constraint: {len1}"
+            )]),
+        ),
+        (
+            batch(
+                "",
+                json!([{"pk": {"S": "a"}}, {"pk": {"S": "a"}}]),
+                json!({}),
+            ),
+            list(&[&format!(
+                "Value at 'RequestItems.' failed to satisfy constraint: {len1}"
+            )]),
+        ),
+        (
+            batch("", json!([{"pk": {"S": "a"}}]), json!({})),
+            list(&[&format!(
+                "Value at 'RequestItems.' failed to satisfy constraint: {len1}"
+            )]),
+        ),
+        (
+            batch("", json!([two_types.clone()]), json!({})),
+            one("", "requestItems", MAP_KEYS_MEMBER),
+        ),
+        (
+            batch("", json!([{"pk": {}}]), json!({})),
+            one("", "requestItems", MAP_KEYS_MEMBER),
+        ),
+        (
+            batch(&long, json!([two_types.clone()]), json!({})),
+            one(&long, "requestItems", MAP_KEYS_MEMBER),
+        ),
+        (
+            batch("", json!([two_types]), json!({ "AttributesToGet": [] })),
+            list(&[&map_member(""), &batch_quoted_atg("")]),
+        ),
+        (
+            batch(
+                "okname",
+                json!([null_false]),
+                json!({ "AttributesToGet": [] }),
+            ),
+            list(&[&batch_atg("okname")]),
+        ),
+    ];
+    rows.into_iter()
+        .map(|((op, body), expected)| (op, body, expected))
+        .collect()
 }
 
 /// `None` stands for `SerializationException`: the service answers a member

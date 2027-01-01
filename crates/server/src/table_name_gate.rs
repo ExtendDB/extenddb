@@ -503,6 +503,13 @@ fn check_request_items_keys(
     // handler's typed read refuses (measured 2026-12-24). Each empty
     // BatchGetItem AttributesToGet is listed with it (measured 2026-12-31).
     if map.contains_key("") && !extenddb_engine::is_serialization_fault(operation, input) {
+        // In BatchGetItem the engine lists the key counts with it, and gives
+        // the quoted form beside a key value of the older form (measured
+        // 2026-12-30 and 2026-12-31).
+        if operation == "BatchGetItem" {
+            let limits = extenddb_core::limits::LimitsConfig::default();
+            extenddb_engine::check_request_item_counts(operation, input, &limits)?;
+        }
         extenddb_core::validation::table_name_length::check_request_items_member_bound(
             map.iter().map(|(key, entry)| {
                 let list = entry.get("AttributesToGet").and_then(Value::as_array);

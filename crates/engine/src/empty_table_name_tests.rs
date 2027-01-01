@@ -18,8 +18,6 @@ use crate::partiql::test_context::{block_on, context};
 
 const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 const AT_MOST_1024: &str = "Member must have length less than or equal to 1024";
-const ENUM_FAULT: &str = "1 validation error detected: Value 'BAD' at 'returnConsumedCapacity' \
-    failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
 
 fn clauses(faults: &[(&str, &str)]) -> String {
     let parts: Vec<String> = faults
@@ -147,13 +145,13 @@ fn rows() -> Vec<(&'static str, Value, String)> {
             json!({ "TransactItems": [put("")], "ReturnConsumedCapacity": "BAD" }),
             clauses(&[put0]),
         ),
-        // Behind an enum value outside its set, which the engine refuses
-        // while it reads the body. The server's table name gate answers the
-        // empty name first, as the service does.
+        // Ahead of an enum value outside its set, as the service and the
+        // server's table name gate answer it: the engine checks the name
+        // with the key counts, before it reads the body.
         (
             "BatchGetItem",
             json!({ "RequestItems": { "": keys() }, "ReturnConsumedCapacity": "BAD" }),
-            ENUM_FAULT.to_owned(),
+            clauses(&[empty]),
         ),
         // Ahead of a projection fault, which the engine checks before the
         // names of a bad length.

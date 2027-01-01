@@ -12,15 +12,15 @@ use extenddb_core::types::{
     decode_padded_base64, reads_unpadded,
 };
 use extenddb_core::validation::table_name_length::{
-    MEMBER_MAX, MEMBER_TOO_LONG, PATTERN_CLAUSE, count_clause, table_name_bounds,
-    validate_item_table_name,
+    MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause,
+    member_bound_clause, table_name_bounds, validate_item_table_name,
 };
 use extenddb_core::validation::validate_table_name_chars;
 use serde_json::{Map, Value};
 
 use crate::older_form::{Decode, Walk, check_older_form_members, type_fault};
 use crate::query_key_values::reads_as_boolean;
-use crate::request_limits::Found;
+use crate::request_limits::{Found, validation_refusal};
 
 /// The `SerializationException` of a `GetItem`, `PutItem`, `UpdateItem` or
 /// `DeleteItem` body that holds a value of the wrong JSON type, or `None`.
@@ -74,6 +74,10 @@ pub(crate) fn check_single_item_table_name(
     body: &Value,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
+    if operation == "GetItem" && empty_attributes_to_get(body) {
+        return Err(single_item_type_fault(operation, body)
+            .unwrap_or_else(|| empty_projection_refusal(body, limits)));
+    }
     let refused = match body.get("TableName") {
         None | Some(Value::Null) => DynamoDbError::ValidationException(
             "1 validation error detected: Value null at 'tableName' failed to satisfy constraint: Member must not be null".to_owned(),
@@ -104,6 +108,12 @@ pub fn single_item_refusal(
 ) -> DynamoDbError {
     if let Some(fault) = single_item_type_fault(operation, body) {
         return fault;
+    }
+    if operation == "GetItem"
+        && matches!(refused, DynamoDbError::ValidationException(_))
+        && empty_attributes_to_get(body)
+    {
+        return empty_projection_refusal(body, limits);
     }
     if !matches!(refused, DynamoDbError::ValidationException(_))
         || !reads_in_older_form(operation, body)
@@ -149,8 +159,47 @@ fn get_item_older_form(body: &Value, limits: &LimitsConfig) -> Result<(), Dynamo
             }
         }
     }
+    if empty_attributes_to_get(body) {
+        found.add("[]", "attributesToGet", MEMBER_TOO_SHORT);
+    }
     found.consumed_capacity(body);
     found.into_result()
+}
+
+/// Whether a `GetItem` body holds an empty `AttributesToGet`.
+fn empty_attributes_to_get(body: &Value) -> bool {
+    body.get("AttributesToGet")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+}
+
+/// The refusal of a `GetItem` body with an empty `AttributesToGet` and no
+/// value of the wrong JSON type. The service answers it ahead of every other
+/// check of the body. For an absent or null `TableName` and a body of the
+/// older form it gives the answer of that form, the name clauses, then
+/// `Value '[]' at 'attributesToGet'`, then a `ReturnConsumedCapacity`
+/// outside its set. Otherwise it gives the `AttributesToGet` clause, then
+/// the clause of a name outside the `TableName` member's bounds, and no
+/// other fault: a name of 1 to 2 or 256 to 1024 characters, a name outside
+/// the pattern, a table ARN and a `ReturnConsumedCapacity` outside its set
+/// add none (measured in us-east-1 on 2026-12-31, each request twice).
+fn empty_projection_refusal(body: &Value, limits: &LimitsConfig) -> DynamoDbError {
+    let name = body.get("TableName").and_then(Value::as_str);
+    let older = name.is_none() || reads_in_older_form("GetItem", body);
+    if older && let Err(refused) = get_item_older_form(body, limits) {
+        return refused;
+    }
+    let mut clauses = vec![format!(
+        "Value at 'AttributesToGet' failed to satisfy constraint: {MEMBER_TOO_SHORT}"
+    )];
+    if let Some(bound) =
+        name.and_then(|name| member_bound_clause(name, limits.max_table_name_length, false))
+    {
+        clauses.push(format!(
+            "Value at 'TableName' failed to satisfy constraint: {bound}"
+        ));
+    }
+    validation_refusal(clauses)
 }
 
 /// Whether the service reads `body` in its older form, the one
@@ -214,7 +263,7 @@ fn reads_in_older_form(operation: &str, body: &Value) -> bool {
 /// know, a `BOOL` or `NULL` text, a `B` text or `BS` member that only the
 /// service's second reading decodes (such as `Y=Q=`), or such a value in an
 /// `M` or `L`. Each payload of the wrong JSON type is answered before this.
-fn older_value(value: &Value) -> bool {
+pub(crate) fn older_value(value: &Value) -> bool {
     let Value::Object(members) = value else {
         return value.is_null();
     };

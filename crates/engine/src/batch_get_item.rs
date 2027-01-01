@@ -88,7 +88,13 @@ pub(crate) fn check_request(
     // The table and key counts: RequestItems not empty, at most 100 tables,
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
-    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
+    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body, limits);
+    // A key value of the older form beside a name outside the member's
+    // bounds, an empty `AttributesToGet` or an empty `Keys` gets the quoted
+    // form.
+    if let Some(fault) = request_limits::quoted_member_fault(&body, limits) {
+        return Err(fault);
+    }
     // Outside the counts, the answer of the server's check before
     // authorization, so a build without that check (developer mode, the
     // WebAssembly build) answers the same.
@@ -103,11 +109,30 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
+    // A key of a bad length comes after the counts and ahead of a value fault
+    // of the read, the expression mix, every projection fault, a duplicate
+    // key and a number the service cannot read (measured 2026-12-24).
+    let check_keys = |keys: &mut dyn Iterator<Item = &String>| {
+        extenddb_core::validation::table_name_length::validate_request_items_keys(
+            "BatchGetItem",
+            keys,
+            limits,
+        )
+    };
+    let raw_keys: Vec<String> = body["RequestItems"]
+        .as_object()
+        .map(|items| items.keys().cloned().collect())
+        .unwrap_or_default();
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
-        Ok(()) => fault,
+        Err(count) => {
+            request_limits::over_total("BatchGetItem", fault, &bounds, count, reread, || {
+                check_keys(&mut raw_keys.iter())
+            })
+        }
+        Ok(()) => crate::name_ahead_of_read_fault(fault, || check_keys(&mut raw_keys.iter())),
     })?;
     bounds?;
+    check_keys(&mut input.request_items.keys())?;
 
     // An empty table name comes ahead of the projections, the duplicate keys
     // and the numbers below, and is listed with each empty AttributesToGet
@@ -228,12 +253,6 @@ pub(crate) fn check_request(
         let keys = &input.request_items[*table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
-
-    extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchGetItem",
-        input.request_items.keys(),
-        limits,
-    )?;
 
     total?;
     Ok((input, table_projections))
