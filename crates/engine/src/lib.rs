@@ -175,7 +175,8 @@ pub use search_vectors_extended::{install_search_filter_settings, search_filter_
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
-    get_records_iterator_fault, list_streams_member_error, list_streams_start_arn_in_bounds,
+    check_get_records_member_types, get_records_iterator_fault, list_streams_member_error,
+    list_streams_start_arn_in_bounds,
 };
 pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,

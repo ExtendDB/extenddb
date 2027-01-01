@@ -408,13 +408,15 @@ fn parse_json_value(body: &[u8], end: bool) -> serde_json::Result<Value> {
 
 /// The members of an `ExecuteStatement` whose JSON type the engine checks in
 /// written order (see `extenddb_engine`'s `check_member_types`) and that a
-/// number can be written for.
-const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
+/// number can be written for, and the `ShardIterator` of a `GetRecords` (see
+/// `extenddb_engine::check_get_records_member_types`).
+const NUMBER_CHECKED_MEMBERS: [&str; 6] = [
     "Statement",
     "NextToken",
     "ConsistentRead",
     "ReturnConsumedCapacity",
     "ReturnValuesOnConditionCheckFailure",
+    "ShardIterator",
 ];
 
 /// The members of a `CreateBackup` whose JSON type the engine checks
@@ -422,7 +424,7 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupName"];
 
 /// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
-/// parsed `ExecuteStatement` `value` (of
+/// parsed `ExecuteStatement` or `GetRecords` `value` (of
 /// `CREATE_BACKUP_NUMBER_CHECKED_MEMBERS` for a `CreateBackup`, and of no
 /// member for another `operation`) that `serde_json` reads as an `f64` but
 /// the service reads as an integer: `-0` and an integer past `u64` or below
@@ -440,7 +442,7 @@ const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupNam
 /// written as an `f64`. Its value is never used.
 pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Value) {
     let checked: &[&str] = match operation {
-        "ExecuteStatement" => &NUMBER_CHECKED_MEMBERS,
+        "ExecuteStatement" | "GetRecords" => &NUMBER_CHECKED_MEMBERS,
         "CreateBackup" => &CREATE_BACKUP_NUMBER_CHECKED_MEMBERS,
         _ => return,
     };
@@ -1051,7 +1053,7 @@ mod tests {
                 .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
                 .collect::<Vec<_>>()
         };
-        for member in ["NextToken", "ConsistentRead", "Statement"] {
+        for member in ["NextToken", "ConsistentRead", "Statement", "ShardIterator"] {
             for (token, decimal) in [
                 ("1.", true),
                 ("-1.", true),
