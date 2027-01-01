@@ -808,6 +808,8 @@ impl CassandraEngine {
         // Every index's new ProvisionedThroughput, in one conditional batch,
         // before anything else is written. A request that fails before its
         // next write puts them back, so a refused request writes no units.
+        // A process that stops before the tables row write leaves the units
+        // written and the table as it was: a known gap (ADR-0021).
         let written_units = self.write_index_units(table_id, input).await?;
 
         // Take propagation holds for all new GSIs BEFORE the catalog batch
