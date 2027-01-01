@@ -298,6 +298,7 @@ pub(crate) async fn handle_request(
                     metric_table.as_deref(),
                     None,
                     None,
+                    None,
                     &extenddb_engine::DispatchMetrics {
                         write_capacity_units: units,
                         ..Default::default()
@@ -619,6 +620,7 @@ async fn serve_request(
                     metric_table: metric_table_name(operation, &input, &state.limits),
                     account_id,
                     partition_value: None,
+                    index_name: None,
                     batch_throttle_events: std::collections::BTreeMap::new(),
                     dispatch_result: Err(e),
                     auth_us,

@@ -12,7 +12,7 @@ const BURST_SECONDS: f64 = 300.0;
 #[derive(Debug)]
 pub(super) struct TokenBucket {
     /// Current token count (can go negative after a large operation).
-    tokens: f64,
+    pub(super) tokens: f64,
     /// Maximum tokens (burst capacity).
     max_tokens: f64,
     /// Tokens added per second (= provisioned CU/s).
