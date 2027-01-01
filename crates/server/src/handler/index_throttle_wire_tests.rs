@@ -3,8 +3,8 @@
 //! The server's refusal on a provisioned global secondary index's own
 //! capacity, driven through `handle_request` against an in-memory engine: the
 //! two measured bodies and the metric records they leave, the index ARN they
-//! name, the write charged to an index only when its item carries the index
-//! key, the local secondary index served from the table's buckets, the index
+//! name, the write charged to an index only when its old or new item carries
+//! the index key, the local secondary index served from the table's buckets, the index
 //! deleted by `UpdateTable`, the index raised by `UpdateTable`, the index set
 //! kept across a table throughput update, the index read that does not
 //! consult the table's read bucket, and the registration of the indexes on
@@ -295,6 +295,57 @@ async fn a_write_is_charged_to_an_index_only_when_its_item_carries_the_index_key
         let (status, body) = call(&state, "PutItem", put).await;
         assert_eq!(status, 400, "{table}: {body}");
         assert_eq!(body["ThrottlingReasons"][0]["reason"], reason, "{table}");
+    }
+}
+
+/// A write that takes an item out of the index is charged to the index: the
+/// old item carries the index key. Each row is such a write of a 10 KB item
+/// that the index held. The index is lowered to 1 WCU after the item is put,
+/// which leaves it about one unit, so the row's write puts it about 9 units
+/// in debt and the next write to the index is refused with the index reason.
+#[tokio::test]
+async fn a_write_that_takes_the_item_out_of_the_index_is_charged_to_it() {
+    let (state, _) = build_state().await;
+    let key = json!({"pk": {"S": "k"}, "sk": {"S": "s"}});
+    let mut held = item(10_000);
+    held["sk"] = json!({"S": "s"});
+    held["g"] = json!({"S": "k"});
+    let mut without_key = held.clone();
+    without_key.as_object_mut().expect("item").remove("g");
+    let rows = [
+        ("out-delete", "DeleteItem", json!({"Key": key})),
+        ("out-put", "PutItem", json!({"Item": without_key})),
+        (
+            "out-update",
+            "UpdateItem",
+            json!({"Key": key, "UpdateExpression": "REMOVE g"}),
+        ),
+    ];
+    for (table, operation, mut request) in rows {
+        create_indexed_table(&state, table, 1000, 1000, 1000, 1000).await;
+        let put = |item: &Value| json!({"TableName": table, "Item": item});
+        let (status, body) = call(&state, "PutItem", put(&held)).await;
+        assert_eq!(status, 200, "{table}: {body}");
+        let lowered = json!({
+            "TableName": table,
+            "GlobalSecondaryIndexUpdates": [{"Update": {
+                "IndexName": GSI,
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1000, "WriteCapacityUnits": 1},
+            }}],
+        });
+        let (status, body) = call(&state, "UpdateTable", lowered).await;
+        assert_eq!(status, 200, "{table}: {body}");
+        request["TableName"] = json!(table);
+        let (status, body) = call(&state, operation, request).await;
+        assert_eq!(status, 200, "{table}: {body}");
+        let mut next = indexed_item();
+        next["pk"] = json!({"S": "k2"});
+        let (status, body) = call(&state, "PutItem", put(&next)).await;
+        assert_eq!(status, 400, "{table}: {body}");
+        assert_eq!(
+            body["ThrottlingReasons"][0]["reason"], "IndexWriteProvisionedThroughputExceeded",
+            "{table}"
+        );
     }
 }
 
