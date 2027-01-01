@@ -284,44 +284,6 @@ impl CassandraEngine {
                 self.merged_index_warm_throughput(&table_id, &action.index_name, spec)
                     .await?;
             }
-            // A provisioned index's new ProvisionedThroughput, in the shape
-            // the create path writes, in the indexes batch. The engine has
-            // checked the units, that the table is PROVISIONED before and
-            // after the request, and that the index exists. A Cassandra
-            // UPDATE writes a row even when none exists, so the index is read
-            // again here: one removed since the engine's check is refused
-            // before anything is written.
-            if let Some(action) = &update.update
-                && let Some(pt) = action.provisioned_throughput_units()
-            {
-                let index_type: Option<String> = query_optional(
-                    &self.session,
-                    &format!(
-                        "SELECT index_type FROM {catalog_ks}.indexes \
-                         WHERE table_id = ? AND index_name = ?"
-                    ),
-                    cdrs_tokio::query_values!(table_id.as_str(), action.index_name.as_str()),
-                    "update_table gsi throughput",
-                )
-                .await?
-                .and_then(|row| row.get_by_name("index_type").ok().flatten());
-                if index_type.as_deref() != Some("GSI") {
-                    return Err(StorageError::IndexNotFound(action.index_name.clone()));
-                }
-                let pt_json = serde_json::to_string(&pt)
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-                add_index_op!(
-                    format!(
-                        "UPDATE {catalog_ks}.indexes SET provisioned_throughput = ? \
-                         WHERE table_id = ? AND index_name = ?"
-                    ),
-                    cdrs_tokio::query_values!(
-                        pt_json.as_str(),
-                        table_id.as_str(),
-                        action.index_name.as_str()
-                    )
-                );
-            }
         }
 
         // Stream specification: the catalog columns go in the tables LWT; the
@@ -642,6 +604,40 @@ impl CassandraEngine {
         base_attr_defs: &[AttributeDefinition],
     ) -> Result<TableDescription, StorageError> {
         let account_ks = self.account_keyspace(account_id);
+
+        // A provisioned index's new ProvisionedThroughput, in the shape the
+        // create path writes, before anything else is written. The engine has
+        // checked the units, that the table is PROVISIONED before and after
+        // the request, and that the index exists. A Cassandra UPDATE writes a
+        // row even when none exists, so the write is conditional on the
+        // index row, as the WarmThroughput write is: an index removed since
+        // the engine's check is IndexNotFound, and the Update writes nothing.
+        crate::test_hooks::before_index_units(table_id).await;
+        for update in input.global_secondary_index_updates.iter().flatten() {
+            if let Some(action) = &update.update
+                && let Some(pt) = action.provisioned_throughput_units()
+            {
+                let pt_json = serde_json::to_string(&pt)
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let result = crate::cassandra_util::query_lwt(
+                    &self.session,
+                    &format!(
+                        "UPDATE {}.indexes SET provisioned_throughput = ? \
+                         WHERE table_id = ? AND index_name = ? IF index_type = 'GSI'",
+                        self.catalog_keyspace()
+                    ),
+                    cdrs_tokio::query_values!(
+                        pt_json.as_str(),
+                        table_id,
+                        action.index_name.as_str()
+                    ),
+                )
+                .await?;
+                if !crate::cassandra_util::lwt_applied(&result)? {
+                    return Err(StorageError::IndexNotFound(action.index_name.clone()));
+                }
+            }
+        }
 
         // Take propagation holds for all new GSIs BEFORE the catalog batch
         // commits. This ensures no worker can apply a queued write to the index

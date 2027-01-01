@@ -558,4 +558,122 @@ mod tests {
         });
         extenddb_engine::handle_import_table(body, &ctx).await
     }
+
+    /// An index ProvisionedThroughput Update whose index is deleted after the
+    /// request's reads and before its first write answers IndexNotFound and
+    /// writes nothing: the table keeps its units and the index stays deleted.
+    /// An unconditional write of the units made a row with no `index_type`
+    /// or `index_status`, which every later DescribeTable failed to read.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn an_index_deleted_before_its_units_are_written_stays_deleted() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use extenddb_core::types::{DescribeTableInput, TableStatus};
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+        use extenddb_storage::management_store::SettingsStore;
+        use std::time::Duration;
+
+        fn update_input(members: serde_json::Value) -> extenddb_core::types::UpdateTableInput {
+            let mut body = serde_json::json!({ "TableName": "t" });
+            body.as_object_mut()
+                .expect("object")
+                .extend(members.as_object().expect("members").clone());
+            serde_json::from_value(body).expect("UpdateTable input")
+        }
+
+        let isolated = crate::helpers::isolated_engine("idx_units").await;
+        isolated
+            .settings()
+            .set_setting("control_plane_delay_seconds", "0")
+            .await
+            .expect("delay");
+        let table = serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "gk", "AttributeType": "S"}
+            ],
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "gup",
+                "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+            }]
+        }))
+        .expect("CreateTable input");
+        let account = crate::helpers::isolated_account(&isolated, table).await;
+        let engine = std::sync::Arc::clone(&isolated.engine);
+        let account_id = account.key_info.account_id.clone();
+        let describe = || {
+            engine.describe_table(
+                &account_id,
+                DescribeTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+        };
+        for _ in 0..100 {
+            if describe().await.expect("describe").table_status == TableStatus::Active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let pause = extenddb_storage_cassandra::test_hooks::pause_before_index_units(
+            &account.key_info.table_id,
+        );
+        let racing = tokio::spawn({
+            let engine = std::sync::Arc::clone(&engine);
+            let account_id = account_id.clone();
+            async move {
+                engine
+                    .update_table(
+                        &account_id,
+                        update_input(serde_json::json!({
+                            "ProvisionedThroughput":
+                                {"ReadCapacityUnits": 7, "WriteCapacityUnits": 5},
+                            "GlobalSecondaryIndexUpdates": [{"Update": {
+                                "IndexName": "gup",
+                                "ProvisionedThroughput":
+                                    {"ReadCapacityUnits": 9, "WriteCapacityUnits": 9}
+                            }}]
+                        })),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the Update reaches its first write");
+        engine
+            .update_table(
+                &account_id,
+                update_input(serde_json::json!({
+                    "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gup"}}]
+                })),
+            )
+            .await
+            .expect("delete gup");
+        pause.release();
+        let refused = tokio::time::timeout(Duration::from_secs(30), racing)
+            .await
+            .expect("the Update answers")
+            .expect("update task");
+        assert!(
+            matches!(&refused, Err(StorageError::IndexNotFound(name)) if name == "gup"),
+            "{refused:?}"
+        );
+        let desc = describe().await.expect("the table is still readable");
+        assert_eq!(desc.provisioned_throughput.read_capacity_units, 5);
+        assert!(
+            desc.global_secondary_indexes.unwrap_or_default().is_empty(),
+            "gup stays deleted"
+        );
+    }
 }
