@@ -157,6 +157,14 @@ pub struct UpdateStatement {
     /// Whether the statement is refused for the operator count of its SET
     /// values once the engine's checks of it pass (see the parser's `walk`).
     pub operator_count_refused: bool,
+    /// The refusal of a `set_add` or `set_delete` whose first argument is not
+    /// the assignment target, which the engine reports after the checks of
+    /// the WHERE condition (see the parser's `walk`).
+    pub set_call_refusal: Option<String>,
+    /// How many of `sets`, from the first, are read before the operator
+    /// count of the SET values passes its limit. A repeated `if_not_exists`
+    /// operand in them comes ahead of the count (see the parser's `walk`).
+    pub sets_within_operator_limit: usize,
 }
 
 /// `DELETE FROM <table> WHERE <full key> [AND <condition>] [RETURNING ALL OLD *]`.
@@ -203,6 +211,19 @@ impl Path {
     #[must_use]
     pub fn as_simple(&self) -> Option<&str> {
         self.steps.is_empty().then_some(self.root.as_str())
+    }
+
+    /// The path as the service prints it in a message: `[m, x, [0]]`.
+    #[must_use]
+    pub fn printed(&self) -> String {
+        let mut parts = vec![self.root.clone()];
+        for step in &self.steps {
+            parts.push(match step {
+                PathStep::Attribute(name) => name.clone(),
+                PathStep::Index(i) => format!("[{i}]"),
+            });
+        }
+        format!("[{}]", parts.join(", "))
     }
 }
 

@@ -370,4 +370,84 @@ mod tests {
         )
         .await;
     }
+
+    /// A user or role deleted and created again in the same second gets a
+    /// new `aws:userid`, as IAM gives a principal created with a deleted
+    /// one's name a new unique id (#1831). The id hashes the creation time
+    /// that the store reads. Read in whole seconds, both creates gave one
+    /// id. Each round starts just after a second begins, so that its two
+    /// creates fall in that second. A round whose creates cross into the
+    /// next second proves nothing, so it runs again, up to five rounds.
+    #[tokio::test]
+    async fn a_principal_created_again_in_the_same_second_gets_a_new_id() {
+        use extenddb_auth::policy::principal_id::{role_unique_id, user_unique_id};
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let engine = setup_engine().await;
+        let config = test_config();
+        let store = crate::helpers::create_catalog_store(&engine, &config);
+        let account_id = unique_test_account();
+        store.create_account(&account_id, "acct").await.unwrap();
+        let trust = serde_json::json!({"Version": "2012-10-17", "Statement": []});
+
+        let mut kept = Vec::new();
+        let second_of = |created_at: &str| {
+            time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+                .expect("an RFC 3339 creation time")
+                .unix_timestamp()
+        };
+        for kind in ["user", "role"] {
+            let mut created = Vec::new();
+            for _ in 0..5 {
+                let into_second = time::OffsetDateTime::now_utc().millisecond();
+                tokio::time::sleep(std::time::Duration::from_millis(u64::from(
+                    1000 - into_second,
+                )))
+                .await;
+                created.clear();
+                for _ in 0..2 {
+                    let created_at = if kind == "user" {
+                        store.create_user(&account_id, "again", None).await.unwrap();
+                        let read = store.fetch_user_created_at(&account_id, "again").await;
+                        store.delete_user(&account_id, "again").await.unwrap();
+                        read
+                    } else {
+                        store
+                            .create_role(&account_id, "again", &trust)
+                            .await
+                            .unwrap();
+                        let read = store.fetch_role_created_at(&account_id, "again").await;
+                        store.delete_role(&account_id, "again").await.unwrap();
+                        read
+                    };
+                    created.push(created_at.unwrap().expect("a creation time"));
+                }
+                if second_of(&created[0]) == second_of(&created[1]) {
+                    break;
+                }
+            }
+            assert_eq!(
+                second_of(&created[0]),
+                second_of(&created[1]),
+                "{kind}: no round of five put both creates in one second"
+            );
+            let id = |created_at: &str| {
+                if kind == "user" {
+                    user_unique_id(&account_id, "again", created_at)
+                } else {
+                    role_unique_id(&account_id, "again", created_at)
+                }
+            };
+            if id(&created[0]) == id(&created[1]) {
+                kept.push(format!(
+                    "{kind} created at {} and again at {}",
+                    created[0], created[1]
+                ));
+            }
+        }
+        store.delete_account(&account_id).await.unwrap();
+        assert!(kept.is_empty(), "kept its aws:userid: {kept:?}");
+    }
 }

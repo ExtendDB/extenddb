@@ -35,7 +35,8 @@ pub async fn handle_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    crate::check_single_item_table_name("GetItem", &body, &ctx.limits)?;
+    let input: GetItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks
@@ -133,14 +134,6 @@ pub async fn handle_get_item(
         None => None,
     };
 
-    // See core's table_name_length for this order. An ARN is checked after the lookup.
-    if !input.table_name.starts_with("arn:") {
-        extenddb_core::validation::table_name_length::validate_item_table_name(
-            &input.table_name,
-            &ctx.limits,
-        )?;
-    }
-
     let key_info = ctx
         .table_key_info(&input.table_name)
         .await
@@ -195,3 +188,7 @@ pub async fn handle_get_item(
 #[cfg(all(test, feature = "partiql"))]
 #[path = "table_name_length_tests.rs"]
 mod table_name_length_tests;
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "empty_table_name_tests.rs"]
+mod empty_table_name_tests;

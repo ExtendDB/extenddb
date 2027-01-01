@@ -557,7 +557,10 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             &set,
             "550e8400-e29b-41d4-a716-446655440000",
             None,
+            None,
             Some((None, None)),
+            None,
+            None,
             None,
         )
         .await
@@ -598,7 +601,10 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             &set,
             &table_id,
             None,
+            None,
             Some((None, None)),
+            None,
+            None,
             None,
         )
         .await

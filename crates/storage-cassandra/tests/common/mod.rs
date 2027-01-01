@@ -787,11 +787,31 @@ pub async fn ensure_keyspace_rf(
     Ok(())
 }
 
+/// The engine of a test's setup on `config`, built again while its session
+/// build stops on the engine's 10 s connect bound, up to 15 builds. The CI
+/// node stops answering for longer than that in a garbage collection pause
+/// (37 s in one run), and a test whose setup built its engine in the pause
+/// failed. Any other error ends the test at once.
+pub async fn connect_engine(config: &CassandraStorageConfig) -> CassandraEngine {
+    let mut build = 1;
+    loop {
+        match CassandraEngine::new(config, "us-east-1").await {
+            Err(extenddb_storage::error::StorageError::Connection(text))
+                if build < 15 && text.starts_with("Connection timeout") =>
+            {
+                eprintln!("engine build {build} got no answer; building it again");
+                build += 1;
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 /// Sets up a CassandraEngine with standard test configuration.
 /// Ensures the catalog keyspace exists and is migrated.
 pub async fn setup_engine() -> CassandraEngine {
     let config = test_config();
-    let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
+    let engine = connect_engine(&config).await;
 
     let catalog_keyspace = format!("{}_catalog", config.keyspace_prefix);
     if !engine.keyspace_exists(&catalog_keyspace).await.unwrap() {
@@ -846,7 +866,7 @@ pub async fn isolated_engine(tag: &str) -> IsolatedEngine {
     config.keyspace_prefix = format!("{tag}_{}", &unique_test_id()[..10]);
     config.cached_connection_string = None;
     config.ensure_cached_connection_string();
-    let engine = Arc::new(CassandraEngine::new(&config, "us-east-1").await.unwrap());
+    let engine = Arc::new(connect_engine(&config).await);
     let catalog_ks = engine.catalog_keyspace();
     engine.create_keyspace(&catalog_ks).await.unwrap();
     ensure_keyspace_rf(&engine, &catalog_ks).await.unwrap();

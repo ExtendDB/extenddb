@@ -4,6 +4,7 @@
 //! CreateTable on more than one node: the `cassandra-two-nodes` job runs
 //! this binary on two nodes.
 
+use extenddb_core::types::TableStatus;
 use extenddb_storage::TableEngine;
 use extenddb_storage::management_store::SettingsStore;
 use extenddb_storage_cassandra::CassandraEngine;
@@ -68,6 +69,15 @@ async fn create_table_is_applied_on_every_node_when_it_returns() {
                 .create_table("111111111111", table_with_index(&name))
                 .await
                 .expect("CreateTable");
+            // The answer gives the GSI the status of the table (#1687).
+            let (table, gsi) = if delay.is_some() {
+                (TableStatus::Active, "ACTIVE")
+            } else {
+                (TableStatus::Creating, "CREATING")
+            };
+            let gsis = created.global_secondary_indexes.iter().flatten();
+            let gsis: Vec<&str> = gsis.map(|g| g.index_status.as_str()).collect();
+            assert_eq!((created.table_status, gsis), (table, vec![gsi]), "{name}");
             let data_table = format!("items_{}", created.table_id.replace('-', "_"));
             let first = helpers_tables(&first_node, &account).await;
             let second = helpers_tables(&second_node, &account).await;

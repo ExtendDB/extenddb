@@ -1484,7 +1484,7 @@
       ]
     },
     {
-      "name": "UpdateExpression nested past the depth limit is refused",
+      "name": "UpdateExpression groups nested in sums past the depth limit answer the syntax error",
       "op": "UpdateItem",
       "body": {
         "TableName": "Products",
@@ -1504,7 +1504,7 @@
       "checks": [
         {
           "path": "/message",
-          "contains": "Invalid UpdateExpression: expression nesting depth exceeded"
+          "contains": "Invalid UpdateExpression: Syntax error; token: \"+\", near: \"qty + (\""
         }
       ]
     },
@@ -2239,7 +2239,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: BackupArn is not valid"
+          "equals": "Invalid Backup ARN"
         }
       ]
     },
@@ -2688,6 +2688,37 @@
       ]
     },
     {
+      "name": "member types: DescribeContinuousBackups with a TableName of another JSON type answers the missing-parameter refusal",
+      "op": "DescribeContinuousBackups",
+      "body": {
+        "TableName": 5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The parameter 'TableName' is required but was not present in the request"
+        }
+      ]
+    },
+    {
+      "name": "member types: UpdateContinuousBackups disabling recovery with a TableName of another JSON type answers the missing-parameter refusal",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": 5,
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The parameter 'TableName' is required but was not present in the request"
+        }
+      ]
+    },
+    {
       "name": "table names: ListStreams with a two-character TableName lists no streams",
       "op": "ListStreams",
       "body": {
@@ -2886,7 +2917,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: BackupArn is not valid"
+          "equals": "Invalid Backup ARN"
         }
       ],
       "onWasm": {
@@ -2908,7 +2939,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value null at 'backupArn' failed to satisfy constraint: Member must not be null"
+          "equals": "Invalid Backup ARN"
         }
       ],
       "onWasm": {
@@ -3701,6 +3732,42 @@
       ]
     },
     {
+      "name": "SearchVectors with an empty body names IndexName and the position of the closing brace",
+      "op": "SearchVectors",
+      "rawBody": "{}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `IndexName` at line 1 column 2"
+        }
+      ]
+    },
+    {
+      "name": "SearchVectors with an empty body over two lines names the position on the second line",
+      "op": "SearchVectors",
+      "rawBody": "{\n}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `IndexName` at line 2 column 1"
+        }
+      ]
+    },
+    {
+      "name": "SearchVectors without TopK names TopK and the byte column of the closing brace",
+      "op": "SearchVectors",
+      "rawBody": "{\"TableName\":\"oracle-1461-none\",\"IndexName\":\"vidx\",\"SearchVector\":[{\"N\":\"0.1\"}]}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "missing field `TopK` at line 1 column 80"
+        }
+      ]
+    },
+    {
       "name": "search grammar: SearchVectors with a range condition returns only the item it selects",
       "op": "SearchVectors",
       "body": {
@@ -4292,7 +4359,7 @@
       ]
     },
     {
-      "name": "table names: BatchGetItem with an empty RequestItems key answers ResourceNotFoundException",
+      "name": "table names: BatchGetItem with an empty RequestItems key answers the length clause of the key",
       "op": "BatchGetItem",
       "body": {
         "RequestItems": {
@@ -4307,16 +4374,16 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value at 'RequestItems.' failed to satisfy constraint: Member must have length greater than or equal to 1"
         }
       ]
     },
     {
-      "name": "table names: TransactWriteItems with an empty member TableName answers ResourceNotFoundException",
+      "name": "table names: TransactWriteItems with an empty member TableName answers the length clause at the member",
       "op": "TransactWriteItems",
       "body": {
         "TransactItems": [
@@ -4332,11 +4399,11 @@
           }
         ]
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value at 'TransactItems.0.member.Put.TableName' failed to satisfy constraint: Member must have length greater than or equal to 1"
         }
       ]
     },
@@ -4445,7 +4512,7 @@
       ]
     },
     {
-      "name": "index names: SearchVectors with an IndexName outside the pattern answers that the table has no such index",
+      "name": "index names: SearchVectors with an IndexName outside the pattern answers the pattern clause",
       "op": "SearchVectors",
       "body": {
         "TableName": "VecT",
@@ -4467,7 +4534,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "The table does not have the specified index: bad index!"
+          "equals": "Value 'bad index!' at 'indexName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -4693,7 +4760,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with an empty table segment answers the length and pattern clauses",
+      "name": "table ARNs: ListBackups with an empty table segment answers the ARN length clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/"
@@ -4702,12 +4769,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "2 validation errors detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value '' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
         }
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a table segment outside the pattern answers the pattern clause",
+      "name": "table ARNs: ListBackups with a table segment outside the pattern answers the ARN pattern clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/bad!"
@@ -4716,7 +4783,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value 'bad!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/bad!' at 'tableName' failed to satisfy constraint: Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -5265,7 +5332,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -5285,7 +5352,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -5474,14 +5541,128 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with no ShardIterator answers SerializationException",
-      "op": "GetRecords",
+      "name": "DescribeStream StreamArn: DescribeStream with no StreamArn answers Invalid StreamArn",
+      "op": "DescribeStream",
       "body": {},
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a Limit of 0 answers Invalid StreamArn",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": 0
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid StreamArn"
+        }
+      ]
+    },
+    {
+      "name": "DescribeStream StreamArn: DescribeStream with a null StreamArn beside a string Limit answers SerializationException",
+      "op": "DescribeStream",
+      "body": {
+        "StreamArn": null,
+        "Limit": "x"
+      },
       "error": "SerializationException",
       "checks": [
         {
           "path": "/Message",
-          "equals": "missing field `ShardIterator`"
+          "equals": "invalid type: string \"x\", expected i64"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a string Limit answers STRING_VALUE",
+      "op": "GetRecords",
+      "body": {
+        "Limit": "x"
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a true Limit answers TRUE_VALUE",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": true
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "TRUE_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator beside a fractional Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "ShardIterator": null,
+        "Limit": 1.5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator beside an out-of-range Limit answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {
+        "Limit": 1e+20
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
+        }
+      ]
+    },
+    {
+      "name": "GetRecords iterator: GetRecords with no ShardIterator answers Missing ShardIterator",
+      "op": "GetRecords",
+      "body": {},
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },
@@ -5500,16 +5681,16 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers SerializationException",
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers Missing ShardIterator",
       "op": "GetRecords",
       "body": {
         "ShardIterator": null
       },
-      "error": "SerializationException",
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Message",
-          "equals": "invalid type: null, expected a string"
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },
@@ -5558,7 +5739,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator for a stream in another region that no table has answers ResourceNotFoundException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy13ZXN0LTI6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0vc3RyZWFtLzIwMjYtMDEtMDFUMDA6MDA6MDAuMDAw"
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYm0D9/"
       },
       "error": "ResourceNotFoundException",
       "checks": [
@@ -5569,16 +5750,16 @@
       ]
     },
     {
-      "name": "table names: GetItem with a TableName outside the pattern and no Key answers SerializationException",
+      "name": "table names: GetItem with a TableName outside the pattern and no Key answers ValidationException with the pattern clause",
       "op": "GetItem",
       "body": {
         "TableName": "bad name!"
       },
-      "error": "SerializationException",
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Message",
-          "equals": "Start of structure or map found where not expected: missing field `Key`"
+          "path": "/message",
+          "contains": "Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -5772,7 +5953,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a two-character table segment outside the pattern answers both clauses",
+      "name": "table ARNs: ListBackups with a two-character table segment outside the pattern answers the ARN length clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/a!"
@@ -5781,12 +5962,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "2 validation errors detected: Value 'a!' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value 'a!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/a!' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
         }
       ]
     },
     {
-      "name": "table ARNs: ListBackups with a colon in the table segment answers that it is not a table name or ARN",
+      "name": "table ARNs: ListBackups with a colon in the table segment answers the ARN pattern clause",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/a:b"
@@ -5795,7 +5976,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: TableName is not a valid table name or table ARN"
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/a:b' at 'tableName' failed to satisfy constraint: Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -5879,7 +6060,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -6337,7 +6518,7 @@
       "error": "AccessDeniedException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Access is denied"
         }
       ]
@@ -6388,7 +6569,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWb0n+75"
       },
       "error": "ValidationException",
       "checks": [
@@ -6399,10 +6580,10 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
+      "name": "GetRecords iterator scope: GetRecords with an iterator whose stream ARN segment is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
+        "ShardIterator": "not-an-arn|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWZUS1Oe"
       },
       "error": "ValidationException",
       "checks": [
@@ -6416,7 +6597,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old that carries a table ARN answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6dGFibGUvU3RybQ=="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZvZq4xw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
@@ -6430,13 +6611,98 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old for a stream in another region answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLXdlc3QtMjowMDAwMDAwMDAwMDA6dGFibGUvU3RybS9zdHJlYW0vMjAyNi0wMS0wMVQwMDowMDowMC4wMDA="
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZnuy3tw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
         {
           "path": "/message",
           "equals": "Shard iterator has expired"
+        }
+      ]
+    },
+    {
+      "name": "PutItem an item whose number set is written out of numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "GetItem lists the members of a number set in numeric order",
+      "op": "GetItem",
+      "body": {
+        "TableName": "Products",
+        "Key": {
+          "productId": {
+            "S": "nsorder"
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "The item of a failed PutItem condition lists the members of a number set in numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(productId)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+      },
+      "error": "ConditionalCheckFailedException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The conditional request failed"
+        },
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
         }
       ]
     }

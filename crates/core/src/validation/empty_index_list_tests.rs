@@ -344,6 +344,15 @@ fn an_empty_index_list_gets_the_answer_dynamodb_gives() {
             ),
             dimensions.clone(),
         ),
+        // An undefined table key beside an empty GlobalSecondaryIndexes
+        // list: main answers the vector index fault here too.
+        (
+            request(
+                &["pk"],
+                json!({"GlobalSecondaryIndexes": [], "VectorIndexes": [zero]}),
+            ),
+            dimensions.clone(),
+        ),
         // A hash-only table with a local secondary index.
         (
             request(

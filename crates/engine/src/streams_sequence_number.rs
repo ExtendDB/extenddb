@@ -2,11 +2,73 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `SequenceNumber` of `GetShardIterator` for `AT_SEQUENCE_NUMBER` and
-//! `AFTER_SEQUENCE_NUMBER`: which values are numbers.
+//! `AFTER_SEQUENCE_NUMBER`: which values are numbers. It also maps the
+//! numbers a client sees and sends to the numbers the backends store.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::Shard;
+use extenddb_storage::DEFAULT_SEQ_NUMBER_WIDTH;
 
 use crate::decimal_digits::fold_decimal_digits;
+
+/// The start reported for a shard stored with a start of zero, 10^20 + 10^16.
+/// The service starts the shards of a new table's stream at 21 digits, from
+/// 10^20 up. It reads from a shard's first record for its start minus 1, and
+/// for its start minus 10^15 when that number is at least 10^20. It refuses
+/// a 21-digit number below 10^20 (measured 2026-12-16, us-east-1). From this
+/// start, both numbers are at least 10^20 and have 21 digits, the shortest
+/// `SequenceNumber` that `GetShardIterator` accepts.
+const START: u128 = 10u128.pow(20) + 10u128.pow(16);
+
+/// The engine reports a stored counter number `n` as `OFFSET + n`, in 22
+/// digits, as the service reports the records of a new table's stream. The
+/// service reads from a shard's first record for `500000000000000000000` and
+/// `1000000000000000000000` (measured 2026-12-16, us-east-1). Every number
+/// from [`START`] to `OFFSET` is below every record of the shard.
+const OFFSET: u128 = 10u128.pow(21);
+
+/// Above every number an earlier release reported on `PostgreSQL`, `SQLite`
+/// and `MongoDB`, whose counters are `i64`.
+const OLD_LIMIT: u128 = 10u128.pow(19);
+
+/// The number a client sees for the stored number `stored`, on a backend
+/// whose numbers have `width` digits. Zero (the start of a shard, or the
+/// ending of a shard with no record) is [`START`] on every backend. A counter
+/// number `n` is `OFFSET + n`, and a Cassandra clock value stays as stored.
+pub(crate) fn reported_number(stored: &str, width: usize) -> String {
+    match stored.parse::<u128>() {
+        Ok(0) => START.to_string(),
+        Ok(n) if width == DEFAULT_SEQ_NUMBER_WIDTH => (OFFSET + n).to_string(),
+        _ => stored.to_owned(),
+    }
+}
+
+/// The shards of a `DescribeStream` answer with their numbers as a client
+/// sees them ([`reported_number`]).
+pub(crate) fn report_shards(shards: &mut [Shard], width: usize) {
+    for range in shards.iter_mut().map(|s| &mut s.sequence_number_range) {
+        range.starting_sequence_number = reported_number(&range.starting_sequence_number, width);
+        if let Some(end) = &mut range.ending_sequence_number {
+            *end = reported_number(end, width);
+        }
+    }
+}
+
+/// The stored number that the `SequenceNumber` `raw` of `AT_SEQUENCE_NUMBER`
+/// or `AFTER_SEQUENCE_NUMBER` stands for, or `None` before the shard's first
+/// record. On `PostgreSQL`, `SQLite` and `MongoDB` a number from `OFFSET` up
+/// is `OFFSET + n` for the stored `n`. A number from `OLD_LIMIT` to `OFFSET`
+/// is before the first record. A lower number is one that an earlier release
+/// reported, and it stays as sent. Cassandra keeps every number as sent.
+pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, DynamoDbError> {
+    let n = parse_sequence_number(raw)?;
+    Ok(match n {
+        _ if width != DEFAULT_SEQ_NUMBER_WIDTH => Some(n),
+        n if n >= OFFSET => Some(n - OFFSET),
+        n if n >= OLD_LIMIT => None,
+        n => Some(n),
+    })
+}
 
 /// A sequence number as a number, or "Invalid SequenceNumber for the shard".
 ///
@@ -27,29 +89,30 @@ use crate::decimal_digits::fold_decimal_digits;
 /// two streams made in May 2025, a shard accepted its own start minus 10^9
 /// and refused its own start minus 10^20, and the open shard refused the
 /// start of the oldest shard. It also accepts numbers that no record holds.
-/// `DescribeStream` reports 0 as a shard's start on MongoDB, PostgreSQL and
-/// SQLite, whose counters have 21 digits, and Cassandra issues numbers of 23
-/// digits, so a range here would refuse numbers those backends issue.
-/// Revisit if sequence numbers move to the service's number space.
+/// A client can hold a number that an earlier release reported, below 10^19
+/// on `MongoDB`, `PostgreSQL` and `SQLite`. Cassandra issues numbers of 23
+/// digits. A range here would refuse numbers that clients hold.
+/// Revisit with #622, together with the numbers below 10^19.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {
         DynamoDbError::ValidationException("Invalid SequenceNumber for the shard".to_owned())
     })
 }
 
-/// The AFTER position for AFTER_SEQUENCE_NUMBER `raw`: the number, zero-padded
-/// to the backend's stored width, as for `at_sequence_to_after`. Stored
+/// The AFTER position for `AFTER_SEQUENCE_NUMBER` `raw`: its stored number
+/// ([`stored_number`]), zero-padded to the backend's stored width, as for
+/// `at_sequence_to_after`, or empty before the shard's first record. Stored
 /// numbers compare as text, which matches numeric order for a number up to
 /// the width.
 pub(crate) fn after_sequence_position(raw: &str, width: usize) -> Result<String, DynamoDbError> {
-    Ok(format!("{:0>width$}", parse_sequence_number(raw)?))
+    Ok(stored_number(raw, width)?.map_or_else(String::new, |n| format!("{n:0>width$}")))
 }
 
 #[cfg(test)]
 mod tests {
     use extenddb_core::error::DynamoDbError;
 
-    use super::{after_sequence_position, parse_sequence_number};
+    use super::{after_sequence_position, parse_sequence_number, reported_number};
 
     /// The forms the service accepts for `AT` and `AFTER` (measured
     /// 2026-12-14 and 2026-12-15, us-east-1, each sent twice): leading zeros,
@@ -118,7 +181,6 @@ mod tests {
             ("0000000000000000000000005", 21, "000000000000000000005"),
             ("000000000000000000005", 23, "00000000000000000000005"),
             ("+0000000000000000000000005", 23, "00000000000000000000005"),
-            ("1000000000000000000000", 21, "1000000000000000000000"),
             (max, 23, max),
         ];
         for (raw, width, expected) in cases {
@@ -128,5 +190,41 @@ mod tests {
                 "{raw} width={width}"
             );
         }
+    }
+
+    /// `o` (out): the number a client sees for a stored one. `i` (in): the
+    /// AFTER position of a number a client sends, empty before the shard's
+    /// first record. 21 digits is `PostgreSQL`, `SQLite` and `MongoDB`, 23 is
+    /// Cassandra. 10^22 maps to 9 * 10^21, which sorts above every stored
+    /// 21-digit number, whose first two digits are `00`.
+    #[test]
+    fn numbers_map_between_the_stored_and_the_reported_form() {
+        type Map = fn(&str, usize) -> String;
+        let o: Map = reported_number;
+        let i: Map = |n, w| after_sequence_position(n, w).unwrap();
+        let rows: &[(Map, &str, usize, &str)] = &[
+            (o, "000000000000000000000", 21, "100010000000000000000"),
+            (o, "00000000000000000000000", 23, "100010000000000000000"),
+            (o, "000001797432632000001", 21, "1000001797432632000001"),
+            (o, "17974365036100000006274", 23, "17974365036100000006274"),
+            (i, "9999999999999999999", 21, "009999999999999999999"),
+            (i, "10000000000000000000", 21, ""),
+            (i, "100009999999999999999", 21, ""),
+            (i, "100010000000000000000", 21, ""),
+            (i, "100010000000000000001", 21, ""),
+            (i, "500000000000000000000", 21, ""),
+            (i, "999999999999999999999", 21, ""),
+            (i, "1000000000000000000000", 21, "000000000000000000000"),
+            (i, "1000000000000000000001", 21, "000000000000000000001"),
+            (i, "10000000000000000000000", 21, "9000000000000000000000"),
+            (i, "100010000000000000000", 23, "00100010000000000000000"),
+            (i, "17974365036100000006274", 23, "17974365036100000006274"),
+        ];
+        let wrong: Vec<_> = rows
+            .iter()
+            .filter(|(map, number, width, expected)| map(number, *width) != *expected)
+            .map(|(map, number, width, _)| (*number, *width, map(number, *width)))
+            .collect();
+        assert!(wrong.is_empty(), "rows that map wrong: {wrong:?}");
     }
 }

@@ -399,10 +399,13 @@ impl CassandraEngine {
     /// Implements a two-phase commit protocol using Lightweight Transactions (LWT):
     /// 1. PREPARE: Mark all items with transaction ID using LWT
     /// 2. COMMIT/ROLLBACK: Apply or revert changes atomically
+    ///
+    /// `committed` is set once the ledger row is COMMITTING.
     pub(crate) async fn transact_write_items_impl(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
@@ -487,6 +490,7 @@ impl CassandraEngine {
                     &prepared_items,
                     txn_id,
                     started_at,
+                    committed,
                 )
                 .await?;
                 // The (old, new) image of each member: PREPARE's read for the
@@ -1074,10 +1078,12 @@ impl CassandraEngine {
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<(), StorageError> {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        committed.store(true, std::sync::atomic::Ordering::Relaxed);
         // The recovery worker commits a transaction whose ledger row is
         // COMMITTING, so a read that fails from here on has not kept the
         // request from applying.
@@ -1230,6 +1236,14 @@ fn eval_condition(
     Ok(())
 }
 
+/// The `created_at` of a token row, read as `TableKeyInfo::creation_date_time`
+/// is read (`ddl.rs`): epoch milliseconds, as seconds. `None` when the column
+/// is null.
+fn token_created_at(row: &cdrs_tokio::types::rows::Row) -> Option<f64> {
+    let millis: Option<i64> = row.get_by_name("created_at").ok().flatten();
+    millis.map(crate::cassandra_util::millis_to_seconds_f64)
+}
+
 /// Extract `account_id` from a `TransactWriteOp`.
 fn transact_write_op_account_id<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     match op {
@@ -1324,7 +1338,7 @@ impl CassandraEngine {
         fingerprint: &str,
     ) -> Result<(), StorageError> {
         let select_query = format!(
-            "SELECT fingerprint FROM {keyspace}.idempotency_tokens_by_account \
+            "SELECT fingerprint, created_at FROM {keyspace}.idempotency_tokens_by_account \
              WHERE account_id = ? AND \"token\" = ?"
         );
 
@@ -1339,7 +1353,9 @@ impl CassandraEngine {
         {
             let stored_fp: String = get_column(&row, "fingerprint", "check_idempotency_token")?;
             return if stored_fp == fingerprint {
-                Err(StorageError::IdempotentReplay)
+                Err(StorageError::IdempotentReplay {
+                    created_at: token_created_at(&row),
+                })
             } else {
                 Err(StorageError::IdempotentMismatch)
             };
@@ -1372,7 +1388,9 @@ impl CassandraEngine {
                 let stored_fp: String =
                     get_column(&row, "fingerprint", "check_idempotency_token recheck")?;
                 return if stored_fp == fingerprint {
-                    Err(StorageError::IdempotentReplay)
+                    Err(StorageError::IdempotentReplay {
+                        created_at: token_created_at(&row),
+                    })
                 } else {
                     Err(StorageError::IdempotentMismatch)
                 };
@@ -2449,14 +2467,14 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
+        self.run_record_batches(
+            &data_keyspace,
             secondary_effect_batches(index_batch, stream_stmt),
             stream_unstored,
             &key_info.account_id,
+            "commit_secondary_effects batch",
         )
-        .await
-        .map_err(|e| StorageError::Internal(format!("commit_secondary_effects batch: {e}")))?;
+        .await?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();

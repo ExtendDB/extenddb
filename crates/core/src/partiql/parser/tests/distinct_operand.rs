@@ -417,6 +417,14 @@ fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
         ("attribute_type(a, 1) AND d = d", none, None),
         ("b IN [attribute_exists(1), contains(a, a)]", none, None),
         ("n BETWEEN begins_with(a) AND contains(a, a)", none, None),
+        // Measured 2026-12-18 (#1209): an N or BOOL operand of `size` is the
+        // fault of the call. A `size` call of a path or a string is not.
+        ("size(1) = 1 AND d = d", none, None),
+        ("size(?) = 1 AND d = d", &boolean[..], None),
+        ("size(size(s)) = 1 AND d = d", none, None),
+        ("size(s) = 1 AND d = d", none, Some(("=", "[d]"))),
+        ("size('ab') = 1 AND d = d", none, Some(("=", "[d]"))),
+        ("size(?) = 1 AND d = d", &string[..], Some(("=", "[d]"))),
         (
             "c = begins_with(yy, ?) AND b = begins_with(zz, zz)",
             &string[..],
@@ -463,6 +471,28 @@ fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
             "Incorrect operand type for operator or function; operator or function: \
              begins_with, operand type: N",
         ),
+        // Measured 2026-12-18 (#1209). A `size` call operand of `size` is
+        // checked first, as the checks of the condition check it.
+        (
+            "size(1) = 1 AND begins_with(c, 1)",
+            "Incorrect operand type for operator or function; operator or function: \
+             size, operand type: N",
+        ),
+        (
+            "size(1) = 1 AND b = contains(a, a)",
+            "Incorrect operand type for operator or function; operator or function: \
+             size, operand type: N",
+        ),
+        (
+            "size(size(true)) = 1 AND d = d",
+            "Incorrect operand type for operator or function; operator or function: \
+             size, operand type: BOOL",
+        ),
+        (
+            "size(size(a, b)) = 1 AND d = d",
+            "Incorrect number of operands for operator or function; operator or function: \
+             size, number of operands: 2",
+        ),
     ] {
         let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
         assert_eq!(
@@ -471,6 +501,21 @@ fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
             "{condition}"
         );
         assert!(request(&sql).is_ok(), "{condition}");
+    }
+    // Measured 2026-12-18 (#1209): a `begins_with` first operand of the
+    // wrong type written before a refused `size` call names `begins_with`.
+    // The parse leaves both calls to the checks of the condition.
+    let n = [AttributeValue::N("1".to_owned())];
+    for (condition, parameters) in [
+        ("begins_with(1, c) AND size(1) = 1", &[][..]),
+        ("begins_with(true, c) AND size(1) = 1", &[][..]),
+        ("begins_with(?, c) AND size(1) = 1", &n[..]),
+        ("begins_with(1, 'a') AND size(size(s)) = 1", &[][..]),
+        ("c = begins_with(1, c) AND size(size(true)) = 1", &[][..]),
+        ("(begins_with(1, c) OR size(1) = 1)", &[][..]),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
+        assert!(parse_for_request(&sql, parameters).is_ok(), "{condition}");
     }
 }
 
@@ -523,6 +568,49 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
             message.starts_with("The first operand must be distinct"),
             "{sql}: {message}"
         );
+    }
+}
+
+#[test]
+fn refused_between_bounds_written_before_the_repeat_are_reported() {
+    // The parse passes the statement on to the operand type check, which
+    // names the bounds.
+    let reversed = [
+        AttributeValue::N("9".to_owned()),
+        AttributeValue::N("1".to_owned()),
+    ];
+    for (sql, parameters) in [
+        ("score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN 1 AND 'b' AND a = a", &[][..]),
+        ("y NOT BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN ? AND ? AND a = a", &reversed[..]),
+        (
+            "begins_with(z, 'z') AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+        ("size(z) = 2 AND score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        (
+            "attribute_exists(z) AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        let statement = request_with(&sql, parameters).unwrap();
+        let message =
+            crate::partiql::operand_types::check_ordering_operands(&statement, parameters)
+                .unwrap_err();
+        assert!(
+            message.starts_with("The BETWEEN operator requires"),
+            "{sql}: {message}"
+        );
+    }
+    // A repeat written first keeps the repeat.
+    for sql in [
+        "a = a AND score BETWEEN 9 AND 1",
+        "a = a AND y BETWEEN 1 AND 'b'",
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        assert_eq!(request_err(&sql), refusal("=", "[a]"), "{sql}");
     }
 }
 

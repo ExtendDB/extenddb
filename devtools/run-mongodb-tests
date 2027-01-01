@@ -452,6 +452,18 @@ if $RUST_LIVE; then
         RC=1
     fi
 
+    # The view type a write records when its key info is older than its stream.
+    echo ""
+    echo "=== MongoDB stream lifecycle live Rust tests (storage-mongodb, --ignored) ==="
+    if EXTENDDB_TEST_MONGODB_REQUIRED=1 \
+        cargo test -p extenddb-storage-mongodb --lib -- \
+        --ignored --test-threads=1 stream_lifecycle::live_tests::live_stream_a_; then
+        echo "  ✓ MongoDB stream lifecycle live Rust tests passed"
+    else
+        echo "  ✗ MongoDB stream lifecycle live Rust tests failed"
+        RC=1
+    fi
+
     # The restore fence cells need the `test-hooks` feature (the GSI backfill
     # gate `bulk_load` honours is compiled only under it), and no other job
     # builds that feature, so the takeover fence has no CI coverage without

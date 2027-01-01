@@ -108,7 +108,8 @@ tempfile = "3"
 # A parsed request keeps its members in the order the client wrote them, so
 # the transaction token tests can hold members out of name order.
 serde_json = { workspace = true, features = ["preserve_order"] }
-# Captures the import and export access log in the tests of its escapes.
+# Captures the import and export access log in the tests of its escapes, and
+# counts the fault log lines the error mappings write.
 tracing-subscriber = { workspace = true }
 
 # The filesystem store opened without the ancestor rule, for the backup tests
