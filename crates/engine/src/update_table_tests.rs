@@ -834,3 +834,103 @@ fn a_deleted_gsi_is_listed_deleting_in_its_place() {
         );
     }
 }
+
+/// The rules an index `Update` carrying `ProvisionedThroughput` meets after
+/// the table read, on the SQLite store. The index of a switch from
+/// PAY_PER_REQUEST to PROVISIONED gets ExtendDB's "not yet supported": the
+/// units are stored only on a table that is PROVISIONED before the request
+/// too. On a PROVISIONED table, an Update naming an LSI, an index the table
+/// does not have, or the index's current units is refused with the service's
+/// answer (measured 2027-01-01), and a change of the units is stored.
+#[tokio::test]
+async fn an_index_units_update_is_checked_against_the_table() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    let gsi = |throughput: Option<serde_json::Value>| {
+        let mut g = json!({"IndexName": "gsi",
+                           "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                           "Projection": {"ProjectionType": "ALL"}});
+        if let Some(t) = throughput {
+            g["ProvisionedThroughput"] = t;
+        }
+        g
+    };
+    let one = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let keys = json!([{"AttributeName": "pk", "KeyType": "HASH"},
+                      {"AttributeName": "sk", "KeyType": "RANGE"}]);
+    let attributes = json!([{"AttributeName": "pk", "AttributeType": "S"},
+                            {"AttributeName": "sk", "AttributeType": "S"},
+                            {"AttributeName": "g", "AttributeType": "S"},
+                            {"AttributeName": "l", "AttributeType": "S"}]);
+    crate::handle_create_table(
+        json!({"TableName": "od", "BillingMode": "PAY_PER_REQUEST", "KeySchema": keys,
+               "AttributeDefinitions": attributes, "GlobalSecondaryIndexes": [gsi(None)]}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable od");
+    crate::handle_create_table(
+        json!({"TableName": "pt", "BillingMode": "PROVISIONED", "KeySchema": keys,
+               "AttributeDefinitions": attributes, "ProvisionedThroughput": one,
+               "GlobalSecondaryIndexes": [gsi(Some(one.clone()))],
+               "LocalSecondaryIndexes": [{"IndexName": "lsi1",
+                   "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                                 {"AttributeName": "l", "KeyType": "RANGE"}],
+                   "Projection": {"ProjectionType": "ALL"}}]}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable pt");
+    let update = |table: &str, index: &str, read: i64, write: i64| {
+        json!({"TableName": table, "GlobalSecondaryIndexUpdates": [{"Update": {
+            "IndexName": index,
+            "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}}]})
+    };
+    let mut switch = update("od", "gsi", 3, 3);
+    switch["BillingMode"] = json!("PROVISIONED");
+    switch["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 3, "WriteCapacityUnits": 3});
+    let answer = |e: DynamoDbError| (e.error_type().to_owned(), e.message().to_owned());
+    for (request, want_type, want_start) in [
+        (
+            switch,
+            "ValidationException",
+            "UpdateGlobalSecondaryIndex is not yet supported",
+        ),
+        (
+            update("pt", "lsi1", 5, 5),
+            "ValidationException",
+            "Cannot update an index that is not a GlobalSecondaryIndex: lsi1",
+        ),
+        (
+            update("pt", "nope", 5, 5),
+            "ResourceNotFoundException",
+            "Requested resource not found: Index nope for table pt",
+        ),
+        (
+            update("pt", "gsi", 1, 1),
+            "ValidationException",
+            "The provisioned throughput for the index gsi will not change.",
+        ),
+    ] {
+        let (got_type, got) = answer(
+            handle_update_table(request.clone(), &ctx)
+                .await
+                .expect_err("refused"),
+        );
+        assert_eq!(got_type, want_type, "{request}: {got}");
+        assert!(got.starts_with(want_start), "{request}: {got}");
+    }
+    let body = handle_update_table(update("pt", "gsi", 1, 2), &ctx)
+        .await
+        .expect("a change of one unit is stored");
+    let pt = &body["TableDescription"]["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"];
+    assert_eq!(
+        (
+            pt["ReadCapacityUnits"].clone(),
+            pt["WriteCapacityUnits"].clone()
+        ),
+        (json!(1), json!(2)),
+        "{body}"
+    );
+}

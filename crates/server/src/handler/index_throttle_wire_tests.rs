@@ -462,22 +462,28 @@ async fn raising_the_index_throughput_ends_its_write_refusals() {
         (json!(5), json!(1000)),
         "{body}"
     );
+    // The write is sent before any DescribeTable, which registers the
+    // indexes again: only the UpdateTable response can raise the rate here.
+    let mut refusal = None;
+    for _ in 0..20 {
+        let (status, body) = call(&state, "PutItem", put(10)).await;
+        if status == 200 {
+            refusal = None;
+            break;
+        }
+        refusal = Some(body);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        refusal.is_none(),
+        "the write is still refused 200 ms after the raise: {refusal:?}"
+    );
     let (_, described) = call(&state, "DescribeTable", json!({"TableName": table})).await;
     assert_eq!(
         units(&described["Table"]),
         (json!(5), json!(1000)),
         "{described}"
     );
-    let mut last = Value::Null;
-    for _ in 0..20 {
-        let (status, body) = call(&state, "PutItem", put(10)).await;
-        if status == 200 {
-            return;
-        }
-        last = body;
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the write is still refused 200 ms after the raise: {last}");
 }
 
 /// An index read is served from the index's read bucket and does not consult
