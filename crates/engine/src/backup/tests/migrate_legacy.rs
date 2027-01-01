@@ -764,8 +764,10 @@ async fn a_signal_or_a_lost_claim_stops_the_run_before_the_next_backup() {
 /// The maintenance claim as the writer reads it: once a heartbeat finds it
 /// lost, the pre-put check fails, the loss token the writer selects on is
 /// cancelled (so a copy stops at its next await, not at the next backup),
-/// and the reason is the heartbeat's.
-#[tokio::test]
+/// and the reason is the heartbeat's. On tokio's paused clock, so a hold of
+/// the test process does not age the claim past two periods before the
+/// first check.
+#[tokio::test(start_paused = true)]
 async fn a_lost_maintenance_claim_cancels_the_writers_token() {
     use super::super::job::writer::ClaimWatch;
     let holder = Arc::new(FakeHolder::default());
