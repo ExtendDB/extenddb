@@ -243,8 +243,9 @@ pub(crate) fn throttle_error(
     resource_arn: &str,
 ) -> DynamoDbError {
     use extenddb_core::error::{
-        INDEX_WRITE_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-        REQUEST_LIMIT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
+        INDEX_WRITE_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+        PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
     };
     use extenddb_core::throttle::ThrottleCause;
     let op = if read { "Read" } else { "Write" };

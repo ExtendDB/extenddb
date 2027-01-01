@@ -929,8 +929,8 @@ impl MongoEngine {
                     }
                 }
                 for (index_name, pt) in units {
-                    let pt_bson = bson::to_bson(pt)
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    let pt_bson =
+                        bson::to_bson(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
                     let written = indexes
                         .update_one(
                             doc! {
