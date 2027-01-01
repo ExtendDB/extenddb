@@ -13,7 +13,8 @@ use serde_json::Value;
 /// description carries no `ProvisionedThroughput` or carries `0` in both
 /// directions (the placeholder a backend describes for an index created on a
 /// provisioned table without throughput; a bucket at rate 0 would refuse
-/// every request).
+/// every request). A `DELETING` index gives none either: the `UpdateTable`
+/// that deletes an index lists it `DELETING`, and no store keeps it.
 pub(crate) fn table_description_to_index_throughputs(
     desc: &extenddb_core::types::TableDescription,
 ) -> Vec<IndexThroughput> {
@@ -27,6 +28,7 @@ pub(crate) fn table_description_to_index_throughputs(
     desc.global_secondary_indexes
         .iter()
         .flatten()
+        .filter(|gsi| gsi.index_status != "DELETING")
         .filter_map(|gsi| {
             let pt = gsi.provisioned_throughput.as_ref()?;
             if pt.read_capacity_units < 1 && pt.write_capacity_units < 1 {
@@ -60,6 +62,7 @@ pub(crate) fn extract_index_throughputs_from_response(
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .filter(|gsi| gsi.get("IndexStatus").and_then(Value::as_str) != Some("DELETING"))
             .filter_map(|gsi| {
                 let name = gsi.get("IndexName")?.as_str()?;
                 let pt = gsi.get("ProvisionedThroughput")?;
