@@ -210,6 +210,10 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          # The image's GC log line logs gc+promotion at trace, so a promotion
+          # failure logs every old-generation block while the node is stopped
+          # (#3193). cassandra-env.sh appends this option after it, at debug.
+          JVM_EXTRA_OPTS: "-Xlog:promotion*=debug:file=/opt/cassandra/logs/gc.log:time,uptime,pid,tid,level"
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
