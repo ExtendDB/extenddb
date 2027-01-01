@@ -642,8 +642,7 @@ fn nested(depth: usize, level: impl Fn(&str) -> String) -> String {
 fn an_or_nested_in_an_or_is_read_once_per_level() {
     // The role of an OR asks the role of the OR nested in it. Asked twice
     // per level, the time doubled with each level. These are the deepest
-    // the operator limit admits. Asked once per level, they take less than
-    // 3 s on a loaded host; asked twice, they do not finish.
+    // the operator limit admits.
     within(Duration::from_secs(60), "the nested ORs", || {
         for condition in [
             nested(59, |e| format!("(a = b OR ({e}) = true OR samesk = sk)")),
