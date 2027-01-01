@@ -65,9 +65,9 @@ that the API Reference lists for that class (`BatchStatementError`).
 and return the entry as unprocessed for the client to send again; the storage
 design (`docs/design/04-component-storage.md`, Error Types) states the rule
 this puts on a backend's writes.
-A read whose answer for a missing table is not the mapping's answer treats a
-backend's `ResourceNotFoundException` as a missing table
-(`create_table::is_missing_table`). Two of these reads come before the IAM
+`create_table::is_missing_table` treats a backend's `ResourceNotFoundException`
+as a missing table. Five reads that answer a missing table in their own way,
+not with the mapping's answer, call it. Two of them come before the IAM
 decision. The server reads a table's key schema, which the decision needs for
 `dynamodb:LeadingKeys`. The PartiQL operations read the table of each
 statement. A caller the IAM decision refuses gets the refusal and not the
