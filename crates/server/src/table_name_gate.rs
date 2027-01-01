@@ -1112,6 +1112,26 @@ mod tests {
         }
     }
 
+    /// A `TagResource` ARN with a bad table segment gets the count of more than
+    /// 50 keys ahead of `Invalid TableArn`, also for a caller the policy would
+    /// deny (measured 2026-12-24 for 51 and 50 keys).
+    #[test]
+    fn tag_resource_counts_the_request_keys_before_a_bad_table_segment() {
+        let tags = |n: usize| -> Value {
+            (0..n)
+                .map(|i| json!({"Key": format!("k{i:02}"), "Value": "v"}))
+                .collect()
+        };
+        assert_eq!(
+            message("TagResource", json!({"ResourceArn": ARN, "Tags": tags(51)})).unwrap(),
+            "Number of Tags exceed the current limit for the provided ResourceArn"
+        );
+        assert_eq!(
+            message("TagResource", json!({"ResourceArn": ARN, "Tags": tags(50)})).unwrap(),
+            format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
+        );
+    }
+
     /// Another account's ARN keeps the gate's earlier answer for every list
     /// form (measured 2026-12-27: the service denies access first).
     #[test]

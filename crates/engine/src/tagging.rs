@@ -9,11 +9,15 @@ use extenddb_core::types::{
     UntagResourceInput,
 };
 use extenddb_core::validation::{
-    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_keys, validate_tags,
+    empty_tag_list, null_tag_list, validate_folded_tag_prefix, validate_tag_count,
+    validate_tag_keys, validate_tags,
 };
 use serde_json::Value;
 
 use crate::OperationContext;
+
+#[path = "tag_write_lock.rs"]
+mod tag_write_lock;
 use crate::sanitize_storage_error;
 use crate::serialize_output;
 
@@ -312,7 +316,8 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
 /// deleted and the request changes a tag. A request that changes no tag is
 /// served on such a table.
 /// Returns `ValidationException` if the resource ARN is empty, `Tags` holds no
-/// tag, or a tag key or value is outside the grammar the service accepts.
+/// tag, a tag key or value is outside the grammar the service accepts, or the
+/// resource would hold more than 50 tag keys.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -351,17 +356,27 @@ pub async fn handle_tag_resource(
         Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
         Err(other) => return Err(other),
     };
+    // The service counts the stored keys of a DELETING table too, ahead of
+    // its ResourceInUseException (measured 2026-12-24).
+    // The count and the write run under a lock on this resource ARN, so
+    // concurrent TagResource calls on one resource cannot each pass 50 against
+    // the same stored set, and calls on other resources do not wait.
+    // shortcut: the lock covers one server process; several servers on one
+    // shared PostgreSQL, MongoDB or Cassandra database can still overshoot.
+    // Revisit with a count inside the storage write.
+    let _tag_write = tag_write_lock::lock(&input.resource_arn).await;
+    let stored = ctx
+        .storage
+        .list_tags(&input.resource_arn)
+        .await
+        .map_err(sanitize_storage_error)?;
+    validate_tag_count(&stored, &tags)?;
     validate_folded_tag_prefix(&tags)?;
     if let Some(refusal) = deleting {
         // The service serves a tag write that changes no tag on a DELETING table.
-        let held = ctx
-            .storage
-            .list_tags(&input.resource_arn)
-            .await
-            .map_err(sanitize_storage_error)?;
         let changes = tags
             .iter()
-            .any(|t| !held.iter().any(|h| h.key == t.key && h.value == t.value));
+            .any(|t| !stored.iter().any(|h| h.key == t.key && h.value == t.value));
         if changes {
             return Err(refusal);
         }
