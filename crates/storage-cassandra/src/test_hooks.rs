@@ -1452,7 +1452,8 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
 }
 
 /// Pause the next release of a TTL claim on tables of `account_id`, which a
-/// put or update makes after its batch. The pause is taken once and then
+/// put or update makes after its batch, and a claimed delete after its batch
+/// and before it waits out its tombstones. The pause is taken once and then
 /// disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
