@@ -291,10 +291,15 @@ pub struct PostgresConfig {
 /// (`_ddb_*` tables, GSI tables). This separation allows the catalog and
 /// data to live in different `PostgreSQL` databases (Bug 1, P54).
 /// Default GSI propagation delay (milliseconds) when the
-/// `index_propagation_delay_ms` setting is absent. Mirrors the value seeded by
-/// the catalog schema, and is the single definition used by both the live read
-/// on the write path and the background refresh worker.
-pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 10;
+/// `index_propagation_delay_ms` setting is absent, as it is on a catalog the
+/// migrations created (releases before 0.1.15 seeded 10). The single definition
+/// used by both the live read on the write path and the background refresh
+/// worker.
+///
+/// 0 applies index rows in the write. The service shows a new item in an index
+/// read sent right after the write for most writes, and no positive delay comes
+/// close: the queue worker's wake alone takes longer than a client's next call.
+pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 0;
 
 /// Control-plane delay (seconds) when the `control_plane_delay_seconds`
 /// setting is absent: how long CreateTable and DeleteTable keep a table

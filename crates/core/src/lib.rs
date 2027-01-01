@@ -25,5 +25,6 @@ pub mod settings_keys;
 pub mod throttle;
 pub mod types;
 pub mod validation;
+pub mod value_faults;
 pub mod vector_capacity;
 pub mod version;

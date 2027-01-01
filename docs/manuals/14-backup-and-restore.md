@@ -414,7 +414,7 @@ load and repeat runs.
     61.1 MiB, about 3.9 KB per write;
   - a table with two GSIs (each overwrite changing both index keys, `ALL` projection): 13,996 writes during
     a 25.6 s backup grew it from 4.1 to 1,294 MiB, about 82 to 97 KB per write over four runs, some 20
-    to 24 pages per write. A GSI is asynchronous at the default `index_propagation_delay_ms`: the put queues each
+    to 24 pages per write. A GSI is asynchronous at a positive `index_propagation_delay_ms` (the default is 0 on PostgreSQL and SQLite, so this was measured at 10): the put queues each
     index write in `gsi_pending` inside the put's transaction, and later transactions apply and remove it,
     each appending every page it touched.
 

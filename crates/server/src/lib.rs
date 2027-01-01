@@ -21,6 +21,7 @@ mod handler;
 mod import_export_paths;
 mod import_export_roots;
 mod index_read_rerun;
+mod int32_text;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
@@ -38,14 +39,19 @@ pub mod rate_limit;
 mod registration;
 mod repeated_headers;
 mod request_attributes;
+mod request_figures;
 mod request_helpers;
+mod request_items_quote;
 mod request_parse;
 #[cfg(test)]
 mod request_parse_equivalence_tests;
 #[cfg(test)]
 mod request_parse_memory_tests;
+#[cfg(test)]
+mod request_parse_tail_tests;
 mod request_syntax;
 mod request_tags;
+mod request_utf8;
 mod response;
 mod run_to_completion;
 mod serve;

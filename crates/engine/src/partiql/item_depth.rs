@@ -157,7 +157,7 @@ async fn evaluate_without_writing(
         true,
         ExpressionKind::Condition,
     )?;
-    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits)?;
+    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits, true)?;
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
     // The condition is evaluated against the stored item, or an empty one, and

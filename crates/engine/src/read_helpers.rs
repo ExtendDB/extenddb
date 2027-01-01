@@ -71,9 +71,16 @@ pub struct PostReadResult {
     pub last_evaluated_key: Option<Item>,
 }
 
-/// The `DynamoDB` page budget: a Query or Scan evaluates at most this many bytes
-/// of items before it returns a page.
+/// The `DynamoDB` page budget of 1 MB. A Query or Scan page ends on the item
+/// that brings the bytes it has evaluated to [`PAGE_END_BYTES`].
 pub const PAGE_BYTE_BUDGET: usize = 1_048_576;
+
+/// The evaluated bytes at which a page ends, on the item that reaches them.
+/// The service ends the page on the item that reaches 1,048,575 or 1,048,576
+/// bytes. Between about 1,024 and 256 bytes below 1 MB it ends on that item
+/// on some requests and on the next item on others (measured 2026-12-23).
+/// shortcut: 512 bytes is the middle of that range; revisit when a stable rule is measured.
+pub const PAGE_END_BYTES: usize = PAGE_BYTE_BUDGET - 512;
 
 /// Items requested from storage on the first chunk of a page.
 const FIRST_CHUNK: i64 = 128;
@@ -95,6 +102,9 @@ pub struct PostRead<'a> {
     /// base key, plus the index key on an index read.
     pub lek_key_schema: &'a [KeySchemaElement],
     pub select: Option<&'a Select>,
+    /// Whether a page that ends at the byte budget always carries a
+    /// `LastEvaluatedKey` (a Scan) or only when more data may follow (a Query).
+    pub key_at_budget: bool,
     pub index_proj: Option<&'a IndexInfo>,
     pub base_key_schema: &'a [KeySchemaElement],
 }
@@ -105,13 +115,6 @@ pub struct PostRead<'a> {
 pub struct PageReadResult {
     pub post: PostReadResult,
     pub evaluated_bytes: usize,
-}
-
-/// Outcome of offering one item to the accumulator.
-enum Pushed {
-    Evaluated,
-    /// The item was not evaluated: it would take the page past its budget.
-    PageFull,
 }
 
 /// Applies `FilterExpression`, `ProjectionExpression`, `Select`, and the page
@@ -140,19 +143,14 @@ impl<'a> PostReadAccumulator<'a> {
         }
     }
 
-    /// Evaluate `item` unless doing so would exceed the page budget.
-    ///
-    /// The first item of a page is always evaluated, so a page always makes
-    /// progress. The budget applies to evaluated bytes whether or not the
+    /// Evaluate `item`, including the item that brings the page to
+    /// [`PAGE_END_BYTES`]: the service keeps that item and ends the page on
+    /// it (measured 2026-12-18). The budget applies to evaluated bytes whether or not the
     /// item passes the filter: a page whose items all fail the filter still
     /// ends at the budget, with `Count` 0 and a `LastEvaluatedKey`, as the
     /// service does.
-    fn push(&mut self, item: &Item) -> Result<Pushed, DynamoDbError> {
-        let item_bytes = item_size_bytes(item);
-        if self.scanned_count > 0 && self.evaluated_bytes + item_bytes > PAGE_BYTE_BUDGET {
-            return Ok(Pushed::PageFull);
-        }
-        self.evaluated_bytes += item_bytes;
+    fn push(&mut self, item: &Item) -> Result<(), DynamoDbError> {
+        self.evaluated_bytes += item_size_bytes(item);
         self.scanned_count += 1;
         self.last_processed_key = Some(extract_key(item, self.post.lek_key_schema));
 
@@ -166,7 +164,7 @@ impl<'a> PostReadAccumulator<'a> {
                 }
             })?;
             if !passed {
-                return Ok(Pushed::Evaluated);
+                return Ok(());
             }
         }
 
@@ -182,7 +180,7 @@ impl<'a> PostReadAccumulator<'a> {
             };
             self.result_items.push(projected);
         }
-        Ok(Pushed::Evaluated)
+        Ok(())
     }
 
     /// Items to request next so the remaining budget fills in one round trip,
@@ -235,7 +233,7 @@ impl<'a> PostReadAccumulator<'a> {
 /// counts it in neither `Count` nor `ScannedCount` nor the `Limit`, and goes
 /// on from it (see [`extenddb_storage::read_rows`]).
 ///
-/// The page ends when the next item would exceed [`PAGE_BYTE_BUDGET`], when
+/// The page ends on the item that brings it to [`PAGE_END_BYTES`], when
 /// `limit` items have been evaluated (always with a `LastEvaluatedKey`, as the
 /// service does), or when storage is exhausted. Storage is
 /// asked for at most one chunk beyond what the page needs, so the memory and
@@ -277,17 +275,26 @@ where
             .await
             .map_err(storage_err_to_dynamo)?;
 
-        for row in &rows {
+        for (at, row) in rows.iter().enumerate() {
             // A backend that returns more than it was asked for must not push
             // the page past Limit.
             if limit.is_some_and(|l| acc.scanned_count >= l) {
                 return Ok(acc.finish(true));
             }
             match row {
-                ReadRow::Item(item) => match acc.push(item)? {
-                    Pushed::Evaluated => {}
-                    Pushed::PageFull => return Ok(acc.finish(true)),
-                },
+                ReadRow::Item(item) => {
+                    acc.push(item)?;
+                    if acc.evaluated_bytes >= PAGE_END_BYTES {
+                        // A Query returns a key only when data may follow the
+                        // crossing item; a Scan always does (measured
+                        // 2026-12-18).
+                        let more = post.key_at_budget
+                            || at + 1 < rows.len()
+                            || storage_lek.is_some()
+                            || limit.is_some_and(|l| acc.scanned_count >= l);
+                        return Ok(acc.finish(more));
+                    }
+                }
                 ReadRow::Held(_) => held_seen += 1,
             }
         }
@@ -298,11 +305,6 @@ where
         // a key, and the next page is empty with none).
         if limit.is_some_and(|l| acc.scanned_count >= l) {
             return Ok(acc.finish(true));
-        }
-        // The budget is spent to the byte: the next item, whatever its size,
-        // would not fit, so there is nothing to fetch.
-        if acc.evaluated_bytes >= PAGE_BYTE_BUDGET {
-            return Ok(acc.finish(storage_lek.is_some()));
         }
         if storage_lek.is_none() {
             return Ok(acc.finish(false));
@@ -328,344 +330,5 @@ where
 mod held_tests;
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use extenddb_core::limits::LimitsConfig;
-    use extenddb_core::types::{AttributeValue, KeyType};
-
-    use super::*;
-    use crate::expression_helpers::parse_optional_filter;
-
-    fn block_on<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(f)
-    }
-
-    fn pk_schema() -> Vec<KeySchemaElement> {
-        vec![KeySchemaElement {
-            attribute_name: "pk".to_owned(),
-            key_type: KeyType::Hash,
-        }]
-    }
-
-    /// `items` as the rows a read returns.
-    pub(super) fn rows(items: Vec<Item>) -> Vec<ReadRow> {
-        items.into_iter().map(ReadRow::Item).collect()
-    }
-
-    /// `n` items with zero-padded keys and a payload of `payload_bytes`.
-    fn items(n: usize, payload_bytes: usize) -> Vec<Item> {
-        (0..n)
-            .map(|i| {
-                let mut item = Item::new();
-                item.insert("pk".to_owned(), AttributeValue::S(format!("{i:08}")));
-                item.insert(
-                    "payload".to_owned(),
-                    AttributeValue::S("x".repeat(payload_bytes)),
-                );
-                item
-            })
-            .collect()
-    }
-
-    /// An in-memory store that answers `limit + exclusive_start_key` reads
-    /// the way the backends do (fetch one past the limit to detect more) and
-    /// records every read it was asked for.
-    /// Every read the store answered: the cursor's pk and the count asked for.
-    type Reads = Rc<RefCell<Vec<(Option<String>, i64)>>>;
-
-    struct Store {
-        items: Vec<Item>,
-        reads: Reads,
-    }
-
-    impl Store {
-        fn fetch(&self, cursor: Option<&Item>, count: i64) -> BoxedFuture<'static, ReadRowsResult> {
-            let cursor_pk = cursor.and_then(|k| match k.get("pk") {
-                Some(AttributeValue::S(s)) => Some(s.clone()),
-                _ => None,
-            });
-            self.reads.borrow_mut().push((cursor_pk.clone(), count));
-            let start = cursor_pk.map_or(0, |c| {
-                self.items
-                    .iter()
-                    .position(|it| matches!(it.get("pk"), Some(AttributeValue::S(s)) if *s > c))
-                    .unwrap_or(self.items.len())
-            });
-            let want = usize::try_from(count).unwrap_or(0);
-            let slice = &self.items[start..(start + want + 1).min(self.items.len())];
-            let has_more = slice.len() > want;
-            let page: Vec<Item> = slice.iter().take(want).cloned().collect();
-            let lek = if has_more {
-                page.last().map(|it| extract_key(it, &pk_schema()))
-            } else {
-                None
-            };
-            Box::pin(async move { Ok((rows(page), lek)) })
-        }
-    }
-
-    fn run(
-        store: &Store,
-        limit: Option<i64>,
-        start: Option<&Item>,
-        filter: Option<&Expr>,
-    ) -> PageReadResult {
-        let schema = pk_schema();
-        let maps = ExpressionMaps::default();
-        let post = PostRead {
-            filter,
-            projection: None,
-            maps: &maps,
-            lek_key_schema: &schema,
-            select: None,
-            index_proj: None,
-            base_key_schema: &schema,
-        };
-        block_on(read_page(limit, start, &post, |cursor, count| {
-            store.fetch(cursor, count)
-        }))
-        .unwrap()
-    }
-
-    fn store(n: usize, payload_bytes: usize) -> Store {
-        Store {
-            items: items(n, payload_bytes),
-            reads: Rc::new(RefCell::new(Vec::new())),
-        }
-    }
-
-    fn pk_of(key: &Item) -> &str {
-        match key.get("pk") {
-            Some(AttributeValue::S(s)) => s,
-            other => panic!("unexpected key {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unlimited_read_of_a_large_table_fetches_only_what_the_page_needs() {
-        // 100,000 items of ~4 KB: the page holds about 256 of them.
-        let s = store(100_000, 4_000);
-        let page = run(&s, None, None, None);
-        let items = page.post.items.unwrap();
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
-        assert!(items.len() >= 250 && items.len() <= 262, "{}", items.len());
-        assert_eq!(
-            pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
-            pk_of(items.last().unwrap())
-        );
-        let reads = s.reads.borrow();
-        let fetched: i64 = reads.iter().map(|(_, n)| n).sum();
-        assert!(reads.len() <= 3, "reads: {reads:?}");
-        assert!(fetched < 1_000, "fetched {fetched} items for a 1 MB page");
-    }
-
-    #[test]
-    fn page_ends_at_the_budget_inside_a_chunk_and_names_the_last_evaluated_item() {
-        // 300 KB items: three fit, the fourth would exceed 1 MB.
-        let s = store(10, 300_000);
-        let page = run(&s, None, None, None);
-        assert_eq!(page.post.scanned_count, 3);
-        assert_eq!(page.post.count, 3);
-        assert_eq!(
-            pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
-            "00000002"
-        );
-        // Resuming from that key yields the next three.
-        let next = run(&s, None, page.post.last_evaluated_key.as_ref(), None);
-        let next_items = next.post.items.unwrap();
-        assert_eq!(pk_of(&next_items[0]), "00000003");
-        assert_eq!(next_items.len(), 3);
-    }
-
-    #[test]
-    fn a_page_whose_items_all_fail_the_filter_ends_at_the_budget_with_a_key() {
-        let s = store(1_000, 4_000);
-        let filter =
-            parse_optional_filter(Some("payload = :nomatch"), &LimitsConfig::default(), true)
-                .unwrap();
-        let mut values = HashMap::new();
-        values.insert(":nomatch".to_owned(), AttributeValue::S("never".to_owned()));
-        let maps = crate::expression_helpers::build_expression_maps(None, Some(&values));
-        let schema = pk_schema();
-        let post = PostRead {
-            filter: filter.as_ref(),
-            projection: None,
-            maps: &maps,
-            lek_key_schema: &schema,
-            select: None,
-            index_proj: None,
-            base_key_schema: &schema,
-        };
-        let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
-        assert_eq!(page.post.count, 0);
-        assert!(page.post.items.unwrap().is_empty());
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
-        assert!(page.post.scanned_count < 1_000, "scanned the whole table");
-        assert!(page.post.last_evaluated_key.is_some());
-    }
-
-    #[test]
-    fn limit_pages_end_at_the_limit_with_a_key_and_the_tail_page_without() {
-        let s = store(20, 10);
-        let p1 = run(&s, Some(7), None, None);
-        assert_eq!(p1.post.count, 7);
-        assert_eq!(
-            pk_of(p1.post.last_evaluated_key.as_ref().unwrap()),
-            "00000006"
-        );
-        let p2 = run(&s, Some(7), p1.post.last_evaluated_key.as_ref(), None);
-        assert_eq!(
-            pk_of(p2.post.last_evaluated_key.as_ref().unwrap()),
-            "00000013"
-        );
-        let p3 = run(&s, Some(7), p2.post.last_evaluated_key.as_ref(), None);
-        assert_eq!(p3.post.count, 6);
-        assert!(p3.post.last_evaluated_key.is_none());
-        // Exactly the limit: the service returns a key here and an empty page
-        // after it, because it stops at Limit without looking past it.
-        let exact = run(&s, Some(20), None, None);
-        assert_eq!(exact.post.count, 20);
-        assert_eq!(
-            pk_of(exact.post.last_evaluated_key.as_ref().unwrap()),
-            "00000019"
-        );
-        let tail = run(&s, Some(20), exact.post.last_evaluated_key.as_ref(), None);
-        assert_eq!(tail.post.count, 0);
-        assert!(tail.post.last_evaluated_key.is_none());
-        // Storage was never asked for more than the limit.
-        assert!(s.reads.borrow().iter().all(|(_, n)| *n <= 20));
-    }
-
-    #[test]
-    fn small_items_are_read_in_growing_chunks_until_the_budget_fills() {
-        // 100 byte items: about 9,000 fit in a page.
-        let s = store(50_000, 80);
-        let page = run(&s, None, None, None);
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
-        assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET - 200);
-        let reads = s.reads.borrow();
-        assert_eq!(reads[0].1, FIRST_CHUNK);
-        assert!(
-            reads[1..]
-                .iter()
-                .all(|(_, n)| (MIN_CHUNK..=MAX_CHUNK).contains(n))
-        );
-        assert!(reads.len() < 40, "{} reads for one page", reads.len());
-        // Each read after the first starts where the previous one ended.
-        assert!(reads[1].0.is_some());
-    }
-
-    #[test]
-    fn exhausting_storage_returns_no_key_and_evaluates_everything() {
-        let s = store(300, 100);
-        let page = run(&s, None, None, None);
-        assert_eq!(page.post.count, 300);
-        assert_eq!(page.post.scanned_count, 300);
-        assert!(page.post.last_evaluated_key.is_none());
-        assert_eq!(
-            page.evaluated_bytes,
-            items(300, 100).iter().map(item_size_bytes).sum::<usize>()
-        );
-    }
-
-    #[test]
-    fn count_select_reports_matches_without_items() {
-        let s = store(50, 100);
-        let schema = pk_schema();
-        let maps = ExpressionMaps::default();
-        let select = Select::Count;
-        let post = PostRead {
-            filter: None,
-            projection: None,
-            maps: &maps,
-            lek_key_schema: &schema,
-            select: Some(&select),
-            index_proj: None,
-            base_key_schema: &schema,
-        };
-        let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
-        assert!(page.post.items.is_none());
-        assert_eq!(page.post.count, 50);
-        assert_eq!(page.post.scanned_count, 50);
-    }
-
-    /// A storage page that does not move the cursor is an error, never a loop.
-    fn run_with_fetch<F>(fetch: F) -> Result<PageReadResult, DynamoDbError>
-    where
-        F: FnMut(Option<&Item>, i64) -> BoxedFuture<'static, ReadRowsResult>,
-    {
-        let schema = pk_schema();
-        let maps = ExpressionMaps::default();
-        let post = PostRead {
-            filter: None,
-            projection: None,
-            maps: &maps,
-            lek_key_schema: &schema,
-            select: None,
-            index_proj: None,
-            base_key_schema: &schema,
-        };
-        block_on(read_page(None, None, &post, fetch))
-    }
-
-    #[test]
-    fn empty_page_that_claims_more_is_an_error_not_a_loop() {
-        let calls = Rc::new(RefCell::new(0));
-        let c = calls.clone();
-        let err = run_with_fetch(move |_, _| {
-            *c.borrow_mut() += 1;
-            let key = items(1, 1)[0].clone();
-            Box::pin(async move { Ok((Vec::new(), Some(key))) })
-        });
-        assert!(matches!(err, Err(DynamoDbError::InternalServerError(_))));
-        assert_eq!(*calls.borrow(), 1);
-    }
-
-    #[test]
-    fn repeated_page_is_an_error_not_a_loop() {
-        let calls = Rc::new(RefCell::new(0));
-        let c = calls.clone();
-        let err = run_with_fetch(move |_, _| {
-            *c.borrow_mut() += 1;
-            let page = items(3, 10);
-            let key = extract_key(&page[2], &pk_schema());
-            Box::pin(async move { Ok((rows(page), Some(key))) })
-        });
-        assert!(matches!(err, Err(DynamoDbError::InternalServerError(_))));
-        // The first page advances from None; the second repeats it and stops.
-        assert_eq!(*calls.borrow(), 2);
-    }
-
-    /// A backend that ignores the requested count cannot push a page past Limit.
-    #[test]
-    fn over_returning_backend_cannot_exceed_limit() {
-        let schema = pk_schema();
-        let maps = ExpressionMaps::default();
-        let post = PostRead {
-            filter: None,
-            projection: None,
-            maps: &maps,
-            lek_key_schema: &schema,
-            select: None,
-            index_proj: None,
-            base_key_schema: &schema,
-        };
-        let page = block_on(read_page(Some(3), None, &post, |_, _| {
-            let page = items(10, 10);
-            let key = extract_key(&page[9], &pk_schema());
-            Box::pin(async move { Ok((rows(page), Some(key))) })
-        }))
-        .unwrap();
-        assert_eq!(page.post.count, 3);
-        assert_eq!(page.post.scanned_count, 3);
-        assert_eq!(
-            pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
-            "00000002"
-        );
-    }
-}
+#[path = "read_helpers_tests.rs"]
+mod tests;

@@ -166,8 +166,8 @@ impl PostgresEngine {
                 Some(Ok(())) => {}
                 Some(Err(e)) if crate::data::lock_wait_failed(&e) => {
                     tracing::info!(
-                        "table '{name}' ({table_id}) stays DELETING: a session holds its data \
-                         tables ({e}); the control plane retries the drop while it waits"
+                        "table '{name}' ({table_id}) stays DELETING: another session holds or \
+                         changes its data tables ({e}); the control plane retries the drop while it waits"
                     );
                     deferred_drops += 1;
                     continue;

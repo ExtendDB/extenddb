@@ -28,6 +28,7 @@ mod finish;
 mod ttl;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use extenddb_core::types::{
     AttributeDefinition, BillingMode, CreateTableInput, DeleteTableInput, KeySchemaElement,
@@ -244,6 +245,26 @@ impl Fixture {
             .expect("mark the table DELETING");
     }
 
+    /// Write to the data collection of `table_id` in a transaction and leave
+    /// the transaction open. The transaction holds the collection, so a drop
+    /// of it waits until the caller ends the transaction. Until then, a
+    /// `DeleteTable` that marked the table stays in its window.
+    async fn hold_data_collection(&self, table_id: &str) -> mongodb::ClientSession {
+        let mut session = self.engine.client.start_session().await.expect("session");
+        session
+            .start_transaction()
+            .await
+            .expect("start a transaction");
+        self.engine
+            .data_db
+            .collection::<Document>(&crate::data::data_collection_name(table_id))
+            .insert_one(doc! { "_id": "held", "pk": "held" })
+            .session(&mut session)
+            .await
+            .expect("write in the transaction");
+        session
+    }
+
     async fn status(&self) -> Option<String> {
         self.engine
             .catalog_db
@@ -374,10 +395,13 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
 }
 
 /// Two concurrent DeleteTable calls on one ACTIVE table: the conditioned mark
-/// matches for one of them, the other answers TableBeingDeleted (the service's
-/// answer for the second of two concurrent calls, measured 2026-10-25). Ten
-/// rounds, a fresh table each; afterwards no catalog document and no data
-/// collection for the table remain.
+/// matches for one of them. The other call answers TableBeingDeleted, the
+/// service's answer to a DeleteTable while the table is DELETING (measured
+/// 2026-12-20). A transaction holds the data collection, so the winner's drop
+/// waits. The document stays DELETING until the other call answers. Without
+/// the hold, a call that reads the catalog after the winner removed the
+/// document answers TableNotFound. Ten rounds, a fresh table each. Afterwards
+/// no catalog document and no data collection for the table remain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_delete_tables_have_one_winner() {
     let Some(f) = Fixture::new().await else {
@@ -406,28 +430,36 @@ async fn two_concurrent_delete_tables_have_one_winner() {
             )
             .await
             .expect("create the table");
+        let mut held = f.hold_data_collection(&desc.table_id).await;
 
-        let tasks: Vec<_> = (0..2)
-            .map(|_| {
-                let engine = Arc::clone(&engine);
-                let table = table.clone();
-                tokio::spawn(async move {
-                    engine
-                        .delete_table(ACCOUNT, DeleteTableInput { table_name: table })
-                        .await
-                })
-            })
-            .collect();
-        let mut ok = 0;
-        let mut being_deleted = 0;
-        for task in tasks {
-            match task.await.expect("task") {
-                Ok(_) => ok += 1,
-                Err(StorageError::TableBeingDeleted(name)) if name == table => being_deleted += 1,
-                Err(other) => panic!("round {round}: unexpected {other:?}"),
-            }
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let engine = Arc::clone(&engine);
+            let table = table.clone();
+            calls.spawn(async move {
+                engine
+                    .delete_table(ACCOUNT, DeleteTableInput { table_name: table })
+                    .await
+            });
         }
-        assert_eq!((ok, being_deleted), (1, 1), "round {round}");
+        // The winner's drop waits for the transaction, so the call that
+        // answers first is the other one. That call read the document
+        // DELETING, or its mark matched nothing.
+        let lost = tokio::time::timeout(Duration::from_secs(30), calls.join_next())
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: no call answered while the drop waited"))
+            .expect("two calls")
+            .expect("task");
+        assert!(
+            matches!(&lost, Err(StorageError::TableBeingDeleted(name)) if name == &table),
+            "round {round}: expected TableBeingDeleted({table:?}) first, got {lost:?}"
+        );
+        held.abort_transaction().await.expect("end the transaction");
+        let won = calls.join_next().await.expect("two calls").expect("task");
+        assert!(
+            won.is_ok(),
+            "round {round}: the winning call answered {won:?}"
+        );
 
         let doc = engine
             .catalog_db

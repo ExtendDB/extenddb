@@ -29,10 +29,9 @@ legacy AttributeUpdates form is sized the same way: a PUT or an ADD counts the
 attribute name and the value given. A transacted Update that leaves a finished
 item of 409,600 bytes is stored, and one byte more cancels the transaction. The
 service also holds a transacted Update to the statement limit and refuses a
-breach before the transaction runs. ExtendDB sizes a transacted Update on its
-finished item alone (#937), so this file tests only that limit there. Both
-update paths word the refusal "Item size to update has exceeded the maximum
-allowed size".
+breach before the transaction runs (tests/test_transact_update_statement_size.py).
+Both update paths word the refusal "Item size to update has exceeded the
+maximum allowed size".
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
