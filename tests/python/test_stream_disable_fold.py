@@ -330,13 +330,6 @@ def test_enabling_it_creates_the_first_stream(run):
 # stream. Each row brings the stream to the state it was measured in, sends
 # the request, and checks the answer and the table once it is ACTIVE.
 
-NO_INDEX_THROUGHPUT = pytest.mark.xfail(
-    not ON_SERVICE,
-    strict=True,
-    reason="ExtendDB does not change an index's ProvisionedThroughput "
-    "(UpdateGlobalSecondaryIndex is not yet supported)",
-)
-
 # (stream enabled before, StreamSpecification sent, change beside it, refusal
 # with {name} for the table, or None when the service accepts the request and
 # applies both changes)
@@ -348,12 +341,8 @@ COMPANION_ROWS = [
     ),
     pytest.param(True, DISABLED, "index warm", ONLY_OPERATION, id="index-warm-disable"),
     pytest.param(False, NEW_IMAGE, "index warm", ONLY_OPERATION, id="index-warm-enable"),
-    pytest.param(
-        True, DISABLED, "index units", None, id="index-units-disable", marks=NO_INDEX_THROUGHPUT
-    ),
-    pytest.param(
-        False, NEW_IMAGE, "index units", None, id="index-units-enable", marks=NO_INDEX_THROUGHPUT
-    ),
+    pytest.param(True, DISABLED, "index units", None, id="index-units-disable"),
+    pytest.param(False, NEW_IMAGE, "index units", None, id="index-units-enable"),
     pytest.param(
         False, DISABLED, "index units", "Table has no stream to disable: TableName: {name}",
         id="index-units-no-stream-to-disable",
