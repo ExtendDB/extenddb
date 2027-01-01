@@ -507,6 +507,16 @@ async fn execute_transact_write_op(
             .map_err(|e| {
                 TxnOpError::Cancel(CancellationReason::index_key_empty_abort(e.to_string()))
             })?;
+            // The local index entries the update changes follow the index key
+            // checks.
+            validation::validate_update_entries_size(
+                existing.as_ref(),
+                &item,
+                &key_info.key_schema,
+                &key_info.local_secondary_indexes,
+                max_item_size_bytes,
+            )
+            .map_err(|e| TxnOpError::Cancel(CancellationReason::validation_error(e.to_string())))?;
             // REMOVE and DELETE on a key that holds no item change nothing: the
             // service writes no item and emits no stream record (issue #510).
             // The actions were still applied above so that their validation

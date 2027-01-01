@@ -162,10 +162,13 @@ impl CassandraEngine {
                 None
             };
 
+            // The item before the update, for its local index entries.
+            let before = (!key_info.local_secondary_indexes.is_empty() && item_existed)
+                .then(|| item.clone());
             // Apply update actions
             expression::apply_update_validated(actions, &mut item, maps, &[], &[])
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
-            validation::validate_item_size(&item, MAX_ITEM_SIZE_BYTES)
+            validation::validate_item_size(&item, &[], MAX_ITEM_SIZE_BYTES)
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
             // Secondary-index keys on the written item, once the condition has
             // passed and the statement is applied. Literal operands were
@@ -189,6 +192,16 @@ impl CassandraEngine {
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
             }
+            // The local index entries the update changes follow the index key
+            // checks.
+            validation::validate_update_entries_size(
+                before.as_ref(),
+                &item,
+                &key_info.key_schema,
+                &key_info.local_secondary_indexes,
+                MAX_ITEM_SIZE_BYTES,
+            )
+            .map_err(|e| StorageError::Validation(e.to_string()))?;
 
             // REMOVE and DELETE on a key that holds no item change nothing: the
             // service writes no item and emits no stream record (issue #478).

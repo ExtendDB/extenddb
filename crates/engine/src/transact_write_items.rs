@@ -27,8 +27,9 @@ use extenddb_core::types::{
     CancellationReason, Item, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
 };
 use extenddb_core::validation::{
-    AttributeNameRequestForm, validate_attribute_name_sizes,
-    validate_expression_attribute_name_sizes, validate_item_nesting_depth, validate_item_size,
+    AttributeNameRequestForm, index_key_refs, validate_attribute_name_sizes,
+    validate_expression_attribute_name_sizes, validate_index_keys, validate_item_nesting_depth,
+    validate_item_size,
 };
 
 /// Handle a `TransactWriteItems` request.
@@ -213,7 +214,9 @@ pub(crate) async fn handle_compared_transact_write_items(
     // Build storage operations
     // Vector-valued and search-schema validation failures surface as per-item
     // cancellation reasons rather than a top-level ValidationException.
-    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared, strict_vector_bound) {
+    if let Some(reasons) =
+        collect_vector_cancellation_reasons(&prepared, strict_vector_bound, &ctx.limits)
+    {
         let codes: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
         return Err(DynamoDbError::TransactionCanceledException {
             message: format!(
@@ -436,16 +439,44 @@ fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
 }
 
 /// Validate the vector-valued and search-schema attributes of each prepared
-/// write operation. Returns per-item cancellation reasons when any operation
-/// fails, or `None` when all pass.
+/// write operation, and the size of each `Put` item with its local index
+/// entries. Returns per-item cancellation reasons when any operation fails, or
+/// `None` when all pass.
 fn collect_vector_cancellation_reasons(
     prepared: &[PreparedOp],
     strict_vector_bound: bool,
+    limits: &LimitsConfig,
 ) -> Option<Vec<CancellationReason>> {
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
+    // TransactWriteItems cancels on the first member it refuses, in list
+    // order: no later Put is sized after one over the limit, or after one whose
+    // index keys the storage pass refuses. ExecuteTransaction (no
+    // `strict_vector_bound`) sizes every member (measured 2026-12-29).
+    let mut size_next_put = true;
     for op in prepared {
-        match vector_write_check(op, strict_vector_bound) {
+        let checked = vector_write_check(op, strict_vector_bound).and_then(|()| match op {
+            // The item alone was sized before the table lookup. On a table with
+            // a local index the service cancels the member with this reason.
+            PreparedOp::Put { key_info, item, .. } if size_next_put => {
+                let sized = validate_item_size(
+                    item,
+                    &key_info.local_secondary_indexes,
+                    limits.max_item_size_bytes,
+                );
+                size_next_put = !strict_vector_bound
+                    || sized.is_ok()
+                        && validate_index_keys(
+                            item,
+                            &index_key_refs(key_info),
+                            &key_info.attribute_definitions,
+                        )
+                        .is_ok();
+                sized
+            }
+            _ => Ok(()),
+        });
+        match checked {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -744,7 +775,7 @@ fn parse_write_expressions(
         )?;
     }
     if let Some(put) = &twi.put {
-        validate_item_size(&put.item, limits.max_item_size_bytes)?;
+        validate_item_size(&put.item, &[], limits.max_item_size_bytes)?;
     }
     Ok(ParsedExpressions {
         maps,

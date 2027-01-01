@@ -216,12 +216,28 @@ pub(crate) async fn handle_put_item_with(
         .await
         .map_err(storage_err_to_dynamo)?;
 
+    // PutItem answers the table key sizes ahead of the local index entries; a
+    // PartiQL INSERT (`strict_vector_bound` false) sizes the entries first
+    // (measured 2026-12-29).
+    let local_indexes = &key_info.local_secondary_indexes[..];
     extenddb_core::validation::validate_put_item(
         &input,
         &ctx.limits,
         &key_info.key_schema,
         &key_info.attribute_definitions,
+        if strict_vector_bound {
+            &[]
+        } else {
+            local_indexes
+        },
     )?;
+    if strict_vector_bound {
+        extenddb_core::validation::validate_item_size(
+            &input.item,
+            local_indexes,
+            ctx.limits.max_item_size_bytes,
+        )?;
+    }
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
