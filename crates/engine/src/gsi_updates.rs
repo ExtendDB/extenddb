@@ -42,6 +42,10 @@
 //!   with `<path>`
 //!   `globalSecondaryIndexUpdates.<n>.member.update.provisionedThroughput.<unit>`,
 //!   the write units listed before the read units, ahead of the table read.
+//!   A unit is read as a table's units are read: a fraction is truncated,
+//!   so `0.5` gets the clause for `0` and `1.5` is accepted as 1. The
+//!   clauses of every element are answered in one message, in element
+//!   order, and ahead of the per-index rule (measured 2027-01-01).
 //!
 //! A `Create` has a valid name, (when given) a throughput of at least 1 unit
 //! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
@@ -208,16 +212,18 @@ pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), 
     Ok(())
 }
 
-/// The units of the `ProvisionedThroughput` of the `Update` at `position`
-/// (0-based): each one present, as an integer of at least 1, answered with
-/// the measured member-path clauses, the write units first (module doc). A
-/// member that is not an object or a unit that is not an integer is answered
-/// as the request's deserializer answers a malformed throughput.
-fn validate_update_throughput(
+/// Push the clauses of the units of the `ProvisionedThroughput` of the
+/// `Update` at `position` (0-based) onto `clauses`: a missing or null unit,
+/// and a unit below 1 once read as a table's units are read, the write units
+/// first (module doc). A member that is not an object, or a unit that is not
+/// a number, is answered as the request's deserializer answers a malformed
+/// throughput.
+fn update_throughput_clauses(
     throughput: &serde_json::Value,
     position: usize,
+    clauses: &mut Vec<String>,
 ) -> Result<(), DynamoDbError> {
-    let mut clauses = Vec::new();
+    let before = clauses.len();
     if throughput.is_object() {
         for (key, member) in [
             ("WriteCapacityUnits", "writeCapacityUnits"),
@@ -232,7 +238,9 @@ fn validate_update_throughput(
                     "Value null at '{path}' failed to satisfy constraint: Member must not be null"
                 )),
                 Some(units) => {
-                    if let Some(n) = units.as_i64().filter(|n| *n < 1) {
+                    if let Ok(n) = extenddb_core::serde_helpers::deserialize_capacity_units(units)
+                        && n < 1
+                    {
                         clauses.push(format!(
                             "Value '{n}' at '{path}' failed to satisfy constraint: Member must \
                              have value greater than or equal to 1"
@@ -242,14 +250,11 @@ fn validate_update_throughput(
             }
         }
     }
-    if !clauses.is_empty() {
-        return Err(DynamoDbError::ValidationException(
-            extenddb_core::error::validation_errors_detected(&clauses),
-        ));
+    if clauses.len() == before {
+        serde_json::from_value::<extenddb_core::types::ProvisionedThroughput>(throughput.clone())
+            .map_err(crate::deserialize_error)?;
     }
-    serde_json::from_value::<extenddb_core::types::ProvisionedThroughput>(throughput.clone())
-        .map(drop)
-        .map_err(crate::deserialize_error)
+    Ok(())
 }
 
 /// Apply the element rules to `input`.
@@ -267,6 +272,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     // minimum and an empty Create key schema in a later element answer before
     // an earlier element's two actions, undefined key or key schema length,
     // and before the per-index rule.
+    let mut unit_clauses = Vec::new();
     for (position, update) in updates.iter().enumerate() {
         if let Some(create) = &update.create {
             validate_update_index_name(&create.index_name, position, "create")?;
@@ -279,12 +285,17 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
         if let Some(upd) = &update.update {
             validate_update_index_name(&upd.index_name, position, "update")?;
             if let Some(throughput) = &upd.provisioned_throughput {
-                validate_update_throughput(throughput, position)?;
+                update_throughput_clauses(throughput, position, &mut unit_clauses)?;
             }
         }
         if let Some(delete) = &update.delete {
             validate_update_index_name(&delete.index_name, position, "delete")?;
         }
+    }
+    if !unit_clauses.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors_detected(&unit_clauses),
+        ));
     }
     // Rows T3b and V3c: the per-index rule is applied to every name in every
     // element before any element is looked at on its own, so an element that
@@ -607,6 +618,27 @@ mod tests {
                 )),
             ),
         ];
+        // Measured 2027-01-01: a fraction is truncated, and a null unit and
+        // the other unit below 1 are answered together.
+        let rows = rows.into_iter().chain([
+            (
+                json!({ "ReadCapacityUnits": 0.5, "WriteCapacityUnits": 5 }),
+                Some(below(0, "readCapacityUnits")),
+            ),
+            (
+                json!({ "ReadCapacityUnits": 1.5, "WriteCapacityUnits": 5 }),
+                None,
+            ),
+            (
+                json!({ "ReadCapacityUnits": 0 }),
+                Some(format!(
+                    "2 validation errors detected: {}; Value '0' at {} failed to satisfy \
+                     constraint: Member must have value greater than or equal to 1",
+                    null("writeCapacityUnits"),
+                    at("readCapacityUnits")
+                )),
+            ),
+        ]);
         for (throughput, expected) in rows {
             let request = input(json!([{ "Update": {
                 "IndexName": "gsi",
@@ -618,6 +650,47 @@ mod tests {
                 "{throughput}"
             );
         }
+    }
+
+    /// Measured 2027-01-01 on a table name that does not exist: the unit
+    /// clauses of two elements are one message, and the clause of a second
+    /// Update of one index answers ahead of the per-index rule.
+    #[test]
+    fn the_unit_clauses_of_every_update_are_answered_together() {
+        let clause = |n: usize, unit: &str| {
+            format!(
+                "Value '0' at 'globalSecondaryIndexUpdates.{n}.member.update.provisionedThroughput.\
+                 {unit}' failed to satisfy constraint: Member must have value greater than or \
+                 equal to 1"
+            )
+        };
+        let update = |name: &str, read: i64, write: i64| {
+            json!({ "Update": {
+                "IndexName": name,
+                "ProvisionedThroughput": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
+            }})
+        };
+        assert_eq!(
+            message(validate_gsi_updates(&input(json!([
+                update("zz1", 1, 0),
+                update("aa2", 0, 1),
+            ])))),
+            format!(
+                "2 validation errors detected: {}; {}",
+                clause(1, "writeCapacityUnits"),
+                clause(2, "readCapacityUnits")
+            )
+        );
+        assert_eq!(
+            message(validate_gsi_updates(&input(json!([
+                update("zz1", 5, 5),
+                update("zz1", 0, 1),
+            ])))),
+            format!(
+                "1 validation error detected: {}",
+                clause(2, "readCapacityUnits")
+            )
+        );
     }
 
     /// The mode an Update without WarmThroughput is answered by is the one the
@@ -682,7 +755,9 @@ mod tests {
             "One or more parameter values were invalid: The only Updates for index: gsi when \
              TableThroughputMode is PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput"
         );
-        assert!(message(refuse_bare_updates(&bare, false, true, false)).contains("not yet supported"));
+        assert!(
+            message(refuse_bare_updates(&bare, false, true, false)).contains("not yet supported")
+        );
         refuse_bare_updates(&input(json!([warm_update("gsi")])), true, false, false)
             .expect("warm update");
     }
