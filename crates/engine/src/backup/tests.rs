@@ -12739,11 +12739,9 @@ fn beat_settings() -> JobSettings {
     }
 }
 
-/// A healthy runtime on `mem` with the job settings above and a collector.
+/// A healthy runtime on `mem` with the default job settings and a collector.
 fn job_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
-    runtime_on(mem, store())
-        .with_job_settings(job_settings())
-        .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+    runtime_on(mem, store()).with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
 }
 
 /// [`job_runtime`] with [`beat_settings`].
@@ -13727,15 +13725,13 @@ async fn a_second_create_over_the_job_bound_is_limit_exceeded() {
         Some(Arc::clone(&gate)),
     );
     mem.insert(STORE_IDENTITY_KEY, &identity_file("store-1", "catalog-1"));
-    let runtime = BackupRuntime::new(1)
-        .with_store(ConfiguredStore::new(
-            store().store_kind,
-            store().store_root,
-            Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
-            None,
-            Ok(store()),
-        ))
-        .with_job_settings(job_settings());
+    let runtime = BackupRuntime::new(1).with_store(ConfiguredStore::new(
+        store().store_kind,
+        store().store_root,
+        Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
+        None,
+        Ok(store()),
+    ));
     create_music_backup(&fake, &runtime).await.unwrap();
     let err = create_music_backup(&fake, &runtime).await.unwrap_err();
     assert!(
@@ -15211,7 +15207,7 @@ fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntim
             )
             .with_manifest_names("bucket".to_owned(), "prefix/".to_owned()),
         )
-        // A 1 s heartbeat, not the 50 ms of `job_settings`: the claim window is
+        // A 1 s heartbeat, not the 50 ms of `beat_settings`: the claim window is
         // two periods, and a spooled job's first claim check comes after its
         // first beat (a resume's is the takeover's return inside the reconciler
         // cycle), the spool entry's open, its fsynced document writes and the
@@ -17088,8 +17084,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
     // The store unhealthy: the cycle's own check, which runs first, finds
     // the store down.
     mem.set_down(true);
-    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()))
-        .with_job_settings(job_settings());
+    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()));
     let report = cycle_on(&fake, &unhealthy).await;
     assert_eq!(report.restores_skipped_store_unhealthy, ["MusicRestored"]);
     assert_eq!(report.store_healthy, Some(false));
@@ -17149,8 +17144,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
             store_id: "store-2".to_owned(),
             ..store()
         },
-    )
-    .with_job_settings(job_settings());
+    );
     let report = cycle_on(&fake, &other).await;
     assert_eq!(
         report.manifest_restores_failed,
@@ -17405,7 +17399,6 @@ async fn the_reconciler_takes_nothing_over_once_the_shutdown_began() {
             ..store()
         },
     )
-    .with_job_settings(job_settings())
     .with_shutdown(shutdown.clone());
     let report = cycle_on(&fake, &other).await;
     assert!(report.manifest_restores_failed.is_empty(), "{report:?}");
@@ -18658,12 +18651,6 @@ fn same_length_replacement(original: &[u8], from: usize, n: usize, bytes: usize)
 /// check then fails the file on its sha256, since the load's second read is
 /// hashed again, the restore is FAILED naming the file and the target is
 /// removed.
-///
-/// The job runs at a 1 s heartbeat, not the 50 ms of `job_settings`: the
-/// hashing pass over both files runs before the first load's claim check,
-/// on this test's one runtime thread with the heartbeat's timer, and under
-/// a loaded host it can outlast two 50 ms periods, which ends the job as a
-/// lost claim before any load.
 #[tokio::test]
 async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let mem = Arc::new(MemStore::default());
@@ -18688,10 +18675,7 @@ async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let original = mem.objects.lock().unwrap()[&key].clone();
     let replacement = same_length_replacement(&original, 2, 2500, blob);
     assert_eq!(replacement.len(), original.len());
-    let runtime = job_runtime(&mem).with_job_settings(JobSettings {
-        heartbeat_interval: Duration::from_secs(1),
-        ..job_settings()
-    });
+    let runtime = job_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -18952,7 +18936,6 @@ async fn an_unhealthy_or_unchecked_store_with_a_known_identity_skips_the_resume(
             Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
             None,
         ))
-        .with_job_settings(job_settings())
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()));
     *fake.catalog_id_error.lock().unwrap() = true;
     let report = cycle_on(&fake, &checking).await;
