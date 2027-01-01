@@ -32,8 +32,10 @@
 //! authentication. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
 //! tree. Besides the body, which the caller holds, it holds at most about six
-//! copies of it, however many raw values are nested in each other. The retry
-//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
+//! copies of it, however many raw values are nested in each other, and a
+//! capacity figure past the float range adds a copy of up to about 1.8 times
+//! the body that grows by doubling ([`number_range`]). The retry on a body
+//! whose numbers [`rewrite_numbers`] rewrites copies the body
 //! ([`read_json`]), a string with escapes fills the parser's scratch buffer
 //! up to the length of the string, and the text of a raw value key is copied
 //! out of that buffer. The retry's copy and the scratch buffer each grow by
@@ -55,6 +57,8 @@ use extenddb_core::error::DynamoDbError;
 
 use crate::request_syntax::{first_token, number_byte};
 use crate::request_utf8::{invalid_utf8_refusal, string_content_fault};
+
+mod number_range;
 
 /// Largest structural nesting (`{`/`[` openers on one path) the request parser
 /// accepts; `serde_json`'s own default is 128.
@@ -576,9 +580,10 @@ pub(crate) fn check_before_authentication_for_operation(
 /// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, and
 /// passes a body it refuses for the content of a string only to
 /// [`check_request_syntax`]. It builds no tree. Besides the body, which the caller holds, it holds at most
-/// about six copies of it, however many raw values are nested in each other:
-/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
-/// body, a string with escapes fills the scratch buffer up to its length, and
+/// about six copies of it, however many raw values are nested in each other,
+/// and a capacity figure past the float range adds a copy of up to about 1.8
+/// times the body that grows by doubling: the retry for a body whose numbers
+/// [`rewrite_numbers`] rewrites copies the body, a string with escapes fills the scratch buffer up to its length, and
 /// the text of a raw value key is copied out of that buffer. The retry's copy
 /// and the scratch buffer each grow by doubling, so each can hold up to twice
 /// its length. That text is read after the text that holds it has been read
@@ -776,8 +781,9 @@ impl serde::de::Visitor<'_> for RawText {
 }
 
 /// Run `read` on `body`. When it fails and [`rewrite_numbers`] rewrites a
-/// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), run
-/// it again on the rewritten body. A body that `read` accepts takes one pass,
+/// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), or
+/// [`number_range::saturate_capacity_figures`] a capacity figure past the
+/// range of a 64-bit float, run it again on the rewritten body. A body that `read` accepts takes one pass,
 /// as before. A refused body gives the refusal and the error of the last
 /// read.
 fn read_json<T>(
@@ -794,7 +800,11 @@ fn read_json<T>(
     } else {
         None
     };
-    let fault = match rewrite_numbers(body, false).map(|rewritten| read(&rewritten)) {
+    // The capacity pass reads the tokens as sent: the service counts their
+    // leading zeros toward its length rule.
+    let saturated = number_range::saturate_capacity_figures(body);
+    let rewritten = rewrite_numbers(saturated.as_deref().unwrap_or(body), false);
+    let fault = match rewritten.or(saturated).map(|retry| read(&retry)) {
         Some(Ok(value)) => return Ok(value),
         Some(Err(fault)) => fault,
         None => fault,

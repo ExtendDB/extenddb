@@ -119,7 +119,8 @@ pub(crate) async fn handle_request(
     // tree. A deeper one only has its syntax checked, by a walk that does not
     // recurse, and so does a shallower one the parser refuses for an invalid
     // UTF-8 byte or a lone surrogate escape in a string. Neither builds a tree; the first holds at most about six
-    // copies of the body besides the caller's (the retry's copy and the
+    // copies of the body besides the caller's, and up to twice 1.8 times the
+    // body more for a capacity figure past the float range (the retry's copies and the
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
     // stack of the open containers (see request_parse), and the body is parsed once the caller is
@@ -993,6 +994,8 @@ fn record_consumed(
 
 mod expected_nesting;
 
+#[cfg(test)]
+mod number_range_wire_tests;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
