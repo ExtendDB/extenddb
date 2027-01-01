@@ -17663,7 +17663,10 @@ async fn a_backend_that_cannot_list_restore_records_skips_the_sweeps() {
 /// returned, not the instant before it: a registration that takes four
 /// periods answers CREATING to a job that runs to DONE, where a clock taken
 /// before the registration would end it at its first check as a lost claim.
-#[tokio::test]
+/// On tokio's paused clock, so a hold of the test process does not age the
+/// claim; the registration's delay is a tokio sleep, which moves that clock
+/// by the four periods.
+#[tokio::test(start_paused = true)]
 async fn a_slow_registration_does_not_end_the_job_at_its_first_check() {
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
