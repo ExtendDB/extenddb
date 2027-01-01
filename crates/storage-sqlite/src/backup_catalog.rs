@@ -2153,10 +2153,13 @@ mod write_lock_tests {
     /// row left CREATING, since no reconciler runs here (on a server the
     /// reconciler fails the row and deletes its prefix, which is what the
     /// maintainer measured at the third or fourth data file beside a GSI
-    /// build).
+    /// build). The period is 1 s: after the release each beat's `UPDATE`
+    /// must return within one period on the wall clock, and with a period
+    /// of 300 ms, SIGSTOP holds of the test process on a dev host made a
+    /// beat miss that bound (#3209).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_put_during_a_writers_hold_passes_on_the_beat_parked_behind_it() {
-        let period = Duration::from_millis(300);
+        let period = Duration::from_secs(1);
         let slow = Arc::new(std::sync::Mutex::new(None::<Arc<SlowFirstPut>>));
         let f = fixture(
             JobSettings {
