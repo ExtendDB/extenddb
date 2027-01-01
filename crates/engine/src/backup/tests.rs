@@ -23170,8 +23170,10 @@ async fn the_startup_sync_of_an_in_memory_catalog_serves_the_previous_starts_bac
 /// The server's own call of the startup sync (before it serves, a
 /// filesystem store whose check passed) runs it once; a run abandoned at
 /// the server's bound (its future dropped while the store does not answer)
-/// leaves it pending for the reconciler.
-#[tokio::test]
+/// leaves it pending for the reconciler. On tokio's paused clock, so the
+/// 50 ms bound ends only once the run waits on the stalled store, and a
+/// hold of the test process does not end it earlier.
+#[tokio::test(start_paused = true)]
 async fn a_startup_sync_abandoned_at_its_bound_stays_pending() {
     let mem = Arc::new(MemStore::default());
     put_backup(&mem, &sync_arn(1));
