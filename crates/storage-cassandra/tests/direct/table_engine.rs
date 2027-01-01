@@ -187,6 +187,104 @@ mod tests {
         .await;
     }
 
+    /// A lowering and a switch to `PAY_PER_REQUEST` sent at the same moment
+    /// with a control-plane delay of 0, `DECREASE_PAIRS` times on one
+    /// table, which each trial switches back to `PROVISIONED` at 5/5. The
+    /// switch writes the units record too, so its write is conditional on
+    /// the record it read, and `NumberOfDecreasesToday` grows by one exactly
+    /// when the lowering answers success. Not in `update_window_conformance`:
+    /// on MongoDB a switch to `PAY_PER_REQUEST` stores no decrease count
+    /// (#1198).
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_lowering_sent_with_a_switch_to_pay_per_request_is_counted() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use extenddb_core::types::{
+            BillingMode, CreateTableInput, ProvisionedThroughput, UpdateTableInput,
+        };
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+        use extenddb_storage::update_window_conformance::DECREASE_PAIRS;
+        use futures::future::join_all;
+        use serde_json::{Value, json};
+
+        let (isolated, account_id) = engine_without_delay("upd_pair").await;
+        let (engine, account_id, table) = (&isolated.engine, account_id.as_str(), "pair");
+        engine
+            .create_table(
+                account_id,
+                CreateTableInput {
+                    billing_mode: Some(BillingMode::Provisioned),
+                    provisioned_throughput: Some(ProvisionedThroughput {
+                        read_capacity_units: 5,
+                        write_capacity_units: 5,
+                    }),
+                    ..crate::update_item_retry::table_input(table)
+                },
+            )
+            .await
+            .expect("CreateTable");
+        let update = |mut members: Value| async move {
+            members["TableName"] = json!(table);
+            let input: UpdateTableInput =
+                serde_json::from_value(members).expect("UpdateTable input");
+            engine.update_table(account_id, input).await
+        };
+        let count = || async move {
+            crate::stream_disable::describe_table(engine, account_id, table)
+                .await
+                .provisioned_throughput
+                .number_of_decreases_today
+        };
+        let units = |n: i64| json!({"ReadCapacityUnits": n, "WriteCapacityUnits": n});
+        // The refusal of a write that finds the record changed, and the answer
+        // to a lowering that reads the table after the switch applied.
+        let iops = format!(
+            "Attempt to change a resource which is still in use: Table IOPS are currently being \
+             updated. Table: {table}"
+        );
+        let on_demand = "One or more parameter values were invalid: Neither ReadCapacityUnits nor \
+                         WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST";
+        for trial in 0..DECREASE_PAIRS {
+            let day = chrono::Utc::now().date_naive();
+            let before = count().await;
+            let answers = join_all(
+                [
+                    json!({"ProvisionedThroughput": units(4)}),
+                    json!({"BillingMode": "PAY_PER_REQUEST"}),
+                ]
+                .map(update),
+            )
+            .await;
+            let lowered = match &answers[0] {
+                Ok(_) => true,
+                Err(StorageError::IndexesInUse(m)) if *m == iops => false,
+                Err(StorageError::Validation(m)) if m == on_demand => false,
+                Err(e) => panic!("trial {trial}: the lowering: {e:?}"),
+            };
+            match &answers[1] {
+                Ok(_) => {}
+                Err(StorageError::IndexesInUse(m)) if *m == iops => {}
+                Err(e) => panic!("trial {trial}: the switch: {e:?}"),
+            }
+            update(json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units(5)}))
+                .await
+                .expect("the switch back to PROVISIONED");
+            let after = count().await;
+            // A trial takes seconds, and a midnight UTC inside it restarts
+            // the count, so such a trial checks nothing.
+            if chrono::Utc::now().date_naive() == day {
+                assert_eq!(
+                    after,
+                    before + i64::from(lowered),
+                    "trial {trial}: {answers:?}"
+                );
+            }
+        }
+    }
+
     /// #1606: a control-plane round whose schema agreement wait fails, as it
     /// fails while the live nodes disagree, moves no due CREATING table to
     /// ACTIVE and still removes a due DELETING table. The next round moves
