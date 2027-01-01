@@ -55,6 +55,7 @@ pub(crate) async fn handle_update_item_with(
     finished_item_sizing: bool,
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::check_single_item_table_name("UpdateItem", &body, &ctx.limits)?;
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
     // aggregate all of theirs. Measured 2026-08-24 (us-east-1): ReturnValues
@@ -76,7 +77,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput = crate::read_single_item_write(body, &["Key", "AttributeUpdates"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -191,10 +192,22 @@ pub(crate) async fn handle_update_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input.expected.as_ref().map_or(0, HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
+
+    // An `AttributeUpdates` value nested past the limit comes ahead of an
+    // `Expected` field fault and of the table lookup (measured 2026-12-31: a
+    // PUT of 33 or 62 maps beside `{"Exists": true}` gets the nesting text on
+    // a table that does not exist). The `Key` depth of #2499 stays after.
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::number::operations::single_write_values_nesting(
+            updates.values().filter_map(|u| u.value.as_ref()),
+        )?;
+    }
 
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
@@ -218,8 +231,14 @@ pub(crate) async fn handle_update_item_with(
     // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
-        crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
-            .map_err(single_item_write_prefix)?
+        // `finished_item_sizing` is set for a PartiQL `UPDATE` alone.
+        crate::expression_helpers::parse_update_expr_checked(
+            update_expr,
+            &maps,
+            &ctx.limits,
+            finished_item_sizing,
+        )
+        .map_err(single_item_write_prefix)?
     } else {
         Vec::new()
     };
@@ -623,7 +642,8 @@ fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }

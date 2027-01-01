@@ -80,6 +80,13 @@ SIZE_OF = (
     "Invalid KeyConditionExpression: Incorrect operand type for operator or "
     "function; operator or function: size, operand type: {}"
 )
+NESTED_OPERATION = (
+    "Invalid KeyConditionExpression: KeyConditionExpressions cannot contain nested operations"
+)
+SIZE_NOT_THIS_WAY = (
+    "Invalid KeyConditionExpression: The function is not allowed to be used this way in an "
+    "expression; function: size"
+)
 
 
 def _undefined(reference: str, expression: str = "KeyConditionExpression") -> str:
@@ -421,6 +428,165 @@ class TestReferenceAndOperatorOrder:
     def test_refused(self, dynamodb_client, range_table, row):
         _, request, want = row
         _refused(dynamodb_client, range_table, request, want)
+
+
+class TestSizeClause:
+    """A clause that is a `size()` call or starts with one, on a table keyed on
+    pk alone and, in S25, on a table that does not exist (2026-12-19). The
+    service runs the checks of a condition first, over the whole expression
+    and each node after its operands: undefined values, function names and
+    positions, operand counts, the operand types of `size`, `begins_with` and
+    `<`, and a repeated first operand. A key condition with none of these
+    faults gets the nested operation text (S6, S7) or, for NOT, the operator
+    refusal (S39). `:q` is never defined."""
+
+    VALUES = {
+        ":a": {"S": "k1"},
+        ":b": N1,
+        ":c": {"S": "k2"},
+        ":hi": {"N": "9"},
+        ":lo": N1,
+        ":n": N1,
+        ":s": {"S": "x"},
+        ":u": {"S": "unused"},
+        ":x": {"BOOL": True},
+        ":z": {"NULL": True},
+    }
+    CHAIN = " OR ".join(["pk = :a"] * 151)
+    ROWS = [
+        ("S1", HASH, "pk = :a AND size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S2", HASH, "size(:n) = :b OR " + CHAIN, "a n b", SIZE_OF.format("N")),
+        (
+            "S3",
+            HASH,
+            "size(:s) = :b OR " + CHAIN,
+            "a s b",
+            KCE_PREFIX + "The expression contains too many operators; operator count: 304",
+        ),
+        ("S4", HASH, "pk = :a AND size(:x) = :b", "a x b", SIZE_OF.format("BOOL")),
+        ("S5", HASH, "pk = :a AND size(:z) = :b", "a z b", SIZE_OF.format("NULL")),
+        ("S6", HASH, "pk = :a AND size(:s) = :b", "a s b", NESTED_OPERATION),
+        ("S7", HASH, "pk = :a AND size(sk) = :b", "a b", NESTED_OPERATION),
+        ("S8", HASH, "pk = :a AND size(size(sk)) = :b", "a b", SIZE_OF.format("N")),
+        ("S9", HASH, "size(:n) = :b AND pk = :a", "a n b", SIZE_OF.format("N")),
+        ("S10", HASH, "pk = :a AND (size(:n) = :b)", "a n b", SIZE_OF.format("N")),
+        ("S12", HASH, "pk = :a AND size(:n) BETWEEN :b AND :b", "a n b", SIZE_OF.format("N")),
+        ("S15", HASH, "zz = :a AND size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S17", HASH, "pk = :q AND size(:n) = :b", "n b", _undefined(":q")),
+        ("S18", HASH, "size(:n) = :b AND pk = :q", "n b", SIZE_OF.format("N")),
+        ("S19", HASH, "pk = :a AND size(:n) = :q", "a n", SIZE_OF.format("N")),
+        ("S20", HASH, "pk = :a OR size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S21", HASH, "pk.x = :a AND size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S22", HASH, "pk = :a AND pk = :c AND size(:n) = :b", "a c n b", SIZE_OF.format("N")),
+        ("S23", HASH, "attribute_exists(pk) AND size(:n) = :b", "n b", SIZE_OF.format("N")),
+        ("S24", HASH, "begins_with(pk, :n) AND size(:x) = :b", "n x b", BEGINS_WITH_N),
+        ("S25", MISSING_TABLE, "pk = :a AND size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S26", HASH, "pk = :a AND size(:n) = :b", "a n b u", SIZE_OF.format("N")),
+        ("S27", HASH, "pk = :q AND size(sk) = :b", "b", _undefined(":q")),
+        ("S28", HASH, "size(sk) = :b AND pk = :q", "b", _undefined(":q")),
+        (
+            "S29",
+            HASH,
+            "pk = :a AND size(sk) < :x",
+            "a x",
+            KCE_PREFIX + "Incorrect operand type for operator or function; operator or function: <, "
+            "operand type: BOOL",
+        ),
+        (
+            "S30",
+            HASH,
+            "pk = :a AND size(sk) = :b AND foo(sk)",
+            "a b",
+            KCE_PREFIX + "Invalid function name; function: foo",
+        ),
+        (
+            "S31",
+            HASH,
+            "pk = :a AND size(sk, sk) = :b",
+            "a b",
+            KCE_PREFIX + "Incorrect number of operands for operator or function; operator or "
+            "function: size, number of operands: 2",
+        ),
+        (
+            "S32",
+            HASH,
+            "pk = :a AND size(sk) = :b AND sk = sk",
+            "a b",
+            KCE_PREFIX + "The first operand must be distinct from the remaining operands for this "
+            "operator or function; operator: =, first operand: [sk]",
+        ),
+        ("S33", HASH, "pk = :a AND size(sk)", "a", SIZE_NOT_THIS_WAY),
+        ("S34", HASH, "pk = :a AND size(:n) IN (:b)", "a n b", SIZE_OF.format("N")),
+        ("S35", HASH, "pk = :a AND NOT size(:n) = :b", "a n b", SIZE_OF.format("N")),
+        ("S37", HASH, "pk = :a AND size(:n)", "a n", SIZE_NOT_THIS_WAY),
+        ("S38", HASH, "size(:n) = :b", "n b", SIZE_OF.format("N")),
+        (
+            "S39",
+            HASH,
+            "pk = :a AND NOT size(sk) = :b",
+            "a b",
+            KCE_PREFIX + "Invalid operator used in KeyConditionExpression",
+        ),
+        # The other checks of a condition, and a row of #2458.
+        (
+            "H19",
+            HASH,
+            "pk = :a AND size(sk) BETWEEN :hi AND :lo",
+            "a hi lo",
+            KCE_PREFIX + "The BETWEEN operator requires upper bound to be greater than or equal "
+            "to lower bound; lower bound operand: AttributeValue: {N:9}, upper bound operand: "
+            "AttributeValue: {N:1}",
+        ),
+        (
+            "H20",
+            HASH,
+            "pk = :a AND size(sk) BETWEEN :s AND :b",
+            "a s b",
+            KCE_PREFIX + "The BETWEEN operator requires same data type for lower and upper "
+            "bounds; lower bound operand: AttributeValue: {S:x}, upper bound operand: "
+            "AttributeValue: {N:1}",
+        ),
+        (
+            "H21",
+            HASH,
+            "pk = :a AND size(sk) = :b AND if_not_exists(sk, :b) = :b",
+            "a b",
+            KCE_PREFIX + "The function is not allowed in a condition expression; function: "
+            "if_not_exists",
+        ),
+        (
+            "H23",
+            HASH,
+            "pk = :a AND size(sk) = :b AND attribute_exists(:a)",
+            "a b",
+            KCE_PREFIX + "Operator or function requires a document path; operator or "
+            "function: attribute_exists",
+        ),
+        (
+            "H24",
+            HASH,
+            "pk = :a AND size(sk) = :b AND attribute_type(sk, :s)",
+            "a b s",
+            KCE_PREFIX + "Invalid attribute type name found; type: x, valid types: "
+            "{S,SS,N,NS,B,BS,BOOL,NULL,L,M}",
+        ),
+        (
+            "H25",
+            HASH,
+            "pk = :a AND size(sk) BETWEEN :x AND :b",
+            "a x b",
+            KCE_PREFIX + "Incorrect operand type for operator or function; operator or "
+            "function: BETWEEN, operand type: BOOL",
+        ),
+        ("H27", HASH, "pk = :a AND size(sk) = :b AND #u = :a", "a b", _undefined("#u")),
+        ("H29", HASH, "begins_with(sk, :n) AND size(pk) = :a", "n a", BEGINS_WITH_N),
+    ]
+
+    @pytest.mark.parametrize("row", ROWS, ids=[r[0] for r in ROWS])
+    def test_refused(self, dynamodb_client, hash_table, row):
+        _, table, kce, defined, want = row
+        values = {f":{k}": self.VALUES[f":{k}"] for k in defined.split()}
+        _refused(dynamodb_client, hash_table if table == HASH else table, _q(kce, values), want)
 
 
 class TestQueryCheckOrder:

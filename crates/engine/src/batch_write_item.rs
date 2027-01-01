@@ -50,6 +50,12 @@ pub(crate) fn check_request(
     // and the total, which comes last, below. The server runs them before
     // authorization.
     let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
+    // Outside the counts, the answer of the server's check before
+    // authorization, so a build without that check (developer mode, the
+    // WebAssembly build) answers the same.
+    if bounds.is_err() {
+        request_limits::check_request_item_counts("BatchWriteItem", &body, limits)?;
+    }
     // The service reads a B value or a BS member of this operation only with
     // its padding, in a PutRequest item and in a DeleteRequest key. Every
     // other operation reads the padding left out or cut short (measured
@@ -69,10 +75,27 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(values()))
         .flatten();
-    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
+    let answer = |fault| match &total {
+        Err(count) => {
+            request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread.clone())
+        }
         Ok(()) => fault,
-    })?;
+    };
+    // A value of the wrong JSON type is read ahead of every check of a value's
+    // content, as in PutItem (measured 2026-12-28; #1104). Over the total, a
+    // `B` text without its padding ahead of it still answers first.
+    extenddb_core::types::read_request(|| {
+        values()
+            .filter(|value| !value.is_null())
+            .try_for_each(|value| {
+                extenddb_core::serde_helpers::check_written_types(
+                    value,
+                    extenddb_core::types::decode_member,
+                )
+            })
+    })
+    .map_err(|text| answer(crate::serialization_exception(text)))?;
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(answer)?;
     bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
@@ -142,8 +165,9 @@ pub async fn handle_batch_write_item(
 
 /// [`handle_batch_write_item`], adding the throttled requests of each table,
 /// by catalog name, to `throttled_tables`. A 200 moves them to
-/// `DispatchMetrics::throttled_tables`; a batch whose every request was
-/// throttled answers the throttle error and leaves them there.
+/// `DispatchMetrics::throttled_tables`; a batch that applied nothing, with a
+/// throttle and no storage fault among its deferrals, answers the throttle
+/// error and leaves them there.
 pub(crate) async fn batch_write_item(
     body: Value,
     ctx: &OperationContext,
@@ -294,21 +318,26 @@ async fn write_batch(
     // A batch of which no request applied is an error. The same measurement
     // answered 500 InternalServerError for batches whose requests were all on
     // held items (one request or two), and never 200 with every request
-    // unprocessed. This server answers 503 ServiceUnavailable, which the SDKs
-    // retry with backoff, so a client's UnprocessedItems loop cannot spin on a
-    // batch that makes no progress. Each failed request spends its own retry
-    // budget first, so a batch of 25 contended requests can spend 25 budgets
-    // before it answers. On MongoDB the requests also share one contention
-    // deadline, measured from the start of the batch (the request clock scope
-    // `batch_write_item` opens), and no transaction retry starts once
-    // it has passed. When every request of the batch was throttled, the
+    // unprocessed. A batch whose every deferral was a conflict answers 500
+    // InternalServerError as the service does (measured again 2026-12-23: 4
+    // shapes, 150 batches each, two runs). A batch with a transient or
+    // connection deferral answers 503 ServiceUnavailable, the answer for a
+    // storage fault that no request of the batch got past. MongoDB reports a
+    // write that lost its conflicts as `Transient`, so a batch of which every
+    // request sits on a contended item answers 503 there. Each failed request
+    // spends its own retry budget first, so a batch of 25 contended requests
+    // can spend 25 budgets before it answers. On MongoDB the requests also
+    // share one contention deadline, measured from the start of the batch
+    // (the request clock scope `batch_write_item` opens), and no transaction
+    // retry starts once it has passed. When a request of the batch was
+    // throttled and every other deferral was a throttle or a conflict, the
     // batch answers the first throttle error instead, with its
     // ThrottlingReasons: the API reference documents
     // ProvisionedThroughputExceededException or ThrottlingException for a
     // batch that cannot process any item because of throttling (measured
-    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A batch with
-    // nothing applied in which a request was deferred for another reason
-    // answers 503.
+    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A throttled put
+    // beside a put on a held item, with nothing applied, answered the
+    // throttle error in either order and never 500 (measured 2026-12-30).
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
@@ -329,6 +358,8 @@ async fn write_batch(
     // The error of the last request that was not applied, for the warning
     // logged once per batch below.
     let mut last_error = String::new();
+    // A deferral for a storage fault, not for contention or a throttle.
+    let mut storage_fault = false;
     // The first throttle error; `throttled_tables` counts the throttled requests.
     let mut first_throttle: Option<DynamoDbError> = None;
 
@@ -401,6 +432,8 @@ async fn write_batch(
                         "BatchWriteItem: write not applied after {applied} committed; it is reported in UnprocessedItems if another request of the batch applies"
                     );
                     last_error = e.to_string();
+                    storage_fault |=
+                        matches!(e, StorageError::Transient(_) | StorageError::Connection(_));
                     if matches!(e, StorageError::Connection(_)) {
                         // The backend is unreachable and the requests after
                         // this one would wait on it as well: leave them, and
@@ -469,29 +502,35 @@ async fn write_batch(
 
     if !unprocessed.is_empty() {
         let not_applied: usize = unprocessed.values().map(Vec::len).sum();
-        let all_throttled = throttled_tables.values().sum::<u32>() as usize == not_applied;
-        let outcome = if applied == 0 && all_throttled {
-            "every request was throttled and the batch answers the first throttle error"
-        } else if applied == 0 {
+        // A conflict beside a throttle still answers the throttle error.
+        let answer_throttle = first_throttle.is_some() && !storage_fault;
+        let outcome = if applied == 0 && answer_throttle {
+            "no request applied and the batch answers the first throttle error"
+        } else if applied == 0 && storage_fault {
             "no request applied and the batch answers 503"
+        } else if applied == 0 {
+            "no request applied and the batch answers 500"
         } else {
             "they are returned in UnprocessedItems"
         };
-        tracing::warn!(
+        log_storage_fault!(
+            warn,
+            last_error = last_error,
             applied,
             not_applied,
-            last_error = %last_error,
             "BatchWriteItem: {not_applied} request(s) of the batch not applied; {outcome}"
         );
         if applied == 0 {
             if let Some(e) = first_throttle
-                && all_throttled
+                && answer_throttle
             {
                 return Err(e);
             }
-            return Err(DynamoDbError::ServiceUnavailable(
-                "Service is temporarily unavailable".to_owned(),
-            ));
+            return Err(if storage_fault {
+                DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned())
+            } else {
+                DynamoDbError::InternalServerError("Internal server error".to_owned())
+            });
         }
     }
 
@@ -760,7 +799,7 @@ fn collect_icm_if_needed(
 #[cfg(test)]
 mod padding_tests;
 #[cfg(test)]
-mod scripted;
+pub(crate) mod scripted;
 #[cfg(test)]
 mod write_batch_deferral_tests;
 #[cfg(test)]

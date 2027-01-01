@@ -39,6 +39,14 @@ concurrency:
 # auth (no auth challenge) before the patch step runs. After the restart a
 # second wait loop confirms the node is back up with PasswordAuthenticator
 # active. cassandra-two-nodes keeps the default AllowAllAuthenticator.
+#
+# The same patch sets each *request_timeout of the node, and its
+# native_transport_timeout (12 s by default, absent from the image's file),
+# to 120 s, the bound HEARTBEAT_TIMEOUT gives the server's driver
+# (crates/storage-cassandra/src/session.rs). The CI node stops for seconds
+# at a time under the suites' load. A request the node had taken before it
+# stopped outlived its timeout, the node answered it with a timeout, and
+# the server answered 500. With 120 s the stop delays that request.
 
 # On a push to main by the merge queue the test-only jobs and the summary job
 # are skipped; see the note in integration.yml. cassandra-rust builds only
@@ -79,7 +87,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -211,7 +221,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -307,7 +319,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -408,7 +422,9 @@ jobs:
       - name: Configure Cassandra authentication
         run: |
           docker exec ${{ job.services.cassandra.id }} sed -i \
-            's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do
@@ -609,6 +625,8 @@ jobs:
           docker exec ${{ job.services.cassandra.id }} sed -i \
             -e 's/^authenticator: .*/authenticator: PasswordAuthenticator/' \
             -e 's/^authorizer: .*/authorizer: CassandraAuthorizer/' \
+            -e 's/^\([a-z_]*request_timeout\): .*/\1: 120000ms/' \
+            -e '$a native_transport_timeout: 120000ms' \
             /etc/cassandra/cassandra.yaml
           docker restart ${{ job.services.cassandra.id }}
           for i in $(seq 1 90); do

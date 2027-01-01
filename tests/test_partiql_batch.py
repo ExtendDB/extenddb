@@ -931,6 +931,17 @@ def test_two_writes_that_reach_one_item_are_duplicates(dynamodb_client, gtable, 
             "UPDATE {t} SET m[0] = 1 WHERE pk = '{k}' AND sk = 'b'",
             "The document path provided in the update expression is invalid for update",
         ),
+        # An index past the end of the list `l` (measured 2026-12-13 in this
+        # form, and on a table keyed on pk alone after a statement that
+        # succeeds).
+        (
+            "UPDATE {t} SET l[5].x = 1 WHERE pk = '{k}' AND sk = 'b'",
+            "The document path provided in the update expression is invalid for update",
+        ),
+        (
+            "UPDATE {t} SET a = l[5] WHERE pk = '{k}' AND sk = 'b'",
+            "The provided expression refers to an attribute that does not exist in the item",
+        ),
         ("UPDATE {t} SET g = 1 WHERE pk = '{k}' AND sk = 'b'", INDEX_KEY_TYPE),
         ("INSERT INTO {t} VALUE {{'pk':'{n}','sk':'b','g':1}}", INDEX_KEY_TYPE),
         # Both come ahead of a path into a key attribute among the other
@@ -963,6 +974,8 @@ def test_two_writes_that_reach_one_item_are_duplicates(dynamodb_client, gtable, 
         "set-add-to-a-number",
         "path-into-a-number",
         "index-into-a-map",
+        "path-through-an-index-past-the-end",
+        "value-at-an-index-past-the-end",
         "set-index-key-type",
         "insert-index-key-type",
         "set-partition-key-ahead-of-a-path-into-a-key",
@@ -975,12 +988,13 @@ def test_two_writes_that_reach_one_item_are_duplicates(dynamodb_client, gtable, 
 def test_an_error_of_the_item_operation_names_the_table(
     dynamodb_client, gtable, statement, message
 ):
-    pk = put(dynamodb_client, gtable, "tn")
+    extra = {"l": {"L": [{"N": "4"}, {"N": "5"}]}}
+    pk = put(dynamodb_client, gtable, "tn", **extra)
     resp = _batch(
         dynamodb_client, [{"Statement": _sql(statement, gtable, k="tn", n="tn-new")}]
     )
     assert resp["Responses"] == [_validation(message, gtable)]
-    assert _gget(dynamodb_client, gtable, pk) == item(pk)
+    assert _gget(dynamodb_client, gtable, pk) == item(pk, **extra)
 
 
 def test_an_error_of_reading_the_statement_names_no_table(dynamodb_client, gtable):
@@ -1046,9 +1060,12 @@ BIG = {"big": {"S": "x" * 3000}}
 
 
 def _capacity(client, table, statements, rcc, **names):
+    """Each statement is a template, or a (template, parameters) pair."""
     resp = _batch(
         client,
-        [{"Statement": _sql(s, table, **names)} for s in statements],
+        [{"Statement": _sql(s, table, **names)} if isinstance(s, str)
+         else {"Statement": _sql(s[0], table, **names), "Parameters": s[1]}
+         for s in statements],
         ReturnConsumedCapacity=rcc,
     )
     return resp.get("ConsumedCapacity")
@@ -1101,11 +1118,35 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         # Measured 2026-12-14 on an item whose list l has two elements.
         ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # Measured 2026-12-19: a sum or a difference past the number range or
+        # past 38 digits.
+        ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{big}' AND sk = 'b'"], "TOTAL",
+         (5.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b + 1E+38 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b - 9E+125 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b - 9E+125 WHERE pk = '{big}' AND sk = 'b'"], "TOTAL",
+         (5.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = b + ? WHERE pk = '{ok2}' AND sk = 'b'",
+                     [{"N": "9E+125"}])], "TOTAL", (3.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = b + ? WHERE pk = '{big}' AND sk = 'b'",
+                     [{"N": "9E+125"}])], "TOTAL", (5.0, None, None)),
+        # Measured 2026-12-19: a parameter out of range is the statement's own
+        # error, before the item is read.
+        ([UPDATE_A, ("UPDATE {t} SET a = ? WHERE pk = '{ok2}' AND sk = 'b'",
+                     [{"N": "1E+200"}])], "TOTAL", (2.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = ? WHERE pk = '{big}' AND sk = 'b'",
+                     [{"N": "1E+200"}])], "TOTAL", (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
-        # Measured 2026-12-18: a statement whose condition is refused.
+        # Measured 2026-12-18: a statement whose condition is refused, on the
+        # item of the other statement. It is not charged, and it is not in
+        # the check for two statements on one item.
         ([UPDATE_A,
-          "UPDATE {t} SET a = 9 WHERE pk = '{ok2}' AND sk = 'b' AND begins_with(1, s)"],
+          "UPDATE {t} SET a = 9 WHERE pk = '{ok}' AND sk = 'b' AND begins_with(1, s)"],
          "TOTAL", (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
@@ -1132,6 +1173,15 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "document-path",
         "absent-attribute",
         "list-index-past-the-end",
+        "number-overflow",
+        "number-overflow-on-a-3kb-item",
+        "number-past-38-digits",
+        "difference-overflow",
+        "difference-overflow-on-a-3kb-item",
+        "parameter-sum-overflow",
+        "parameter-sum-overflow-on-a-3kb-item",
+        "parameter-out-of-range-is-not-charged",
+        "parameter-out-of-range-on-a-3kb-item-is-not-charged",
         "key-update-is-not-charged",
         "refused-condition-is-not-charged",
         "index-key-type-is-not-charged",

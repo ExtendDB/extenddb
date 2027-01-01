@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::attribute_value::AttributeValue;
+use super::item::item_size_bytes;
 use super::table::StreamViewType;
 
 /// Event type for a stream record.
@@ -55,10 +56,29 @@ pub struct StreamRecordData {
     pub old_image: Option<BTreeMap<String, AttributeValue>>,
     #[serde(rename = "SequenceNumber")]
     pub sequence_number: String,
+    /// What a writer stores is the size of the item the write left, which
+    /// `GetRecords` cuts a page by. The answer carries
+    /// [`stream_record_size_bytes`] instead.
     #[serde(rename = "SizeBytes")]
     pub size_bytes: i64,
     #[serde(rename = "StreamViewType")]
     pub stream_view_type: StreamViewType,
+}
+
+/// The `SizeBytes` of a stream record: the size of `Keys` plus the size of
+/// each image the record carries, as `DynamoDB` Streams counts it.
+#[must_use]
+pub fn stream_record_size_bytes(
+    keys: &BTreeMap<String, AttributeValue>,
+    new_image: Option<&BTreeMap<String, AttributeValue>>,
+    old_image: Option<&BTreeMap<String, AttributeValue>>,
+) -> i64 {
+    let bytes = [Some(keys), new_image, old_image]
+        .into_iter()
+        .flatten()
+        .map(item_size_bytes)
+        .sum::<usize>();
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 /// Identity of the principal that triggered a stream record.
@@ -228,8 +248,10 @@ pub struct GetShardIteratorOutput {
 /// `GetRecords` request.
 #[derive(Debug, Deserialize)]
 pub struct GetRecordsInput {
+    /// `None` when the request leaves it out or sends null. No `default`, so
+    /// an array body still needs both elements.
     #[serde(rename = "ShardIterator")]
-    pub shard_iterator: String,
+    pub shard_iterator: Option<String>,
     #[serde(rename = "Limit", default)]
     pub limit: Option<i64>,
 }
@@ -307,5 +329,18 @@ mod tests {
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("userIdentity").is_none());
+    }
+
+    #[test]
+    fn size_bytes_counts_keys_and_each_image() {
+        let key = BTreeMap::from([("pk".to_owned(), AttributeValue::S("k2".to_owned()))]);
+        let mut full = key.clone();
+        full.insert("v".to_owned(), AttributeValue::S("abc".to_owned()));
+        assert_eq!(stream_record_size_bytes(&key, None, None), 4);
+        assert_eq!(stream_record_size_bytes(&key, Some(&full), None), 4 + 8);
+        assert_eq!(
+            stream_record_size_bytes(&key, Some(&full), Some(&key)),
+            4 + 8 + 4
+        );
     }
 }

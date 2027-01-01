@@ -5,6 +5,9 @@
 
 Amazon DynamoDB rejects ConditionalOperator unless it accompanies a legacy
 Filter (ScanFilter/QueryFilter) or Expected with two or more conditions.
+PutItem, UpdateItem and DeleteItem send that refusal with the prefix
+`1 validation error detected: `, ahead of the check of the ConditionalOperator
+value set.
 ConditionalOperator also counts as a non-expression parameter, so combining
 it with any expression parameter raises the mixing error, whose message
 lists every present parameter on each side in a fixed per-API order.
@@ -18,14 +21,23 @@ Dual-target against Amazon DynamoDB and extenddb.
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 
 WITHOUT_FILTER_MSG = "ConditionalOperator cannot be used without Filter or Expected"
 TWO_OR_MORE_MSG = (
     "ConditionalOperator can only be used when Filter or Expected has two or more elements"
+)
+# PutItem, UpdateItem and DeleteItem put this prefix on the two texts above.
+WRITE_PREFIX = "1 validation error detected: "
+XOR_ENUM = (
+    "1 validation error detected: Value 'XOR' at 'conditionalOperator' failed to "
+    "satisfy constraint: Member must satisfy enum value set: [AND, OR]"
 )
 MIXING_PREFIX = (
     "Can not use both expression and non-expression parameters in the same request: "
@@ -52,6 +64,59 @@ def hash_table(dynamodb_client):
             Item={"pk": {"S": "k1"}, "a": {"S": "x"}, "b": {"S": "y"}},
         )
         yield name
+
+
+# ConditionalOperator beside fewer than two Expected entries, and XOR beside
+# two, sent with PutItem, UpdateItem and DeleteItem to the class table and to
+# a table name that no table carries. The count refusal comes ahead of the
+# value set, and the item stays. Measured in us-east-1 on 2026-12-19, each
+# request twice. (id, ConditionalOperator, Expected, message)
+WRITE_COUNT_ROWS = [
+    ("xor-one", "XOR", {"a": _cond()}, WRITE_PREFIX + TWO_OR_MORE_MSG),
+    ("and-one", "AND", {"a": _cond()}, WRITE_PREFIX + TWO_OR_MORE_MSG),
+    ("or-one", "OR", {"a": _cond()}, WRITE_PREFIX + TWO_OR_MORE_MSG),
+    ("xor-one-not-a-number", "XOR", {"a": {"Value": {"N": "bob"}}}, WRITE_PREFIX + TWO_OR_MORE_MSG),
+    ("and-one-list-without-operator", "AND", {"a": {"AttributeValueList": [{"S": "x"}]}}, WRITE_PREFIX + TWO_OR_MORE_MSG),
+    ("xor-none", "XOR", None, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("and-none", "AND", None, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("xor-empty", "XOR", {}, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("and-empty", "AND", {}, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("xor-two", "XOR", {"a": _cond(), "b": _cond("y")}, XOR_ENUM),
+]
+
+# Bodies botocore does not send, each to a table name that no table carries.
+# A number where a string goes is a SerializationException. ExtendDB's text
+# for it differs (#1836), so those rows check the code alone.
+# `"Expected": null` counts as no entry. Measured in us-east-1 on 2026-12-19,
+# each request twice. (id, operation, members, code, message)
+NUMBER_OPERATOR = {"ConditionalOperator": 1, "Expected": {"a": _cond()}}
+XOR_NULL = {"ConditionalOperator": "XOR", "Expected": None}
+RAW_WRITE_ROWS = [
+    ("put-number-operator", "PutItem", NUMBER_OPERATOR, "SerializationException", None),
+    ("update-number-operator", "UpdateItem", NUMBER_OPERATOR, "SerializationException", None),
+    ("delete-number-operator", "DeleteItem", NUMBER_OPERATOR, "SerializationException", None),
+    # DynamoDB answers a number `Action` beside XOR with the
+    # SerializationException in each member order measured: `AttributeUpdates`
+    # ahead of `ConditionalOperator` and `Expected`, after both, or between
+    # them. ExtendDB gives that answer only when `AttributeUpdates` comes
+    # ahead of `ConditionalOperator`, as in this row. With
+    # `ConditionalOperator` ahead of `AttributeUpdates`, ExtendDB answers the
+    # count refusal (#2576).
+    (
+        "update-number-action-ahead-of-xor",
+        "UpdateItem",
+        {
+            "AttributeUpdates": {"marker": {"Action": 5, "Value": {"S": "after"}}},
+            "ConditionalOperator": "XOR",
+            "Expected": {"a": _cond()},
+        },
+        "SerializationException",
+        None,
+    ),
+    ("put-xor-null", "PutItem", XOR_NULL, "ValidationException", WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("update-xor-null", "UpdateItem", XOR_NULL, "ValidationException", WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("delete-xor-null", "DeleteItem", XOR_NULL, "ValidationException", WRITE_PREFIX + WITHOUT_FILTER_MSG),
+]
 
 
 def _expect_validation(func, expected_message: str):
@@ -141,62 +206,72 @@ class TestConditionalOperatorRequiresConditions:
             TWO_OR_MORE_MSG,
         )
 
-    def test_put_item_condop_without_expected(self, dynamodb_client, hash_table):
-        _expect_validation(
-            lambda: dynamodb_client.put_item(
-                TableName=hash_table,
-                Item={"pk": {"S": "k2"}},
-                ConditionalOperator="AND",
-            ),
-            WITHOUT_FILTER_MSG,
-        )
-
-    def test_put_item_condop_single_condition_expected(
-        self, dynamodb_client, hash_table
+    @pytest.mark.parametrize("table", ["exists", "missing"])
+    @pytest.mark.parametrize("write", ["put", "update", "delete"])
+    @pytest.mark.parametrize(
+        ("operator", "expected", "message"),
+        [pytest.param(*row[1:], id=row[0]) for row in WRITE_COUNT_ROWS],
+    )
+    def test_write_condop_count(
+        self,
+        dynamodb_client,
+        hash_table,
+        table,
+        write,
+        operator,
+        expected,
+        message,
     ):
-        _expect_validation(
-            lambda: dynamodb_client.put_item(
-                TableName=hash_table,
-                Item={"pk": {"S": "k2"}},
-                ConditionalOperator="AND",
-                Expected={"a": _cond()},
+        missing = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
+        request = {
+            "TableName": hash_table if table == "exists" else missing,
+            "ConditionalOperator": operator,
+        }
+        if expected is not None:
+            request["Expected"] = expected
+        key = {"pk": {"S": "k1"}}
+        send = {
+            "put": lambda: dynamodb_client.put_item(Item={**key, "marker": {"S": "after"}}, **request),
+            "update": lambda: dynamodb_client.update_item(
+                Key=key,
+                AttributeUpdates={"marker": {"Action": "PUT", "Value": {"S": "after"}}},
+                **request,
             ),
-            TWO_OR_MORE_MSG,
+            "delete": lambda: dynamodb_client.delete_item(Key=key, **request),
+        }[write]
+        with pytest.raises(ClientError) as exc_info:
+            send()
+        response = exc_info.value.response
+        answer = (
+            response["ResponseMetadata"]["HTTPStatusCode"],
+            response["Error"]["Code"],
+            response["Error"]["Message"],
         )
+        assert answer == (400, "ValidationException", message)
+        stored = dynamodb_client.get_item(TableName=hash_table, Key=key, ConsistentRead=True)
+        assert stored["Item"] == {**key, "a": {"S": "x"}, "b": {"S": "y"}}
 
-    def test_delete_item_condop_without_expected(self, dynamodb_client, hash_table):
-        _expect_validation(
-            lambda: dynamodb_client.delete_item(
-                TableName=hash_table,
-                Key={"pk": {"S": "k1"}},
-                ConditionalOperator="AND",
-            ),
-            WITHOUT_FILTER_MSG,
-        )
-
-    def test_delete_item_condop_single_condition_expected(
-        self, dynamodb_client, hash_table
-    ):
-        _expect_validation(
-            lambda: dynamodb_client.delete_item(
-                TableName=hash_table,
-                Key={"pk": {"S": "k1"}},
-                ConditionalOperator="AND",
-                Expected={"a": _cond()},
-            ),
-            TWO_OR_MORE_MSG,
-        )
-
-    def test_update_item_condop_without_expected(self, dynamodb_client, hash_table):
-        _expect_validation(
-            lambda: dynamodb_client.update_item(
-                TableName=hash_table,
-                Key={"pk": {"S": "k1"}},
-                ConditionalOperator="AND",
-                AttributeUpdates={"a": {"Value": {"S": "v"}, "Action": "PUT"}},
-            ),
-            WITHOUT_FILTER_MSG,
-        )
+    @pytest.mark.parametrize(
+        ("operation", "members", "code", "message"),
+        [pytest.param(*row[1:], id=row[0]) for row in RAW_WRITE_ROWS],
+    )
+    def test_write_condop_raw_body(self, dynamodb_client, operation, members, code, message):
+        key = {"pk": {"S": "k1"}}
+        base = {
+            "PutItem": {"Item": {**key, "marker": {"S": "after"}}},
+            "UpdateItem": {
+                "Key": key,
+                "AttributeUpdates": {"marker": {"Action": "PUT", "Value": {"S": "after"}}},
+            },
+            "DeleteItem": {"Key": key},
+        }[operation]
+        # A member of `members` that `base` holds keeps its place in the body.
+        body = {"TableName": f"extenddb-test-missing-{uuid.uuid4().hex[:12]}", **base, **members}
+        status, answer = client_post(dynamodb_client, operation, body)
+        assert status == 400, answer
+        assert answer.get("__type", "").split("#")[-1] == code, answer
+        if message is not None:
+            assert answer.get("message", answer.get("Message")) == message, answer
 
     def test_update_item_condop_no_updates_at_all(self, dynamodb_client, hash_table):
         _expect_validation(
@@ -205,7 +280,7 @@ class TestConditionalOperatorRequiresConditions:
                 Key={"pk": {"S": "k1"}},
                 ConditionalOperator="AND",
             ),
-            WITHOUT_FILTER_MSG,
+            WRITE_PREFIX + WITHOUT_FILTER_MSG,
         )
 
 
