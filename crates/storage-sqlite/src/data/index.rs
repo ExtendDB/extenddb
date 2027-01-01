@@ -42,6 +42,72 @@ fn partition_for(base_pk_text: &str) -> i64 {
     (hash % NUM_PARTITIONS) as i64
 }
 
+/// The delay a write must use for its base item. At a system delay of 0 a write
+/// applies index rows inline, which would run ahead of rows an earlier positive
+/// delay queued for the same base item, and the worker would later apply the older
+/// image over the newer one. While the table has a queued row for the same base
+/// key, answer 1 so the write queues behind it (the monotonic `ready_at` clamp
+/// keeps the order). Rows for other keys and other tables do not matter.
+// shortcut: SQLite's `instr` narrows the partition's queued rows to those whose
+// JSON holds the key's attribute text, and Rust confirms each one, so the cost is
+// a text scan of the partition's rows with no JSON parse for rows of other keys.
+// Revisit with a base-key column on `gsi_pending` if queues of tens of thousands
+// of rows at delay 0 turn out to be common.
+pub(crate) async fn delay_behind_queue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    table_id: &str,
+    base_key_schema: &[KeySchemaElement],
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+    system_delay: u64,
+) -> Result<u64, StorageError> {
+    let Some(item) = new_item.or(old_item) else {
+        return Ok(system_delay);
+    };
+    if system_delay != 0 {
+        return Ok(system_delay);
+    }
+    let partition = partition_for(&composite_pk_to_text(item, base_key_schema)?);
+    // `sql` is built from constant text only; the key text is bound. A queued row for
+    // this key holds each key attribute exactly as serialized here.
+    let mut sql = String::from(
+        "SELECT old_item, new_item FROM gsi_pending WHERE table_id = ? AND worker_partition = ?",
+    );
+    let mut fragments = Vec::with_capacity(base_key_schema.len());
+    for ks in base_key_schema {
+        if let Some(value) = item.get(&ks.attribute_name) {
+            sql.push_str(" AND instr(COALESCE(new_item, old_item), ?) > 0");
+            fragments.push(format!(
+                "{}:{}",
+                serde_json::to_string(&ks.attribute_name)
+                    .map_err(|e| StorageError::Internal(e.to_string()))?,
+                serde_json::to_string(value).map_err(|e| StorageError::Internal(e.to_string()))?
+            ));
+        }
+    }
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(table_id)
+        .bind(partition);
+    for fragment in &fragments {
+        query = query.bind(fragment);
+    }
+    let rows: Vec<(Option<String>, Option<String>)> = query
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::sqlite_util::map_sqlx_err)?;
+    for json in rows.iter().filter_map(|(o, n)| n.as_ref().or(o.as_ref())) {
+        let queued: Item =
+            serde_json::from_str(json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        if base_key_schema
+            .iter()
+            .all(|ks| queued.get(&ks.attribute_name) == item.get(&ks.attribute_name))
+        {
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
 /// Jittered propagation delay (ms), uniform in `[delay_ms / 2, delay_ms]`.
 ///
 /// Simulates DynamoDB's eventual-consistency variability (a fixed delay is
@@ -224,6 +290,15 @@ pub(crate) async fn enqueue_async_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<usize, StorageError> {
+    let system_default_delay = delay_behind_queue(
+        tx,
+        &key_info.table_id,
+        &key_info.key_schema,
+        old_item,
+        new_item,
+        system_default_delay,
+    )
+    .await?;
     let mut enqueued = 0usize;
     for idx in indexes {
         if idx.index_type == "LSI" {
@@ -380,6 +455,26 @@ pub(crate) async fn sync_indexes(
     new_item: Option<&Item>,
     system_default_delay: u64,
 ) -> Result<(), StorageError> {
+    let system_default_delay = match indexes.first() {
+        Some(idx) => {
+            let table_id: String =
+                sqlx::query_scalar("SELECT table_id FROM indexes WHERE index_id = ?")
+                    .bind(&idx.index_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(crate::sqlite_util::map_sqlx_err)?;
+            delay_behind_queue(
+                tx,
+                &table_id,
+                base_key_schema,
+                old_item,
+                new_item,
+                system_default_delay,
+            )
+            .await?
+        }
+        None => system_default_delay,
+    };
     let base_sks = all_sort_key_info(base_key_schema, attr_defs);
     for idx in indexes {
         if idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0 {
@@ -436,7 +531,7 @@ pub(crate) async fn delete_index_row_multi(
         where_parts.join(" AND ")
     );
 
-    let mut query = sqlx::query(&sql).bind(base_pk_text);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(base_pk_text);
     for &(sk_name, sk_type) in base_sks {
         // Bind a value for every placeholder, mirroring insert_index_row_multi:
         // a missing sort-key attribute binds an empty string rather than
@@ -505,7 +600,7 @@ pub(crate) async fn insert_index_row_multi(
         cols.join(", ")
     );
 
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for v in values {
         query = super::bind_bound!(query, v);
     }
@@ -775,15 +870,99 @@ mod pending_context_tests {
         );
     }
 
+    /// A catalog with no delay row applies index rows in the write. The service
+    /// shows a new item in an index read sent right after the write for most
+    /// writes; no positive delay comes close.
+    #[tokio::test]
+    async fn a_catalog_with_no_delay_row_applies_index_rows_in_the_write() {
+        use extenddb_storage::{DataEngine, TableEngine};
+        let engine = crate::SqliteEngine::new(":memory:", 2, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0')",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("control-plane delay");
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES ('123456789012', 'a')")
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM settings \
+             WHERE key IN ('index_propagation_delay_ms', 'gsi_propagation_delay_ms')",
+        )
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count delay rows");
+        assert_eq!(rows, 0, "a fresh catalog must hold no delay row");
+        assert_eq!(engine.index_propagation_delay().await, 0);
+
+        let input: extenddb_core::types::CreateTableInput =
+            serde_json::from_value(serde_json::json!({
+                "TableName": "t",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"}
+                ],
+                "BillingMode": "PAY_PER_REQUEST",
+                "GlobalSecondaryIndexes": [{
+                    "IndexName": "byg",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }]
+            }))
+            .expect("input");
+        engine
+            .create_table_impl("123456789012", input, false)
+            .await
+            .expect("create table");
+        let key_info = engine
+            .table_key_info("123456789012", "t")
+            .await
+            .expect("key info");
+        let item: extenddb_core::types::Item =
+            serde_json::from_str(r#"{"pk":{"S":"a"},"g":{"S":"x"}}"#).expect("item");
+        engine
+            .put_item(
+                &key_info,
+                item,
+                false,
+                None,
+                &extenddb_core::expression::ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .expect("put");
+
+        let (queued,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM gsi_pending")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("queue depth");
+        assert_eq!(queued, 0, "the put must not queue the index row");
+        let (index_id,): (String,) = sqlx::query_as("SELECT index_id FROM indexes")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("index id");
+        let (applied,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            super::index_table_name(&index_id)
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("index rows");
+        assert_eq!(applied, 1, "the index row must exist when the put returns");
+    }
+
     /// A catalog created before the rename must keep honouring its operator's value.
     ///
     /// This is the compatibility property the whole fallback exists for, and the cost
     /// of getting it wrong is not cosmetic: no catalog migration rewrites the old row
     /// yet, though one could. Reading past it would silently reset a configured delay
-    /// to the default, and
-    /// since 0 means synchronous, the silent change would be from strict to eventually
-    /// consistent, which is exactly the direction that turns a passing test suite into
-    /// a flaky one somewhere else.
+    /// to the default, so the seeded value differs from the default.
     #[tokio::test]
     async fn a_pre_rename_catalog_still_honours_its_configured_delay() {
         let engine = crate::SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
@@ -797,16 +976,16 @@ mod pending_context_tests {
             .execute(&engine.pool)
             .await
             .expect("drop canonical row");
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '0')")
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('gsi_propagation_delay_ms', '25')")
             .execute(&engine.pool)
             .await
             .expect("seed legacy row");
 
         assert_eq!(
             engine.index_propagation_delay().await,
-            0,
+            25,
             "a value set under the pre-rename key must still be honoured, or an \
-             operator's synchronous setting silently becomes asynchronous"
+             operator's delay silently becomes the default"
         );
     }
 

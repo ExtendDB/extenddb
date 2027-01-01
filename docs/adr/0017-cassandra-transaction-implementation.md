@@ -110,11 +110,12 @@ CREATE INDEX ON transaction_ledger (started_at);
      ```cql
      SELECT partition_max_delete_timestamp FROM items WHERE pk = ? LIMIT 1;
      ```
-     If `partition_max_delete_timestamp` exists and `txn_timestamp <= partition_max_delete_timestamp`, reject transaction (would violate timestamp ordering—item was deleted at a later timestamp)
+     If `partition_max_delete_timestamp` exists and `txn_timestamp <= partition_max_delete_timestamp`, reject transaction (would violate timestamp ordering: item was deleted at a later timestamp)
 6. If all conditions pass, **execute PREPARE for each item**:
-   - If item exists: `UPDATE items SET prepared_txn_id = ?, prepared_txn_timestamp = ? WHERE pk = ? AND sk = ? IF prepared_txn_id IS NULL`
+   - If item exists: `UPDATE items SET prepared_txn_id = ?, prepared_txn_timestamp = ? WHERE pk = ? AND sk = ? IF prepared_txn_id IS NULL AND version = ?`. The `version` value is the one that the read in step 5 returned. A single-item write that commits between that read and the marker changes `version` or deletes the row, so the marker fails. A row with a null `version` (a TransactWriteItems Put stored it before rows had a version) is fenced with `version = null AND item_data = ?` instead, bound to the `item_data` that the read returned, because `version = null` also holds on a row that a delete removed.
+   - If item doesn't exist (for an unconditional Delete, or a Delete whose read again finds the key absent): the same UPDATE, with `version = null AND item_data = null`. It writes a row that holds only the marker on the absent key, and the commit's DELETE removes that row. A write that creates the row between the read and the marker makes the marker fail.
    - If item doesn't exist (for Put): `INSERT INTO items (pk, sk, prepared_txn_id, prepared_txn_timestamp, created_to_prepare) VALUES (?, ?, ?, ?, true) IF NOT EXISTS`
-7. **If any PREPARE fails** (item already in another transaction): update ledger state to 'rollback' and proceed to ROLLBACK
+7. **A PREPARE fails** when another transaction holds the item, or when a single-item write changed it after the read in step 5. A Put, Update or Delete member then reads the item again and evaluates its condition again. When a member cancels, update ledger state to 'rollback' and proceed to ROLLBACK
 
 **Phase 2: COMMIT** (if all prepares succeeded)
 
@@ -427,7 +428,7 @@ Implement transaction coordination logic (two-phase commit, ledger, recovery) in
 
 **Rejected**: While appealing for code reuse, this approach has fundamental problems:
 
-1. **Different databases need different mechanisms**: PostgreSQL uses native ACID transactions with `SELECT ... FOR UPDATE` (no ledger, no two-phase commit, no recovery needed). Forcing it to use a ledger would be strictly worse—fighting the database instead of leveraging its strengths.
+1. **Different databases need different mechanisms**: PostgreSQL uses native ACID transactions with `SELECT ... FOR UPDATE` (no ledger, no two-phase commit, no recovery needed). Forcing it to use a ledger would be strictly worse, fighting the database instead of leveraging its strengths.
 
 2. **Primitives don't compose uniformly**: The Cassandra implementation uses LWT for conflict detection and STATIC columns for partition-level metadata. Many databases lack these features. Abstracting over such differences creates a lowest-common-denominator that makes all backends worse.
 
@@ -466,7 +467,7 @@ Estimated effort: **3-4 weeks** for complete implementation and testing.
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -305,10 +305,12 @@ def _as_released_catalog(sqlite_path: str) -> None:
     left: no ledger rows (the runner reads an empty ledger as it reads a
     missing one), a dotted catalog_version, the marker row every released
     baseline seeded, and the baseline's shape for every table migration 1
-    checks: the objects migration 6 (backup_catalog_index) and migration 9
-    (warm_throughput) add are removed, since no release before 0.1.15 had them
-    and the check after migration 1 refuses a `table_restores` carrying its
-    twelve job columns and a `tables` or `indexes` carrying warm_throughput.
+    checks: the objects migration 6 (backup_catalog_index), migration 9
+    (warm_throughput) and migration 15 (table_class_updates) add are removed,
+    since no release before 0.1.15 had them and the check after migration 1
+    refuses a `table_restores` carrying its twelve job columns, a `tables` or
+    `indexes` carrying warm_throughput, and a `tables` carrying
+    table_class_updates.
     The `account_metrics` table migration 10 creates is removed too; migration
     1 creates the `metrics` table it replaced again.
     The runner then applies every migration, the condition-key rewrite
@@ -324,6 +326,8 @@ def _as_released_catalog(sqlite_path: str) -> None:
         # Migration 9 adds warm_throughput to tables and indexes.
         for table in ("tables", "indexes"):
             conn.execute(f"ALTER TABLE {table} DROP COLUMN warm_throughput")
+        # Migration 15 adds table_class_updates to tables.
+        conn.execute("ALTER TABLE tables DROP COLUMN table_class_updates")
         # Migration 10 replaces metrics with account_metrics.
         conn.execute("DROP TABLE IF EXISTS account_metrics")
         conn.execute("DELETE FROM extenddb_migrations")

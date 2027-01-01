@@ -25,10 +25,10 @@ pub(super) async fn delete_principal_attachments(
     principal_name: &str,
 ) -> OpResult<()> {
     for table in ["iam_policies", "iam_permissions_boundaries"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} \
              WHERE account_id = $1 AND principal_type = $2 AND principal_name = $3"
-        ))
+        )))
         .bind(account_id)
         .bind(principal_type)
         .bind(principal_name)
@@ -54,11 +54,15 @@ pub(super) async fn delete_principal_attachments(
 /// clears failures recorded against the name while no user had it.
 pub(super) async fn delete_login_history(
     conn: &mut sqlx::PgConnection,
+    keys: Option<&extenddb_storage::secret_keys::SecretKeys>,
     account_id: &str,
     user_name: &str,
 ) -> OpResult<()> {
     sqlx::query("DELETE FROM login_attempts WHERE principal = $1")
-        .bind(format!("{account_id}/{user_name}"))
+        .bind(extenddb_storage::login_principal::stored_principal(
+            keys,
+            &format!("{account_id}/{user_name}"),
+        ))
         .execute(&mut *conn)
         .await
         .map_err(|e| database_error(&format!("delete user {user_name}'s login attempts"), &e))?;

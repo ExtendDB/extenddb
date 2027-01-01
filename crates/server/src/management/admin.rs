@@ -10,8 +10,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use super::auth::authenticate_admin;
-use super::{ManagementState, is_valid_admin_name};
+use super::ManagementState;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
+use extenddb_storage::admin_credentials::{validate_admin_name, validate_admin_password};
 
 #[derive(Deserialize)]
 pub struct CreateAdminRequest {
@@ -35,33 +36,30 @@ pub async fn create_admin(
     State(state): State<Arc<ManagementState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    axum::Json(body): axum::Json<CreateAdminRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: CreateAdminRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
-    if body.admin_name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "admin_name must not be empty").into_response();
+    if let Err(message) = validate_admin_name(&body.admin_name) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    if !is_valid_admin_name(&body.admin_name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores",
-        )
-            .into_response();
-    }
-    if body.password.is_empty() {
-        return (StatusCode::BAD_REQUEST, "password must not be empty").into_response();
-    }
-    if body.password.len() > 72 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "password must not exceed 72 bytes (bcrypt limit)",
-        )
-            .into_response();
+    if let Err(message) = validate_admin_password(&body.password) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
 
     let hash = match super::password::hash_password(body.password.clone()).await {
@@ -169,23 +167,27 @@ pub async fn change_admin_password(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(name): Path<String>,
-    axum::Json(body): axum::Json<ChangePasswordRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: ChangePasswordRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
-    if body.password.is_empty() {
-        return (StatusCode::BAD_REQUEST, "password must not be empty").into_response();
-    }
-    if body.password.len() > 72 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "password must not exceed 72 bytes (bcrypt limit)",
-        )
-            .into_response();
+    if let Err(message) = validate_admin_password(&body.password) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
 
     let hash = match super::password::hash_password(body.password.clone()).await {

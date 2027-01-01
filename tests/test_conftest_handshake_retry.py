@@ -9,6 +9,7 @@ tests need no ExtendDB server.
 from __future__ import annotations
 
 import contextlib
+import copy
 import shutil
 import socket
 import ssl
@@ -20,7 +21,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ConnectionClosedError, SSLError
 
-from conftest import call_with_handshake_retry
+from conftest import HandshakeRetryClient, call_with_handshake_retry
 
 
 def _self_signed_cert(tmp_path) -> tuple[str, str]:
@@ -114,15 +115,36 @@ def _requests(got: list[bytes]) -> int:
     return sum(1 for r in got if r.startswith(b"POST "))
 
 
+_open_listeners: list[socket.socket] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_listeners():
+    """Shut down and close every `_listener` socket a test opened."""
+    yield
+    while _open_listeners:
+        sock = _open_listeners.pop()
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sock.close()
+
+
 def _listener(reply: bytes) -> int:
     """A listener that sends `reply` and closes each connection; its port."""
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     sock.listen(16)
 
+    _open_listeners.append(sock)
+
     def serve():
         while True:
-            conn, _ = sock.accept()
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
             try:
                 conn.recv(65536)
                 conn.sendall(reply)
@@ -159,6 +181,18 @@ def test_a_handshake_failure_is_retried_and_printed(capsys):
     port = _listener(b"HTTP/1.1 400 Bad Request\r\n\r\n")
     call, calls = _counting(_client(f"https://127.0.0.1:{port}").list_tables)
     with pytest.raises(SSLError):
+        call_with_handshake_retry(call, attempts=3)
+    assert len(calls) == 3
+    assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
+
+
+def test_an_eof_in_the_handshake_is_retried(capsys):
+    """A listener that reads the client's first message and closes the
+    connection ends the handshake with an EOF. No request bytes were sent, so
+    the helper tries again; the last error is raised."""
+    port = _listener(b"")
+    call, calls = _counting(_client(f"https://127.0.0.1:{port}").list_tables)
+    with pytest.raises(SSLError, match="UNEXPECTED_EOF_WHILE_READING"):
         call_with_handshake_retry(call, attempts=3)
     assert len(calls) == 3
     assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
@@ -227,3 +261,59 @@ def test_a_post_send_ssl_error_is_not_retried_despite_a_handshake_context(tmp_pa
             call_with_handshake_retry(call, attempts=3)
     assert len(calls) == 1
     assert _requests(got) == 1
+
+
+def test_a_wrapped_client_retries_a_handshake_failure_of_each_operation(capsys):
+    """Every operation of the wrapper goes through the retry, and `exceptions`
+    passes through. The listener fails every handshake, so the call is made
+    `attempts` times and the last error is raised."""
+    port = _listener(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+    inner = _client(f"https://127.0.0.1:{port}")
+    wrapped = HandshakeRetryClient(inner, attempts=3)
+    with pytest.raises(SSLError):
+        wrapped.put_item(TableName="t", Item={"pk": {"S": "a"}})
+    assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
+    assert wrapped.exceptions is inner.exceptions
+
+
+def test_a_wrapped_client_does_not_retry_a_failure_after_the_handshake(tmp_path):
+    cert, key = _self_signed_cert(tmp_path)
+    got = []
+
+    def handler(tls):
+        got.append(_read_request(tls))
+        _write_raw_bytes(tls)
+
+    with _tls_listener(cert, key, handler) as port:
+        wrapped = HandshakeRetryClient(_client(f"https://127.0.0.1:{port}"), attempts=3)
+        with pytest.raises(SSLError):
+            wrapped.list_tables()
+    assert _requests(got) == 1
+
+
+@pytest.mark.parametrize(
+    "retries",
+    [{}, {"total_max_attempts": 3}, {"max_attempts": 2, "mode": "standard"}],
+    ids=["default", "total_max_attempts_3", "max_attempts_2"],
+)
+def test_a_client_that_retries_by_itself_is_refused(retries):
+    client = boto3.client(
+        "dynamodb",
+        region_name="us-east-1",
+        endpoint_url="https://127.0.0.1:1",
+        verify=False,
+        aws_access_key_id="x",
+        aws_secret_access_key="y",
+        config=Config(retries=retries),
+    )
+    with pytest.raises(ValueError, match="total_max_attempts"):
+        HandshakeRetryClient(client)
+
+
+def test_a_client_with_one_attempt_is_accepted():
+    HandshakeRetryClient(_client("https://127.0.0.1:1"))
+
+
+def test_copying_a_wrapper_does_not_recurse():
+    wrapped = HandshakeRetryClient(_client("https://127.0.0.1:1"))
+    assert copy.copy(wrapped)._client is wrapped._client

@@ -33,7 +33,9 @@ from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 from management_helpers import ManagementClient
-from conftest import wait_for_active, wait_for_deleted
+from conftest import configured_backend, wait_for_active, wait_for_deleted
+from raw_signed_request import signed_post
+from test_table_operations import _catalog_connection, _placeholder
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -563,6 +565,55 @@ class TestRBAC:
         finally:
             self.mgmt.delete_user(self.account_id, user)
             self.mgmt.delete_role(self.account_id, role)
+
+    # DynamoDB answers a request signed with session credentials that have
+    # expired with HTTP 400 and the body below (measured 2026-12-10 and
+    # 2026-12-19, each request twice). A session lasts 900 s or more, so the
+    # test writes a past expiry into the catalog, which it can do on
+    # PostgreSQL and SQLite.
+    @pytest.mark.parametrize("operation,body", [
+        ("ListTables", {"Limit": 1}),
+        ("DescribeTable", {"TableName": "no-such-table"}),
+    ])
+    def test_expired_session_token_is_refused(self, operation, body):
+        backend = configured_backend()
+        if backend not in ("postgres", "sqlite"):
+            pytest.skip(f"backend {backend!r}: the test writes the session expiry into a PostgreSQL or SQLite catalog")
+        role = f"exprole-{uuid.uuid4().hex[:8]}"
+        caller_arn = f"arn:aws:iam::{self.account_id}:user/caller"
+        trust_policy = {
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"AWS": caller_arn}, "Action": "sts:AssumeRole"}],
+        }
+        resp = self.mgmt.create_role(self.account_id, role, trust_policy)
+        assert resp.status_code == 201, resp.text
+        try:
+            resp = self.mgmt.assume_role(self.account_id, role, caller_arn, "expired-session")
+            assert resp.status_code == 201, resp.text
+            creds = resp.json()
+            past = (
+                "NOW() - INTERVAL '1 hour'"
+                if backend == "postgres"
+                else "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')"
+            )
+            with _catalog_connection(backend) as catalog:
+                cur = catalog.cursor()
+                cur.execute(
+                    f"UPDATE iam_sessions SET expires_at = {past} WHERE access_key_id = {_placeholder(backend)}",
+                    (creds["access_key_id"],),
+                )
+                assert cur.rowcount == 1, "the session has one catalog row"
+            resp = signed_post(
+                self.endpoint, creds["access_key_id"], creds["secret_access_key"], self.region,
+                operation, body, creds["session_token"],
+            )
+            assert resp.status_code == 400, resp.text
+            assert resp.json() == {
+                "__type": "com.amazon.coral.service#ExpiredTokenException",
+                "message": "The security token included in the request is expired",
+            }
+        finally:
+            self.mgmt.delete_role(self.account_id, role)
 # ---------------------------------------------------------------------------
 # Error Path Tests
 # ---------------------------------------------------------------------------
@@ -686,22 +737,33 @@ class TestAuthErrors:
         finally:
             self.mgmt.delete_user(self.account_id, user)
 
-    def test_missing_auth_header(self):
-        """Request with no auth header returns MissingAuthenticationToken."""
+    # DynamoDB answers each of these unsigned requests with HTTP 400 and the
+    # body below, whose X-Amz-Crc32 is 2088342776 (measured 2026-11-21).
+    @pytest.mark.parametrize("operation,content_type,body", [
+        ("ListTables", "application/x-amz-json-1.0", {"Limit": 1}),
+        ("ListTables", "application/json", {"Limit": 1}),
+        ("DescribeTable", "application/x-amz-json-1.0", {"TableName": "no-such-table"}),
+        ("GetItem", "application/x-amz-json-1.0",
+         {"TableName": "no-such-table", "Key": {"k": {"S": "a"}}}),
+    ])
+    def test_missing_auth_header(self, operation, content_type, body):
         # Use a raw HTTP request to avoid boto3 adding auth.
         resp = requests.post(
             self.endpoint,
             headers={
-                "Content-Type": "application/x-amz-json-1.0",
-                "X-Amz-Target": "DynamoDB_20120810.ListTables",
+                "Content-Type": content_type,
+                "X-Amz-Target": f"DynamoDB_20120810.{operation}",
             },
-            json={},
+            json=body,
             timeout=30,
             verify=not self.endpoint.startswith("https://"),
         )
-        assert resp.status_code in (400, 403)
-        body = resp.json()
-        assert body.get("__type", "").endswith("MissingAuthenticationToken")
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "__type": "com.amazon.coral.service#MissingAuthenticationTokenException",
+            "message": "Request is missing Authentication Token",
+        }
+        assert resp.headers["X-Amz-Crc32"] == "2088342776"
 # ---------------------------------------------------------------------------
 # Mode 1 Backward Compatibility
 # ---------------------------------------------------------------------------

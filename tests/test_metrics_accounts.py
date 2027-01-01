@@ -14,8 +14,9 @@ The test creates two accounts, each with a user that may call every
 DynamoDB action, and a table of the same name with TTL in each. Each
 account sends one PutItem (one write capacity unit for the first account,
 three for the second, so a sum of the two is visible), a GetItem, a Query,
-a DeleteItem whose condition fails, a GetItem on a table that does not
-exist, and PutItems to a table provisioned with one write capacity unit
+a DeleteItem whose condition fails on the PutItem's item (it counts the
+units of that item), a GetItem on a table that does not exist, and
+PutItems to a table provisioned with one write capacity unit
 until one is throttled; the second account also sends a Scan. Each table holds one expired
 item for the TTL sweep. The fixture waits until the flush has persisted
 every row the tests read, with the PutItem sums at their final values,
@@ -29,20 +30,23 @@ Prerequisites:
 
 from __future__ import annotations
 
-import json
-import os
 import time
 import uuid
 from typing import Any
 
-import boto3
 import pytest
-import requests
-from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 from conftest import wait_for_active, wait_for_deleted
 from management_helpers import ManagementClient
+from metrics_helpers import (
+    admin_metrics,
+    canonical,
+    dimension,
+    new_account,
+    per_account,
+    require_env,
+)
 
 # A TTL sweep runs once a minute, a new TTL attribute can take one more
 # sweep to be ready, and the flush persists a data point at most two
@@ -56,7 +60,10 @@ SETTLE_SECONDS = 5
 SETTLE_DEADLINE_SECONDS = 180
 
 # The write capacity each account's one PutItem consumes: a small item is
-# one unit, an item of about 2.5 KB three.
+# one unit, an item of about 2.5 KB three. A DeleteItem whose condition
+# fails on that item counts the same units (measured on Amazon DynamoDB in
+# us-east-1 on 19 Dec 2026: 3 units on an item of 3,000 bytes, 2 on one of
+# 1,025 bytes).
 WRITE_UNITS = (1.0, 3.0)
 PADDING = (0, 2500)
 
@@ -79,102 +86,8 @@ SLOW_KEY = {
 THROTTLE_DEADLINE_SECONDS = 60
 
 
-def _require_env() -> tuple[str, str, str]:
-    endpoint = os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()
-    admin_user = os.environ.get("EXTENDDB_ADMIN_USER", "").strip()
-    admin_pass = os.environ.get("EXTENDDB_ADMIN_PASSWORD", "").strip()
-    if not endpoint or not admin_user or not admin_pass:
-        pytest.fail(
-            "MISCONFIGURED: the per-account metrics test needs "
-            "EXTENDDB_TEST_ENDPOINT, EXTENDDB_ADMIN_USER and "
-            "EXTENDDB_ADMIN_PASSWORD, which devtools/run-tests sets."
-        )
-    return endpoint, admin_user, admin_pass
-
-
-def _admin_metrics(env: tuple[str, str, str], **params: str) -> dict[str, Any]:
-    endpoint, admin_user, admin_pass = env
-    resp = requests.get(
-        f"{endpoint}/metrics",
-        params={"window": "LastHour", **params},
-        auth=(admin_user, admin_pass),
-        timeout=10,
-        verify=False,
-    )
-    assert resp.status_code == 200, f"/metrics: {resp.status_code} {resp.text[:200]}"
-    return resp.json()
-
-
-def _dimension(metric: dict[str, Any], key: str) -> str | None:
-    for d in metric["dimensions"]:
-        if isinstance(d, dict) and key in d:
-            return d[key]
-    return None
-
-
-def _per_account(
-    data: dict[str, Any],
-    metric: str,
-    operation: str | None,
-    table: str | None,
-    field: str = "sum",
-) -> dict[str | None, float]:
-    """``field`` of the rows of ``metric``, summed per AccountId.
-
-    Only rows whose Operation is ``operation`` and whose TableName is
-    ``table`` count; None asks for a row without that dimension.
-    """
-    sums: dict[str | None, float] = {}
-    for m in data["metrics"]:
-        if (
-            m["metric"] == metric
-            and _dimension(m, "Operation") == operation
-            and _dimension(m, "TableName") == table
-        ):
-            account = _dimension(m, "AccountId")
-            sums[account] = sums.get(account, 0.0) + m[field]
-    return sums
-
-
 def _ours(sums: dict[str | None, float], ids: list[str]) -> dict[str | None, float]:
     return {account: value for account, value in sums.items() if account in ids}
-
-
-def _canonical(data: dict[str, Any]) -> list[str]:
-    return sorted(json.dumps(m, sort_keys=True) for m in data["metrics"])
-
-
-def _account(mgmt: ManagementClient, endpoint: str, label: str):
-    """A new account with a user that may call every DynamoDB action.
-
-    Returns the account id, the user's DynamoDB client and the user's name.
-    """
-    account_id = f"{uuid.uuid4().int % 10**12:012d}"
-    resp = mgmt.create_account(account_id, f"metrics-{label}-{account_id}")
-    assert resp.status_code == 201, resp.text
-    user = f"metrics-{label}"
-    resp = mgmt.create_user(account_id, user)
-    assert resp.status_code == 201, resp.text
-    resp = mgmt.create_access_key(account_id, user)
-    assert resp.status_code == 201, resp.text
-    creds = resp.json()
-    policy = {
-        "Version": "2012-10-17",
-        "Statement": [{"Effect": "Allow", "Action": "dynamodb:*", "Resource": "*"}],
-    }
-    resp = mgmt.put_user_policy(account_id, user, "full", policy)
-    assert resp.status_code == 204, resp.text
-    kwargs: dict[str, Any] = dict(
-        service_name="dynamodb",
-        endpoint_url=endpoint,
-        aws_access_key_id=creds["access_key_id"],
-        aws_secret_access_key=creds["secret_access_key"],
-        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-        config=BotoConfig(retries={"max_attempts": 0}),
-    )
-    if endpoint.startswith("https://"):
-        kwargs["verify"] = False
-    return account_id, boto3.client(**kwargs), user
 
 
 def _throttle(client, table: str) -> None:
@@ -228,8 +141,8 @@ def _send_requests(client, table: str, padding: int, scan: bool) -> None:
     with pytest.raises(ClientError) as failed:
         client.delete_item(
             TableName=table,
-            Key={"pk": {"S": "absent"}},
-            ConditionExpression="attribute_exists(pk)",
+            Key={"pk": {"S": "1"}},
+            ConditionExpression="attribute_not_exists(pk)",
         )
     assert failed.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
     with pytest.raises(ClientError) as missing:
@@ -246,13 +159,13 @@ def flushed():
     the order of WRITE_UNITS, and the metrics an admin reads once every row
     the tests read is in them.
     """
-    env = _require_env()
+    env = require_env()
     mgmt = ManagementClient(*env)
     table = f"metrics-accounts-{uuid.uuid4().hex[:8]}"
     accounts = []
     try:
         for label in ("first", "second"):
-            accounts.append(_account(mgmt, env[0], label))
+            accounts.append(new_account(mgmt, env[0], label))
         for _, client, _ in accounts:
             client.create_table(TableName=table, **KEY)
             client.create_table(TableName=f"{table}-slow", **SLOW_KEY)
@@ -271,16 +184,17 @@ def flushed():
 
         def all_flushed(data: dict[str, Any]) -> bool:
             writes = _ours(
-                _per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table), ids
+                per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table), ids
             )
             present = [
-                _per_account(data, "ConsumedReadCapacityUnits", "GetItem", table),
-                _per_account(data, "ReturnedItemCount", "Query", table),
-                _per_account(data, "ConditionalCheckFailedRequests", "DeleteItem", table),
-                _per_account(data, "UserErrors", "GetItem", None),
-                _per_account(data, "TimeToLiveDeletedItemCount", None, table),
-                _per_account(data, "WriteThrottleEvents", "PutItem", f"{table}-slow"),
-                _per_account(data, "ThrottledRequests", "PutItem", f"{table}-slow"),
+                per_account(data, "ConsumedReadCapacityUnits", "GetItem", table),
+                per_account(data, "ReturnedItemCount", "Query", table),
+                per_account(data, "ConditionalCheckFailedRequests", "DeleteItem", table),
+                per_account(data, "ConsumedWriteCapacityUnits", "DeleteItem", table),
+                per_account(data, "UserErrors", "GetItem", None),
+                per_account(data, "TimeToLiveDeletedItemCount", None, table),
+                per_account(data, "WriteThrottleEvents", "PutItem", f"{table}-slow"),
+                per_account(data, "ThrottledRequests", "PutItem", f"{table}-slow"),
             ]
             return writes == dict(zip(ids, WRITE_UNITS)) and all(
                 every <= set(p) for p in present
@@ -288,7 +202,7 @@ def flushed():
 
         deadline = time.monotonic() + FLUSH_DEADLINE_SECONDS
         while True:
-            data = _admin_metrics(env)
+            data = admin_metrics(env)
             if all_flushed(data) or time.monotonic() > deadline:
                 break
             time.sleep(POLL_SECONDS)
@@ -296,14 +210,14 @@ def flushed():
             f"within {FLUSH_DEADLINE_SECONDS}s the metrics lacked a row the "
             f"tests read for one of the two accounts under {table}; PutItem "
             f"write capacity per account: "
-            f"{_per_account(data, 'ConsumedWriteCapacityUnits', 'PutItem', table)}"
+            f"{per_account(data, 'ConsumedWriteCapacityUnits', 'PutItem', table)}"
         )
         # The server lists the rows in no fixed order, so compare them sorted.
         settle = time.monotonic() + SETTLE_DEADLINE_SECONDS
         while True:
             time.sleep(SETTLE_SECONDS)
-            again = _admin_metrics(env)
-            if _canonical(again) == _canonical(data):
+            again = admin_metrics(env)
+            if canonical(again) == canonical(data):
                 break
             assert time.monotonic() < settle, (
                 f"the metrics were still changing {SETTLE_DEADLINE_SECONDS}s "
@@ -327,9 +241,12 @@ def flushed():
                 assert resp.status_code in (200, 204), resp.text
 
 
-def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed):
+@pytest.mark.parametrize("operation", ["PutItem", "DeleteItem"])
+def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed, operation):
+    # The DeleteItem fails its condition on the stored item and counts the
+    # units of that item.
     _, table, ids, data = flushed
-    writes = _per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table)
+    writes = per_account(data, "ConsumedWriteCapacityUnits", operation, table)
     assert _ours(writes, ids) == dict(zip(ids, WRITE_UNITS)), writes
 
 
@@ -346,42 +263,42 @@ def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed):
 )
 def test_each_request_metric_names_its_account(flushed, metric, operation, on_table):
     _, table, ids, data = flushed
-    rows = _per_account(data, metric, operation, table if on_table else None, "count")
+    rows = per_account(data, metric, operation, table if on_table else None, "count")
     assert set(ids) <= set(rows), f"{metric} {operation}: {rows}"
 
 
 @pytest.mark.parametrize("metric", ["WriteThrottleEvents", "ThrottledRequests"])
 def test_each_throttle_metric_names_its_account(flushed, metric):
     _, table, ids, data = flushed
-    rows = _per_account(data, metric, "PutItem", f"{table}-slow", "count")
+    rows = per_account(data, metric, "PutItem", f"{table}-slow", "count")
     assert set(ids) <= set(rows), f"{metric}: {rows}"
 
 
 def test_latency_counts_each_accounts_requests_apart(flushed):
     _, table, ids, data = flushed
-    counts = _per_account(data, "SuccessfulRequestLatency", "PutItem", table, "count")
+    counts = per_account(data, "SuccessfulRequestLatency", "PutItem", table, "count")
     assert _ours(counts, ids) == {ids[0]: 1, ids[1]: 1}, counts
 
 
 def test_ttl_deletions_name_their_account(flushed):
     _, table, ids, data = flushed
-    deleted = _per_account(data, "TimeToLiveDeletedItemCount", None, table)
+    deleted = per_account(data, "TimeToLiveDeletedItemCount", None, table)
     assert _ours(deleted, ids) == {ids[0]: 1.0, ids[1]: 1.0}, deleted
 
 
 def test_the_account_filter_returns_that_accounts_rows_only(flushed):
     env, table, ids, _ = flushed
-    data = _admin_metrics(env, account_id=ids[1])
-    accounts = {_dimension(m, "AccountId") for m in data["metrics"]}
+    data = admin_metrics(env, account_id=ids[1])
+    accounts = {dimension(m, "AccountId") for m in data["metrics"]}
     assert accounts == {ids[1]}, accounts
-    writes = _per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table)
+    writes = per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table)
     assert writes == {ids[1]: WRITE_UNITS[1]}, writes
 
 
 def test_the_account_filter_applies_to_the_latency_segments(flushed):
     env, _, ids, _ = flushed
     # Only the second account sent a Scan.
-    first = {s["operation"] for s in _admin_metrics(env, account_id=ids[0])["segments"]}
-    second = {s["operation"] for s in _admin_metrics(env, account_id=ids[1])["segments"]}
+    first = {s["operation"] for s in admin_metrics(env, account_id=ids[0])["segments"]}
+    second = {s["operation"] for s in admin_metrics(env, account_id=ids[1])["segments"]}
     assert "PutItem" in first and "Scan" not in first, first
     assert {"PutItem", "Scan"} <= second, second

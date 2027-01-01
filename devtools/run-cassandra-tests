@@ -122,6 +122,11 @@ trap cleanup EXIT
 echo "=== Initializing extenddb (Cassandra backend) ==="
 
 ADMIN_PASSWORD=$(openssl rand -base64 16)
+# Under GitHub Actions, hide the password wherever it would appear in the
+# job log. The runner reads this line and does not print it.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "::add-mask::$ADMIN_PASSWORD"
+fi
 EXTENDDB_ADMIN_PASSWORD="$ADMIN_PASSWORD" "$BINARY" init \
     --backend cassandra \
     --config "$CONFIG" \
@@ -163,6 +168,8 @@ paths = ["$TMP_CANON"]
 [export]
 paths = ["$TMP_CANON"]
 
+# cassandra-pytest uploads this server's log as a public artifact on
+# failure. Keep the level at info: the log was checked for secrets at info.
 [logging]
 level  = "info"
 format = "pretty"

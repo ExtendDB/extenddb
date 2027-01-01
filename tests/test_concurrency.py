@@ -18,8 +18,10 @@ REQ-TEST-001
 
 from __future__ import annotations
 
+import collections
 import os
 import random
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,7 +29,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import boto3
 import pytest
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, HTTPClientError
+from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from conftest import wait_for_active, wait_for_deleted
 
@@ -41,6 +44,12 @@ INCREMENTS_PER_THREAD = 100
 _MAX_RETRIES = 20
 _RETRY_BASE_SLEEP = 0.05
 _RETRYABLE_CODES = {"InternalServerError", "TransactionConflictException", "ServiceUnavailable"}
+# A send that got no answer: a read timeout, a closed or refused connection.
+_NO_ANSWER = (HTTPClientError, BotoConnectionError)
+# Resends after a send with no answer. With the 60 s read timeout, a server
+# that never answers holds a thread for about 4 minutes, or 8 minutes for a
+# client that keeps the SDK's own retry.
+_MAX_NO_ANSWER_RESENDS = 3
 
 def _retry_on_internal_error(fn, max_retries: int = _MAX_RETRIES):
     """Call *fn*; retry on transient errors with exponential backoff + jitter.
@@ -49,38 +58,83 @@ def _retry_on_internal_error(fn, max_retries: int = _MAX_RETRIES):
     TransactionConflictException (OCC contention under high concurrency,
     more likely on Cassandra where Paxos latency is higher than on
     PostgreSQL/SQLite) and ServiceUnavailable (a MongoDB write on a table with
-    a stream or an index that could not commit in the server's 50 attempts).
+    a stream or an index that could not commit in the server's 1,000 attempts
+    or 10 seconds).
     The SDK retries a 503 only once under this client's max_attempts, so the
-    harness retries it as well.
+    harness retries it as well. It also retries a send that got no answer,
+    because a client built with a ``_SendLog`` does not resend on its own.
     """
+    no_answer = 0
     for attempt in range(max_retries + 1):
         try:
             return fn()
-        except ClientError as e:
-            code = e.response.get("Error", {}).get("Code", "")
-            if code in _RETRYABLE_CODES and attempt < max_retries:
+        except (ClientError, *_NO_ANSWER) as e:
+            code = e.response.get("Error", {}).get("Code", "") if isinstance(e, ClientError) else None
+            if code is None:
+                no_answer += 1
+                retry = no_answer <= _MAX_NO_ANSWER_RESENDS
+            else:
+                retry = code in _RETRYABLE_CODES
+            if retry and attempt < max_retries:
                 sleep = _RETRY_BASE_SLEEP * (2 ** min(attempt, 6))
                 time.sleep(sleep + random.random() * sleep)
                 continue
             raise
-def _make_client():
+class _SendLog:
+    """The outcome of each UpdateItem send of the clients built with it.
+
+    botocore's ``response-received`` event fires once for each HTTP send. A
+    send answered 200 applied. One answered InternalServerError or with no
+    answer may have applied (#1738). Any other answer did not apply.
+    """
+
+    _UNSEEN = ("InternalServerError", "no answer")
+
+    def __init__(self) -> None:
+        self.outcomes: collections.Counter[str] = collections.Counter()
+        self._lock = threading.Lock()
+
+    def record(self, parsed_response=None, exception=None, **_kwargs) -> None:
+        if exception is not None:
+            outcome = "no answer"
+        else:
+            outcome = parsed_response.get("Error", {}).get("Code", "200")
+        with self._lock:
+            self.outcomes[outcome] += 1
+
+    def check(self, applied: int) -> None:
+        """Assert that `applied` writes are as many as the sends answered 200,
+        or more by at most the sends whose outcome the client did not see."""
+        low = self.outcomes["200"]
+        high = low + sum(self.outcomes[outcome] for outcome in self._UNSEEN)
+        assert low <= applied <= high, (
+            f"the item shows {applied} writes and the sends allow {low} to {high}: "
+            f"{dict(self.outcomes)}"
+        )
+def _make_client(sends: _SendLog | None = None):
     """Create a fresh boto3 DynamoDB client for the current thread.
 
-    Retries are disabled at the SDK level — the test harness handles retries
-    via ``_retry_on_internal_error`` to avoid compounding pool pressure.
+    ``max_attempts`` 1 is one SDK retry: botocore counts retries, not sends.
+    With ``sends`` the client sends each call once (``total_max_attempts``
+    1), ``_retry_on_internal_error`` sends it again, and ``sends`` records the
+    outcome of each send, so a test can count a non-idempotent write.
     """
     endpoint = os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()
+    retries = {"max_attempts": 1} if sends is None else {"total_max_attempts": 1}
     kwargs: dict = {
         "service_name": "dynamodb",
         "region_name": os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-        "config": BotoConfig(retries={"max_attempts": 1, "mode": "standard"}),
+        "config": BotoConfig(retries={**retries, "mode": "standard"}),
     }
     if endpoint:
         kwargs["endpoint_url"] = endpoint
         # D4: Self-signed certs from ``extenddb init`` — disable SSL verification.
         if endpoint.startswith("https://"):
             kwargs["verify"] = False
-    return boto3.client(**kwargs)
+    client = boto3.client(**kwargs)
+    if sends is not None:
+        client.meta.events.register("response-received.dynamodb.UpdateItem", sends.record)
+    return client
 def _scan_all(client, table_name: str) -> list[dict]:
     """Scan all items from a table, handling pagination."""
     items: list[dict] = []
@@ -166,8 +220,10 @@ class TestAtomicCounter:
             Item={"pk": {"S": counter_key}, "counter": {"N": "0"}},
         )
 
+        sends = _SendLog()
+
         def _increment(thread_id: int) -> int:
-            c = _make_client()
+            c = _make_client(sends)
             done = 0
             for _ in range(INCREMENTS_PER_THREAD):
                 _retry_on_internal_error(
@@ -192,8 +248,98 @@ class TestAtomicCounter:
             TableName=table,
             Key={"pk": {"S": counter_key}},
         )
-        final_value = int(resp["Item"]["counter"]["N"])
-        assert final_value == NUM_THREADS * INCREMENTS_PER_THREAD
+        sends.check(int(resp["Item"]["counter"]["N"]))
+
+
+class TestAtomicCounterTtl:
+    """50 threads x 20 increments on one item, with and without TTL (#1541).
+
+    DynamoDB applies every acknowledged UpdateItem. On a table with TTL
+    enabled the Cassandra backend answered 200 to increments the item never
+    showed, while the same table without TTL lost none, so the two run as one
+    parametrized test on a table of their own.
+
+    The test counts the calls answered 200 and does not retry
+    TransactionConflictException, so a backend that gives up on more calls
+    under this contention fails it. DynamoDB answers all 1000 calls 200. On
+    one Cassandra node with TTL, UpdateItem's 41 attempts answered 0 conflicts
+    in 4000 calls, and a build with 21 attempts 3 to 23 per 1000, so
+    MAX_CONFLICTS is 5.
+    """
+
+    WRITERS = 50
+    INCREMENTS = 20
+    MAX_CONFLICTS = 5
+
+    @pytest.mark.parametrize("ttl", [True, False], ids=["ttl", "no-ttl"])
+    def test_acknowledged_increments_are_all_applied(self, ttl):
+        client = _make_client()
+        table = f"extenddb-conc-ttl-{uuid.uuid4().hex[:12]}"
+        client.create_table(
+            TableName=table,
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        wait_for_active(client, table)
+        try:
+            if ttl:
+                client.update_time_to_live(
+                    TableName=table,
+                    TimeToLiveSpecification={"Enabled": True, "AttributeName": "expires_at"},
+                )
+                deadline = time.monotonic() + 120
+                while (
+                    client.describe_time_to_live(TableName=table)["TimeToLiveDescription"][
+                        "TimeToLiveStatus"
+                    ]
+                    != "ENABLED"
+                ):
+                    assert time.monotonic() < deadline, "TTL not ENABLED after 120 s"
+                    time.sleep(0.5)
+            client.put_item(TableName=table, Item={"pk": {"S": "hot"}, "c": {"N": "0"}})
+
+            def _add_once(c) -> int:
+                """One ADD: 1 for a 200, 0 for TransactionConflictException."""
+                try:
+                    c.update_item(
+                        TableName=table,
+                        Key={"pk": {"S": "hot"}},
+                        UpdateExpression="ADD c :one",
+                        ExpressionAttributeValues={":one": {"N": "1"}},
+                    )
+                except ClientError as e:
+                    if e.response.get("Error", {}).get("Code") == "TransactionConflictException":
+                        return 0
+                    raise
+                return 1
+
+            sends = _SendLog()
+
+            def _increment(_thread_id: int) -> int:
+                c = _make_client(sends)
+                return sum(
+                    _retry_on_internal_error(lambda: _add_once(c))
+                    for _ in range(self.INCREMENTS)
+                )
+
+            with ThreadPoolExecutor(max_workers=self.WRITERS) as pool:
+                acknowledged = sum(pool.map(_increment, range(self.WRITERS)))
+            conflicts = self.WRITERS * self.INCREMENTS - acknowledged
+
+            resp = client.get_item(
+                TableName=table, Key={"pk": {"S": "hot"}}, ConsistentRead=True
+            )
+            sends.check(int(resp["Item"]["c"]["N"]))
+            assert conflicts <= self.MAX_CONFLICTS, (
+                f"{conflicts} of {self.WRITERS * self.INCREMENTS} calls answered "
+                "TransactionConflictException"
+            )
+        finally:
+            client.delete_table(TableName=table)
+            wait_for_deleted(client, table)
+
+
 class TestConcurrentListAppend:
     """50 threads each append to the same list attribute."""
 
@@ -208,8 +354,10 @@ class TestConcurrentListAppend:
             Item={"pk": {"S": list_key}, "events": {"L": []}},
         )
 
+        sends = _SendLog()
+
         def _append(thread_id: int) -> int:
-            c = _make_client()
+            c = _make_client(sends)
             _retry_on_internal_error(
                 lambda: c.update_item(
                     TableName=table,
@@ -232,8 +380,7 @@ class TestConcurrentListAppend:
             TableName=table,
             Key={"pk": {"S": list_key}},
         )
-        events = resp["Item"]["events"]["L"]
-        assert len(events) == NUM_THREADS
+        sends.check(len(resp["Item"]["events"]["L"]))
 class TestConcurrentSetUnion:
     """50 threads ADD unique tags to the same SS attribute."""
 

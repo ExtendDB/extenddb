@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::helpers::{setup_engine, test_config, unique_test_account, unique_test_id};
+    use crate::helpers::{setup_engine, test_config, unique_dropped_test_account, unique_test_id};
     use extenddb_storage::management_store::ManagementStore;
 
     #[tokio::test]
@@ -18,7 +18,7 @@ mod tests {
 
         let catalog_store = crate::helpers::create_keyed_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
         let user_name = format!("testuser_{}", unique_test_id());
 
@@ -50,7 +50,7 @@ mod tests {
 
         let catalog_store = crate::helpers::create_keyed_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
         let role_name = format!("testrole_{}", unique_test_id());
         let session_name = format!("session_{}", unique_test_id());
@@ -111,7 +111,7 @@ mod tests {
         // Fetch session data via AuthorizationStore
         use extenddb_storage::authorization_store::AuthorizationStore;
         let session_data = catalog_store
-            .fetch_session_data(&account_id, &role_name, &session_name)
+            .fetch_session_data(&access_key_id)
             .await
             .unwrap();
 
@@ -145,7 +145,7 @@ mod tests {
         let config = test_config();
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
         let user_name = format!("testuser_{}", unique_test_id());
         let role_name = format!("testrole_{}", unique_test_id());

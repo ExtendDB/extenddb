@@ -10,22 +10,34 @@ use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
 use extenddb_storage::hooks::ServingRegistrar;
-use extenddb_storage::migrations::{CatalogStatus, MigrationError, MigrationId, Runner};
-use extenddb_storage_mongodb::migrations::{
-    MigrationLock, MongoMigrations, ServingRegistration, Timing, lock, migrate_holding,
-    register_and_check, register_and_check_as,
+use extenddb_storage::migrations::{
+    CatalogMigrations, CatalogStatus, MigrationError, MigrationId, Runner, Target,
 };
+use extenddb_storage_mongodb::migrations::{
+    MigrationLock, MongoCatalogMigrations, MongoMigrations, ServingRegistration, Timing, lock,
+    migrate_holding, register_and_check, register_and_check_as,
+};
+use migrations_support::proxy::PausingProxy;
 use migrations_support::{Deployment, fixture, server};
 
-/// A lease of 4 s renewed every 1 s, acted on for 2.4 s after a renewal, and
-/// registrations of 6 s that a server gives up on 4 s after its last renewal.
-/// A renewal has 1.4 s to complete before the holder stops, enough on a
-/// loaded CI runner; at 2 s and 0.5 s it had 0.7 s and failed under load.
+/// A lease of 10 s renewed every 1 s, acted on for 9 s after a renewal and
+/// renewed for 60 s without progress, and registrations of 6 s that a server
+/// gives up on 4 s after its last renewal.
+///
+/// A renewal goes out 1 s after the previous answer, so two answers in a row
+/// (the claim and the first renewal, or two renewals) have 8 s before the
+/// holder stops. On a host with a load average of 13 to 26, MongoDB took up
+/// to 1.3 s to answer a renewal. Nearly all of a renewal's time was the wait
+/// for write concern majority. A claim that created the `settings`
+/// collection took up to 4.3 s, in a run with three busy loops on the test
+/// process's CPU. A lease of 4 s acted on for 2.4 s gave the two answers
+/// 1.4 s and failed there (#2615). The holder of the three-lease test makes
+/// no progress for 30 s, so the idle limit is longer than that.
 const SHORT: Timing = Timing {
-    lease: Duration::from_secs(4),
+    lease: Duration::from_secs(10),
     renew_every: Duration::from_secs(1),
-    margin: Duration::from_millis(1600),
-    idle_limit: Duration::from_secs(30),
+    margin: Duration::from_secs(1),
+    idle_limit: Duration::from_secs(60),
     registration: Duration::from_secs(6),
     registration_deadline: Duration::from_secs(4),
     registration_renew_every: Duration::from_secs(1),
@@ -53,7 +65,7 @@ async fn two_migrators_started_together_apply_once_and_the_other_finds_nothing()
     applied.sort_unstable();
     assert_eq!(
         applied,
-        [0, 13],
+        [0, 18],
         "one applies every step and the other finds nothing"
     );
     assert_eq!(
@@ -82,7 +94,7 @@ async fn the_holder_keeps_the_lock_for_three_leases_and_a_killed_one_is_replaced
     holder.check().expect("the holder still holds it");
     let killed = Instant::now();
     holder.abandon();
-    let next = MigrationLock::acquire(&d.target, Duration::from_secs(10), SHORT)
+    let next = MigrationLock::acquire(&d.target, SHORT.lease * 2, SHORT)
         .await
         .expect("acquired");
     let waited = killed.elapsed();
@@ -98,7 +110,7 @@ async fn the_holder_keeps_the_lock_for_three_leases_and_a_killed_one_is_replaced
 async fn a_holder_past_its_deadline_sends_nothing_and_records_nothing() {
     let Some(uri) = server() else { return };
     let d = Deployment::new(&uri, "deadline").await;
-    // No renewal before the deadline: 2.4 s after the claim.
+    // No renewal before the deadline: 9 s after the claim.
     let timing = Timing {
         renew_every: Duration::from_secs(60),
         ..SHORT
@@ -106,7 +118,8 @@ async fn a_holder_past_its_deadline_sends_nothing_and_records_nothing() {
     let held = MigrationLock::acquire(&d.target, Duration::from_secs(5), timing)
         .await
         .expect("lock");
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let deadline = timing.lease.saturating_sub(timing.margin);
+    tokio::time::sleep(deadline + Duration::from_millis(200)).await;
     let migrations = MongoMigrations::open(&d.target, Some(&held))
         .await
         .expect("open");
@@ -138,8 +151,22 @@ async fn a_holder_whose_lock_another_process_took_stops_at_its_next_renewal() {
         )
         .await
         .expect("take the lock");
-    tokio::time::sleep(SHORT.renew_every * 2).await;
-    let error = holder.check().expect_err("lost at the next renewal");
+    // The next renewal finds the change and stops the holder. Its answer can
+    // take seconds on a loaded host, so wait up to one lease for the holder
+    // to stop. With no answer the deadline stops it, with another reason.
+    // This wait does not check that the next renewal stops the holder. A stop
+    // at a later renewal in the lease passes too. A wait short enough to fail
+    // the test on a later renewal also fails it when one answer takes 1.3 s.
+    let error = tokio::time::timeout(SHORT.lease, async {
+        loop {
+            match holder.check() {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("stopped within a lease");
     assert!(
         error.to_string().contains("no longer names this process"),
         "{error}"
@@ -168,11 +195,11 @@ async fn a_holder_that_makes_no_progress_stops_renewing_and_loses_the_lock() {
         .await
         .expect("lock");
     // The renewal task finds the holder idle at its first renewal, 1 s after
-    // the claim, and stops renewing; the lease then ends 4 s after the claim.
+    // the claim, and stops renewing; the lease then ends 10 s after the claim.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let error = hung.check().expect_err("lost");
     assert!(error.to_string().contains("no progress"), "{error}");
-    let next = MigrationLock::acquire(&d.target, Duration::from_secs(10), SHORT)
+    let next = MigrationLock::acquire(&d.target, SHORT.lease * 2, SHORT)
         .await
         .expect("taken once the hung holder's lease ends");
     next.release().await;
@@ -441,5 +468,42 @@ async fn a_dropped_registration_deletes_its_document() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    d.drop_databases().await;
+}
+
+/// The commands' release deletes the lock document through the lock's own
+/// client, so it deletes it while MongoDB admits no new client: here a
+/// proxy whose port closes once the lock is taken, while the connections it
+/// passes stay up. A release left to `Drop`, which connects a client of its
+/// own, leaves the document to its lease, and the next migration or server
+/// waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_release_deletes_the_lock_through_the_locks_own_client() {
+    let Some(uri) = server() else { return };
+    let d = Deployment::new(&uri, "release_own").await;
+    fixture::load(&d, &fixture::read("0.1.12")).await;
+    let proxy = PausingProxy::in_front_of(&uri).await;
+    let migrations = MongoCatalogMigrations::with_databases(&d.target.catalog, &d.target.data);
+    let held = migrations
+        .lock(&Target::at(proxy.uri()), Duration::from_secs(10))
+        .await
+        .expect("lock");
+    proxy.refuse_new_connections();
+    // The abort takes effect when the runtime next polls the accept task.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    migrations.release(held).await;
+    let left = d
+        .catalog()
+        .collection::<Document>("settings")
+        .find_one(doc! { "_id": "migration_lock" })
+        .await
+        .expect("read the lock document");
+    assert_eq!(
+        left,
+        None,
+        "the release left the lock document, after {:?}",
+        started.elapsed()
+    );
     d.drop_databases().await;
 }

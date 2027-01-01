@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use crate::OperationContext;
 use crate::partiql::PartiqlExecutor;
-use crate::partiql::test_context::{block_on, catalog_context};
+use crate::partiql::test_context::{Fixed, block_on};
+use crate::test_context::catalog_context;
 use crate::{handle_create_table, handle_put_item};
 
 /// Walks of lsi-all under `Limit` 1 and the pages the service gives, written
@@ -29,7 +30,11 @@ const WALKS: [(&str, &[&str]); 2] = [
 #[test]
 fn a_query_that_stops_before_an_item_it_does_not_match_is_read_to_its_end() {
     block_on(async {
-        let ctx = catalog_context().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = OperationContext {
+            item_authorizer: Some(Fixed::allowing()),
+            ..catalog_context(&dir).await
+        };
         let attribute = |name: &str| json!({ "AttributeName": name, "AttributeType": "S" });
         let key = |name: &str, kind: &str| json!({ "AttributeName": name, "KeyType": kind });
         let table = json!({

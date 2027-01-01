@@ -50,7 +50,7 @@
 #   devtools/run-mongodb-tests
 #   devtools/run-mongodb-tests -- --pytest --filter test_put_item
 #   devtools/run-mongodb-tests --keep -- --pytest --filter test_rfc0003
-#   devtools/run-mongodb-tests --rust-live -- --rust --rust-integration
+#   devtools/run-mongodb-tests --rust-live -- --rust-integration
 #   devtools/run-mongodb-tests --backup-store none -- --pytest --filter test_mongodb_backup_restore
 #
 # Prerequisites:
@@ -180,6 +180,7 @@ trap cleanup EXIT
 
 echo "=== Starting MongoDB 7 replica set on host port $MONGO_PORT ==="
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+devtools/pull-image mongo:7
 # Published on the loopback interface only: the replica set has no
 # authentication, and everything that connects to it (the printed URI, the
 # server config below, the CI job) uses 127.0.0.1. `--bind_ip_all` applies
@@ -343,7 +344,12 @@ fi
 # ---------------------------------------------------------------------------
 
 echo ""
-if [[ " ${RUN_TESTS_ARGS[*]} " == *" --rust"* ]]; then
+# These two sections run when the arguments name --rust or --rust-integration.
+# They do not run for --all, which run-tests expands to both suites. CI's
+# mongodb-rust job passes --rust-integration, so these sections are where it
+# runs records_live and the crate's test targets.
+if [[ " ${RUN_TESTS_ARGS[*]} " == *" --rust "* \
+    || " ${RUN_TESTS_ARGS[*]} " == *" --rust-integration "* ]]; then
     # The storage-level MongoDB tests that need a live server (the stream
     # records page over 16 MB and the shard ownership predicates) are
     # #[ignore]d in the crate and read their server from this variable; this
@@ -353,16 +359,18 @@ if [[ " ${RUN_TESTS_ARGS[*]} " == *" --rust"* ]]; then
     EXTENDDB_TEST_MONGODB_URI="mongodb://localhost:$MONGO_PORT/?replicaSet=rs0&directConnection=true" \
         cargo test -p extenddb-storage-mongodb --lib -- --ignored records_live
     echo ""
-    # The catalog migration tests and the metrics store test: each runs in
-    # databases of its own on this server, and EXTENDDB_TEST_MONGODB_REQUIRED
-    # turns a skip for a missing server into a failure.
-    echo "=== Running MongoDB catalog migration tests (migrations_*, metrics_store) ==="
+    # Every test target of the crate, its unit tests and each file under
+    # tests/, so a new test file runs here without an edit. The tests that
+    # need a server run in databases of their own on this one, and
+    # EXTENDDB_TEST_MONGODB_REQUIRED turns a skip for a missing server into a
+    # failure. The skip leaves out the snapshot_engine unit tests:
+    # mongodb-snapshot runs them, and one of them needs a standalone server
+    # (EXTENDDB_TEST_MONGODB_STANDALONE_URI), which this runner does not start.
+    echo "=== Running MongoDB storage-level tests (every test target of the crate) ==="
     echo ""
     EXTENDDB_TEST_MONGODB_URI="mongodb://localhost:$MONGO_PORT/?replicaSet=rs0&directConnection=true" \
     EXTENDDB_TEST_MONGODB_REQUIRED=1 \
-        cargo test -p extenddb-storage-mongodb --test migrations_fresh --test migrations_guards \
-            --test migrations_holders --test migrations_locks --test migrations_released \
-            --test migrations_spill --test metrics_store
+        cargo test -p extenddb-storage-mongodb --tests -- --skip snapshot_engine::
     echo ""
 fi
 echo "=== Running test suite via devtools/run-tests --backend mongodb ==="
@@ -445,21 +453,17 @@ if $RUST_LIVE; then
         RC=1
     fi
 
-    # A deleted principal or account leaves nothing behind (#693, #694): the
-    # shared `iam_leftovers_conformance` check, and a deleted account's user
-    # and role granting nothing. Direct integration tests in tests/, which
-    # skip without a URI; REQUIRED makes that a failure here.
+    # The view type a write records when its key info is older than its stream.
     echo ""
-    echo "=== MongoDB IAM delete direct integration tests (storage-mongodb) ==="
+    echo "=== MongoDB stream lifecycle live Rust tests (storage-mongodb, --ignored) ==="
     if EXTENDDB_TEST_MONGODB_REQUIRED=1 \
-        cargo test -p extenddb-storage-mongodb --test iam_leftovers -- \
-        --test-threads=1; then
-        echo "  ✓ MongoDB IAM delete direct integration tests passed"
+        cargo test -p extenddb-storage-mongodb --lib -- \
+        --ignored --test-threads=1 stream_lifecycle::live_tests::live_stream_a_; then
+        echo "  ✓ MongoDB stream lifecycle live Rust tests passed"
     else
-        echo "  ✗ MongoDB IAM delete direct integration tests failed"
+        echo "  ✗ MongoDB stream lifecycle live Rust tests failed"
         RC=1
     fi
-
 
     # The restore fence cells need the `test-hooks` feature (the GSI backfill
     # gate `bulk_load` honours is compiled only under it), and no other job

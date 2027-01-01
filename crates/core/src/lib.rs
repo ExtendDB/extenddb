@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod error;
 pub mod expression;
 pub mod limits;
+pub mod map_order;
 pub mod metrics;
 #[cfg(feature = "partiql")]
 pub mod partiql;
@@ -24,5 +25,6 @@ pub mod settings_keys;
 pub mod throttle;
 pub mod types;
 pub mod validation;
+pub mod value_faults;
 pub mod vector_capacity;
 pub mod version;

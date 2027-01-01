@@ -11,10 +11,11 @@
 //! number, the service gave either answer to the same request, and those
 //! tests accept either.
 //!
-//! The tests check that the answer contains the expected message rather than
-//! equals it: DynamoDB puts `1 validation error detected: ` on the PutItem
-//! item and mixed-parameter messages, and ExtendDB does not, which is a known
-//! difference these tests leave alone.
+//! Most tests check that the answer contains the expected message rather than
+//! equals it: DynamoDB puts `1 validation error detected: ` on the
+//! mixed-parameter messages, and ExtendDB does not, which is a known
+//! difference these tests leave alone. The PutItem item number tests compare
+//! the whole text, prefix included.
 
 use aws_sdk_dynamodb::types::{
     AttributeValue, ConditionCheck, ExpectedAttributeValue, Get, KeysAndAttributes, Put,
@@ -23,7 +24,7 @@ use aws_sdk_dynamodb::types::{
 
 use crate::number_validation_all_ops::{
     batch_write, delete_of, n_raw, number_key, put_request, refused, string_key, transact_write,
-    txn_check, txn_delete, Key, NUMERIC,
+    txn_check, txn_delete, Key, NUMERIC, PREFIX,
 };
 use crate::test_base::*;
 
@@ -123,7 +124,10 @@ async fn put_item_reports_the_item_number_ahead_of_an_absent_table() {
         .set_item(Some(item_with_a_malformed_number("o618")))
         .send()
         .await;
-    assert_refused_with(&refused(result), NUMERIC);
+    assert_eq!(
+        refused(result),
+        format!("ValidationException:{PREFIX}{NUMERIC}")
+    );
 }
 
 #[tokio::test]
@@ -138,7 +142,10 @@ async fn put_item_reports_the_item_number_ahead_of_the_mixed_parameter_error() {
         .condition_expression("attribute_not_exists(b)")
         .send()
         .await;
-    assert_refused_with(&refused(result), NUMERIC);
+    assert_eq!(
+        refused(result),
+        format!("ValidationException:{PREFIX}{NUMERIC}")
+    );
 }
 
 #[tokio::test]
@@ -305,9 +312,10 @@ const LONG_NAME: &str = "Attribute name is too large, must be less than 65536 by
 /// The answer for `1E2147483648`.
 const OVERFLOW: &str =
     "Number overflow. Attempting to store a number with magnitude larger than supported range";
-/// A 37-character `ClientRequestToken`, one over the limit.
-const TOKEN_TEXT: &str =
-    "failed to satisfy constraint: Member must have length less than or equal to 36";
+/// The refusal of a 37-character `ClientRequestToken`, one over the limit.
+const TOKEN_TEXT: &str = "ValidationException:1 validation error detected: Value at \
+     'ClientRequestToken' failed to satisfy constraint: Member must have length less than \
+     or equal to 36";
 
 /// An attribute name of 65,536 bytes, one over the limit.
 fn long_name() -> String {
@@ -345,18 +353,10 @@ fn assert_name_or_overflow(err: &str) {
 
 /// Assert the refusal of a 37-character `ClientRequestToken`. The service's
 /// message names the member `ClientRequestToken`, measured twice on
-/// 2026-11-11 (06:34 and 08:25 UTC), where it named it `clientRequestToken`
-/// on 2026-10-27. ExtendDB still writes `clientRequestToken`, which issue
-/// #959 tracks, so the check ignores the case of the member name.
+/// 2026-11-11 (06:34 and 08:25 UTC) and twice on 2026-11-23; on 2026-10-27
+/// it named it `clientRequestToken`.
 pub(crate) fn assert_token_refused(err: &str) {
-    let lower = err.to_ascii_lowercase();
-    assert!(
-        err.starts_with("ValidationException:")
-            && lower.contains("value at 'clientrequesttoken'")
-            && err.contains(TOKEN_TEXT),
-        "expected the token's constraint message, got {}",
-        &err[..err.len().min(300)]
-    );
+    assert_eq!(err, TOKEN_TEXT);
 }
 
 #[tokio::test]

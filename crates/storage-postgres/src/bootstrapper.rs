@@ -56,19 +56,9 @@ impl PostgresBootstrapper {
     async fn admin_pool(&self) -> OpResult<&PgPool> {
         self.admin_pool
             .get_or_try_init(|| async {
-                let opts = PgConnectOptions::new()
-                    .host(&self.config.host)
-                    .port(self.config.port)
-                    .username(&self.config.admin_user)
-                    .database("postgres");
-                let opts = if let Some(ref pass) = self.config.admin_password {
-                    opts.password(pass)
-                } else {
-                    opts
-                };
                 PgPoolOptions::new()
                     .max_connections(1)
-                    .connect_with(opts)
+                    .connect_with(admin_connect_options(&self.config))
                     .await
                     .map_err(|e| OpError::Internal(admin_connect_error(&self.config, &e)))
             })
@@ -93,8 +83,20 @@ impl PostgresBootstrapper {
     /// - Database names with special chars
     ///
     /// `PostgreSQL`'s libpq automatically decodes percent-encoded values per RFC 3986.
+    ///
+    /// An IPv6 literal such as `[::1]` is written as it is: the brackets are
+    /// URL syntax, and an encoded `%5B%3A%3A1%5D` is a name no resolver finds.
+    /// An address without brackets (`::1`, from `--pg-host` or a `host` query
+    /// parameter) is put in brackets, for the same reason.
     fn app_connection_url(&self, database: &str) -> String {
-        let host_encoded = urlencoding::encode(&self.config.host);
+        let host = &self.config.host;
+        let host_encoded = if is_ipv6_literal(host) {
+            std::borrow::Cow::Borrowed(host.as_str())
+        } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::borrow::Cow::Owned(format!("[{host}]"))
+        } else {
+            urlencoding::encode(host)
+        };
         let user_encoded = urlencoding::encode(&self.config.app_user);
         let pass_encoded = urlencoding::encode(&self.config.app_password);
         let db_encoded = urlencoding::encode(database);
@@ -153,7 +155,7 @@ impl Bootstrapper for PostgresBootstrapper {
             ));
         }
         let sql = format!("CREATE USER \"{user}\" WITH PASSWORD '{password}'");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(admin)
             .await
             .map_err(|e| OpError::Internal(format!("Create user: {e}")))?;
@@ -170,12 +172,15 @@ impl Bootstrapper for PostgresBootstrapper {
             "GRANT \"{}\" TO \"{}\"",
             self.config.app_user, self.config.admin_user
         );
-        sqlx::query(&grant_sql).execute(admin).await.map_err(|e| {
-            OpError::Internal(format!(
-                "Cannot grant {} to {}: {e}",
-                self.config.app_user, self.config.admin_user
-            ))
-        })?;
+        sqlx::query(sqlx::AssertSqlSafe(grant_sql))
+            .execute(admin)
+            .await
+            .map_err(|e| {
+                OpError::Internal(format!(
+                    "Cannot grant {} to {}: {e}",
+                    self.config.app_user, self.config.admin_user
+                ))
+            })?;
         Ok(())
     }
 
@@ -303,7 +308,7 @@ impl Bootstrapper for PostgresBootstrapper {
         env_password: Option<&str>,
     ) -> OpResult<AdminBootstrapResult> {
         let pool = self.app_pool(&self.config.catalog_db).await?;
-        let admin_name = env_user.filter(|s| !s.is_empty()).unwrap_or("admin");
+        let admin_name = env_user.unwrap_or("admin");
 
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_users WHERE admin_name = $1)")
@@ -324,8 +329,8 @@ impl Bootstrapper for PostgresBootstrapper {
 
         println!("--- Creating admin user '{admin_name}'...");
         let (password, from_env) = match env_password {
-            Some(p) if !p.is_empty() => (p.to_owned(), true),
-            _ => (generate_random_password(), false),
+            Some(p) => (p.to_owned(), true),
+            None => (generate_random_password(), false),
         };
         let hash = hash_password_async(password.clone()).await?;
 
@@ -385,7 +390,7 @@ impl Bootstrapper for PostgresBootstrapper {
         if !data_db.is_empty() {
             println!("--- Dropping data database '{data_db}'...");
             let sql = format!("DROP DATABASE IF EXISTS \"{data_db}\"");
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(admin)
                 .await
                 .map_err(|e| OpError::Internal(format!("Drop data database: {e}")))?;
@@ -394,7 +399,7 @@ impl Bootstrapper for PostgresBootstrapper {
         let catalog = &self.config.catalog_db;
         println!("--- Dropping catalog database '{catalog}'...");
         let sql = format!("DROP DATABASE IF EXISTS \"{catalog}\"");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(admin)
             .await
             .map_err(|e| OpError::Internal(format!("Drop catalog database: {e}")))?;
@@ -461,7 +466,7 @@ async fn create_database(pool: &PgPool, name: &str, owner: &str) -> OpResult<()>
 
     // CREATE DATABASE doesn't support parameterized names.
     let sql = format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\"");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .map_err(|e| OpError::Internal(format!("Create database '{name}': {e}")))?;
@@ -497,7 +502,7 @@ impl PostgresBootstrapper {
             // Parse connection string from config
             let config_content = std::fs::read_to_string(config_path)
                 .map_err(|e| StorageError::Internal(format!("Failed to read config: {e}")))?;
-            let app_config: toml::Value = toml::from_str(&config_content)
+            let app_config = extenddb_storage::config::redact::parse_toml(&config_content)
                 .map_err(|e| StorageError::Internal(format!("Failed to parse config: {e}")))?;
 
             let conn_str = app_config
@@ -510,6 +515,11 @@ impl PostgresBootstrapper {
                 })?;
 
             let parts = crate::config::parse_connection_string(conn_str)
+                .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
+            // `init` and `destroy` build their connections from the parts, and
+            // `init` writes the string back: a query option the parts cannot
+            // carry (`sslmode`, `sslrootcert`, ...) would be dropped unseen.
+            crate::config::refuse_uncarried_options(conn_str)
                 .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
 
             // Check for conflicts between CLI args and config values
@@ -613,6 +623,24 @@ pub(crate) fn derive_data_db_name(catalog_db: &str) -> String {
         .to_owned()
 }
 
+/// The options of the admin connection, which runs `CREATE USER ... WITH
+/// PASSWORD '...'`. Statement logging is off: sqlx logs the text of a
+/// statement at its slow-statement threshold (a warning after one second), and
+/// that text holds the application role's password.
+fn admin_connect_options(config: &BootstrapConfig) -> PgConnectOptions {
+    use sqlx::ConnectOptions as _;
+    let opts = PgConnectOptions::new()
+        .host(&config.host)
+        .port(config.port)
+        .username(&config.admin_user)
+        .database("postgres")
+        .disable_statement_logging();
+    match config.admin_password {
+        Some(ref pass) => opts.password(pass),
+        None => opts,
+    }
+}
+
 /// One line naming the role and server the admin connection tried, and what
 /// to pass instead. When `--pg-user` is absent the role defaults to `$USER`,
 /// which is rarely a PostgreSQL role with a password, so the hint matters.
@@ -625,8 +653,118 @@ fn admin_connect_error(config: &BootstrapConfig, e: &sqlx::Error) -> String {
     )
 }
 
+/// `host` is an IPv6 address in brackets, as the URL parser hands it over.
+fn is_ipv6_literal(host: &str) -> bool {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
+    /// The URL `init` writes for an IPv6 host reads back to the same host,
+    /// port, user, password and database, and so does one for a socket path.
+    #[test]
+    fn the_app_connection_url_reads_back_for_an_ipv6_host_and_a_socket() {
+        for host in [
+            "[::1]",
+            "[2001:db8::7]",
+            "/var/run/postgresql",
+            "db.example",
+        ] {
+            let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+                host: host.to_owned(),
+                port: 5433,
+                admin_user: "postgres".to_owned(),
+                admin_password: None,
+                app_user: "app user".to_owned(),
+                app_password: "p@ss:w/rd?#x".to_owned(),
+                catalog_db: "cat".to_owned(),
+                data_db: "data".to_owned(),
+            });
+            let url = bootstrapper.app_connection_url("cat");
+            let parts = crate::config::parse_connection_string(&url).expect("must read back");
+            assert_eq!(parts.host, host, "{url}");
+            assert_eq!(parts.port, 5433, "{url}");
+            assert_eq!(parts.user, "app user", "{url}");
+            assert_eq!(parts.password, "p@ss:w/rd?#x", "{url}");
+            assert_eq!(parts.database, "cat", "{url}");
+            let theirs: sqlx::postgres::PgConnectOptions = url.parse().expect("sqlx reads it");
+            assert_eq!(theirs.get_port(), 5433, "{url}");
+        }
+        assert!(!super::is_ipv6_literal("[not-an-address]"));
+        assert!(!super::is_ipv6_literal("::1"));
+    }
+
+    /// An IPv6 address without brackets is written in brackets, so the URL
+    /// reads back to the same address.
+    #[test]
+    fn the_app_connection_url_brackets_an_ipv6_address_given_without_brackets() {
+        // The URL parser writes an address in its short form.
+        for (host, shown) in [
+            ("::1", "[::1]"),
+            ("2001:db8::7", "[2001:db8::7]"),
+            ("0:0:0:0:0:0:0:1", "[::1]"),
+        ] {
+            let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+                host: host.to_owned(),
+                port: 5433,
+                admin_user: "postgres".to_owned(),
+                admin_password: None,
+                app_user: "app".to_owned(),
+                app_password: "Zq7made-up".to_owned(),
+                catalog_db: "cat".to_owned(),
+                data_db: "data".to_owned(),
+            });
+            let url = bootstrapper.app_connection_url("cat");
+            assert!(url.contains(&format!("@[{host}]:5433/")), "{url}");
+            let parts = crate::config::parse_connection_string(&url).expect("must read back");
+            assert_eq!(parts.host, shown, "{url}");
+            assert_eq!(parts.port, 5433, "{url}");
+            let theirs: sqlx::postgres::PgConnectOptions = url.parse().expect("sqlx reads it");
+            assert_eq!(theirs.get_port(), 5433, "{url}");
+        }
+        // Control: a name that only looks like an address is still encoded.
+        let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+            host: "::1.example".to_owned(),
+            port: 5433,
+            admin_user: "postgres".to_owned(),
+            admin_password: None,
+            app_user: "app".to_owned(),
+            app_password: "Zq7made-up".to_owned(),
+            catalog_db: "cat".to_owned(),
+            data_db: "data".to_owned(),
+        });
+        assert!(
+            bootstrapper
+                .app_connection_url("cat")
+                .contains("%3A%3A1.example"),
+            "a non-address host must stay encoded"
+        );
+    }
+
+    /// sqlx logs a statement it ran slowly with its text, and the admin
+    /// connection runs `CREATE USER ... WITH PASSWORD '...'`.
+    #[test]
+    fn the_admin_connection_does_not_log_statements() {
+        let config = BootstrapConfig {
+            host: "h".to_owned(),
+            port: 5432,
+            admin_user: "postgres".to_owned(),
+            admin_password: Some("sentinel-secret-1441".to_owned()),
+            app_user: "app".to_owned(),
+            app_password: "sentinel-secret-1441".to_owned(),
+            catalog_db: "catalog".to_owned(),
+            data_db: "data".to_owned(),
+        };
+        let shown = format!("{:?}", super::admin_connect_options(&config));
+        // The Debug text holds the password, so the message must not print it.
+        assert!(
+            shown.contains("statements_level: Off, slow_statements_level: Off"),
+            "the admin connection still logs statements"
+        );
+    }
+
     use super::*;
     use extenddb_storage::bootstrapper::BootstrapConfig;
 

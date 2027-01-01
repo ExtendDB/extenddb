@@ -1,3 +1,7 @@
+---
+description: "What a new storage backend must pass before it ships."
+---
+
 # RFC-0003: Backend Acceptance Criteria
 
 - Status: Draft
@@ -125,7 +129,7 @@ If implementing pushdown, numeric comparisons must be numeric (not string-lexico
 
 **9.1. No silent degradation.** If an operation cannot be performed correctly, the backend must return an error, never silently drop side-effects (stream records, index updates), return partial results without a `LastEvaluatedKey`, or succeed while leaving inconsistent state.
 
-**9.2. DynamoDB error codes.** Client-visible errors must use DynamoDB-compatible error codes and HTTP status codes. Internal storage errors (connection failures, type mismatches) must map to appropriate DynamoDB errors, typically `InternalServerError` (500) with retry semantics, or `ValidationException` (400) for input problems. Backend-specific error codes must never leak to clients.
+**9.2. DynamoDB error codes.** Client-visible errors must use DynamoDB-compatible error codes and HTTP status codes. Internal storage errors (connection failures, type mismatches) must map to appropriate DynamoDB errors, typically `InternalServerError` (500) with retry semantics, or `ValidationException` (400) for input problems. Backend-specific error codes must never leak to clients. A backend that returns `StorageError::Service` is responsible for the message it carries: the engine passes that error to the client with its message unchanged and does not redact it, so the message must be service-shaped text with no driver output, host names, connection strings or credentials.
 
 ### 10. Operational Correctness
 
@@ -134,6 +138,8 @@ If implementing pushdown, numeric comparisons must be numeric (not string-lexico
 **10.2. Cache coherence.** Any in-memory cache (e.g., "does this table have GSIs?") must either be invalidated on relevant DDL operations across all server processes, or use a TTL short enough that stale entries self-heal within a bounded period. A negative cache entry that persists until process restart is not acceptable for mutable metadata.
 
 **10.3. UpdateTable idempotency.** Repeated `UpdateTable` calls with the same specification must not corrupt state (duplicate shards, broken ARNs, phantom index entries). Either reject the redundant call with the appropriate error, or make it a no-op.
+
+**10.4. Request correlation.** A log line the backend writes for a failure it returns as `StorageError::Internal`, `Connection` or `Transient` carries the request id from `extenddb_storage::request_scope` when one is current, so an operator can match the line to the `x-amzn-RequestId` the client received. See the Request Correlation section of the storage extension manual for the accessors and the cases where no scope is current.
 
 ## Conformance Verification
 
@@ -164,7 +170,7 @@ The following scenarios expose the most common failure modes and should be teste
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

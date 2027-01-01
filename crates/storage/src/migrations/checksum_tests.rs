@@ -221,18 +221,44 @@ fn the_checksum_helper_checks_file_names_and_contents() {
         ),
         ""
     );
+    // The Cassandra runner splits at a `;` outside comments and string
+    // literals, so a `;` in a comment or in a `$$...$$` literal splits no
+    // statement. A `$$...$$` literal is text outside comments, as a `'...'`
+    // literal is.
+    for text in [
+        "-- one; two\nCREATE TABLE a (b text);",
+        "// one; two\nCREATE TABLE a (b text);",
+        "/* one; two */ CREATE TABLE a (b text);",
+        "INSERT INTO settings (key, value) VALUES ('note', $$a -- b; c$$);",
+    ] {
+        assert_eq!(file_problems("0001_baseline.cql", text), "", "{text}");
+    }
     assert!(
-        file_problems("0001_baseline.cql", "-- one; two\nCREATE TABLE a (b text);")
-            .contains("inside a comment")
-    );
-    assert!(
-        file_problems("0001_baseline.cql", "// one; two\nCREATE TABLE a (b text);")
-            .contains("inside a comment")
+        file_problems(
+            "0001_baseline.cql",
+            "INSERT INTO settings (key, value) VALUES ('note', $$a -- catalog_version$$);"
+        )
+        .contains("names catalog_version")
     );
     assert_eq!(
         file_problems(
             "0001_baseline.cql",
             "// BEGIN\nCREATE TABLE a (b text, c text);"
+        ),
+        ""
+    );
+    // The runner and Cassandra also end a line comment at a bare `\r`.
+    assert!(
+        file_problems(
+            "0001_baseline.cql",
+            "-- note\rINSERT INTO settings (key, value) VALUES ('catalog_version', '9');"
+        )
+        .contains("names catalog_version")
+    );
+    assert_eq!(
+        file_problems(
+            "0001_baseline.cql",
+            "-- note\rINSERT INTO a (k, v) VALUES (1, $$\nBEGIN; x$$);"
         ),
         ""
     );

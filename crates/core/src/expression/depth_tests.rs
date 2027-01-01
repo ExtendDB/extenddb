@@ -3,7 +3,9 @@
 
 //! The nesting depth limit of the update and condition parsers: an
 //! expression nested past `max_depth` is refused, and one nested far past it
-//! is refused on a thread with a small stack instead of overflowing it.
+//! is refused on a thread with a small stack instead of overflowing it. The
+//! call that crosses the limit is checked by name, and a call refused by name
+//! gets the name refusal.
 
 use super::parser::parse_condition_with_depth_limit;
 use super::test_timeout::within_10_s;
@@ -22,6 +24,7 @@ const SMALL_STACK: usize = 1 << 20;
 
 const UPDATE_TOO_DEEP: &str = "Invalid UpdateExpression: expression nesting depth exceeded";
 const CONDITION_TOO_DEEP: &str = "Invalid ConditionExpression: expression nesting depth exceeded";
+const UPDATE_NO_FOO: &str = "Invalid UpdateExpression: Invalid function name; function: foo";
 
 /// `SET qty = (qty + (qty + ... :v))` with `levels` groups.
 fn nested_groups(levels: usize) -> String {
@@ -41,12 +44,12 @@ fn nested_calls(levels: usize) -> String {
     )
 }
 
-/// `SET qty = if_not_exists(qty, (qty + if_not_exists(qty, (... :v))))`,
-/// a call and a group per `levels` step.
+/// `SET qty = if_not_exists(qty, (if_not_exists(qty, (... :v))))`, a call
+/// and a group per `levels` step.
 fn nested_mixed(levels: usize) -> String {
     format!(
         "SET qty = {}:v{}",
-        "if_not_exists(qty, (qty + ".repeat(levels),
+        "if_not_exists(qty, (".repeat(levels),
         "))".repeat(levels)
     )
 }
@@ -73,13 +76,12 @@ fn message(result: Result<(), DynamoDbError>) -> String {
     }
 }
 
+/// `update` or `condition`.
+type Parse = fn(&str) -> Result<(), DynamoDbError>;
+
 /// Run `parse` on `expr` on a thread with [`SMALL_STACK`], failing the test
 /// after 10 seconds.
-fn on_small_stack(
-    what: &'static str,
-    expr: String,
-    parse: fn(&str) -> Result<(), DynamoDbError>,
-) -> Result<(), DynamoDbError> {
+fn on_small_stack(what: &'static str, expr: String, parse: Parse) -> Result<(), DynamoDbError> {
     within_10_s(what, move || {
         std::thread::Builder::new()
             .stack_size(SMALL_STACK)
@@ -90,10 +92,18 @@ fn on_small_stack(
     })
 }
 
+/// A group that holds a sum is never an operand of `+`, so nested groups
+/// answer the syntax error at the second `+` at any depth, never the depth
+/// refusal (measured 2026-12-25 at 2, 3, 150, 151 and 400 levels).
 #[test]
-fn update_groups_nest_to_the_limit_and_no_further() {
-    assert!(update(&nested_groups(LIMIT)).is_ok());
-    assert_eq!(message(update(&nested_groups(LIMIT + 1))), UPDATE_TOO_DEEP);
+fn update_groups_answer_the_syntax_error_at_any_depth() {
+    let syntax = |near: &str| {
+        format!("Invalid UpdateExpression: Syntax error; token: \"+\", near: \"{near}\"")
+    };
+    assert_eq!(message(update(&nested_groups(2))), syntax("qty + :v"));
+    for levels in [3, LIMIT, LIMIT + 1] {
+        assert_eq!(message(update(&nested_groups(levels))), syntax("qty + ("));
+    }
 }
 
 #[test]
@@ -104,7 +114,8 @@ fn update_calls_nest_to_the_limit_and_no_further() {
 
 #[test]
 fn update_calls_and_groups_count_together() {
-    // Each step is a call and a group, two levels.
+    // Each step is a call and a group, two levels. This pins ExtendDB's own
+    // limit: the service runs this shape at 76 steps and more (#2772).
     assert!(update(&nested_mixed(LIMIT / 2)).is_ok());
     assert_eq!(
         message(update(&nested_mixed(LIMIT / 2 + 1))),
@@ -116,8 +127,8 @@ fn update_calls_and_groups_count_together() {
 fn update_depth_is_counted_per_action() {
     let two = format!(
         "{}, b = {}",
-        nested_groups(LIMIT),
-        nested_groups(LIMIT).trim_start_matches("SET qty = ")
+        nested_calls(LIMIT),
+        nested_calls(LIMIT).trim_start_matches("SET qty = ")
     );
     assert!(update(&two).is_ok());
 }
@@ -125,12 +136,17 @@ fn update_depth_is_counted_per_action() {
 #[test]
 fn update_far_past_the_limit_is_refused_without_overflowing_the_stack() {
     for (what, expr) in [
-        ("deep update groups", nested_groups(FAR)),
         ("deep update calls", nested_calls(FAR)),
         ("deep update calls and groups", nested_mixed(FAR)),
     ] {
         assert_eq!(message(on_small_stack(what, expr, update)), UPDATE_TOO_DEEP);
     }
+    let groups = message(on_small_stack(
+        "deep update groups",
+        nested_groups(FAR),
+        update,
+    ));
+    assert!(groups.contains("Syntax error"), "{groups}");
 }
 
 #[test]
@@ -162,4 +178,52 @@ fn condition_far_past_the_limit_is_refused_without_overflowing_the_stack() {
         message(on_small_stack("deep condition sizes", expr, condition)),
         CONDITION_TOO_DEEP
     );
+}
+
+/// When the call that crosses the limit is one the service refuses by name, it
+/// answers the name refusal, as the service does at 151, 200 and 300 calls
+/// (measured 2026-11-19, two sends each). `size` in a condition, and
+/// `if_not_exists` and `list_append` in a SET value, keep the depth error.
+#[test]
+fn calls_refused_by_name_past_the_limit_answer_the_name_refusal() {
+    let past = LIMIT + 1;
+    let rows: [(&'static str, Parse, String, &str); 5] = [
+        (
+            "151 foo calls in a condition",
+            condition,
+            format!("{}a{} = :v", "foo(".repeat(past), ")".repeat(past)),
+            "Invalid ConditionExpression: Invalid function name; function: foo",
+        ),
+        (
+            "50,000 f calls in a condition",
+            condition,
+            format!("{}x{}", "f(".repeat(FAR), ")".repeat(FAR)),
+            "Invalid ConditionExpression: Invalid function name; function: f",
+        ),
+        (
+            "151 foo calls in a SET",
+            update,
+            format!("SET a = {}:v{}", "foo(".repeat(past), ")".repeat(past)),
+            UPDATE_NO_FOO,
+        ),
+        (
+            "50,000 foo calls in a SET",
+            update,
+            format!("SET qty = {}:v{}", "foo(".repeat(FAR), ")".repeat(FAR)),
+            UPDATE_NO_FOO,
+        ),
+        (
+            "151 size calls in a SET",
+            update,
+            format!("SET a = {}:v{}", "size(".repeat(past), ")".repeat(past)),
+            "Invalid UpdateExpression: The function is not allowed in an update expression; function: size",
+        ),
+    ];
+    for (what, parse, expr, expected) in rows {
+        assert_eq!(
+            message(on_small_stack(what, expr, parse)),
+            expected,
+            "{what}"
+        );
+    }
 }

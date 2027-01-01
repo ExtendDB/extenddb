@@ -13,6 +13,7 @@ REQ-TEST-002, REQ-TEST-003
 
 from __future__ import annotations
 
+import functools
 import os
 import ssl
 import sys
@@ -24,13 +25,17 @@ import boto3
 import pytest
 import urllib3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, SSLError
+from botocore.exceptions import BotoCoreError, ClientError, SSLError
+
+# tests/python imports its helpers from helpers.py and cannot import this
+# conftest, so this suite imports the one copy of the helper from there.
+from python.helpers import forge_shard_iterator  # noqa: F401
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-# The message of every refused point-in-time recovery request: a restore and
-# an enable are refused before authorization, because point-in-time recovery
-# is not in this release.
+# The message of every refused point-in-time recovery request, because
+# point-in-time recovery is not in this release: a restore is refused before
+# authorization, and an enable once its table is found.
 PITR_REFUSAL = "Point-in-time recovery is not supported by this storage backend"
 RESTORE_REFUSED = ("PointInTimeRecoveryUnavailableException", PITR_REFUSAL)
 ENABLE_REFUSED = ("ContinuousBackupsUnavailableException", PITR_REFUSAL)
@@ -133,6 +138,40 @@ def wait_for_active(client, table_name: str, timeout: float = 120.0) -> None:
     raise TimeoutError(f"Table {table_name} did not become ACTIVE within {timeout}s")
 
 
+REPEATED_NAME = "The KeySchema contains multiple key attributes with the same name"
+
+
+def refused(call) -> str:
+    """Run ``call``, which must be refused with HTTP 400 and a
+    ValidationException; return the message."""
+    with pytest.raises(ClientError) as ei:
+        call()
+    answer = ei.value.response
+    status = answer["ResponseMetadata"]["HTTPStatusCode"]
+    assert (status, answer["Error"]["Code"]) == (400, "ValidationException"), answer["Error"]
+    return answer["Error"]["Message"]
+
+
+def refused_create(client, table_name: str, **kwargs) -> str:
+    """CreateTable that must be refused with a ValidationException; returns
+    the message.
+
+    A table created by mistake is deleted afterwards, so a regression does not
+    leave it behind (the test then fails on the missing error). A table is
+    CREATING right after CreateTable and DeleteTable refuses a CREATING table,
+    so this waits for ACTIVE first. A table that is not ACTIVE within 120 s
+    stays: the wait gives up and the test still fails on the missing error.
+    """
+    try:
+        return refused(lambda: client.create_table(TableName=table_name, **kwargs))
+    finally:
+        try:
+            wait_for_active(client, table_name)
+            client.delete_table(TableName=table_name)
+        except (ClientError, TimeoutError):
+            pass
+
+
 def wait_for_gsi_items(paginate, expected: int, timeout: float = 15.0):
     """Poll a paginated GSI query/scan until it yields at least ``expected`` items.
 
@@ -155,6 +194,24 @@ def wait_for_gsi_items(paginate, expected: int, timeout: float = 15.0):
         time.sleep(interval)
         items = paginate()
     return items
+
+
+def _paginate(client, operation: str, max_pages: int = 100, **kwargs) -> list[dict]:
+    """Run a Scan or Query to exhaustion, returning the list of raw pages.
+
+    Bounded so a LastEvaluatedKey that fails to advance surfaces as a short
+    result instead of spinning forever.
+    """
+    pages: list[dict] = []
+    call = getattr(client, operation)
+    request = dict(kwargs)
+    for _ in range(max_pages):
+        resp = call(**request)
+        pages.append(resp)
+        if "LastEvaluatedKey" not in resp:
+            break
+        request["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return pages
 
 @pytest.fixture()
 def create_and_cleanup_table(dynamodb_client, unique_table_name):
@@ -189,14 +246,16 @@ def create_and_cleanup_table(dynamodb_client, unique_table_name):
             dynamodb_client.delete_table(TableName=name)
         except dynamodb_client.exceptions.ResourceNotFoundException:
             continue
-        except dynamodb_client.exceptions.ResourceInUseException:
+        except dynamodb_client.exceptions.ResourceInUseException as e:
             # Table may be UPDATING (e.g., billing mode switch). Wait for
-            # ACTIVE then retry the delete.
-            wait_for_active(dynamodb_client, name)
-            try:
-                dynamodb_client.delete_table(TableName=name)
-            except dynamodb_client.exceptions.ResourceNotFoundException:
-                continue
+            # ACTIVE then retry the delete. A table the test already deleted
+            # is refused too while DELETING; then only wait for it to go.
+            if "Table is being deleted" not in str(e):
+                wait_for_active(dynamodb_client, name)
+                try:
+                    dynamodb_client.delete_table(TableName=name)
+                except dynamodb_client.exceptions.ResourceNotFoundException:
+                    continue
         # Wait for the table to be fully removed.
         wait_for_deleted(dynamodb_client, name)
 def wait_for_deleted(client, table_name: str, timeout: float = 300.0) -> None:
@@ -232,8 +291,10 @@ def scoped_table(
         def my_table(dynamodb_client):
             with scoped_table(dynamodb_client) as name:
                 yield name
+
+    A `TableName` in `extra_kwargs` replaces the generated name.
     """
-    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    name = extra_kwargs.pop("TableName", f"extenddb-test-{uuid.uuid4().hex[:12]}")
     create_kwargs: dict = {
         "TableName": name,
         "AttributeDefinitions": attribute_definitions or [
@@ -302,6 +363,45 @@ def call_with_handshake_retry(fn, *args, attempts: int = 4, **kwargs):
                 raise
             sys.stdout.write(f"retrying after a TLS handshake failure: {e!r}\n")
             time.sleep(0.05 * (attempt + 1))
+
+
+class HandshakeRetryClient:
+    """Wraps a boto3 client so that each operation goes through
+    `call_with_handshake_retry`.
+
+    The client must be built with `retries={"total_max_attempts": 1, ...}`.
+    On a client that retries by itself, an earlier attempt can send the request
+    before a later handshake fails, and the retry here would send it again, so
+    the constructor refuses such a client.
+
+    Only an `SSLError` raised in a TLS handshake is retried. That includes an
+    EOF that ends the handshake (`UNEXPECTED_EOF_WHILE_READING`), because no
+    request bytes were sent. Every other error, and every error after the
+    request was sent, is raised at once. Attributes that are not callable (`exceptions`,
+    `meta`) pass through unchanged. `get_paginator` and `get_waiter` are
+    wrapped like an operation, but the paginator or waiter they return calls
+    the bare client, so its requests are not retried."""
+
+    def __init__(self, client, attempts: int = 4):
+        retries = client.meta.config.retries or {}
+        if retries.get("total_max_attempts") != 1:
+            raise ValueError(
+                "HandshakeRetryClient needs a client built with "
+                f'retries={{"total_max_attempts": 1}}, got {retries!r}'
+            )
+        self._client = client
+        self._attempts = attempts
+
+    def __getattr__(self, name):
+        # Called only for names not found on the wrapper. Without this check a
+        # copy or a pickle, which reads attributes before __init__ ran, would
+        # recurse on self._client.
+        if name == "_client" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+        return functools.partial(call_with_handshake_retry, attr, attempts=self._attempts)
 
 
 # Shared CLI/lifecycle fixture (used by lifecycle + GSI-queue integration tests).

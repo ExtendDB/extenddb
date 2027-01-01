@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 # Ensure tests/python/ is on the import path so test modules can import helpers.
 sys.path.insert(0, os.path.dirname(__file__))
@@ -26,6 +27,7 @@ import boto3
 import botocore.config
 import pytest
 import urllib3
+from botocore.exceptions import ClientError
 
 from helpers import (  # noqa: F401
     make_dynamodb_client,
@@ -156,10 +158,17 @@ def table_factory(dynamodb_client):
     yield _create
 
     for name in created:
-        try:
-            dynamodb_client.delete_table(TableName=name)
-        except Exception:
-            pass
+        # The service refuses DeleteTable for a few seconds after a TagResource.
+        for _ in range(10):
+            try:
+                dynamodb_client.delete_table(TableName=name)
+            except ClientError as exc:
+                if "Table tags are being updated" in str(exc):
+                    time.sleep(1)
+                    continue
+            except Exception:
+                pass
+            break
         try:
             wait_for_deleted(dynamodb_client, name)
         except Exception:

@@ -97,23 +97,23 @@ fn login_html(error: Option<&str>, listen_url: &str) -> String {
         "Login",
         r#"<nav><span class="brand">extenddb Console</span></nav>"#,
         &format!(
-            r#"<div style="max-width:400px;margin:3rem auto">
+            r#"<div class="con-box-login">
 <div class="card">
 <h1>Login</h1>
 {error_html}
 <form method="post" action="/console/login">
 <label for="username">Username</label>
-<input id="username" name="username" type="text" required style="width:100%"
+<input id="username" name="username" type="text" required class="con-w-full"
        placeholder="admin or account_id/user_name" autocomplete="username">
 <label for="password">Password</label>
-<input id="password" name="password" type="password" required style="width:100%"
+<input id="password" name="password" type="password" required class="con-w-full"
        autocomplete="current-password">
-<div style="margin-top:1rem">
-<button class="btn btn-primary" type="submit" style="width:100%">Sign in</button>
+<div class="con-mt-1">
+<button class="btn btn-primary con-w-full" type="submit">Sign in</button>
 </div>
 </form>
 </div>
-<p style="text-align:center;margin-top:1rem;font-size:0.85rem;color:#666">
+<p class="con-login-hint">
 Admin users: enter your admin username.<br>
 IAM users: enter <code>account_id/user_name</code>.
 </p>
