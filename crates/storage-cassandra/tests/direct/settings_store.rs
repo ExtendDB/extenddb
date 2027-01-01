@@ -7,9 +7,8 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::helpers::test_config;
+    use crate::helpers::{setup_engine, test_config};
     use extenddb_storage::management_store::SettingsStore;
-    use extenddb_storage_cassandra::CassandraEngine;
 
     #[tokio::test]
     async fn test_settings_store_direct() {
@@ -17,13 +16,7 @@ mod tests {
             return;
         }
         let config = test_config();
-
-        let region = "us-east-1";
-
-        // Create engine directly
-        let engine = CassandraEngine::new(&config, region)
-            .await
-            .expect("Failed to create engine");
+        let engine = setup_engine().await;
 
         // Create catalog store directly
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
@@ -64,9 +57,7 @@ mod tests {
             return;
         }
         let config = test_config();
-        let engine = CassandraEngine::new(&config, "us-east-1")
-            .await
-            .expect("Failed to create engine");
+        let engine = setup_engine().await;
 
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
 
