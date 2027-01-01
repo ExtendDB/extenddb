@@ -209,10 +209,17 @@ async fn concurrent_stale_hits_spawn_only_one_refresh() {
         async move {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
             // Call 2 is the refresh. The test releases it after all 16 stale
-            // hits have returned, so each of them finds it in flight. The
-            // bound fails the test if a stale hit waits for this call.
+            // hits have returned, so each of them finds it in flight. If a
+            // stale hit waits for this call, the release never comes: after
+            // 5 s the assert ends the refresh with no count, and
+            // wait_for_refresh fails the test.
             if n == 2 {
-                let _ = tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(5), release.notified())
+                        .await
+                        .is_ok(),
+                    "a stale hit waited for the refresh"
+                );
             }
             Ok::<_, &'static str>(Some(format!("n={n}")))
         }
