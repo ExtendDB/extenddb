@@ -51,8 +51,10 @@ do, and the operator's log counts a documented condition among storage faults.
 Add `StorageError::Service(DynamoDbError)`, marked `#[error(transparent)]`,
 and make every engine function that maps a `StorageError` to a client error
 return it through one function, `create_table::service_err_to_dynamo`:
-unchanged, and without the fault log line. That function applies the one rule
-the engine keeps for the payload. A `ConditionalCheckFailedException` loses its
+unchanged, and without the fault log line. The create-backup mapping changes a
+backend's `ResourceNotFoundException` to `TableNotFoundException`, its answer
+for a missing table (below). `service_err_to_dynamo` applies the one rule the
+engine keeps for the payload. A `ConditionalCheckFailedException` loses its
 item, as the engine's own `ConditionFailed` does on the generic path, and only
 the conditional check mapping returns the item, to a request that set
 `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`.
