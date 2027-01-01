@@ -12717,13 +12717,25 @@ async fn pass(gate: Option<&tokio::sync::Semaphore>) {
     }
 }
 
-/// The settings the job tests run with: small files, a short heartbeat.
+/// The settings the job tests run with: the configuration's defaults. A job
+/// stops as a lost claim, with no catalog write, when its last confirmed
+/// beat is more than two heartbeat periods old at a check (before each put,
+/// and before each file's load in a restore). With a 50 ms period, a test
+/// whose thread a loaded host holds for more than 100 ms can stop its job
+/// that way (#2707, #2822); with the default 15 s period the rule is at
+/// 30 s, the bound of [`wait_for_jobs`]. The tests of the heartbeat itself
+/// take [`beat_settings`].
 fn job_settings() -> JobSettings {
+    JobSettings::default()
+}
+
+/// [`job_settings`] with a 50 ms heartbeat, for the tests that need beats
+/// within their run: a beat's answer or count, the metric a beat records, a
+/// stopped timer.
+fn beat_settings() -> JobSettings {
     JobSettings {
-        data_file_target_bytes: 64 * 1024 * 1024,
         heartbeat_interval: Duration::from_millis(50),
-        stale_job_after: Duration::from_secs(300),
-        failed_row_retention: Duration::from_secs(7 * 24 * 3600),
+        ..job_settings()
     }
 }
 
@@ -12732,6 +12744,11 @@ fn job_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
     runtime_on(mem, store())
         .with_job_settings(job_settings())
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+}
+
+/// [`job_runtime`] with [`beat_settings`].
+fn beat_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
+    job_runtime(mem).with_job_settings(beat_settings())
 }
 
 /// CreateBackup of `Music` through `runtime`.
@@ -12875,7 +12892,7 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
     );
     drop(_held);
 
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let details = create_music_backup(&fake, &runtime).await.unwrap();
     assert_eq!(details.backup_status, "CREATING");
     assert_eq!(details.backup_type, "USER");
@@ -12907,7 +12924,7 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
 
     // Three heartbeat periods inside the stream, so the timer beats before
     // the job ends.
-    tokio::time::sleep(3 * job_settings().heartbeat_interval).await;
+    tokio::time::sleep(3 * beat_settings().heartbeat_interval).await;
     gate.add_permits(items.len());
     wait_for_jobs(&runtime).await;
     assert_eq!(runtime.free_slots(), 4, "the job freed its slot");
@@ -13550,7 +13567,7 @@ async fn a_lost_or_stalled_heartbeat_stops_the_job_with_no_put() {
         let fake = Arc::new(Fake::default());
         let gate = closed_gate();
         snapshot_fixture(&fake, &music_table(), songs(3), true, Some(gate));
-        let runtime = job_runtime(&mem);
+        let runtime = beat_runtime(&mem);
         let details = create_music_backup(&fake, &runtime).await.unwrap();
         // The job waits on its stream (the encoder is a blocking task, so
         // the clock runs: a paused clock would not advance behind it); the
@@ -16075,7 +16092,7 @@ async fn a_download_exhausting_the_retry_bound_fails_the_restore() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, usize::MAX);
     restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
@@ -16412,7 +16429,7 @@ async fn a_lost_heartbeat_stops_the_restore_with_no_catalog_write_and_no_table_a
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -16462,7 +16479,7 @@ async fn a_loss_raised_inside_a_step_is_named_by_the_next_check() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let count_gate = closed_gate();
     *fake.count_gate.lock().unwrap() = Some(Arc::clone(&count_gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17666,9 +17683,9 @@ async fn a_slow_registration_does_not_end_the_job_at_its_first_check() {
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.claim_restore_delay.lock().unwrap() = Some(4 * period);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap();
@@ -17704,9 +17721,9 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.registration_heartbeat_age.lock().unwrap() = Some(3.0 * period.as_secs_f64() + 10.0);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17741,7 +17758,7 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         true,
     );
     *fake.heartbeat_answer.lock().unwrap() = HeartbeatAnswer::Lost;
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let err = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap_err();
@@ -17832,7 +17849,7 @@ async fn the_request_stops_waiting_at_the_registration_bound_and_the_task_goes_o
 #[tokio::test]
 async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     // (the target's name, the bulk_load the job is held in, the reason the
     // next check names, the bulk_loads and counts made)
     let cells: [(&str, usize, &str, usize, usize); 3] = [
@@ -17869,7 +17886,7 @@ async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
             &[songs_from(0, 2), songs_from(2, 2)],
             true,
         );
-        let runtime = job_runtime(&mem);
+        let runtime = beat_runtime(&mem);
         let gate = Arc::new(tokio::sync::Semaphore::new(held_in.saturating_sub(1)));
         let count_gate = closed_gate();
         if held_in > 0 {
@@ -18224,7 +18241,7 @@ async fn the_download_retry_bound_is_the_jobs_not_each_files() {
 #[tokio::test(start_paused = true)]
 async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
     seed_manifest_backup(
@@ -18235,7 +18252,7 @@ async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() 
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, 1);
     restore_on(
         &fake,
@@ -18824,7 +18841,7 @@ async fn wait_for_items_seen(fake: &Fake, n: usize) {
 #[tokio::test]
 async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     let per_chunk = restore::load::LOAD_CHUNK_ITEMS;
     let total = 6 * per_chunk;
     let mem = Arc::new(MemStore::default());
@@ -18837,7 +18854,7 @@ async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason
         &[songs_from(0, total)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let item_gate = Arc::new(tokio::sync::Semaphore::new(per_chunk + 1));
     *fake.bulk_load_item_gate.lock().unwrap() = Some(Arc::clone(&item_gate));
     restore_on(
@@ -19270,8 +19287,8 @@ async fn a_resumes_first_beat_is_the_takeovers_return() {
         fake.bulk_loads.lock().unwrap().clear();
         mem.gets.lock().unwrap().clear();
         *fake.read_restore_job_delay.lock().unwrap() =
-            Some(job_settings().heartbeat_interval * periods);
-        let runtime = job_runtime(&mem);
+            Some(beat_settings().heartbeat_interval * periods);
+        let runtime = beat_runtime(&mem);
         let report = cycle_on(&fake, &runtime).await;
         assert_eq!(report.manifest_restores_resumed, ["MusicRestored"]);
         wait_for_jobs(&runtime).await;
