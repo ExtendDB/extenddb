@@ -89,6 +89,9 @@ pub async fn handle_scan(
         has_filter_expr,
         &[],
     )?;
+    // A null name comes after the parameter and value checks (see
+    // `refuse_deferred_names`).
+    extenddb_core::serde_helpers::refuse_deferred_names(input.expression_attribute_names.as_ref())?;
 
     // ConditionalOperator requires a ScanFilter with two or more conditions.
     extenddb_core::validation::validate_conditional_operator_usage(
@@ -245,27 +248,7 @@ pub async fn handle_scan(
     // 2026-10-27: an undefined filter value is reported ahead of a Segment
     // with no TotalSegments, which is reported ahead of a missing table).
     // DynamoDB returns a different message per direction.
-    match (input.segment, input.total_segments) {
-        (Some(_), None) => {
-            return Err(DynamoDbError::ValidationException(
-                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
-                    .to_owned(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(DynamoDbError::ValidationException(
-                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
-                    .to_owned(),
-            ));
-        }
-        (Some(seg), Some(total)) if seg >= total => {
-            return Err(DynamoDbError::ValidationException(format!(
-                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
-                 Segment: {seg} is not less than TotalSegments: {total}"
-            )));
-        }
-        _ => {}
-    }
+    check_segment_pairing(input.segment, input.total_segments)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
@@ -514,4 +497,33 @@ pub async fn handle_scan(
             ..Default::default()
         },
     })
+}
+
+/// The `Segment` and `TotalSegments` pairing and range of a `Scan`.
+pub(crate) fn check_segment_pairing(
+    segment: Option<i64>,
+    total_segments: Option<i64>,
+) -> Result<(), DynamoDbError> {
+    match (segment, total_segments) {
+        (Some(_), None) => {
+            return Err(DynamoDbError::ValidationException(
+                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
+                    .to_owned(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(DynamoDbError::ValidationException(
+                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
+                    .to_owned(),
+            ));
+        }
+        (Some(seg), Some(total)) if seg >= total => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
+                 Segment: {seg} is not less than TotalSegments: {total}"
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
 }

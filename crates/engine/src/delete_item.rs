@@ -50,6 +50,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
+    let null_name_values = crate::expression_helpers::null_names::null_name_values(&body);
     let input: DeleteItemInput = crate::read_single_item_write(body, &["Key"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
@@ -86,6 +87,13 @@ pub async fn handle_delete_item(
     // the other expression checks (measured 2026-10-27 and 2026-12-14). A
     // value of 32 wrappers is checked after a condition path into a key
     // attribute.
+    // A null name's keys come ahead of the values (see
+    // `refuse_deferred_name_keys`).
+    crate::expression_helpers::null_names::refuse_null_name_faults(
+        input.expression_attribute_names.as_ref(),
+        has_condition,
+        null_name_values.as_ref(),
+    )?;
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // Values over the size limit come next (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -114,6 +122,9 @@ pub async fn handle_delete_item(
             .map_or(0, std::collections::HashMap::len),
     )
     .map_err(single_item_write_prefix)?;
+    // A null name comes after the parameter and value checks (see
+    // `refuse_deferred_names`).
+    extenddb_core::serde_helpers::refuse_deferred_names(input.expression_attribute_names.as_ref())?;
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),

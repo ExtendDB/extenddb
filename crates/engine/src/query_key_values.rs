@@ -44,8 +44,10 @@ mod condition_values;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
-use unreadable::has_null_name;
-pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+pub(crate) use unreadable::{
+    has_null_name, readable_for_shape_check, refuse_value_fault, unreadable,
+    unreadable_value_checks,
+};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -386,9 +388,9 @@ fn validate_no_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
 /// The checks the `ExpressionAttributeNames` deserializer makes, on the raw
 /// body: an empty map, a key that is not `#` and a name, a key over 255 bytes,
 /// and an empty name, with the deserializer's text. A map or name of another
-/// JSON type is a shape fault, which this leaves to the shape fault check, and
-/// a null name is left to the handler's deserializer (see
-/// [`shape_fault_first`]).
+/// JSON type is a shape fault, which this leaves to the shape fault check
+/// (see [`shape_fault_first`]). A map with a null name passes here; `Query`
+/// and `Scan` send a body with one to [`unreadable_value_checks`].
 ///
 /// # Errors
 ///

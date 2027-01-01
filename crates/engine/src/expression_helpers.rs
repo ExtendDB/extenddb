@@ -21,6 +21,7 @@ use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttribut
 use crate::expected::desugar_expected;
 
 pub(crate) mod empty;
+pub(crate) mod null_names;
 
 /// Tokenize an expression and optionally validate reserved keywords.
 pub fn tokenize_expression(

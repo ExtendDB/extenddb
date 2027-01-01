@@ -77,6 +77,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
+    let null_name_values = crate::expression_helpers::null_names::null_name_values(&body);
     let input: UpdateItemInput = crate::read_single_item_write(body, &["Key", "AttributeUpdates"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
@@ -162,6 +163,13 @@ pub(crate) async fn handle_update_item_with(
     // the expressions, the undefined and unused names and values, and the
     // table lookup (measured 2026-11-23 on a table that does not exist, and
     // 2026-12-14 for the nesting).
+    // A null name's keys come ahead of the values (see
+    // `refuse_deferred_name_keys`).
+    crate::expression_helpers::null_names::refuse_null_name_faults(
+        input.expression_attribute_names.as_ref(),
+        has_update_expr || has_condition,
+        null_name_values.as_ref(),
+    )?;
     extenddb_core::validation::number::operations::update_item_values(&input)?;
 
     // Values over the size limit come next, ahead of an empty
@@ -198,6 +206,9 @@ pub(crate) async fn handle_update_item_with(
         input.expected.as_ref().map_or(0, HashMap::len),
     )
     .map_err(single_item_write_prefix)?;
+    // A null name comes after the parameter and value checks (see
+    // `refuse_deferred_names`).
+    extenddb_core::serde_helpers::refuse_deferred_names(input.expression_attribute_names.as_ref())?;
 
     // An `AttributeUpdates` value nested past the limit comes ahead of an
     // `Expected` field fault and of the table lookup (measured 2026-12-31: a

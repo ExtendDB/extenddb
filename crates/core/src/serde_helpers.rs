@@ -21,6 +21,10 @@ use crate::types::{
     AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE, decode_padded_base64,
 };
 
+mod deferred_names;
+
+pub use deferred_names::{read_deferring_names, refuse_deferred_name_keys, refuse_deferred_names};
+
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
 const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
 
@@ -61,7 +65,8 @@ pub(crate) fn validate_placeholder_key(
 enum MapKind {
     /// `ExpressionAttributeNames`. A name that is not a string is refused
     /// first, and an empty name ahead of a malformed key. A JSON null is
-    /// neither: an empty name beside it is refused.
+    /// neither: it defers the key and name checks to
+    /// [`refuse_deferred_names`].
     Names,
     /// `ExpressionAttributeValues`. A value the attribute value model cannot
     /// read is refused first, and so is a value with an unpadded `B` that the
@@ -90,7 +95,8 @@ enum MapKind {
 /// the other fault's, where the service gives its base64 text (#2173).
 ///
 /// Then come the keys and the values, the values first in
-/// `ExpressionAttributeNames`. Both are visited in the order a Java `HashMap`
+/// `ExpressionAttributeNames`. A names map with a null name skips both here
+/// (see [`refuse_deferred_names`]). Both are visited in the order a Java `HashMap`
 /// of the map yields them (see [`crate::map_order::hash_map_order`]). The
 /// service checks the values of `ExpressionAttributeValues` in that order.
 /// For the keys and the names the order is `ExtendDB`'s choice.
@@ -119,6 +125,24 @@ where
         convert(value.clone()).map_err(de::Error::custom)?;
     }
     let members = crate::map_order::hash_map_order(raw);
+    // A null name defers the key and name checks of the map; see
+    // `refuse_deferred_names` and `read_deferring_names`.
+    if kind == MapKind::Names
+        && (deferred_names::defers_names() || members.iter().any(|(_, value)| value.is_null()))
+    {
+        return members
+            .into_iter()
+            .map(|(key, value)| {
+                let value = if value.is_null() {
+                    Value::from("")
+                } else {
+                    value
+                };
+                Ok((key, convert(value).map_err(de::Error::custom)?))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some);
+    }
     if kind == MapKind::Names {
         for (key, value) in &members {
             check_value(key, value).map_err(de::Error::custom)?;
@@ -764,6 +788,66 @@ mod tests {
         );
     }
 
+    /// A map with a JSON null name is read with each null as an empty name,
+    /// and its key and name checks wait for `refuse_deferred_names`: the keys
+    /// first, then the empty and null names, each in the map's order
+    /// (measured 2026-12-29 on GetItem, two sends each).
+    #[test]
+    fn names_null_value_defers_the_map_checks() {
+        let empty = |key: &str| {
+            format!(
+                "ExpressionAttributeNames contains invalid value: Empty attribute name for key {key}"
+            )
+        };
+        let key_fault =
+            r##"ExpressionAttributeNames contains invalid key: Syntax error; key: "b""##;
+        let thirteen = r##"{"#n00":"x","#n01":"x","#n02":"x","#n03":null,"#n04":"x","#n05":"x","#n06":"x","#n07":null,"#n08":"x","#n09":"","#n10":"x","#n11":null,"#n12":"x"}"##;
+        let rows = [
+            (r##"{"#a":null}"##, empty("#a")),
+            (r##"{"#a":null,"#b":null}"##, empty("#a")),
+            (r##"{"#a":null,"#b":""}"##, empty("#a")),
+            (r##"{"#a":"","#b":null}"##, empty("#a")),
+            (r##"{"#c":"","#b":null}"##, empty("#c")),
+            (r##"{"#b":null,"#c":""}"##, empty("#c")),
+            (r##"{"#p":null,"#q":"","#r":null,"#s":""}"##, empty("#s")),
+            (r##"{"#p":"","#q":null,"#r":"","#s":null}"##, empty("#s")),
+            (thirteen, empty("#n07")),
+            (r##"{"#a":null,"b":"x"}"##, key_fault.to_owned()),
+            (r##"{"#a":"","#c":null,"b":"x"}"##, key_fault.to_owned()),
+            (r##"{"#a":"","#b":null,"b":"x"}"##, key_fault.to_owned()),
+            (r##"{" #a":null}"##, empty(" #a")),
+            (r##"{"#a ":"x","#c":null}"##, empty("#c")),
+            (
+                r##"{"#a\u000b":null}"##,
+                "ExpressionAttributeNames contains invalid key: Syntax error; key: \"#a\u{b}\""
+                    .to_owned(),
+            ),
+            (
+                r##"{"#a":"","":"x","#c":null}"##,
+                "ExpressionAttributeNames contains invalid key: The expression attribute map \
+                 contains an empty key;"
+                    .to_owned(),
+            ),
+        ];
+        for (members, refusal) in rows {
+            let read: TestNames = serde_json::from_str(&format!("{{\"names\":{members}}}"))
+                .unwrap_or_else(|e| panic!("{members}: {e}"));
+            match refuse_deferred_names(read.names.as_ref()) {
+                Err(crate::error::DynamoDbError::ValidationException(msg)) => {
+                    assert_eq!(msg, refusal, "{members}");
+                }
+                other => panic!("{members}: {other:?}"),
+            }
+        }
+        // Without a null the deserializer refuses the empty name itself.
+        let msg = names_err(r##"{"names":{"#a":"","b":"x"}}"##);
+        assert!(msg.starts_with(&empty("#a")), "{msg}");
+        let read: TestNames = serde_json::from_str(r##"{"names":{"#a":"x"}}"##).unwrap();
+        assert!(refuse_deferred_names(read.names.as_ref()).is_ok());
+        let msg = names_err(r##"{"names":{"#a":null,"#b":5}}"##);
+        assert!(!msg.contains("Empty attribute name"), "{msg}");
+    }
+
     #[test]
     fn names_non_string_value_is_type_error_not_empty() {
         // Non-string value: type error (SerializationException), not "Empty attribute name".
@@ -870,9 +954,9 @@ mod tests {
                 r#"":b":{"S":5}"#,
                 s_number,
             ),
-            // A JSON null is not a value of the wrong type.
+            // A JSON null is not a value of the wrong type. A null name
+            // defers the checks (see `names_null_value_defers_the_map_checks`).
             ("values", r#"":b":{}"#, r#"":a":null"#, empty_value(":b")),
-            ("names", r##""#c":"""##, r##""#b":null"##, empty_name("#c")),
         ];
         for (map, first, second, refusal) in rows {
             for members in [format!("{first},{second}"), format!("{second},{first}")] {

@@ -55,7 +55,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::query_key_values::{
-    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, non_empty, present,
+    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, has_null_name, non_empty, present,
     readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
     unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
 };
@@ -90,10 +90,17 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix, true);
+    // A null name takes the same order (measured 2026-12-29, each body
+    // twice: beside `{"#a": null}`, `Select: "BAD"` answers the `Select`
+    // text, `{"N": "bob"}` the values form of the number text, and with
+    // `"b": "x"` in the names map, the key `b` ahead of the number).
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            validate_table_arn_and_parameter_mix,
+            true,
+        );
     }
 
     validate_ranges(body)?;
@@ -148,9 +155,28 @@ fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
 
 /// The checks `unreadable_value_checks` makes after the enums: the table ARN,
 /// then the parameter mix.
+/// Beside a null name, a names map with no expression comes next (measured
+/// 2026-12-29: `{"#a": null}` alone answers the "only" text).
 fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
     validate_table_arn(body)?;
-    validate_parameter_mix(body)
+    validate_parameter_mix(body)?;
+    if has_null_name(body)
+        && !present(body, "FilterExpression")
+        && !present(body, "ProjectionExpression")
+    {
+        return Err(DynamoDbError::ValidationException(
+            "ExpressionAttributeNames can only be specified when using expressions".to_owned(),
+        ));
+    }
+    // Beside a null name the pairing comes ahead of the names and values
+    // checks (measured 2026-12-29, each body twice: ahead of a bad key, a
+    // bad number and an undefined placeholder, after the mix, the table ARN
+    // length and the enums).
+    if has_null_name(body) {
+        let get = |name| body.get(name).and_then(Value::as_i64);
+        crate::scan::check_segment_pairing(get("Segment"), get("TotalSegments"))?;
+    }
+    Ok(())
 }
 
 /// The expression and non-expression parameter mix check.

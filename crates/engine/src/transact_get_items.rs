@@ -52,7 +52,11 @@ pub(crate) async fn transact_get(
     ctx: &OperationContext,
     select: &[Option<Projection>],
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactGetItemsInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    let input: TransactGetItemsInput = extenddb_core::serde_helpers::read_deferring_names(
+        crate::expression_helpers::null_names::transact_has_null_name(&body),
+        || crate::read_body(body),
+    )
+    .map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
@@ -70,6 +74,11 @@ pub(crate) async fn transact_get(
     let mut key_path_roots: Vec<Vec<String>> = Vec::with_capacity(input.transact_items.len());
     for tgi in &input.transact_items {
         if let Some(ref proj_str) = tgi.get.projection_expression {
+            // A null name in an item with no expression is not read (see
+            // `refuse_deferred_names`).
+            extenddb_core::serde_helpers::refuse_deferred_names(
+                tgi.get.expression_attribute_names.as_ref(),
+            )?;
             let maps = build_expression_maps(tgi.get.expression_attribute_names.as_ref(), None);
             let (projection, list_index) =
                 crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;

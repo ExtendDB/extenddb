@@ -261,6 +261,32 @@ pub(crate) fn unreadable_value_checks(
     // orders, as do four other bodies with the set fault in `:a` and bob in
     // `:b`.
     let null_name = has_null_name(body);
+    refuse_value_fault(values, null_name)?;
+    if !null_name {
+        return validate_names(body);
+    }
+    // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
+    // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
+    // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
+    // as a name keeps the empty name text, as on `main`. A start key with an
+    // unknown type descriptor passes here, and the handler answers the
+    // invalid start key text, as the service does (measured 2026-12-29 with
+    // `{"pk": {"Q": "x"}}`, each body twice, in either member order).
+    match start_key_fault(body) {
+        Some(fault @ DynamoDbError::ValidationException(_)) => Err(fault),
+        Some(_) => Ok(()),
+        None => empty_name_fault(body),
+    }
+}
+
+/// The first fault in `values` in the order of [`unreadable_value_checks`],
+/// as `ExpressionAttributeValues contains invalid value: <reason> for key
+/// <placeholder>`. `null_name` is whether `ExpressionAttributeNames` holds a
+/// null name.
+pub(crate) fn refuse_value_fault(
+    values: &Map<String, Value>,
+    null_name: bool,
+) -> Result<(), DynamoDbError> {
     let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = hash_map_order(values)
         .into_iter()
         .partition(|(_, value)| unreadable(value));
@@ -282,21 +308,7 @@ pub(crate) fn unreadable_value_checks(
             fault.reason()
         )));
     }
-    if !null_name {
-        return validate_names(body);
-    }
-    // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
-    // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
-    // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
-    // as a name keeps the empty name text, as on `main`. A start key with an
-    // unknown type descriptor is left to the handler's deserializer, which
-    // answers its `SerializationException` as it did on `main` (not measured
-    // on DynamoDB).
-    match start_key_fault(body) {
-        Some(fault @ DynamoDbError::ValidationException(_)) => Err(fault),
-        Some(_) => Ok(()),
-        None => empty_name_fault(body),
-    }
+    Ok(())
 }
 
 /// The deserializer's fault for the `ExclusiveStartKey` of
@@ -315,7 +327,7 @@ fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
 }
 
 /// Whether `ExpressionAttributeNames` holds a null name.
-pub(super) fn has_null_name(body: &Value) -> bool {
+pub(crate) fn has_null_name(body: &Value) -> bool {
     empty_names(body).any(|(_, name)| name.is_null())
 }
 
