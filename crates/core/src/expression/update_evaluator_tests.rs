@@ -722,28 +722,38 @@ fn set_intermediate_map_path_missing_fails() {
 
 /// A SET path through a list index past the end of the list, with more path
 /// elements after the index, is invalid for update, as a path through a
-/// missing map key is. So is a path through an element that an earlier SET
-/// clause of the update appends. `k` is `[4, 5]`, `e` is `[]`, `m` is
-/// `{x: 1}`, the item has no `zz`, and `:m` is `{}` (measured 2026-11-20,
-/// 2026-12-13 for `k[2]` and `e[0]`, and 2026-12-18 for two clauses,
-/// us-east-1, `UpdateItem`, each request twice). The ADD form is in
+/// missing map key is. So is a path through an element that another SET
+/// clause of the update appends, and the item is unchanged. `k` is `[4, 5]`,
+/// `e` is `[]`, `m` is `{x: 1}`, `n` is `[{k: [4, 5]}]`, `q` is
+/// `{k: [4, 5]}`, the item has no `zz`, `:m` is `{}` and `:L` is `[p]`
+/// (measured 2026-11-20, 2026-12-13 for `k[2]` and `e[0]`, 2026-12-18 for
+/// two clauses, and 2027-01-01 for `zz`, `n` and `q`, us-east-1,
+/// `UpdateItem`, each request twice). The ADD form is in
 /// `update_add_parent_tests.rs`.
 #[test]
 fn a_path_through_a_list_index_past_the_end() {
     const INVALID: &str =
         "The document path provided in the update expression is invalid for update";
     let n = |v: &str| AttributeValue::N(v.to_owned());
+    let k = || AttributeValue::L(vec![n("4"), n("5")]);
+    let holds_k = || AttributeValue::M(BTreeMap::from([("k".to_owned(), k())]));
     let stored = BTreeMap::from([
-        ("k".to_owned(), AttributeValue::L(vec![n("4"), n("5")])),
+        ("k".to_owned(), k()),
         ("e".to_owned(), AttributeValue::L(Vec::new())),
         (
             "m".to_owned(),
             AttributeValue::M(BTreeMap::from([("x".to_owned(), n("1"))])),
         ),
+        ("n".to_owned(), AttributeValue::L(vec![holds_k()])),
+        ("q".to_owned(), holds_k()),
     ]);
     let values = HashMap::from([
         ("v".to_owned(), n("1")),
         ("m".to_owned(), AttributeValue::M(BTreeMap::new())),
+        (
+            "L".to_owned(),
+            AttributeValue::L(vec![AttributeValue::S("p".to_owned())]),
+        ),
     ]);
     let refused = |expression: &str| {
         let mut item = stored.clone();
@@ -761,19 +771,30 @@ fn a_path_through_a_list_index_past_the_end() {
         "SET e[0].x = :v",
         "SET m.q.x = :v",
         "SET k[2].x = :v, k[5] = :m",
-    ] {
-        assert_eq!(refused(expression), stored, "`{expression}`");
-    }
-    // The first clause appends to the item before the second one fails, and
-    // the caller drops the item of a failed update.
-    for expression in [
         "SET k[5] = :m, k[2].x = :v",
         "SET k[3] = :m, k[2].x = :v",
         "SET e[5] = :m, e[0].x = :v",
         "SET k[5] = :m, k[2].x = zz",
+        "SET k[3] = :m, k[2].x = zz",
+        "SET k[5] = :L, k[2][0] = zz",
+        "SET k[5] = :m, k[3].x = zz",
+        "SET k[5] = :m, k[2].x.y = zz",
+        "SET n[0].k[5] = :m, n[0].k[2].x = zz",
+        "SET q.k[5] = :m, q.k[2].x = zz",
+        "SET k[5].x = zz",
+        "SET k[2].x = zz, k[5] = :m",
     ] {
-        refused(expression);
+        assert_eq!(refused(expression), stored, "`{expression}`");
     }
+    // The value of an appending clause is read before the path of a later
+    // clause is checked.
+    let expression = "SET k[5] = zz, k[2].x = :v";
+    let result = apply(expression, &mut stored.clone(), HashMap::new(), values);
+    assert!(
+        matches!(&result, Err(DynamoDbError::ValidationException(m))
+            if m == "The provided expression refers to an attribute that does not exist in the item"),
+        "`{expression}`: {result:?}"
+    );
 }
 
 #[test]

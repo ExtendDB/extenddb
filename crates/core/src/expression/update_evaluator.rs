@@ -158,7 +158,14 @@ fn apply_set(
     let UpdateAction::Set { path, value } = action else {
         return Ok(());
     };
-    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    // A path through a list index past the end of the list in `snapshot` is
+    // refused before its value is read, also when another SET appends there:
+    // `SET k[5] = :m, k[2].x = zz` on `k = [4, 5]` (measured 2027-01-01).
+    for len in 1..path.len() {
+        if index_past_the_end(&path[..len], snapshot, maps)?.is_some() {
+            return Err(add_path_invalid());
+        }
+    }
     let resolved_value = evaluate_set_value(value, snapshot, maps, each_first)?;
     set_path(item, path, resolved_value, maps)
 }
