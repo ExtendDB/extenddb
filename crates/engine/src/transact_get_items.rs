@@ -52,12 +52,11 @@ pub(crate) async fn transact_get(
     ctx: &OperationContext,
     select: &[Option<Projection>],
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactGetItemsInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: TransactGetItemsInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
-    request_limits::check_transact_count(input.transact_items.len(), "TransactGetItem")?;
+    request_limits::check_transact_count(input.transact_items.len())?;
 
     // Validation runs in the order the service applies it, each phase over
     // every item before the next phase starts: projection grammar, alias

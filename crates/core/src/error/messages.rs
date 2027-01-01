@@ -40,10 +40,16 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 
 /// The service's answer to a `StreamArn` that is not a stream ARN of the
 /// right shape (`DescribeStream` and `GetShardIterator`, measured 2026-10-23,
-/// us-east-1), and to a `GetShardIterator` whose `StreamArn` is absent, null
-/// or empty (measured 2026-11-23). The server checks the shape before
-/// authorization; the `GetShardIterator` handler checks the presence.
+/// us-east-1), and to a `DescribeStream` or `GetShardIterator` whose
+/// `StreamArn` is absent, null or empty (measured 2026-11-23 and 2026-12-18).
+/// The server checks the shape before authorization; the handlers check the
+/// presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
+
+/// The service's answer to a `GetRecords` whose `ShardIterator` is absent or
+/// null (measured 2026-12-18, us-east-1). An empty one is `Invalid
+/// ShardIterator`.
+pub const MISSING_SHARD_ITERATOR: &str = "Invalid ShardIterator: Missing ShardIterator";
 
 /// The sentence that starts, or is, the service's refusal of a Query or Scan
 /// `ExclusiveStartKey`.
@@ -111,6 +117,10 @@ pub enum ErrorMessageKey {
     /// `UpdateTable` during the window, and 2026-11-30 for a second
     /// `DeleteTable`.
     TableBeingDeleted,
+    /// An `UpdateTable` or a second `CreateTable` of the name, refused because
+    /// `CreateTable` is still creating the table. Measured on the service
+    /// 2026-12-18, twice each.
+    TableBeingCreated,
     /// `DescribeTimeToLive` refused because the table is in the state
     /// `args[0]`, `DELETING` or `CREATING`. Measured on the service for
     /// `DELETING` on 2026-10-25 on three tables, every call inside the window,
@@ -158,6 +168,12 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         ErrorMessageKey::TableBeingDeleted => {
             format!(
                 "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
+        }
+        ErrorMessageKey::TableBeingCreated => {
+            format!(
+                "Attempt to change a resource which is still in use: Table is being created: {}",
                 args[0]
             )
         }

@@ -258,6 +258,15 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "16dd4bfdc4fafae7b772f2b9d43048923af5de798d06c963f6477064db595029",
+        fingerprint: None,
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -417,6 +426,10 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 "0015_table_class_updates.sql"
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "PostgreSQL stores tokens in a table with no TTL: the token check reads a token older \
+             than 10 minutes as absent and replaces it, and a worker deletes such tokens",
+        ),
     }
 }
 
@@ -448,7 +461,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::UniqueAccessKeyIds
         | MigrationId::EscapeControlChars
         | MigrationId::PrincipalCreationSeconds
-        | MigrationId::TableClassUpdates => RunsIn::Transaction,
+        | MigrationId::TableClassUpdates
+        | MigrationId::IdempotencyTokenTtl => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }

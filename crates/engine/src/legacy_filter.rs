@@ -94,8 +94,10 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
+    // The desugared names hold a `.`, which a request placeholder cannot, so no
+    // value of the request replaces one of them in the map the filter reads.
     let mut values = HashMap::new();
-    let pk_placeholder = "_kc_pk".to_owned();
+    let pk_placeholder = "kc.pk".to_owned();
     values.insert(
         pk_placeholder.clone(),
         hash_cond.attribute_value_list[0].clone(),
@@ -209,7 +211,7 @@ fn not_indexable() -> DynamoDbError {
 pub fn validate_key_conditions(
     conditions: &HashMap<String, Condition>,
 ) -> Result<(), DynamoDbError> {
-    validate_legacy_conditions(conditions)?;
+    validate_legacy_conditions(conditions, "keyConditions")?;
     if conditions
         .values()
         .any(|cond| NON_INDEXABLE.contains(&cond.comparison_operator.as_str()))
@@ -288,7 +290,7 @@ fn desugar_sk_condition(
     let path = vec![PathElement::Attribute(range_name.to_owned())];
     match cond.comparison_operator.as_str() {
         "EQ" | "LE" | "LT" | "GE" | "GT" => {
-            let placeholder = "_kc_sk".to_owned();
+            let placeholder = "kc.sk".to_owned();
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             let op = match cond.comparison_operator.as_str() {
                 "EQ" => CompareOp::Eq,
@@ -305,8 +307,8 @@ fn desugar_sk_condition(
             })
         }
         "BETWEEN" => {
-            let lo_placeholder = "_kc_sk_lo".to_owned();
-            let hi_placeholder = "_kc_sk_hi".to_owned();
+            let lo_placeholder = "kc.sk_lo".to_owned();
+            let hi_placeholder = "kc.sk_hi".to_owned();
             values.insert(lo_placeholder.clone(), cond.attribute_value_list[0].clone());
             values.insert(hi_placeholder.clone(), cond.attribute_value_list[1].clone());
             Ok(SortKeyCondition::Between {
@@ -316,7 +318,7 @@ fn desugar_sk_condition(
             })
         }
         "BEGINS_WITH" => {
-            let placeholder = "_kc_sk".to_owned();
+            let placeholder = "kc.sk".to_owned();
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             Ok(SortKeyCondition::BeginsWith {
                 path,
@@ -363,7 +365,7 @@ fn desugar_multipart_key_conditions(
                     "Query key condition must have exactly one value for EQ".to_owned(),
                 ));
             }
-            let placeholder = format!("_kc_eq{i}");
+            let placeholder = format!("kc.eq{i}");
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
             equalities.push((
                 vec![PathElement::Attribute(attr.clone())],
@@ -373,8 +375,8 @@ fn desugar_multipart_key_conditions(
             let mut own_values = HashMap::new();
             let sk = desugar_sk_condition(cond, attr, &mut own_values)?;
             // Rename this condition's placeholders so two non-equalities
-            // cannot collide on `_kc_sk`.
-            let sk = rename_placeholders(sk, &own_values, &format!("_kc_ne{i}_"), &mut values);
+            // cannot collide on `kc.sk`.
+            let sk = rename_placeholders(sk, &own_values, &format!("kc.ne{i}_"), &mut values);
             non_equalities.push((attr.clone(), sk));
         }
     }
@@ -492,6 +494,7 @@ fn rename_placeholders(
 pub fn desugar_filter(
     filter: &HashMap<String, Condition>,
     conditional_operator: ConditionalOperator,
+    field: &str,
 ) -> Result<(Expr, ExpressionMaps), DynamoDbError> {
     if filter.is_empty() {
         return Err(DynamoDbError::ValidationException(
@@ -508,7 +511,9 @@ pub fn desugar_filter(
 
     for (attr_name, cond) in sorted_entries {
         let path = Expr::Path(vec![PathElement::Attribute(attr_name.clone())]);
-        let expr = desugar_one_filter_condition(&path, cond, &mut value_map, &mut counter)?;
+        let member = format!("{field}.{attr_name}");
+        let expr =
+            desugar_one_filter_condition(&path, cond, &member, &mut value_map, &mut counter)?;
         conditions.push(expr);
     }
 
@@ -542,7 +547,10 @@ fn refuse(text: &str) -> Result<(), DynamoDbError> {
 ///    converted to a numeric value: <value>`, with those digits read, or the
 ///    overflow, underflow and 38-digit messages; no prefix; see
 ///    `condition_values`);
-/// 2. the operator is one of the thirteen (`Invalid comparison operator`);
+/// 2. the operator is one of the thirteen (`Value '<op>' at
+///    '<field>.<attribute>.member.comparisonOperator' failed to satisfy
+///    constraint: Member must satisfy enum value set: [...]`, with no
+///    `validation error detected` prefix, measured 2026-12-24);
 /// 3. the value count fits the operator: none for `NULL` and `NOT_NULL`, two
 ///    for `BETWEEN`, one or more for `IN`, one otherwise (`Invalid number of
 ///    argument(s) for the <op> ComparisonOperator`);
@@ -569,9 +577,10 @@ fn refuse(text: &str) -> Result<(), DynamoDbError> {
 pub fn validate_legacy_condition(
     operator: &str,
     values: &[AttributeValue],
+    member: &str,
 ) -> Result<(), DynamoDbError> {
     check_condition_numbers(values)?;
-    check_condition_operator(operator, values)
+    check_condition_operator(operator, values, member)
 }
 
 fn check_condition_numbers(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
@@ -585,6 +594,7 @@ fn check_condition_numbers(values: &[AttributeValue]) -> Result<(), DynamoDbErro
 fn check_condition_operator(
     operator: &str,
     values: &[AttributeValue],
+    member: &str,
 ) -> Result<(), DynamoDbError> {
     let count_ok = match operator {
         "NULL" | "NOT_NULL" => values.is_empty(),
@@ -593,7 +603,13 @@ fn check_condition_operator(
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "CONTAINS" | "NOT_CONTAINS" | "BEGINS_WITH" => {
             values.len() == 1
         }
-        _ => return refuse("Invalid comparison operator"),
+        _ => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Value '{operator}' at '{member}.member.comparisonOperator' failed to satisfy \
+                 constraint: {}",
+                crate::enum_constraint(crate::older_form::COMPARISON_OPERATORS)
+            )));
+        }
     };
     if !count_ok {
         return refuse(&format!(
@@ -665,12 +681,17 @@ pub fn validate_legacy_values(
 /// The first entry's error, in attribute name order.
 pub fn validate_legacy_conditions(
     conditions: &HashMap<String, Condition>,
+    field: &str,
 ) -> Result<(), DynamoDbError> {
     let mut names: Vec<&String> = conditions.keys().collect();
     names.sort();
     for name in names {
         let cond = &conditions[name];
-        validate_legacy_condition(&cond.comparison_operator, &cond.attribute_value_list)?;
+        validate_legacy_condition(
+            &cond.comparison_operator,
+            &cond.attribute_value_list,
+            &format!("{field}.{name}"),
+        )?;
     }
     Ok(())
 }
@@ -678,6 +699,7 @@ pub fn validate_legacy_conditions(
 fn desugar_one_filter_condition(
     path: &Expr,
     cond: &Condition,
+    member: &str,
     values: &mut HashMap<String, AttributeValue>,
     counter: &mut u32,
 ) -> Result<Expr, DynamoDbError> {
@@ -688,7 +710,11 @@ fn desugar_one_filter_condition(
         check_condition_numbers(std::slice::from_ref(value))?;
         extenddb_core::validation::validate_expression_value_nesting_depth(value)
     })?;
-    check_condition_operator(&cond.comparison_operator, &cond.attribute_value_list)?;
+    check_condition_operator(
+        &cond.comparison_operator,
+        &cond.attribute_value_list,
+        member,
+    )?;
     match cond.comparison_operator.as_str() {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
             let placeholder = format!("_f{counter}");

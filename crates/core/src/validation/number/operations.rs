@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Number checks for the keys, items and expression attribute values that the
-//! `PutItem` item check and the `UpdateItem` value checks do not cover, with
+//! `UpdateItem` value checks do not cover, with
 //! the text each operation answers.
 //!
 //! Every operation here reads a number as [`validate_and_normalize_number`]
@@ -130,6 +130,20 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
+/// Refuse values nested as deep as an item may not, with the prefix of the
+/// single-item writes. `UpdateItem` runs this on its `AttributeUpdates`
+/// values.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn single_write_values_nesting<'a>(
+    values: impl IntoIterator<Item = &'a AttributeValue>,
+) -> Result<(), DynamoDbError> {
+    crate::validation::validate_attribute_values_nesting_depth(values)
+        .map_err(|err| single_write(message(err)))
+}
+
 /// Refuse a `Value` or an `AttributeValueList` member of a legacy `Expected`
 /// map of `PutItem`, `DeleteItem` or `UpdateItem` holding a number the
 /// service cannot read, nested ones included.
@@ -190,21 +204,21 @@ pub fn condition_values(
 /// value nested too deep, ahead of the mixed-parameter check, the table lookup
 /// and the key schema checks (measured 2026-10-27).
 ///
-/// Numbers come before nesting depth, the order `validate_put_item` checks
-/// them in and so the order `PutItem` answered before this early check. The
-/// service reports whichever of the two comes first in the request body,
-/// which `Item` does not keep, on the two rows measured that answered the
-/// same on both sends; two other rows answered nesting on one send and the
-/// number on the other.
+/// Numbers come before nesting depth, the order `PutItem` answered before
+/// this early check. The service reports whichever of the two comes first in
+/// the request body, which `Item` does not keep, on the two rows measured
+/// that answered the same on both sends; two other rows answered nesting on
+/// one send and the number on the other.
 ///
-/// The message carries no prefix, as `PutItem`'s item errors already ship
-/// without one.
+/// A number fault answers with the prefix, and an empty `N` with the colon,
+/// at the top level and inside an `NS`, `L` or `M` (measured 2026-12-24,
+/// each request twice).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    crate::validation::validate_item_numbers(&input.item)?;
+    item_numbers(EmptyText::WithColon, &input.item).map_err(single_write)?;
     crate::validation::validate_item_nesting_depth(&input.item)
 }
 
