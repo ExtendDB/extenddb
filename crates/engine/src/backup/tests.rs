@@ -154,7 +154,7 @@ pub(crate) struct Fake {
     /// When set, `open_table_snapshot` fails with it (once).
     snapshot_error: Mutex<Option<StorageError>>,
     /// When set, `describe_table` fails with it (once).
-    describe_error: Mutex<Option<StorageError>>,
+    pub(crate) describe_error: Mutex<Option<StorageError>>,
     /// Snapshots opened, by table name.
     snapshots_opened: Mutex<Vec<String>>,
     /// What `describe_ttl` answers; disabled when unset.
