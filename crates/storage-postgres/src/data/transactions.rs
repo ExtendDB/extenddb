@@ -309,7 +309,9 @@ impl PostgresEngine {
         let mut needs_notify = false;
         for (op, (old_item, new_item)) in ops.iter().zip(op_items.iter()) {
             // ConditionCheck (and any op that touched no item) — no index changes.
-            if old_item.is_none() && new_item.is_none() {
+            if matches!(op, TransactWriteOp::ConditionCheck { .. })
+                || (old_item.is_none() && new_item.is_none())
+            {
                 continue;
             }
             let indexes = &table_indexes[transact_op_table_name(op)];
@@ -921,7 +923,7 @@ async fn execute_transact_write_op(
                 *return_values_on_ccf,
                 existing.as_ref(),
             )?;
-            Ok((None, None))
+            Ok((existing.clone(), existing))
         }
     }
 }

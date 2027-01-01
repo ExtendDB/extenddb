@@ -26,9 +26,10 @@ pub struct IdempotencyKey<'a> {
 }
 
 /// The images one `TransactWriteItems` member left behind, as `(old, new)`:
-/// the item before the member ran and the item after. A `ConditionCheck`, and
-/// a member that wrote nothing, report `(None, None)`. The engine rates the
-/// index writes of each member from these.
+/// the item before the member ran and the item after. A `ConditionCheck`
+/// leaves the item it checks as it was and reports it as both images. A
+/// member that found no item and wrote none reports `(None, None)`. The
+/// engine bills each member and rates its index writes from these.
 pub type TransactWriteImages = Vec<(Option<Item>, Option<Item>)>;
 
 /// A single get operation within a transactional read.

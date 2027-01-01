@@ -3192,7 +3192,7 @@ impl MongoEngine {
                     ));
                 }
 
-                Ok((None, None))
+                Ok((existing_item.clone(), existing_item))
             }
         }
     }

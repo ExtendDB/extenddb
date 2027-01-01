@@ -411,3 +411,17 @@ class TestGsiAsyncQueue:
         assert _gsi_pending_count(cli_env) == 0, (
             "pending GSI rows were left behind after the table was deleted"
         )
+
+    def test_condition_check_queues_no_row(self, cli_env):
+        """A transaction queues a row for its Put and none for its ConditionCheck."""
+        ddb = _init_serve(cli_env, 10000)  # the setting's maximum: the rows stay pending
+        table = _create_gsi_table(ddb)
+        ddb.put_item(TableName=table, Item={"pk": {"S": "a"}, "gpk": {"S": "g0"}})
+        assert _gsi_pending_count(cli_env) == 1, "the put was not queued"
+
+        ddb.transact_write_items(TransactItems=[
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": {"S": "a"}},
+                                "ConditionExpression": "attribute_exists(pk)"}},
+            {"Put": {"TableName": table, "Item": {"pk": {"S": "b"}, "gpk": {"S": "g1"}}}},
+        ])
+        assert _gsi_pending_count(cli_env) == 2, "the ConditionCheck queued a row"
