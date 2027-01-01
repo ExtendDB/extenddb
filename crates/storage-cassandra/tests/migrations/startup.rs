@@ -12,20 +12,20 @@
 //! registers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use extenddb_storage::hooks::ServingRegistrar;
 use extenddb_storage::management_store::{ManagementStore, SettingsStore};
 use extenddb_storage::migrations::{
-    CatalogMigrations, CatalogStatus, LedgerRow, MigrationError, MigrationId, Prepared, Startup,
-    StoreKind, Target, exit, prepare_to_serve,
+    CatalogMigrations, CatalogStatus, LedgerRow, MigrationBackend, MigrationError, MigrationId,
+    Prepared, Startup, StoreKind, StoreRef, Target, exit, prepare_to_serve,
 };
 use extenddb_storage_cassandra::CassandraCatalogStore;
 use extenddb_storage_cassandra::cassandra_util::CassandraSession;
 use extenddb_storage_cassandra::migrations::{
-    CassandraCatalogMigrations, LeaseTimes, MigrationLock, catalog_status, register_server,
-    run_baseline_unrecorded,
+    CassandraCatalogMigrations, CassandraMigrations, LeaseTimes, MigrationLock, catalog_status,
+    migrate_catalog_keyspace_through, register_server, run_baseline_unrecorded,
 };
 
 use super::{deployment, target_of};
@@ -338,4 +338,55 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
             version: MigrationId::LATEST.number()
         }
     );
+}
+
+/// Migration 1 on a legacy catalog creates the ledger, and a node lists a
+/// new table in `system_schema.tables` before it serves a `SELECT` on it.
+/// A server that reads the ledger meanwhile, as it does before it takes the
+/// lock, reads it once the node serves it (#3201). It used to stop on
+/// "table extenddb_migrations does not exist" or "Unknown CF". A read met
+/// that window in about 9 of 10 creations on an idle node, so the test
+/// creates three ledgers.
+#[tokio::test]
+async fn a_ledger_read_while_another_run_creates_the_ledger_reads_it_once_it_is_served() {
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let (session, reader) = (session().await, session().await);
+    for _ in 0..3 {
+        let (prefix, _drops) = new_prefix("start_ledger");
+        legacy_catalog(&session, &prefix).await;
+        let created = AtomicBool::new(false);
+        let migrations = CassandraMigrations::for_status(reader.clone(), &prefix);
+        let catalog = StoreRef {
+            kind: StoreKind::Catalog,
+            name: format!("{prefix}_catalog"),
+        };
+        let read = async {
+            let mut reads = 0_u32;
+            while !created.load(Ordering::SeqCst) {
+                migrations
+                    .read_ledger(&catalog)
+                    .await
+                    .unwrap_or_else(|e| panic!("read {reads}: {e}"));
+                reads += 1;
+            }
+            reads
+        };
+        let create = async {
+            let run = migrate_catalog_keyspace_through(
+                session.clone(),
+                &prefix,
+                "test",
+                TIMEOUT,
+                MigrationId::Baseline,
+            )
+            .await;
+            created.store(true, Ordering::SeqCst);
+            run
+        };
+        let (reads, run) = tokio::join!(read, create);
+        assert_eq!(run.expect("migration 1").applied.len(), 1);
+        assert!(reads > 0, "no read ran beside the run");
+    }
 }

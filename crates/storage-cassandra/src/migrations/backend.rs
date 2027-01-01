@@ -27,10 +27,10 @@ use extenddb_storage::migrations::{
     record_rows,
 };
 
-use super::agreement::{AGREEMENT_TIMEOUT, wait_for_agreement_with};
+use super::agreement::{AGREEMENT_TIMEOUT, POLL, wait_for_agreement_with};
 use super::connect::{
-    LOCKED_DDL_TIMEOUT, UNLOCKED_DDL_TIMEOUT, column, has_columns, nullable, replication_of, rows,
-    send, send_within, table_exists,
+    LOCKED_DDL_TIMEOUT, UNLOCKED_DDL_TIMEOUT, column, has_columns, not_served_yet, nullable,
+    replication_of, rows, send, send_within, table_exists,
 };
 use super::cql::statements;
 use super::guarded::LeasedManagementStore;
@@ -426,25 +426,37 @@ impl MigrationBackend for CassandraMigrations<'_> {
     }
 
     async fn read_ledger(&self, store: &StoreRef) -> Result<Vec<LedgerRow>, MigrationError> {
-        // A ledger that does not exist reads as no rows only once every live
-        // node agrees on the schema; any other failure is an error.
-        self.agree().await?;
-        if !table_exists(self.session(), &store.name, "extenddb_migrations").await? {
-            return Ok(Vec::new());
-        }
         let context = format!("read the ledger of {}", store.name);
-        let found = rows(
-            self.session(),
-            &format!(
-                "SELECT id, name, kind, checksum, outcome, notes, toUnixTimestamp(applied_at) AS \
-                 applied_ms, applied_by FROM {}.extenddb_migrations",
-                store.name
-            ),
-            cdrs_tokio::query_values!(),
-            Consistency::Quorum,
-            &context,
-        )
-        .await?;
+        let select = format!(
+            "SELECT id, name, kind, checksum, outcome, notes, toUnixTimestamp(applied_at) AS \
+             applied_ms, applied_by FROM {}.extenddb_migrations",
+            store.name
+        );
+        let started = std::time::Instant::now();
+        let found = loop {
+            // A ledger that does not exist reads as no rows only once every
+            // live node agrees on the schema; any other failure is an error.
+            self.agree().await?;
+            if !table_exists(self.session(), &store.name, "extenddb_migrations").await? {
+                return Ok(Vec::new());
+            }
+            // The ledger of another run's CREATE TABLE is listed before
+            // the node serves it: read it again until the node does.
+            match rows(
+                self.session(),
+                &select,
+                cdrs_tokio::query_values!(),
+                Consistency::Quorum,
+                &context,
+            )
+            .await
+            {
+                Err(e) if not_served_yet(&e) && started.elapsed() < AGREEMENT_TIMEOUT => {
+                    tokio::time::sleep(POLL).await;
+                }
+                found => break found?,
+            }
+        };
         found
             .iter()
             .map(|row| {
