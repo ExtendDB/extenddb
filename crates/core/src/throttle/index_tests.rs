@@ -66,10 +66,6 @@ fn a_read_naming_an_index_is_charged_to_and_refused_by_the_index() {
     consume_read(&mgr, 2.0, Some("gsi"));
     let refused = read(&mgr, Some("gsi"));
     assert_eq!(refused, index_read("gsi"));
-    assert_eq!(
-        refused.cause().and_then(ThrottleCause::index_name),
-        Some("gsi")
-    );
     // The table's read bucket still holds its first second.
     assert_eq!(read(&mgr, None), ThrottleResult::Allowed);
 }
@@ -230,17 +226,6 @@ fn a_disabled_manager_allows_and_charges_nothing() {
     mgr.set_enabled(true);
     assert_eq!(read(&mgr, Some("gsi")), ThrottleResult::Allowed);
     assert_eq!(write(&mgr), ThrottleResult::Allowed);
-}
-
-/// Only an index cause names an index.
-#[test]
-fn only_an_index_cause_names_an_index() {
-    assert_eq!(table_cause().index_name(), None);
-    assert_eq!(ThrottleCause::Account.index_name(), None);
-    assert_eq!(
-        ThrottleCause::Partition { on_demand: true }.index_name(),
-        None
-    );
 }
 
 /// An index read skips only the table's read bucket: the account aggregate

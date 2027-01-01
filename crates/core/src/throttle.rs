@@ -148,17 +148,6 @@ pub enum ThrottleCause {
     Account,
 }
 
-impl ThrottleCause {
-    /// The index whose bucket refused, for an [`ThrottleCause::Index`] cause.
-    #[must_use]
-    pub fn index_name(&self) -> Option<&str> {
-        match self {
-            Self::Index { index_name } => Some(index_name),
-            _ => None,
-        }
-    }
-}
-
 /// Thread-safe throttle manager holding all token buckets.
 ///
 /// Uses `RwLock` for the maps. The write lock is held briefly for bucket

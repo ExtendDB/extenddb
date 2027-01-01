@@ -91,7 +91,12 @@ pub(super) async fn check(
             // index refused is a throttled event of the table as well: the
             // service publishes WriteThrottleEvents for both series then, and
             // for an index read refusal the index series only.
-            let refused_index = cause.index_name().map(str::to_owned);
+            let refused_index = match cause {
+                extenddb_core::throttle::ThrottleCause::Index { index_name } => {
+                    Some(index_name.clone())
+                }
+                _ => None,
+            };
             let metric = if throttled_read {
                 extenddb_core::metrics::MetricName::ReadThrottleEvents
             } else {
