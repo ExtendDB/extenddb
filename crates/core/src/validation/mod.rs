@@ -1893,17 +1893,6 @@ pub fn validate_update_item(
     validate_key_only(&input.key, key_schema, attr_defs)?;
     validate_key_sizes(&input.key, key_schema, limits)?;
 
-    if let Some(updates) = &input.attribute_updates {
-        validate_attribute_values_nesting_depth(updates.values().filter_map(|u| u.value.as_ref()))?;
-        // Legacy AttributeUpdates values carry the bare numeric-value message,
-        // matching real DynamoDB (no ExpressionAttributeValues wrapper).
-        for update in updates.values() {
-            if let Some(v) = &update.value {
-                validate_attribute_number(v)?;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -3151,31 +3140,6 @@ fn validate_lsi_requires_range_key(input: &CreateTableInput) -> Result<(), Dynam
         return Err(DynamoDbError::ValidationException(
             "One or more parameter values were invalid: Table KeySchema does not have a range key, which is required when specifying a LocalSecondaryIndex".to_owned(),
         ));
-    }
-    Ok(())
-}
-
-fn validate_attribute_number(value: &AttributeValue) -> Result<(), DynamoDbError> {
-    match value {
-        AttributeValue::N(n) => {
-            number::validate_and_normalize_number(n)?;
-        }
-        AttributeValue::NS(set) => {
-            for n in set {
-                number::validate_and_normalize_number(n)?;
-            }
-        }
-        AttributeValue::L(list) => {
-            for v in list {
-                validate_attribute_number(v)?;
-            }
-        }
-        AttributeValue::M(map) => {
-            for v in map.values() {
-                validate_attribute_number(v)?;
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -5150,30 +5114,6 @@ mod tests {
         let mut input = update_input_no_directives();
         input.update_expression = Some(String::new());
         assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
-    }
-
-    #[test]
-    fn update_item_rejects_bad_number_in_attribute_updates() {
-        // Legacy AttributeUpdates path: bare numeric-value message, no
-        // ExpressionAttributeValues wrapper (matches real DynamoDB).
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let mut input = update_input_no_directives();
-        let mut updates = std::collections::HashMap::new();
-        updates.insert(
-            "bad".to_owned(),
-            crate::types::AttributeValueUpdate {
-                value: Some(AttributeValue::N("not_a_num".to_owned())),
-                action: "PUT".to_owned(),
-            },
-        );
-        input.attribute_updates = Some(updates);
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "The parameter cannot be converted to a numeric value: not_a_num"
-        );
     }
 
     fn nested_map(depth: usize) -> AttributeValue {

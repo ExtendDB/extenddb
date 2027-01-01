@@ -402,18 +402,81 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(serde_json::Value::Object(entries)) => Some(entries.len()),
         Some(_) => None,
     };
+    // Only a body whose values map holds a malformed key keeps a copy of it,
+    // so the read moves the body as `read_body` does.
+    let values = body
+        .get("ExpressionAttributeValues")
+        .and_then(serde_json::Value::as_object)
+        .filter(|values| {
+            values.keys().any(|key| {
+                extenddb_core::serde_helpers::validate_placeholder_key(
+                    key,
+                    ':',
+                    "ExpressionAttributeValues",
+                )
+                .is_err()
+            })
+        })
+        .cloned();
     let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
     read_body(body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
             .and_then(|n| {
                 extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
-            });
+            })
+            .or_else(|| placeholder_key_refusal(&e, values.as_ref()));
         refusal.map_or_else(
             || prefix.apply(deserialize_error(e)),
             expression_helpers::single_item_write_prefix,
         )
     })
+}
+
+/// The refusal for an `ExpressionAttributeValues` key the read stopped on.
+/// The service reads the values first: a number it cannot read, then a value
+/// of 33 wrappers or more, come ahead of the key, and the key fault carries the
+/// single-item write prefix (measured 2026-12-25 on `PutItem`, `DeleteItem`
+/// and `UpdateItem`). A value with a missing, doubled or unknown type
+/// descriptor, a JSON null, or a set with a null member is not read by the
+/// service at all: it sends the key fault with no prefix and no number or
+/// depth fault, as `None` here does (measured 2026-12-28 and 2026-12-31). A
+/// `B` that does not decode, an empty set, a repeated set member and
+/// `{"NULL": false}` are read: the key fault keeps the prefix and the numbers
+/// of the other values come first (measured 2026-12-31; the service may also
+/// answer the value's own fault there, #3032).
+fn placeholder_key_refusal(
+    fault: &serde_json::Error,
+    values: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<DynamoDbError> {
+    let text = fault.to_string();
+    if !text.starts_with("ExpressionAttributeValues contains invalid key") {
+        return None;
+    }
+    let mut parsed = std::collections::HashMap::new();
+    for (key, value) in values.into_iter().flatten() {
+        match read_body(value.clone()) {
+            Ok(value) => {
+                parsed.insert(key.clone(), value);
+            }
+            Err(e) if is_read_value_refusal(&e.to_string()) => {}
+            Err(_) => return None,
+        }
+    }
+    let refused = extenddb_core::validation::number::operations::single_write_values(&parsed).err();
+    Some(
+        refused
+            .unwrap_or_else(|| extenddb_core::validation::number::operations::single_write(text)),
+    )
+}
+
+/// Whether the read of a value stopped after the service reads the value: a
+/// `B` that does not decode, or a parameter fault other than a null set
+/// member (see [`placeholder_key_refusal`]).
+fn is_read_value_refusal(text: &str) -> bool {
+    extenddb_core::types::is_base64_refusal(text)
+        || (text.starts_with("One or more parameter values were invalid")
+            && text != extenddb_core::types::NULL_SET_MEMBER)
 }
 
 /// The `SerializationException` for a deserializer's text. The text of a `B`

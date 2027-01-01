@@ -1,0 +1,7 @@
+### UpdateItem checks AttributeUpdates values before the table lookup
+
+**What changed** (#1537). `UpdateItem` checks the numbers and the nesting depth of its `AttributeUpdates` values before the table lookup, as Amazon DynamoDB does (measured 2026-12-25). A number the service cannot read, or a value of 32 wrappers or more, now gets a `ValidationException` that starts with `1 validation error detected: `, on a table that exists and on one that does not. For example, `AttributeUpdates` `{"b": {"Action": "PUT", "Value": {"N": "bob"}}}` gets `1 validation error detected: The parameter cannot be converted to a numeric value: bob`. Before this change, ExtendDB sent `ResourceNotFoundException` for a table that does not exist, and the number text with no prefix for one that does.
+
+On `PutItem`, `DeleteItem` and `UpdateItem`, a malformed `ExpressionAttributeValues` key now comes after the numbers and the nesting depth of the values, and ahead of the text for expression attribute maps without an expression and the `AttributeUpdates` checks. The key fault starts with `1 validation error detected: `, unless another value has no type descriptor, has two, has an unknown one, is a JSON null or is a set with a null member.
+
+**Who is affected.** Clients and tests that expect the earlier texts or `ResourceNotFoundException` for these `UpdateItem` requests, or the earlier order of these faults. No catalog migration or configuration change is required.

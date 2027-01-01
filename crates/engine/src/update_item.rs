@@ -122,6 +122,52 @@ pub(crate) async fn handle_update_item_with(
         ],
     )?;
 
+    // The numbers of ExpressionAttributeValues, nested ones included, then a
+    // value of 33 wrappers or more, each value in turn, come ahead of an empty
+    // ConditionExpression (measured 2026-12-09), the parameter usage checks,
+    // the expressions, the undefined and unused names and values, and the
+    // table lookup (measured 2026-11-23 on a table that does not exist, and
+    // 2026-12-14 for the nesting).
+    extenddb_core::validation::number::operations::update_item_values(&input)?;
+
+    // Values over the size limit come next, ahead of an empty
+    // ConditionExpression (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
+
+    // An empty ConditionExpression comes next, with the single-item prefix.
+    // PutItem and DeleteItem leave it to `resolve_condition`.
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.condition_expression.as_deref(),
+        ExpressionKind::Condition,
+    )
+    .map_err(single_item_write_prefix)?;
+    let has_expr = has_update_expr || has_condition;
+    // The single-item write APIs name no expression in the values message and
+    // wrap every expression-stage error in `1 validation error detected: `.
+    extenddb_core::expression::validate_expression_param_usage(
+        input.expression_attribute_names.as_ref(),
+        has_expr,
+        input.expression_attribute_values.as_ref(),
+        has_expr,
+        &[],
+    )
+    .map_err(single_item_write_prefix)?;
+
+    // After the usage check above: the value set of each Action, then the
+    // numbers of AttributeUpdates values, then their nesting depth, come ahead
+    // of the Action and value type checks, the table lookup, the Expected
+    // numbers, the key schema checks and the ConditionalOperator count
+    // (measured 2026-12-25 and 2026-12-28; the usage check, the key numbers
+    // and the numbers of ExpressionAttributeValues come ahead of them).
+    if let Some(updates) = &input.attribute_updates {
+        crate::attribute_updates::validate_action_names(updates)?;
+    }
+    extenddb_core::validation::number::operations::update_item_attribute_updates(&input)?;
+
     // Desugar legacy AttributeUpdates into UpdateExpression if present.
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
         if let Some(attr_updates) = &input.attribute_updates {
@@ -155,41 +201,6 @@ pub(crate) async fn handle_update_item_with(
         merged.extend(extra_expr_names);
         Some(merged)
     };
-
-    // A value of 33 wrappers or more, then the numbers of
-    // ExpressionAttributeValues, nested ones included, come ahead of an empty
-    // ConditionExpression (measured 2026-12-09), the parameter usage checks,
-    // the expressions, the undefined and unused names and values, and the
-    // table lookup (measured 2026-11-23 on a table that does not exist, and
-    // 2026-12-14 for the nesting).
-    extenddb_core::validation::number::operations::update_item_values(&input)?;
-
-    // Values over the size limit come next, ahead of an empty
-    // ConditionExpression (measured 2026-12-13).
-    extenddb_core::expression::check_expression_values_size(
-        input.expression_attribute_values.as_ref(),
-        &ctx.limits,
-    )
-    .map_err(single_item_write_prefix)?;
-
-    // An empty ConditionExpression comes next, with the single-item prefix.
-    // PutItem and DeleteItem leave it to `resolve_condition`.
-    crate::expression_helpers::empty::refuse_empty_expression(
-        input.condition_expression.as_deref(),
-        ExpressionKind::Condition,
-    )
-    .map_err(single_item_write_prefix)?;
-    let has_expr = has_update_expr || has_condition;
-    // The single-item write APIs name no expression in the values message and
-    // wrap every expression-stage error in `1 validation error detected: `.
-    extenddb_core::expression::validate_expression_param_usage(
-        input.expression_attribute_names.as_ref(),
-        has_expr,
-        input.expression_attribute_values.as_ref(),
-        has_expr,
-        &[],
-    )
-    .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
     // `read_single_item_write` made this check for a value outside [AND, OR].
@@ -639,13 +650,7 @@ fn desugar_attribute_updates(
                 add_clauses.push(format!("{name_placeholder} {val_placeholder}"));
                 expr_values.insert(val_placeholder, value);
             }
-            other => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: {}",
-                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
-                )));
-            }
+            other => return Err(crate::attribute_updates::action_refusal(attr_name, other)),
         }
     }
 

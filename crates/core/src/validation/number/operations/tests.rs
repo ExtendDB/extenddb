@@ -607,11 +607,12 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // A BatchWriteItem put item holding both a 33-level value and a number
     // the service cannot read answers the nesting message, whichever comes
     // first in the item (measured 2026-10-27, the same on both sends). The
-    // PutItem and DeleteItem condition values answer it too at 33 wrappers,
-    // the order they answered before this check; the service answered the
-    // nesting on one send and the number on the other there. At 32 wrappers
-    // they answer the number: the handlers check that depth after the table
-    // lookup and a condition path (measured 2026-12-14).
+    // PutItem and DeleteItem condition values are visited in name order, each
+    // number ahead of its own depth: here `:d` sorts first, so it answers the
+    // nesting. The service answered the nesting on one send and the number
+    // on the other for this request. At 32 wrappers they answer the number:
+    // the handlers check that depth after the table lookup and a condition
+    // path (measured 2026-12-14).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
@@ -628,6 +629,23 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
         refused(put_item_values(&condition(33))),
         format!("1 validation error detected: {NESTING}")
     );
+    // One value of 33 wrappers around a number the service cannot read
+    // answers the number (measured 2026-12-31, PutItem and DeleteItem, twice).
+    let mut one = json!({"N": "bob"});
+    for _ in 0..33 {
+        one = json!({"L": [one]});
+    }
+    let single = put(json!({
+        "TableName": "t",
+        "Item": {"pk": {"S": "a"}},
+        "ConditionExpression": "n = :v",
+        "ExpressionAttributeValues": {":v": one},
+    }));
+    assert_eq!(
+        refused(put_item_values(&single)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
+
     let values = condition(32);
     assert_eq!(
         refused(put_item_values(&values)),
@@ -853,4 +871,96 @@ fn import_row_accepts_what_the_service_imports() {
     // `0` until the 64-bit reader range checks every zero (#618).
     let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
     assert_eq!(import_row(&import_item(&zero)), Ok(()));
+}
+
+fn update_with_attribute_updates(updates: Value) -> UpdateItemInput {
+    serde_json::from_value(json!({
+        "TableName": "t",
+        "Key": {"pk": {"S": "a"}},
+        "AttributeUpdates": updates,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn update_item_attribute_updates_answer_the_number_with_the_prefix() {
+    // Measured 2026-12-25 on a table that exists and on one that does not,
+    // each request twice.
+    for (value, want) in [
+        (json!({"N": "bob"}), format!("{NUMERIC}: bob")),
+        (json!({"N": ""}), format!("{NUMERIC}: ")),
+        (json!({"N": "1e126"}), OVERFLOW.to_owned()),
+        (json!({"NS": ["1", "bob"]}), format!("{NUMERIC}: bob")),
+        (json!({"L": [{"N": "bob"}]}), format!("{NUMERIC}: bob")),
+        (json!({"M": {"x": {"N": "1e126"}}}), OVERFLOW.to_owned()),
+    ] {
+        let input =
+            update_with_attribute_updates(json!({"b": {"Action": "PUT", "Value": value.clone()}}));
+        assert_eq!(
+            refused(update_item_attribute_updates(&input)),
+            format!("1 validation error detected: {want}"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn update_item_attribute_updates_check_the_number_ahead_of_the_depth() {
+    // A value of 32 wrappers is refused and one of 31 is not (measured
+    // 2026-12-25). Beside a number in the same value, the number is reported.
+    let nested = |levels: usize| json!({"b": {"Action": "PUT", "Value": deep_list(levels)}});
+    update_item_attribute_updates(&update_with_attribute_updates(nested(31))).unwrap();
+    update_item_attribute_updates(&update_with_attribute_updates(
+        json!({"b": {"Action": "PUT"}}),
+    ))
+    .unwrap();
+    assert_eq!(
+        refused(update_item_attribute_updates(
+            &update_with_attribute_updates(nested(32))
+        )),
+        "1 validation error detected: Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit"
+    );
+    let mut value = deep_list(33);
+    value = json!({"L": [value, {"N": "bob"}]});
+    let input = update_with_attribute_updates(json!({"b": {"Action": "PUT", "Value": value}}));
+    assert_eq!(
+        refused(update_item_attribute_updates(&input)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
+}
+
+fn deep_list(levels: usize) -> Value {
+    let mut value = json!({"S": "leaf"});
+    for _ in 0..levels {
+        value = json!({"L": [value]});
+    }
+    value
+}
+
+#[test]
+fn update_item_attribute_updates_visit_the_values_in_name_order() {
+    let input = update_with_attribute_updates(json!({
+        "b": {"Action": "PUT", "Value": {"N": "bb"}},
+        "a": {"Action": "PUT", "Value": {"N": "aa"}},
+    }));
+    assert_eq!(
+        refused(update_item_attribute_updates(&input)),
+        format!("1 validation error detected: {NUMERIC}: aa")
+    );
+}
+
+#[test]
+fn placeholder_values_check_the_number_ahead_of_the_depth_of_the_same_value() {
+    // A value of 33 wrappers around a bad number answers the number
+    // (measured 2026-12-28).
+    let mut value = json!({"N": "bob"});
+    for _ in 0..33 {
+        value = json!({"L": [value]});
+    }
+    let values: std::collections::HashMap<String, crate::types::AttributeValue> =
+        serde_json::from_value(json!({":v": value})).unwrap();
+    assert_eq!(
+        refused(single_write_values(&values)),
+        format!("1 validation error detected: {NUMERIC}: bob")
+    );
 }
