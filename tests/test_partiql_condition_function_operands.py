@@ -32,8 +32,6 @@ service gave every expected value in us-east-1 on 2026-12-12, 2026-12-13,
 
 from __future__ import annotations
 
-import os
-
 import pytest
 from botocore.exceptions import ClientError
 
@@ -86,14 +84,6 @@ OPERAND_TYPE = (
 DOCUMENT_PATH = "Operator or function requires a document path; operator or function: {}"
 TYPE_NAME_X = (
     "Invalid attribute type name found; type: X, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
-)
-# ExtendDB lists the valid types of a PartiQL statement in the order of a
-# classic expression, where the service lists them in another order (#1040).
-TYPE_LIST_ORDER = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="#1040: the valid types are listed in the order of a classic expression",
-    raises=AssertionError,
-    strict=True,
 )
 
 
@@ -447,11 +437,10 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "AND b = contains(a, a)",
             OPERAND_TYPE.format("attribute_type", "N"),
         ),
-        pytest.param(
+        (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, 'X') "
             "AND b = contains(a, a)",
             TYPE_NAME_X,
-            marks=TYPE_LIST_ORDER,
         ),
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, 1) AND d = d",
@@ -796,18 +785,11 @@ def test_a_call_is_refused_before_the_table_is_read(
     assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
 
 
-# So is a type name of attribute_type (measured 2026-12-12). The valid types
-# are compared as a set: ExtendDB lists them in another order (#1040).
+# So is a type name of attribute_type (measured 2026-12-12, and the order of
+# the valid types on 2026-12-24).
 def test_a_type_name_is_refused_before_the_table_is_read(dynamodb_client, ctable):
     statement = f"SELECT * FROM \"{ctable}-none\" WHERE pk = attribute_type(a, 'X')"
-    code, message = _refusal(dynamodb_client, statement)
-    text, _, types = message.partition("{")
-    expected, _, expected_types = TYPE_NAME_X.partition("{")
-    assert (code, text, set(types.rstrip("}").split(","))) == (
-        "ValidationException",
-        expected,
-        set(expected_types.rstrip("}").split(",")),
-    )
+    assert _refusal(dynamodb_client, statement) == ("ValidationException", TYPE_NAME_X)
 
 
 @pytest.fixture(scope="module")

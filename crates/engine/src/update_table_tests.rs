@@ -103,12 +103,127 @@ fn a_stream_change_refuses_its_companions() {
         ),
         (serde_json::json!({}), None),
     ] {
-        assert_eq!(stream_change_companion(&with(&extra)), expected, "{extra}");
+        assert_eq!(
+            stream_change_companion(&with(&extra), true),
+            expected,
+            "{extra}"
+        );
     }
     let no_stream: UpdateTableInput =
         serde_json::from_value(serde_json::json!({"TableName": "t", "BillingMode": "PROVISIONED"}))
             .unwrap();
-    assert_eq!(stream_change_companion(&no_stream), None);
+    assert_eq!(stream_change_companion(&no_stream, true), None);
+    // A table that does not exist (measured 2026-12-24): the sentences stand
+    // except for a billing mode change without ProvisionedThroughput.
+    let missing = |extra: Value| stream_change_companion(&with(&extra), false);
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PAY_PER_REQUEST"})),
+        None
+    );
+    assert_eq!(
+        missing(serde_json::json!({"ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units})),
+        Some(iops)
+    );
+    assert_eq!(
+        missing(
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": true})
+        ),
+        Some(protection)
+    );
+    assert_eq!(
+        missing(serde_json::json!({"VectorIndexUpdates": [{"Delete": {"IndexName": "v"}}]})),
+        Some(index)
+    );
+    // Measured 2026-12-30: protection answers ahead of an index WarmThroughput.
+    let warm_update = serde_json::json!({"Update": {
+        "IndexName": "g",
+        "WarmThroughput": {"ReadUnitsPerSecond": 5, "WriteUnitsPerSecond": 5}
+    }});
+    let mut protected = gsi(warm_update.clone());
+    protected["DeletionProtectionEnabled"] = Value::Bool(true);
+    assert_eq!(missing(protected.clone()), Some(protection));
+    assert_eq!(stream_change_companion(&with(&protected), true), Some(warm));
+    assert_eq!(missing(gsi(warm_update)), Some(warm));
+}
+
+#[test]
+fn a_missing_table_answers_the_index_sentence_beside_a_billing_mode() {
+    // Measured 2026-12-30 on a table name no table carries, twice per row.
+    let with = |extra: Value| -> UpdateTableInput {
+        let mut request = serde_json::json!({
+            "TableName": "t",
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(request).unwrap()
+    };
+    let units = serde_json::json!({"ReadCapacityUnits": 6, "WriteCapacityUnits": 6});
+    let warm = serde_json::json!({"Update": {
+        "IndexName": "w",
+        "WarmThroughput": {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000}
+    }});
+    let bare = serde_json::json!({"Update": {"IndexName": "b"}});
+    let with_units =
+        serde_json::json!({"Update": {"IndexName": "p", "ProvisionedThroughput": units}});
+    let create = serde_json::json!({"Create": {
+        "IndexName": "c",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"}
+    }});
+    let only = "One or more parameter values were invalid: WarmThroughput must be the only \
+                operation in the request for index: ";
+    let unspecified = "One or more parameter values were invalid: ProvisionedThroughput is not specified for index: ";
+    for (extra, expected) in [
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [bare, warm]}),
+            Some(format!("{only}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": true,
+                "GlobalSecondaryIndexUpdates": [warm]}),
+            Some(format!("{only}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PAY_PER_REQUEST", "GlobalSecondaryIndexUpdates": [bare]}),
+            None,
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [with_units, warm]}),
+            Some(format!("{unspecified}w")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [create]}),
+            Some(format!("{unspecified}c")),
+        ),
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units,
+                "GlobalSecondaryIndexUpdates": [with_units]}),
+            None,
+        ),
+        (
+            serde_json::json!({"ProvisionedThroughput": units, "GlobalSecondaryIndexUpdates": [warm]}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            missing_table_index_sentence(&with(extra.clone())),
+            expected,
+            "{extra}"
+        );
+    }
+    let mut no_stream = with(serde_json::json!({"BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexUpdates": [warm]}));
+    no_stream.stream_specification = None;
+    assert_eq!(missing_table_index_sentence(&no_stream), None);
 }
 
 #[test]
@@ -222,6 +337,190 @@ fn projected_total_counts_the_vector_indexes() {
     assert_eq!(projected_after_index_updates(&existing, &all), 20);
 }
 
+/// A GSI `Create` past 20 GSIs and vector indexes is refused (measured
+/// 2026-12-19). A table that is not ACTIVE and a name that an index of the
+/// table holds, an LSI's included, are left to the store; the service answers
+/// a table that is CREATING and such a name first. While a GSI or a vector
+/// index is not ACTIVE, a `Create` past the limit gets the one online index
+/// limit, as the service answers with a vector index CREATING; below the
+/// limit it is left to the store. A table that an earlier release let grow
+/// past the limit takes a request with no counted `Create`.
+#[test]
+fn a_gsi_create_past_the_limit_is_refused() {
+    use extenddb_core::types::{IndexStatus, ONLINE_INDEX_LIMIT, TableDescription, TableStatus};
+    let gsi = |i: usize| {
+        serde_json::from_value(serde_json::json!({
+            "IndexName": format!("gix{i}"), "KeySchema": [],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE",
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn",
+        }))
+        .unwrap()
+    };
+    let vector = |i: usize| {
+        serde_json::from_value(serde_json::json!({
+            "IndexName": format!("vix{i}"), "VectorAttribute": {"AttributeName": format!("e{i}")},
+            "Dimensions": 4, "DistanceFunction": "COSINE", "IndexStatus": "ACTIVE",
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn",
+        }))
+        .unwrap()
+    };
+    let table = |gsis: usize, vectors: usize| TableDescription {
+        table_status: TableStatus::Active,
+        global_secondary_indexes: Some((0..gsis).map(gsi).collect()),
+        vector_indexes: (vectors > 0).then(|| (0..vectors).map(vector).collect()),
+        ..Default::default()
+    };
+    let create = |name: &str| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": name,
+                "KeySchema": [{"AttributeName": "u", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+        }))
+        .unwrap()
+    };
+    let mut table_creating = table(20, 0);
+    table_creating.table_status = TableStatus::Creating;
+    let gsi_creating = |gsis: usize| {
+        let mut t = table(gsis, 0);
+        t.global_secondary_indexes.as_mut().unwrap()[gsis - 1].index_status = "CREATING".to_owned();
+        t
+    };
+    let mut vector_creating = table(19, 1);
+    vector_creating.vector_indexes.as_mut().unwrap()[0].index_status = IndexStatus::Creating;
+    let mut with_lsis = table(20, 0);
+    with_lsis.local_secondary_indexes = serde_json::from_value(serde_json::json!([
+        {"IndexName": "lsi0", "KeySchema": [], "Projection": {"ProjectionType": "KEYS_ONLY"},
+         "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"},
+    ]))
+    .unwrap();
+    let limit = |n: usize| {
+        Some(format!(
+            "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table \
+             limit of {n}"
+        ))
+    };
+    let online = Some(ONLINE_INDEX_LIMIT.to_owned());
+    let rows = [
+        (table(20, 0), "gixnew", 20, limit(20)),
+        (table(19, 1), "gixnew", 20, limit(20)),
+        (table(15, 5), "gixnew", 20, limit(20)),
+        (table(19, 0), "gixnew", 20, None),
+        (table(20, 0), "gix0", 20, None),
+        (table(19, 1), "vix0", 20, None),
+        (with_lsis, "lsi0", 20, None),
+        (table_creating, "gixnew", 20, None),
+        (gsi_creating(20), "gixnew", 20, online.clone()),
+        (gsi_creating(19), "gixnew", 20, None),
+        (vector_creating, "gixnew", 20, online),
+        (table(2, 0), "gixnew", 2, limit(2)),
+        (table(21, 0), "gix0", 20, None),
+    ];
+    let mut wrong = Vec::new();
+    for (row, (existing, name, max, want)) in rows.into_iter().enumerate() {
+        let got = refuse_past_the_gsi_limit(&create(name), &existing, max).map_err(|e| match e {
+            DynamoDbError::LimitExceededException(m) => m,
+            other => panic!("expected LimitExceededException, got {other:?}"),
+        });
+        if got.as_ref().err() != want.as_ref() {
+            wrong.push((row, name, got.err()));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
+}
+
+/// On a `PAY_PER_REQUEST` table with 20 GSIs that project 100 attributes, an
+/// index `Update` that carries nothing answers before a GSI `Create` past the
+/// limit, one past the limit and the budget, and an index `Update` with
+/// `WarmThroughput` of an index the table does not have, in either list
+/// order. Main gave that answer beside the `Create` within the budget, and
+/// the budget text beside the one over it. Beside the `Create`, the service
+/// answered either this text or the count text (measured in us-east-1 on
+/// 2026-12-19 and 2026-12-20). An index `Update` with only
+/// `OnDemandThroughput` answers after the count, as the service answered
+/// beside both `Create`s in either order (2026-12-20), and alone gets
+/// ExtendDB's "not yet supported".
+#[tokio::test]
+async fn an_index_update_without_warm_throughput_beside_the_gsi_limit() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    let gsis: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            let names: Vec<String> = (0..5).map(|k| format!("a{i}-{k}")).collect();
+            json!({"IndexName": format!("gix{i}"),
+                   "KeySchema": [{"AttributeName": "gsi", "KeyType": "HASH"}],
+                   "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": names}})
+        })
+        .collect();
+    crate::handle_create_table(
+        json!({"TableName": "twenty", "BillingMode": "PAY_PER_REQUEST",
+               "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+               "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"},
+                                        {"AttributeName": "gsi", "AttributeType": "S"}],
+               "GlobalSecondaryIndexes": gsis}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable");
+    let create = |projection: serde_json::Value| {
+        json!({"Create": {"IndexName": "gixnew", "Projection": projection,
+                          "KeySchema": [{"AttributeName": "u", "KeyType": "HASH"}]}})
+    };
+    let keys_only = create(json!({"ProjectionType": "KEYS_ONLY"}));
+    let over_budget = create(json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": ["n0"]}));
+    let bare = json!({"Update": {"IndexName": "gix0"}});
+    let missing = json!({"Update": {"IndexName": "gix-missing",
+        "WarmThroughput": {"ReadUnitsPerSecond": 1, "WriteUnitsPerSecond": 1}}});
+    let on_demand = json!({"Update": {"IndexName": "gix0",
+        "OnDemandThroughput": {"MaxReadRequestUnits": 1000, "MaxWriteRequestUnits": 1000}}});
+    let bare_text = (
+        "ValidationException",
+        "One or more parameter values were invalid: The only Updates for index: gix0 when \
+         TableThroughputMode is PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput",
+    );
+    let count_text = (
+        "LimitExceededException",
+        "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table limit \
+         of 20",
+    );
+    let not_yet = (
+        "ValidationException",
+        "UpdateGlobalSecondaryIndex is not yet supported",
+    );
+    let mut wrong = Vec::new();
+    for (updates, want) in [
+        (vec![keys_only.clone(), bare.clone()], bare_text),
+        (vec![bare.clone(), keys_only.clone()], bare_text),
+        (vec![over_budget.clone(), bare.clone()], bare_text),
+        (vec![bare.clone(), over_budget.clone()], bare_text),
+        (vec![bare.clone(), missing.clone()], bare_text),
+        (vec![missing, bare], bare_text),
+        (vec![on_demand.clone(), keys_only.clone()], count_text),
+        (vec![keys_only, on_demand.clone()], count_text),
+        (vec![on_demand.clone(), over_budget.clone()], count_text),
+        (vec![over_budget, on_demand.clone()], count_text),
+        (vec![on_demand], not_yet),
+    ] {
+        let mut request = json!({"TableName": "twenty", "GlobalSecondaryIndexUpdates": updates});
+        if updates.iter().any(|u| u.get("Create").is_some()) {
+            request["AttributeDefinitions"] = json!([{"AttributeName": "u", "AttributeType": "S"}]);
+        }
+        let got = handle_update_table(request, &ctx).await.err().map(|e| {
+            (
+                e.status_code(),
+                e.error_type().to_owned(),
+                e.message().to_owned(),
+            )
+        });
+        if got.as_ref().map(|(s, t, m)| (*s, t.as_str(), m.as_str())) != Some((400, want.0, want.1))
+        {
+            wrong.push((updates, got));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
+}
+
 /// A backend that cannot serve the request reports a 400, not a 500.
 ///
 /// This arm was missing while CreateTable had it, so the same refusal
@@ -303,14 +602,15 @@ fn a_deleting_table_has_its_own_sentence() {
 /// refuses it as a `SerializationException`, as before the member check.
 #[test]
 fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
+    use crate::nested_enums::EnumFaults;
     let null_member = "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null";
     for spec in [
         serde_json::json!({}),
         serde_json::json!({"StreamViewType": "KEYS_ONLY"}),
         serde_json::json!({"StreamEnabled": null}),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        match crate::require_stream_enabled_member(&body) {
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        match EnumFaults::update_table(&mut body).and_then(|faults| faults.check()) {
             Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, null_member),
             other => panic!("{other:?}"),
         }
@@ -321,8 +621,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
         serde_json::json!([]),
         serde_json::json!(true),
     ] {
-        let body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
-        crate::require_stream_enabled_member(&body).expect("not the member check's case");
+        let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": spec});
+        EnumFaults::update_table(&mut body)
+            .and_then(|faults| faults.check())
+            .expect("not the member check's case");
         let err = serde_json::from_value::<UpdateTableInput>(body)
             .map_err(crate::deserialize_error)
             .expect_err("a non-object specification does not deserialise");
@@ -331,8 +633,10 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
             "{err:?}"
         );
     }
-    let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
-    crate::require_stream_enabled_member(&body).expect("an absent member");
+    let mut body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
+    EnumFaults::update_table(&mut body)
+        .and_then(|faults| faults.check())
+        .expect("an absent member");
 }
 
 /// A table that is not ACTIVE, and an index `Create` naming an index the

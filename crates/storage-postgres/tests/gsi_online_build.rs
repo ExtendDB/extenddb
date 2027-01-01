@@ -444,6 +444,38 @@ async fn queue_row_for_a_row_the_backfill_wrote_is_applied() {
     s.cleanup().await;
 }
 
+/// A catalog with no delay row applies index rows in the write, so an index read
+/// sent right after a put finds the item, as the service does.
+#[tokio::test]
+async fn a_catalog_with_no_delay_row_applies_index_rows_in_the_write() {
+    let test = "a_catalog_with_no_delay_row_applies_index_rows_in_the_write";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let s = scratch().await;
+    let key_info = create_table(&s).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settings \
+         WHERE key IN ('index_propagation_delay_ms', 'gsi_propagation_delay_ms')",
+    )
+    .fetch_one(&s.db)
+    .await
+    .expect("count delay rows");
+    assert_eq!(rows, 0, "a fresh catalog must hold no delay row");
+    add_gsi(&s, false).await;
+    let (table_id, index_id, _) = ids(&s.db).await;
+    put(&s, &key_info, item(1, Some("v"), None)).await;
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM gsi_pending")
+        .fetch_one(&s.db)
+        .await
+        .expect("queue depth");
+    assert_eq!(queued, 0, "the put must not queue the index row");
+    let expected = expected_rows(&s.db, &table_id).await;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(index_rows(&s.db, &index_id).await, expected);
+    s.cleanup().await;
+}
+
 /// A synchronous GSI write that finds index rows for its item already there,
 /// with no old item to say so. Two ways to get there: the backfill wrote the row
 /// while the put waited for the item's lock (same index key; a plain INSERT

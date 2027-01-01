@@ -264,7 +264,9 @@ pub(super) fn statement_call_fault(
     .err()?;
     let prefix = format!("Invalid {}: ", ExpressionKind::Condition);
     let message = fault.message();
-    Some(message.strip_prefix(&prefix).unwrap_or(message).to_owned())
+    Some(super::statement_refusal(
+        message.strip_prefix(&prefix).unwrap_or(message),
+    ))
 }
 
 /// The type code of an operand whose type is known before the item is read,
@@ -329,9 +331,8 @@ mod tests {
             (
                 "pk = attribute_type(a, 'X')",
                 &[][..],
-                // The service lists the valid types in another order (#1040).
                 Err("Invalid attribute type name found; type: X, valid types: \
-                     {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"),
+                     {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"),
             ),
             ("pk = begins_with(a, 1)", &[][..], Err(BEGINS_WITH)),
             ("pk = attribute_exists(a)", &[][..], Ok(())),
@@ -582,9 +583,8 @@ mod tests {
             (
                 "SELECT * FROM \"t\" WHERE attribute_type(z, 'XX') AND y BETWEEN 1 AND 'b'",
                 &[][..],
-                // The service lists the valid types in another order (#1040).
                 Err("Invalid attribute type name found; type: XX, valid types: \
-                     {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"),
+                     {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"),
             ),
             (
                 "SELECT * FROM \"t\" WHERE size(1) = 1 AND y BETWEEN 9 AND 1",
@@ -661,6 +661,46 @@ mod tests {
         ] {
             assert_eq!(check(sql, params), expected.map_err(str::to_owned), "{sql}");
         }
+    }
+
+    #[test]
+    fn an_unknown_type_name_lists_the_types_in_the_statement_order() {
+        let Statement::Select(select) =
+            parse("SELECT * FROM \"t\" WHERE attribute_type(a, 'X')").unwrap()
+        else {
+            panic!("a SELECT");
+        };
+        let Some(WhereExpr::AttributeType(first, other)) = select.where_clause else {
+            panic!("an attribute_type predicate");
+        };
+        assert_eq!(
+            statement_call_fault("attribute_type", &[&first, &other], &[], true).as_deref(),
+            Some(
+                "Invalid attribute type name found; type: X, valid types: \
+                 {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_type_name_that_holds_the_expression_list_is_echoed_as_sent() {
+        let Statement::Select(select) = parse(
+            "SELECT * FROM \"t\" WHERE attribute_type(a, 'valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}')",
+        )
+        .unwrap() else {
+            panic!("a SELECT");
+        };
+        let Some(WhereExpr::AttributeType(first, other)) = select.where_clause else {
+            panic!("an attribute_type predicate");
+        };
+        assert_eq!(
+            statement_call_fault("attribute_type", &[&first, &other], &[], true).as_deref(),
+            Some(
+                "Invalid attribute type name found; type: valid types: \
+                 {S,SS,N,NS,B,BS,BOOL,NULL,L,M}, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+            )
+        );
     }
 
     #[test]

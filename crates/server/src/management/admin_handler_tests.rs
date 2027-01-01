@@ -10,6 +10,7 @@ use axum::response::Response;
 use extenddb_storage::management_store::AdminStore;
 
 use super::admin::{change_admin_password, create_admin};
+use super::body::json_request;
 use super::create_cached_created_at_tests::{ADMIN, Fixture};
 use crate::rate_limit::tests::peer;
 
@@ -19,16 +20,15 @@ const PASSWORD_LIMIT: &str = "password must not exceed 72 bytes (bcrypt limit)";
 async fn create(ip: &str, name: &str, password: &str) -> (Response, Fixture) {
     let f = Fixture::new().await;
     let state = f.management_state_over(f.catalog.clone()).await;
-    let request = serde_json::from_value(serde_json::json!({
+    let request = json_request(&serde_json::json!({
         "admin_name": name,
         "password": password,
-    }))
-    .expect("request");
+    }));
     let response = create_admin(
         State(state),
         Fixture::admin_headers(),
         ConnectInfo(peer(ip)),
-        axum::Json(request),
+        request,
     )
     .await;
     (response, f)
@@ -37,14 +37,13 @@ async fn create(ip: &str, name: &str, password: &str) -> (Response, Fixture) {
 async fn change(ip: &str, name: &str, password: &str) -> Response {
     let f = Fixture::new().await;
     let state = f.management_state_over(f.catalog.clone()).await;
-    let request =
-        serde_json::from_value(serde_json::json!({ "password": password })).expect("request");
+    let request = json_request(&serde_json::json!({ "password": password }));
     change_admin_password(
         State(state),
         Fixture::admin_headers(),
         ConnectInfo(peer(ip)),
         Path(name.to_owned()),
-        axum::Json(request),
+        request,
     )
     .await
 }

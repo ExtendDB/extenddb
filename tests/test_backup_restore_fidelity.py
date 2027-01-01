@@ -386,6 +386,7 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
         assert "NumberOfDecreasesToday" not in resp["TableDescription"]["ProvisionedThroughput"]
+        assert resp["TableDescription"]["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}
         _assert_restore_summary(
             resp["TableDescription"]["RestoreSummary"], backup_arn, source_arn, created_at
         )
@@ -717,7 +718,7 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PROVISIONED",
@@ -725,7 +726,11 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
                 "ReadCapacityUnits": 5,
                 "WriteCapacityUnits": 5,
             },
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PROVISIONED"}, resp
+        assert resp["ProvisionedThroughput"]["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -759,11 +764,15 @@ def test_restore_override_provisioned_to_pay_per_request(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PAY_PER_REQUEST",
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}, resp
+        assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"], resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -1917,12 +1926,19 @@ def test_index_overrides_listing_the_backups_indexes_restore_them(dynamodb_clien
             GlobalSecondaryIndexOverride=gsi_override,
             LocalSecondaryIndexOverride=lsi_override,
         )["TableDescription"]
-        # The CREATING response omits these (measured on DynamoDB for an
-        # on-demand restore; the PROVISIONED case is ExtendDB's contract).
-        assert "ProvisionedThroughput" in resp, resp
-        if on_demand or not _is_real_dynamodb():
-            assert "DeletionProtectionEnabled" not in resp
-            assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"]
+        # The CREATING response names the target's mode, and carries
+        # NumberOfDecreasesToday only on a PROVISIONED target (measured on
+        # DynamoDB on 2026-12-24 for both modes).
+        assert "DeletionProtectionEnabled" not in resp
+        mode = "PAY_PER_REQUEST" if on_demand else "PROVISIONED"
+        assert resp["BillingModeSummary"] == {"BillingMode": mode}, resp
+        for pt in [resp["ProvisionedThroughput"]] + [
+            g["ProvisionedThroughput"] for g in resp["GlobalSecondaryIndexes"]
+        ]:
+            if on_demand:
+                assert "NumberOfDecreasesToday" not in pt, resp
+            else:
+                assert pt["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         src = client.describe_table(TableName=source)["Table"]
         got = client.describe_table(TableName=restored)["Table"]

@@ -986,10 +986,10 @@ impl MongoEngine {
         // accepted billing-mode, GSI, stream and deletion-protection changes
         // mid-copy and the finished table was not what the backup described.
         // This backend has no transaction around UpdateTable, so the check is
-        // repeated as an ACTIVE filter on the two catalog writes to the table
-        // document below (the metadata `$set` and the attribute-definitions
-        // `$set`): a table that leaves ACTIVE between this read and either
-        // write is refused there. The index inserts, the index collection
+        // repeated as an ACTIVE filter on the catalog writes to the table
+        // document below (the metadata `$set`, the on-demand ceilings and the
+        // attribute-definitions `$set`): a table that leaves ACTIVE between
+        // this read and any of these writes is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
         let table_doc = self
@@ -1016,6 +1016,15 @@ impl MongoEngine {
         if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // A request that sets units writes only over the units it read, so of
+        // decreases sent at the same moment with no window (a delay of 0) each
+        // one counts.
+        let units_read = input.provisioned_throughput.is_some().then(|| {
+            table_doc
+                .get("provisioned_throughput")
+                .cloned()
+                .unwrap_or(bson::Bson::Null)
+        });
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that
         // names a TableClass matches only the value read, so of class changes
@@ -1172,11 +1181,6 @@ impl MongoEngine {
             update_doc.insert("table_class_updates", updates);
         }
 
-        if let Some(odt) = &input.on_demand_throughput {
-            let odt_bson = bson::to_bson(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
-            update_doc.insert("on_demand_throughput", odt_bson);
-        }
-
         // A stream change is decided on the specification and label the table
         // document carries, and written only if they are still those values:
         // this backend has no transaction around UpdateTable, so of two
@@ -1223,6 +1227,9 @@ impl MongoEngine {
                     transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
                 );
             }
+            if let Some(read) = &units_read {
+                filter.insert("provisioned_throughput", read.clone());
+            }
             if input.table_class.is_some() {
                 filter.insert(
                     "table_class_updates",
@@ -1249,6 +1256,14 @@ impl MongoEngine {
                     .await?;
                 let current_at = current.get_datetime("status_transition_at").ok().copied();
                 if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
+                if let Some(read) = &units_read
+                    && current
+                        .get("provisioned_throughput")
+                        .unwrap_or(&bson::Bson::Null)
+                        != read
+                {
                     return Err(capacity_change_in_window(&input.table_name));
                 }
                 if input.table_class.is_some()
@@ -1281,10 +1296,47 @@ impl MongoEngine {
             pending.apply(self, account_id, &input.table_name).await?;
         }
 
+        // The on-demand ceilings, merged over the stored ones by a write
+        // conditional on the value read (`merge_field`), so of two one-member
+        // updates sent at the same moment each keeps its member.
+        let ceilings = |read: &bson::Bson| {
+            input.on_demand_after(
+                stored.pay_per_request,
+                bson::from_bson(read.clone()).ok().as_ref(),
+            )
+        };
+        let on_demand_read = table_doc
+            .get("on_demand_throughput")
+            .cloned()
+            .unwrap_or(bson::Bson::Null);
+        if ceilings(&on_demand_read).is_some()
+            && let Err(e) = crate::warm_throughput::merge_field(
+                &tables_coll,
+                &active_table_filter(&table_filter),
+                "on_demand_throughput",
+                on_demand_read,
+                |read| {
+                    bson::to_bson(&ceilings(read))
+                        .map_err(|e| StorageError::Internal(e.to_string()))
+                },
+                || StorageError::TableNotActive(input.table_name.clone()),
+            )
+            .await
+        {
+            // Deleted or left ACTIVE since the first check: report which.
+            self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                .await?;
+            return Err(e);
+        }
+
         // WarmThroughput on the table and on updated indexes: stored as sent,
         // nothing acts on it. Validated by the engine against the current values.
-        self.store_warm_throughput_updates(account_id, &input)
-            .await?;
+        self.store_warm_throughput_updates(
+            account_id,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        )
+        .await?;
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll

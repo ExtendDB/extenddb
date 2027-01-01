@@ -16,6 +16,6 @@ These calls still get their refusal after the table lookup (#1407, #1415):
 - a call other than `size` that `<`, `<=`, `>`, `>=` or `BETWEEN` takes
 - a call other than `size` as the operand of another call, such as `begins_with(1, attribute_exists(c))` (#1434, #2517)
 
-The calls and the `BETWEEN` bounds written after such a call get their refusal after the lookup too. So does a repeated first operand later in the same predicate, as in `x BETWEEN begins_with(1, c) AND contains(a, a)`. On a table that does not exist, ExecuteStatement answers that statement with `ResourceNotFoundException`, and ExecuteTransaction with `TransactionCanceledException` and the reason `ResourceNotFound` (#2587). Before this change, ExtendDB answered the repeated first operand `[a]` in both. The `attribute_type` refusal still lists the valid types in the order of a classic expression (#1040).
+The calls and the `BETWEEN` bounds written after such a call get their refusal after the lookup too. So does a repeated first operand later in the same predicate, as in `x BETWEEN begins_with(1, c) AND contains(a, a)`. On a table that does not exist, ExecuteStatement answers that statement with `ResourceNotFoundException`, and ExecuteTransaction with `TransactionCanceledException` and the reason `ResourceNotFound` (#2587). Before this change, ExtendDB answered the repeated first operand `[a]` in both.
 
 **Who is affected.** A client or a test that expects one of the earlier answers above. No catalog migration or configuration change is required.
