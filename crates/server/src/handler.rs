@@ -13,7 +13,9 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
+use self::expected_nesting::{
+    bare_nesting_text, expected_nesting_is_bare, older_form, older_form_expected,
+};
 use crate::AppState;
 use crate::request_helpers::{
     acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -132,7 +134,7 @@ pub(crate) async fn handle_request(
     // `authenticate` (#1416). The test counts the heap of the calling thread
     // only, so a tree built on another thread (`std::thread::scope` in the
     // check, `spawn_blocking` above it) is not seen by it.
-    let depth = crate::request_parse::nesting_depth(&body);
+    let (depth, first_value_depth) = crate::request_parse::nesting_depths(&body);
     let pre_auth_check =
         crate::request_parse::check_before_authentication_for_operation(&body, depth, &operation);
     if let Err(e) = pre_auth_check {
@@ -195,7 +197,7 @@ pub(crate) async fn handle_request(
             &request_id,
             &operation,
             known_operation,
-            depth,
+            first_value_depth,
         ),
     )
     .await;
@@ -806,6 +808,7 @@ async fn serve_request(
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
     let bare_nesting = expected_nesting_is_bare(older, &input);
+    let older_expected = older_form_expected(older, &input);
 
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
@@ -849,6 +852,10 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if let Some(expected) = &older_expected {
+        dispatch_result = dispatch_result
+            .map_err(|err| extenddb_engine::older_form_expected_fault(expected, err));
     }
     if bare_nesting {
         dispatch_result = dispatch_result.map_err(bare_nesting_text);

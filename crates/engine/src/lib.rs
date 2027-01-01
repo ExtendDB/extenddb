@@ -39,9 +39,11 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
+mod serialization_fault;
 pub use backup_requests::{
     check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
 };
+pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -55,7 +57,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
-pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
+pub use expected::{
+    EXISTS_AND_OPERATOR, LIST_WITHOUT_OPERATOR, NO_VALUE_WITH_EXISTS_NULL,
+    NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE, older_form_expected_fault,
+};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,6 +143,7 @@ mod update_item;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
+mod write_read_prefix;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
 
@@ -380,9 +386,10 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
 /// When `TableName`, `Item` or `Key` is absent or null, the service lists that
 /// member beside the value set fault in one message. This read does not give
 /// that message (#2576). Any other error of the read goes to
-/// [`deserialize_error`].
+/// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
+    items: &[&str],
 ) -> Result<T, DynamoDbError> {
     use serde::Deserialize as _;
     let operator_fault = body
@@ -411,6 +418,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
             })
         })
         .cloned();
+    let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
     read_body(body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
@@ -419,7 +427,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
             })
             .or_else(|| placeholder_key_refusal(&e, values.as_ref()));
         refusal.map_or_else(
-            || deserialize_error(e),
+            || prefix.apply(deserialize_error(e)),
             expression_helpers::single_item_write_prefix,
         )
     })

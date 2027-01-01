@@ -77,7 +77,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = crate::read_single_item_write(body)?;
+    let input: UpdateItemInput = crate::read_single_item_write(body, &["Key", "AttributeUpdates"])?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -209,6 +209,16 @@ pub(crate) async fn handle_update_item_with(
         input.expected.as_ref().map_or(0, HashMap::len),
     )
     .map_err(single_item_write_prefix)?;
+
+    // An `AttributeUpdates` value nested past the limit comes ahead of an
+    // `Expected` field fault and of the table lookup (measured 2026-12-31: a
+    // PUT of 33 or 62 maps beside `{"Exists": true}` gets the nesting text on
+    // a table that does not exist). The `Key` depth of #2499 stays after.
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::number::operations::single_write_values_nesting(
+            updates.values().filter_map(|u| u.value.as_ref()),
+        )?;
+    }
 
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
