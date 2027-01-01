@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{DescribeTableInput, DescribeTableOutput};
+use extenddb_core::types::{DescribeTableInput, DescribeTableOutput, TableDescription};
 use extenddb_core::validation::validate_table_name;
 
 use crate::OperationContext;
@@ -31,6 +31,95 @@ pub async fn handle_describe_table(
 
     // Includes the RestoreSummary lifetime (dropped once not CREATING).
     table_desc.prepare_for_response();
-    let output = DescribeTableOutput { table: table_desc };
-    serialize_output(&output)
+    describe_output(table_desc)
+}
+
+/// The `DescribeTable` answer for a description that `prepare_for_response`
+/// has run on, so it carries a `RestoreSummary` only while a restore creates
+/// the table.
+fn describe_output(table_desc: TableDescription) -> Result<Value, DynamoDbError> {
+    let restoring = table_desc.restore_summary.is_some();
+    let mut out = serialize_output(&DescribeTableOutput { table: table_desc })?;
+    if restoring {
+        remove_index_status(&mut out, "/Table/VectorIndexes");
+    }
+    Ok(out)
+}
+
+/// Remove `IndexStatus` from each index of the array at `pointer`. The
+/// service sends none for the GSIs and vector indexes in the
+/// `RestoreTableFromBackup` answer, and none for the vector indexes in
+/// `DescribeTable` while the restore target is CREATING (vector indexes measured
+/// in us-east-1 on 2026-12-12).
+pub(crate) fn remove_index_status(out: &mut Value, pointer: &str) {
+    if let Some(indexes) = out.pointer_mut(pointer).and_then(Value::as_array_mut) {
+        for index in indexes.iter_mut().filter_map(Value::as_object_mut) {
+            index.remove("IndexStatus");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use extenddb_core::types::{IndexStatus, RestoreSummary, TableStatus};
+    use serde_json::json;
+
+    use super::*;
+    use crate::index_helpers::tests::description;
+
+    fn table(status: TableStatus, index: IndexStatus, restore: bool) -> TableDescription {
+        TableDescription {
+            table_name: "t".to_owned(),
+            table_status: status,
+            vector_indexes: Some(vec![description(index, None)]),
+            restore_summary: restore.then(|| RestoreSummary {
+                source_backup_arn: Some("arn".to_owned()),
+                source_table_arn: Some("arn".to_owned()),
+                restore_date_time: 1.0,
+                restore_in_progress: true,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The vector index's `IndexStatus` in `DescribeTable`, as the service
+    /// reports it (measured in us-east-1 on 2026-12-12): none while a restore
+    /// creates the table, CREATING while `CreateTable` creates it, and ACTIVE
+    /// once the table is ACTIVE.
+    #[test]
+    fn a_restore_targets_vector_index_has_no_status_until_the_table_is_active() {
+        let cases = [
+            (TableStatus::Creating, IndexStatus::Creating, true, None),
+            (
+                TableStatus::Creating,
+                IndexStatus::Creating,
+                false,
+                Some("CREATING"),
+            ),
+            (
+                TableStatus::Active,
+                IndexStatus::Active,
+                true,
+                Some("ACTIVE"),
+            ),
+            (
+                TableStatus::Active,
+                IndexStatus::Active,
+                false,
+                Some("ACTIVE"),
+            ),
+        ];
+        for (status, index, restore, expected) in cases {
+            let mut desc = table(status, index, restore);
+            desc.prepare_for_response();
+            let out = describe_output(desc).unwrap();
+            let vix = &out["Table"]["VectorIndexes"][0];
+            assert_eq!(vix["IndexName"], "vidx", "{out}");
+            assert_eq!(
+                vix.get("IndexStatus"),
+                expected.map(|s| json!(s)).as_ref(),
+                "{out}"
+            );
+        }
+    }
 }

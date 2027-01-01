@@ -76,7 +76,7 @@ fn pks(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The throttled entry count per table the engine hands the server.
+/// The throttle events per table the engine hands the server.
 fn counts(rows: &[(&str, u32)]) -> BTreeMap<String, u32> {
     rows.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect()
 }
@@ -96,7 +96,7 @@ fn assert_error(err: &DynamoDbError, expected: &DynamoDbError) {
     assert_eq!(error_document(err), error_document(expected));
 }
 
-/// Keys or puts of table T, each failing with a different throttle error,
+/// Keys or puts of table TTT, each failing with a different throttle error,
 /// rotated so that each error comes first once.
 fn rotations(reason: &str) -> impl Iterator<Item = Vec<DynamoDbError>> {
     let errors = throttle_errors(reason);
@@ -126,7 +126,7 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
         );
         let body = json!({
             "RequestItems": {
-                "T": {
+                "TTT": {
                     "Keys": keys_json(&["k1", "k2", "k3", "k4", "k5"]),
                     "ConsistentRead": true,
                     "ProjectionExpression": "#p",
@@ -141,15 +141,15 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
             .unwrap_or_else(|e| panic!("partial success is a 200, {error:?} gave {e:?}"));
 
         assert_eq!(
-            pks(&result.body["Responses"]["T"]),
+            pks(&result.body["Responses"]["TTT"]),
             ["k1", "k3", "k5"],
             "{error:?}"
         );
-        for it in result.body["Responses"]["T"].as_array().expect("items") {
+        for it in result.body["Responses"]["TTT"].as_array().expect("items") {
             assert!(it.get("v").is_none(), "projection applied to served items");
         }
 
-        let unprocessed = &result.body["UnprocessedKeys"]["T"];
+        let unprocessed = &result.body["UnprocessedKeys"]["TTT"];
         assert_eq!(pks(&unprocessed["Keys"]), ["k2", "k4"], "{error:?}");
         assert_eq!(unprocessed["ConsistentRead"], json!(true));
         assert_eq!(unprocessed["ProjectionExpression"], json!("#p"));
@@ -164,17 +164,97 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
         // Three consistent reads under 4 KB: 1 unit each, nothing for k2 and k4.
         assert_eq!(
             result.body["ConsumedCapacity"],
-            json!([{"TableName": "T", "CapacityUnits": 3.0}])
+            json!([{"TableName": "TTT", "CapacityUnits": 3.0}])
         );
         assert_eq!(result.metrics.read_capacity_units, 3.0);
         assert_eq!(result.metrics.returned_item_count, 3);
-        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+        // Two keys refused for the table's capacity: one read throttle event.
+        assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
     }
 }
 
+/// The served keys and the keys of `UnprocessedKeys`, per table, sorted.
+fn served_and_left(body: &Value, table: &str) -> (Vec<String>, Vec<String>) {
+    let sorted = |list: &Value| {
+        let mut v: Vec<String> = pks(list).into_iter().map(str::to_owned).collect();
+        v.sort();
+        v
+    };
+    let left = body["UnprocessedKeys"][table]["Keys"].clone();
+    (sorted(&body["Responses"][table]), sorted(&left))
+}
+
+fn names(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{prefix}{i:02}")).collect()
+}
+
+fn keys_of(pks: &[String]) -> Value {
+    keys_json(&pks.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// A key throttled before a table's byte budget runs out is listed in the
+/// same `UnprocessedKeys` entry as the keys the budget leaves over, so the
+/// answer holds every key of the request once.
+#[tokio::test]
+async fn batch_get_throttled_keys_join_the_keys_a_table_budget_leaves() {
+    let all = names("b", 40);
+    let store = Arc::new(
+        FailingStore::throttling()
+            .with_sized_items(&all, 389_120)
+            .failing_on(&["b02", "b05", "b35"]),
+    );
+    let body = json!({"RequestItems": {"TTT": {"Keys": keys_of(&all)}}});
+
+    let result = handle_batch_get_item(body, &ctx(store))
+        .await
+        .expect("partial success is a 200");
+
+    let (served, left) = served_and_left(&result.body, "TTT");
+    assert_eq!((served.len(), left.len()), (17, 23));
+    assert!(left.contains(&"b02".to_owned()) && left.contains(&"b05".to_owned()));
+    let mut every: Vec<String> = served.into_iter().chain(left).collect();
+    every.sort();
+    assert_eq!(every, all);
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
+}
+
+/// The same holds when the request total, not a table budget, leaves the
+/// keys over: two tables of 20 keys of 389 KB, one key throttled.
+#[tokio::test]
+async fn batch_get_throttled_keys_join_the_keys_the_request_total_leaves() {
+    let (t, u) = (names("t", 20), names("u", 20));
+    let store = Arc::new(
+        FailingStore::throttling()
+            .with_sized_items(&t, 389_120)
+            .with_sized_items(&u, 389_120)
+            .failing_on(&["t01"]),
+    );
+    let body =
+        json!({"RequestItems": {"TTT": {"Keys": keys_of(&t)}, "UUU": {"Keys": keys_of(&u)}}});
+
+    let result = handle_batch_get_item(body, &ctx(store))
+        .await
+        .expect("partial success is a 200");
+
+    for (table, all) in [("TTT", &t), ("UUU", &u)] {
+        let (served, left) = served_and_left(&result.body, table);
+        assert!(
+            !left.is_empty(),
+            "{table}: the request total cuts each table"
+        );
+        let mut every: Vec<String> = served.into_iter().chain(left).collect();
+        every.sort();
+        assert_eq!(&every, all, "{table}");
+    }
+    let (_, left) = served_and_left(&result.body, "TTT");
+    assert!(left.contains(&"t01".to_owned()));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
+}
+
 /// Two tables: one throttled on every key, the other fully served. The
-/// throttled table lists all its keys under `UnprocessedKeys`; the served
-/// table is absent from it.
+/// throttled table lists all its keys under `UnprocessedKeys` and is absent
+/// from `Responses` and `ConsumedCapacity`; the served table is absent from
+/// `UnprocessedKeys`.
 #[tokio::test]
 async fn batch_get_one_table_throttled_beside_a_served_table() {
     let store = Arc::new(
@@ -184,8 +264,8 @@ async fn batch_get_one_table_throttled_beside_a_served_table() {
     );
     let body = json!({
         "RequestItems": {
-            "T": {"Keys": keys_json(&["t1", "t2"])},
-            "U": {"Keys": keys_json(&["u1", "u2"]), "ConsistentRead": false}
+            "TTT": {"Keys": keys_json(&["t1", "t2"])},
+            "UUU": {"Keys": keys_json(&["u1", "u2"]), "ConsistentRead": false}
         },
         "ReturnConsumedCapacity": "TOTAL"
     });
@@ -196,28 +276,27 @@ async fn batch_get_one_table_throttled_beside_a_served_table() {
 
     let unprocessed = result.body["UnprocessedKeys"].as_object().expect("map");
     assert_eq!(unprocessed.len(), 1);
-    assert_eq!(pks(&unprocessed["T"]["Keys"]), ["t1", "t2"]);
-    assert!(unprocessed["T"].get("ConsistentRead").is_none());
-    // The fully throttled table keeps an empty list under Responses; the
-    // service left it out in 29 of 29 measured responses (2026-11-24).
+    assert_eq!(pks(&unprocessed["TTT"]["Keys"]), ["t1", "t2"]);
+    assert!(unprocessed["TTT"].get("ConsistentRead").is_none());
+    // The fully throttled table is left out of Responses (measured
+    // 2026-12-05, 30 of 30 answers).
     let responses = result.body["Responses"].as_object().expect("map");
-    assert_eq!(responses.len(), 2);
-    assert_eq!(responses["T"], json!([]));
-    assert_eq!(pks(&result.body["Responses"]["U"]), ["u1", "u2"]);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(pks(&responses["UUU"]), ["u1", "u2"]);
     // Eventually consistent reads under 4 KB: 0.5 each; nothing for T.
     assert_eq!(
         result.body["ConsumedCapacity"],
-        json!([{"TableName": "U", "CapacityUnits": 1.0}])
+        json!([{"TableName": "UUU", "CapacityUnits": 1.0}])
     );
     assert_eq!(result.metrics.read_capacity_units, 1.0);
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
 }
 
 /// A request that names its table by ARN is answered under the ARN, and the
 /// server is handed the catalog name, which its metrics carry.
 #[tokio::test]
 async fn batch_get_by_arn_answers_under_the_arn_and_counts_the_catalog_table() {
-    let arn = table_arn("T");
+    let arn = table_arn("TTT");
     let store = Arc::new(
         FailingStore::throttling()
             .with_items(&["k1", "k2"])
@@ -227,12 +306,12 @@ async fn batch_get_by_arn_answers_under_the_arn_and_counts_the_catalog_table() {
     items.insert(arn.clone(), json!({"Keys": keys_json(&["k1", "k2"])}));
     let body = json!({"RequestItems": items});
 
-    let result = handle_batch_get_item(body, &ctx_naming(store, &[(&arn, "T")]))
+    let result = handle_batch_get_item(body, &ctx_naming(store, &[(&arn, "TTT")]))
         .await
         .expect("one key served is a 200");
     assert_eq!(pks(&result.body["Responses"][&arn]), ["k1"]);
     assert_eq!(pks(&result.body["UnprocessedKeys"][&arn]["Keys"]), ["k2"]);
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
 }
 
 /// Every key of every table throttled: the call fails with the throttle
@@ -248,8 +327,8 @@ async fn batch_get_every_key_throttled_fails_with_the_throttle_error() {
         );
         let body = json!({
             "RequestItems": {
-                "T": {"Keys": keys_json(&["t1"])},
-                "U": {"Keys": keys_json(&["u1"])}
+                "TTT": {"Keys": keys_json(&["t1"])},
+                "UUU": {"Keys": keys_json(&["u1"])}
             }
         });
 
@@ -269,7 +348,7 @@ async fn batch_get_every_key_throttled_fails_with_the_first_throttle_error() {
                 .failing_with("k2", errors[1].clone())
                 .failing_with("k3", errors[2].clone()),
         );
-        let body = json!({"RequestItems": {"T": {"Keys": keys_json(&["k1", "k2", "k3"])}}});
+        let body = json!({"RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2", "k3"])}}});
 
         let err = err_of(handle_batch_get_item(body, &ctx(store)).await);
         assert_error(&err, &errors[0]);
@@ -287,20 +366,20 @@ async fn batch_get_one_served_key_is_a_partial_success() {
             .failing_on(&["k1", "k2"]),
     );
     let body = json!({
-        "RequestItems": {"T": {"Keys": keys_json(&["k1", "k2", "k3"]), "ConsistentRead": true}},
+        "RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2", "k3"]), "ConsistentRead": true}},
         "ReturnConsumedCapacity": "TOTAL"
     });
     let result = handle_batch_get_item(body, &ctx(store))
         .await
         .expect("one key served is a 200");
-    assert_eq!(pks(&result.body["Responses"]["T"]), ["k3"]);
+    assert_eq!(pks(&result.body["Responses"]["TTT"]), ["k3"]);
     assert_eq!(
-        pks(&result.body["UnprocessedKeys"]["T"]["Keys"]),
+        pks(&result.body["UnprocessedKeys"]["TTT"]["Keys"]),
         ["k1", "k2"]
     );
     assert_eq!(
         result.body["ConsumedCapacity"],
-        json!([{"TableName": "T", "CapacityUnits": 1.0}])
+        json!([{"TableName": "TTT", "CapacityUnits": 1.0}])
     );
 }
 
@@ -314,12 +393,12 @@ async fn batch_get_partial_echoes_attributes_to_get() {
             .failing_on(&["k2"]),
     );
     let body = json!({
-        "RequestItems": {"T": {"Keys": keys_json(&["k1", "k2"]), "AttributesToGet": ["pk"]}}
+        "RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2"]), "AttributesToGet": ["pk"]}}
     });
     let result = handle_batch_get_item(body, &ctx(store))
         .await
         .expect("one key served is a 200");
-    let t = result.body["UnprocessedKeys"]["T"]
+    let t = result.body["UnprocessedKeys"]["TTT"]
         .as_object()
         .expect("map");
     assert_eq!(t.len(), 2, "{t:?}");
@@ -340,7 +419,7 @@ async fn batch_get_partial_charges_served_items_by_size() {
             .with_items(&["k3"]),
     );
     let body = json!({
-        "RequestItems": {"T": {"Keys": keys_json(&["k1", "k2", "k3"]), "ConsistentRead": true}},
+        "RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2", "k3"]), "ConsistentRead": true}},
         "ReturnConsumedCapacity": "TOTAL"
     });
     let result = handle_batch_get_item(body, &ctx(store))
@@ -348,7 +427,7 @@ async fn batch_get_partial_charges_served_items_by_size() {
         .expect("two keys served is a 200");
     assert_eq!(
         result.body["ConsumedCapacity"],
-        json!([{"TableName": "T", "CapacityUnits": 3.0}])
+        json!([{"TableName": "TTT", "CapacityUnits": 3.0}])
     );
     assert_eq!(result.metrics.read_capacity_units, 3.0);
 }
@@ -359,7 +438,7 @@ async fn batch_get_partial_charges_served_items_by_size() {
 async fn batch_get_nothing_throttled_serializes_empty_unprocessed_keys() {
     let store = Arc::new(FailingStore::throttling().with_items(&["k1"]));
     let body = json!({
-        "RequestItems": {"T": {"Keys": keys_json(&["k1", "k2"])}}
+        "RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2"])}}
     });
 
     let result = handle_batch_get_item(body, &ctx(store)).await.expect("200");
@@ -368,7 +447,7 @@ async fn batch_get_nothing_throttled_serializes_empty_unprocessed_keys() {
         serialized.contains(r#""UnprocessedKeys":{}"#),
         "body: {serialized}"
     );
-    assert_eq!(pks(&result.body["Responses"]["T"]), ["k1"]);
+    assert_eq!(pks(&result.body["Responses"]["TTT"]), ["k1"]);
 }
 
 /// A storage `Service` error that is not a throttle still fails the request.
@@ -382,7 +461,7 @@ async fn batch_get_non_throttle_service_error_fails_the_request() {
         .failing_on(&["k2"]),
     );
     let body = json!({
-        "RequestItems": {"T": {"Keys": keys_json(&["k1", "k2"])}}
+        "RequestItems": {"TTT": {"Keys": keys_json(&["k1", "k2"])}}
     });
 
     let err = err_of(handle_batch_get_item(body, &ctx(store)).await);
@@ -404,7 +483,7 @@ async fn batch_write_partial_echoes_entries_and_charges_applied_only() {
         let store = Arc::new(FailingStore::new(error.clone()).failing_on(&["p2", "d2"]));
         let body = json!({
             "RequestItems": {
-                "T": [
+                "TTT": [
                     {"PutRequest": {"Item": {"pk": {"S": "p1"}, "v": {"N": "1"}}}},
                     {"PutRequest": {"Item": {"pk": {"S": "p2"}, "v": {"N": "2"}}}},
                     {"DeleteRequest": {"Key": {"pk": {"S": "d1"}}}},
@@ -421,7 +500,7 @@ async fn batch_write_partial_echoes_entries_and_charges_applied_only() {
 
         assert_eq!(
             result.body["UnprocessedItems"],
-            json!({"T": [
+            json!({"TTT": [
                 {"PutRequest": {"Item": {"pk": {"S": "p2"}, "v": {"N": "2"}}}},
                 {"DeleteRequest": {"Key": {"pk": {"S": "d2"}}}}
             ]}),
@@ -431,11 +510,11 @@ async fn batch_write_partial_echoes_entries_and_charges_applied_only() {
         // Two applied writes under 1 KB: 1 unit each.
         assert_eq!(
             result.body["ConsumedCapacity"],
-            json!([{"TableName": "T", "CapacityUnits": 2.0}])
+            json!([{"TableName": "TTT", "CapacityUnits": 2.0}])
         );
         assert_eq!(result.metrics.write_capacity_units, 2.0);
 
-        let icm: Vec<&str> = result.body["ItemCollectionMetrics"]["T"]
+        let icm: Vec<&str> = result.body["ItemCollectionMetrics"]["TTT"]
             .as_array()
             .expect("metrics list")
             .iter()
@@ -450,7 +529,7 @@ async fn batch_write_partial_echoes_entries_and_charges_applied_only() {
                 Applied::Delete("d1".to_owned())
             ]
         );
-        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+        assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 2)]));
     }
 }
 
@@ -462,8 +541,8 @@ async fn batch_write_every_entry_throttled_fails_with_the_throttle_error() {
         let store = Arc::new(FailingStore::new(error.clone()).failing_on(&["p1", "d1"]));
         let body = json!({
             "RequestItems": {
-                "T": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}],
-                "U": [{"DeleteRequest": {"Key": {"pk": {"S": "d1"}}}}]
+                "TTT": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}],
+                "UUU": [{"DeleteRequest": {"Key": {"pk": {"S": "d1"}}}}]
             }
         });
 
@@ -486,7 +565,7 @@ async fn batch_write_every_entry_throttled_fails_with_the_first_throttle_error()
         );
         let body = json!({
             "RequestItems": {
-                "T": [
+                "TTT": [
                     {"PutRequest": {"Item": {"pk": {"S": "p1"}}}},
                     {"PutRequest": {"Item": {"pk": {"S": "p2"}}}},
                     {"PutRequest": {"Item": {"pk": {"S": "p3"}}}}
@@ -503,7 +582,7 @@ async fn batch_write_every_entry_throttled_fails_with_the_first_throttle_error()
 /// server is handed the catalog name, which its metrics carry.
 #[tokio::test]
 async fn batch_write_by_arn_answers_under_the_arn_and_counts_the_catalog_table() {
-    let arn = table_arn("T");
+    let arn = table_arn("TTT");
     let store = Arc::new(FailingStore::throttling_writes().failing_on(&["p2"]));
     let mut items = serde_json::Map::new();
     items.insert(
@@ -515,14 +594,14 @@ async fn batch_write_by_arn_answers_under_the_arn_and_counts_the_catalog_table()
     );
     let body = json!({"RequestItems": items});
 
-    let result = handle_batch_write_item(body, &ctx_naming(store, &[(&arn, "T")]))
+    let result = handle_batch_write_item(body, &ctx_naming(store, &[(&arn, "TTT")]))
         .await
         .expect("one entry applied is a 200");
     assert_eq!(
         result.body["UnprocessedItems"],
         json!({arn: [{"PutRequest": {"Item": {"pk": {"S": "p2"}}}}]})
     );
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 1)]));
 }
 
 /// The boundary of the all-throttled rule on writes: one entry applied and
@@ -533,7 +612,7 @@ async fn batch_write_one_applied_entry_is_a_partial_success() {
     let store = Arc::new(FailingStore::throttling_writes().failing_on(&["p1", "p2"]));
     let body = json!({
         "RequestItems": {
-            "T": [
+            "TTT": [
                 {"PutRequest": {"Item": {"pk": {"S": "p1"}}}},
                 {"PutRequest": {"Item": {"pk": {"S": "p2"}}}},
                 {"PutRequest": {"Item": {"pk": {"S": "p3"}}}}
@@ -547,16 +626,16 @@ async fn batch_write_one_applied_entry_is_a_partial_success() {
     assert_eq!(store.applied(), vec![Applied::Put("p3".to_owned())]);
     assert_eq!(
         result.body["UnprocessedItems"],
-        json!({"T": [
+        json!({"TTT": [
             {"PutRequest": {"Item": {"pk": {"S": "p1"}}}},
             {"PutRequest": {"Item": {"pk": {"S": "p2"}}}}
         ]})
     );
     assert_eq!(
         result.body["ConsumedCapacity"],
-        json!([{"TableName": "T", "CapacityUnits": 1.0}])
+        json!([{"TableName": "TTT", "CapacityUnits": 1.0}])
     );
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("TTT", 2)]));
 }
 
 /// Nothing throttled: `UnprocessedItems` is present as `{}` (13 of 13 fully
@@ -566,7 +645,7 @@ async fn batch_write_nothing_throttled_serializes_empty_unprocessed_items() {
     let store = Arc::new(FailingStore::throttling());
     let body = json!({
         "RequestItems": {
-            "T": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}]
+            "TTT": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}]
         }
     });
 
@@ -593,7 +672,7 @@ async fn batch_write_size_requested_without_collections_serializes_empty_metrics
     let store = Arc::new(FailingStore::throttling());
     let body = json!({
         "RequestItems": {
-            "U": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}]
+            "UUU": [{"PutRequest": {"Item": {"pk": {"S": "p1"}}}}]
         },
         "ReturnItemCollectionMetrics": "SIZE"
     });
@@ -619,7 +698,7 @@ async fn batch_write_non_throttle_service_error_fails_the_request() {
     );
     let body = json!({
         "RequestItems": {
-            "T": [
+            "TTT": [
                 {"PutRequest": {"Item": {"pk": {"S": "p1"}}}},
                 {"PutRequest": {"Item": {"pk": {"S": "p2"}}}}
             ]

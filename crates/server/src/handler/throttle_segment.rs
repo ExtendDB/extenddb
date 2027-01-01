@@ -138,6 +138,7 @@ pub(super) async fn check(
             return Err(Refused {
                 error: throttle_error(cause, throttled_read, &resource_arn),
                 account_id: Some(ctx.account_id.to_string()),
+                table_name: metric_table.map(str::to_owned),
             });
         }
     }

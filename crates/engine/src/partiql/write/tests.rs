@@ -41,6 +41,111 @@ fn overlap_answer(sql: &str) -> Option<String> {
 }
 
 #[test]
+fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_thread() {
+    // A literal, or a `?` bound to a value, that is not a number leaves the
+    // operator count unreported (see the parser's `walk`), so the statement
+    // reaches the translation past the count. The first two hold 479
+    // operators: 300 nested calls, the `+` and 178 nested calls, which the
+    // length limit holds. The third is the deepest the parser lets through:
+    // 300 nested calls, each the left operand of a `+ 1`, round the string.
+    // In the next two the innermost of those calls is a `list_append` whose
+    // first operand is the deepest literal the parser lets through, or a `?`
+    // bound to a value as deep as a request may give. The next two hold the
+    // string in 300 groups, each the left operand of a `+ 1` or the right
+    // operand of a `1 +`. The last puts an operator in a SET value before the
+    // `?` 32 deep: the parser bounds the operators of the value that holds
+    // the string on their own, and the translation of that value starts at
+    // its root. The translation refuses the string at its operator, on a
+    // thread with the 2 MiB stack of a server worker thread.
+    let calls = |n: usize| format!("{}1{}", "if_not_exists(a,".repeat(n), ")".repeat(n));
+    let beside = |string: &str| {
+        format!(
+            "UPDATE \"tbl\" SET x = {}, y = {string} + a, z = {} WHERE pk = 'p'",
+            calls(300),
+            calls(178)
+        )
+    };
+    let update = |value: &str| format!("UPDATE \"tbl\" SET y = {value} WHERE pk = 'p'");
+    let calls_before = |n: usize, inner: &str| {
+        let value = (0..n).fold(inner.to_owned(), |v, _| {
+            format!("if_not_exists(b, {v}) + 1")
+        });
+        update(&value)
+    };
+    let in_last_call = |list: &str| calls_before(299, &format!("list_append({list}, 'x' + 1) + 1"));
+    // A list and a map in turn, 32 deep, a list outermost. The literal ends in
+    // an empty map, and the value in a string.
+    let literal = (0..31).rev().fold("{}".to_owned(), |inner, depth: usize| {
+        if depth.is_multiple_of(2) {
+            format!("[{inner}]")
+        } else {
+            format!("{{'a': {inner}}}")
+        }
+    });
+    let value = (0..32)
+        .rev()
+        .fold(AttributeValue::S("x".to_owned()), |inner, depth: usize| {
+            if depth.is_multiple_of(2) {
+                AttributeValue::L(vec![inner])
+            } else {
+                AttributeValue::M([("a".to_owned(), inner)].into())
+            }
+        });
+    let deepest = calls_before(300, "'x' + 1");
+    let groups = format!("{}'x'{} + 1", "(".repeat(300), " + 1)".repeat(300));
+    let right = format!("{}'x' + 1{}", "1 + (".repeat(300), ")".repeat(300));
+    for (form, sql, params) in [
+        ("a literal", beside("'x'"), Vec::new()),
+        (
+            "a `?`",
+            beside("?"),
+            vec![AttributeValue::S("x".to_owned())],
+        ),
+        ("calls before a `+ 1`", deepest, Vec::new()),
+        ("a literal 32 deep", in_last_call(&literal), Vec::new()),
+        ("a `?` 32 deep", in_last_call("?"), vec![value.clone()]),
+        ("groups before a `+ 1`", update(&groups), Vec::new()),
+        ("groups after a `1 +`", update(&right), Vec::new()),
+        (
+            "a `?` 32 deep after an operator",
+            in_last_call("?").replace(" SET y", " SET x = a + 1, y"),
+            vec![value],
+        ),
+    ] {
+        assert!(sql.len() <= extenddb_core::partiql::parser::MAX_STATEMENT_LENGTH);
+        let answer = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let statement =
+                    extenddb_core::partiql::parser::parse_for_execute_statement(&sql, &params)
+                        .unwrap();
+                crate::partiql::check_statement(&statement, &params, &sql).unwrap();
+                let Statement::Update(update) = &statement else {
+                    panic!("expected an UPDATE");
+                };
+                let mut builder = ExprBuilder::default();
+                update
+                    .sets
+                    .iter()
+                    .try_for_each(|action| builder.operand(&action.value, &params).map(drop))
+                    .map_err(|e| e.message().to_owned())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            answer,
+            Err(
+                "Incorrect operand type for operator or function; operator or function: +, \
+                 operand type: S"
+                    .to_owned()
+            ),
+            "{form}"
+        );
+    }
+}
+
+#[test]
 fn a_deep_write_condition_is_written_for_the_classic_parser() {
     let condition_of = |sql: &str| match extenddb_core::partiql::parse(sql).unwrap() {
         Statement::Update(update) => update.where_clause.unwrap(),
@@ -59,13 +164,29 @@ fn a_deep_write_condition_is_written_for_the_classic_parser() {
         .unwrap();
     let wrapped = format!("attribute_exists(#pk) AND ({text})");
     let limits = extenddb_core::limits::LimitsConfig::default();
-    assert!(crate::expression_helpers::parse_condition_expr(&wrapped, &limits).is_ok());
+    assert!(crate::expression_helpers::parse_condition_expr_with(&wrapped, &limits, true).is_ok());
     // An OR at the top is left for the caller to put in parentheses.
     let or = condition_of("UPDATE \"t\" SET q = 1 WHERE a = 1 OR NOT (b = 1 OR c = 2)");
     assert_eq!(
         ExprBuilder::default().condition(&or, &[]).unwrap(),
         "#n0 = :v0 OR NOT #n1 = :v1 AND NOT #n2 = :v2"
     );
+}
+
+/// The classic tokenizer refuses a name that starts with `_` written in an
+/// expression. A `PartiQL` statement keeps its answer: its names reach the
+/// classic parser as `#name` placeholders.
+#[test]
+fn a_partiql_name_that_starts_with_an_underscore_is_written_as_a_placeholder() {
+    let sql = "UPDATE \"t\" SET q = 1 WHERE _x = 1 AND a._b = 2";
+    let condition = match extenddb_core::partiql::parse(sql).unwrap() {
+        Statement::Update(update) => update.where_clause.unwrap(),
+        other => panic!("expected an UPDATE, got {other:?}"),
+    };
+    let text = ExprBuilder::default().condition(&condition, &[]).unwrap();
+    assert!(!text.contains('_'), "{text}");
+    let limits = extenddb_core::limits::LimitsConfig::default();
+    assert!(crate::expression_helpers::parse_condition_expr_with(&text, &limits, true).is_ok());
 }
 
 #[test]
@@ -203,6 +324,22 @@ fn a_write_key_equality_may_have_the_value_on_either_side() {
 }
 
 #[test]
+fn a_write_key_equal_to_itself_is_refused_before_the_key_rule() {
+    // The parse refuses a repeated first operand in a DELETE and in an
+    // UPDATE, so the key equality refusal is never reached.
+    for sql in [
+        "DELETE FROM \"t\" WHERE pk = pk",
+        "UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a",
+    ] {
+        let message = extenddb_core::partiql::parse(sql).unwrap_err().message;
+        assert!(
+            message.starts_with("The first operand must be distinct"),
+            "{sql}: {message}"
+        );
+    }
+}
+
+#[test]
 fn a_write_key_with_two_values_is_refused_naming_the_key() {
     let multiple = |name: &str| {
         Err(format!(
@@ -222,4 +359,75 @@ fn a_write_key_with_two_values_is_refused_naming_the_key() {
         write_key_answer("pk = 'a' AND sk > 'x'"),
         Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
     );
+}
+
+/// The condition a token retry compares an `UPDATE` statement's `WHERE` by:
+/// the key equality left out, the chain nested from the left as the
+/// statement nests it, `NOT` and `IS NOT MISSING` as written.
+#[test]
+fn a_where_is_compared_without_its_key_and_as_written() {
+    // The compared form of `WHERE <where_text>`, and the attribute that each
+    // of its name placeholders names.
+    let compared_where = |where_text: &str| {
+        let sql = format!("UPDATE \"t\" SET c = 'z' WHERE {where_text}");
+        let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
+            panic!("an UPDATE");
+        };
+        let where_clause = update.where_clause.as_ref().unwrap();
+        let common::WhereKey::Pinned { residual, .. } =
+            common::where_key(where_clause, "pk", None, &[])
+        else {
+            panic!("a pinned key");
+        };
+        let mut builder = ExprBuilder::default();
+        let compared = builder
+            .compared(where_clause, Some(&residual), &[])
+            .unwrap();
+        (compared, Value::Object(builder.names))
+    };
+    let compared = |condition: &str| compared_where(&format!("pk = 'k' AND {condition}")).0;
+    for (condition, want) in [
+        (
+            "a = 'x' AND b = 'y' AND n = 5",
+            "((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)",
+        ),
+        (
+            "a = 'x' AND (b = 'y' AND n = 5)",
+            "(#n0 = :v0 AND (#n1 = :v1 AND #n2 = :v2))",
+        ),
+        (
+            "(a = 'x' OR b = 'q' OR n = 1)",
+            "((#n0 = :v0 OR #n1 = :v1) OR #n2 = :v2)",
+        ),
+        ("a IS NOT MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT a IS MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT zz IS NOT MISSING", "NOT NOT attribute_not_exists(#n0)"),
+        ("NOT (a = 'x' AND b = 'y')", "NOT (#n0 = :v0 AND #n1 = :v1)"),
+        (
+            "(a = 'x') = TRUE",
+            "(:equal_true = :equal_true AND #n0 = :v0)",
+        ),
+        (
+            "(a = 'q') <> false",
+            "(:not_equal_false = :not_equal_false AND #n0 = :v0)",
+        ),
+        (
+            "(a = 'x') = TRUE = FALSE",
+            "(:equal_false = :equal_false AND :equal_true = :equal_true AND #n0 = :v0)",
+        ),
+    ] {
+        assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
+    }
+    // The key equality between other terms is left out, and not the first
+    // term in its place.
+    let (text, names) = compared_where("a = 'x' AND pk = 'k' AND b = 'y' AND n = 5");
+    assert_eq!(
+        text.as_deref(),
+        Some("((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)")
+    );
+    assert_eq!(
+        names,
+        serde_json::json!({"#n0": "a", "#n1": "b", "#n2": "n"})
+    );
+    assert_eq!(compared_where("pk = 'k'").0, None);
 }

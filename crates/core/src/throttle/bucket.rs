@@ -75,9 +75,10 @@ impl TokenBucket {
         if old_max > 0.0 {
             // A positive balance keeps its share of the burst window. A debt
             // (the balance below zero that an operation larger than the
-            // balance leaves) keeps its token count and is repaid at the new
-            // rate.
-            if self.tokens > 0.0 {
+            // balance leaves) keeps its token count when the rate rises, so
+            // the new rate repays it sooner; when the rate falls it is scaled
+            // with the rate, so it is repaid in the time the old rate needed.
+            if self.tokens > 0.0 || self.max_tokens < old_max {
                 self.tokens = (self.tokens / old_max * self.max_tokens).min(self.max_tokens);
             }
         } else {
@@ -125,6 +126,8 @@ mod tests {
         let mut bucket = TokenBucket::new(100.0);
         assert_eq!(bucket.max_tokens, 100.0 * BURST_SECONDS);
         bucket.update_rate(200.0);
+        // One second of the old rate becomes one second of the new rate.
+        assert_eq!(bucket.tokens, 200.0);
         assert_eq!(bucket.max_tokens, 200.0 * BURST_SECONDS);
         assert_eq!(bucket.refill_rate, 200.0);
     }

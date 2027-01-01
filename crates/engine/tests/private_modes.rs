@@ -14,21 +14,17 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
 
 use extenddb_core::limits::LimitsConfig;
 use extenddb_engine::private_fs::create_private_dir_all;
-use extenddb_engine::{
-    AuthorizedKeyInfo, BackupRuntime, OperationContext, handle_create_table, handle_export_table,
-};
-use extenddb_storage::server_components::ServerComponentsOptions;
-use extenddb_storage_sqlite::SqliteConfig;
+use extenddb_engine::{handle_create_table, handle_export_table};
 use serde_json::json;
-use tempfile::TempDir;
 
-const REGION: &str = "us-east-1";
+use common::{REGION, block_on, context, scratch, set_mode};
 
 #[test]
 fn owner_only_modes_hold_under_a_umask_of_zero() {
@@ -113,7 +109,7 @@ fn export_through_the_handler() {
     set_mode(&root, 0o755);
 
     let (account_dir, file) = block_on(async {
-        let ctx = context(base, &root).await;
+        let ctx = context(base, &root, LimitsConfig::default()).await;
         let account_dir = root.join(&*ctx.account_id);
         let file = account_dir.join("modes.json");
         handle_create_table(
@@ -166,63 +162,6 @@ fn standard_calls_follow_the_umask() {
     assert_eq!(mode_of(&file), Mode(0o666));
 }
 
-/// A context on a file-backed `SqliteEngine` under `base`, in the account
-/// the engine bootstrapped, exporting to `root`.
-async fn context(base: &Path, root: &Path) -> OperationContext {
-    let config = SqliteConfig {
-        path: base.join("catalog.sqlite").display().to_string(),
-        pool_size: 2,
-    };
-    let components = (extenddb_storage_sqlite::backend().server_components)(&config, REGION, {
-        let mut options = ServerComponentsOptions::default();
-        options.bootstrap_if_uninitialized = true;
-        options.release = "test";
-        options
-    })
-    .await
-    .unwrap_or_else(|e| panic!("server components: {e:?}"));
-    let account_id = components
-        .catalog_store
-        .default_account_id()
-        .await
-        .unwrap()
-        .expect("the bootstrapped account");
-    // A table is created ACTIVE, so the export finds it without a worker.
-    components
-        .catalog_store
-        .set_setting("control_plane_delay_seconds", "0")
-        .await
-        .unwrap();
-    OperationContext {
-        storage: components.engine,
-        backup: Arc::new(BackupRuntime::new(1)),
-        limits: Arc::new(LimitsConfig::default()),
-        region: Arc::from(REGION),
-        account_id: Arc::from(account_id),
-        import_paths: Arc::from(Vec::new()),
-        export_paths: Arc::from(vec![Arc::new(root.canonicalize().unwrap())]),
-        authorized_key_info: AuthorizedKeyInfo::new(),
-        auth_cache: extenddb_auth::AuthCacheRegistry::default(),
-        table_key_info_lookup: None,
-        item_authorizer: None,
-    }
-}
-
-/// A fresh `0755` directory under the temp dir, removed when dropped.
-///
-/// The temp dir is canonicalized first. The export root is passed
-/// canonicalized and the export path is checked against it as written, so a
-/// temp dir reached through a symlink (`/var` on macOS) would put the export
-/// path outside the root.
-fn scratch(name: &str) -> TempDir {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("extenddb-private-modes-{name}-"))
-        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
-        .unwrap();
-    set_mode(dir.path(), 0o755);
-    dir
-}
-
 /// A permission mode that prints in octal when an assertion fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Mode(u32);
@@ -233,10 +172,6 @@ impl std::fmt::Debug for Mode {
     }
 }
 
-fn set_mode(path: &Path, mode: u32) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
 fn mode_of(path: &Path) -> Mode {
     Mode(
         std::fs::symlink_metadata(path)
@@ -245,12 +180,4 @@ fn mode_of(path: &Path) -> Mode {
             .mode()
             & 0o777,
     )
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(future)
 }

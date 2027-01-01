@@ -162,6 +162,18 @@ whether pgvector is available and goes on. A backup taken by 0.1.14 or an
 earlier release can restore without its secondary indexes, so take a new
 backup of each table after the upgrade.
 
+The serving container refuses a catalog behind its image: `serve` exits 3 and
+prints the pending migrations, what to back up, and the command above.
+`serve --migrate`, or `EXTENDDB__SERVER__CATALOG_UPGRADE=apply` in the serving
+container's environment, makes the server apply the migrations itself before it
+serves, through the same lock the Job takes. It exits 6 when the lock and the
+running servers are not free within `[server] catalog_upgrade_lock_timeout`
+seconds (60 by default), which bounds the whole wait, and when a migration holds
+the lock as it registers. On Kubernetes keep the Job: the
+[upgrade manual](../docs/manuals/07-upgrade-manual.md#deployment-recipes) gives
+the reasons, and lists the
+[exit codes of serve](../docs/manuals/07-upgrade-manual.md#exit-codes-of-serve).
+
 ### Steady state
 
 Run only:
@@ -208,6 +220,11 @@ the default cache size needs, so pass `--ulimit memlock=16777216:16777216` to
 `docker run` (or the runtime's equivalent) on such hosts; with the key file set,
 a server that cannot lock its memory refuses to start and names the limit it
 needs. `--cap-add IPC_LOCK` alone does not raise the limit for uid 10001.
+
+On kernels with upstream commit 97d34aa65c29, containers that run as uid 10001
+on one host without a user namespace share one `memfd_secret` page count. A
+server whose store does not fit in the remaining limit uses locked pages
+(`key_store=locked pages`).
 
 The switch to the KEK file and a later key replacement run while no server
 runs, as one-off containers with the same secret: a one-off swarm service, a

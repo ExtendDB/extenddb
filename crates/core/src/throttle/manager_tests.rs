@@ -32,10 +32,7 @@ fn throttle_manager_throttles_exhausted_table() {
     mgr.consume("acct", "tbl", 2.0, 0.0);
     assert_eq!(
         mgr.check_capacity("acct", "tbl", true, false),
-        ThrottleResult::ThrottledRead(ThrottleCause::Table {
-            on_demand: false,
-            capped: false,
-        })
+        ThrottleResult::ThrottledRead(ThrottleCause::Table { on_demand: false })
     );
 }
 
@@ -46,10 +43,7 @@ fn throttle_manager_throttles_exhausted_writes() {
     mgr.consume("acct", "tbl", 0.0, 2.0);
     assert_eq!(
         mgr.check_capacity("acct", "tbl", false, true),
-        ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-            on_demand: false,
-            capped: false,
-        })
+        ThrottleResult::ThrottledWrite(ThrottleCause::Table { on_demand: false })
     );
 }
 

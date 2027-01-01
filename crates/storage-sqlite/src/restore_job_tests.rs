@@ -32,14 +32,14 @@ use crate::SqliteEngine;
 use crate::backup_catalog::{SqliteJobClaim, restore_slot_key};
 use crate::restore_engine::{RESTORE_BATCH_BYTES, RESTORE_BATCH_ITEMS};
 
-const ACCOUNT: &str = "123456789012";
+pub(crate) const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
 /// A stale window no test's heartbeat crosses on its own.
 const STALE: Duration = Duration::from_secs(300);
 
 // --- the engine, rows, inputs and items -------------------------------------------
 
-async fn engine() -> SqliteEngine {
+pub(crate) async fn engine() -> SqliteEngine {
     let engine = SqliteEngine::new(":memory:", 2, REGION, 409_600)
         .await
         .expect("engine");
@@ -298,10 +298,12 @@ async fn record_columns(engine: &SqliteEngine, table_id: &str) -> RecordColumns 
 }
 
 async fn rows_in(engine: &SqliteEngine, physical: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {physical}"))
-        .fetch_one(&engine.pool)
-        .await
-        .expect("count rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {physical}"
+    )))
+    .fetch_one(&engine.pool)
+    .await
+    .expect("count rows")
 }
 
 async fn base_rows(engine: &SqliteEngine, table_id: &str) -> i64 {
@@ -964,13 +966,13 @@ async fn a_dead_record_is_taken_over_with_the_claimants_spool_and_a_fresh_heartb
         .create_table_impl(ACCOUNT, target_input("Legacy", false), true)
         .await
         .expect("a CREATING table");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO table_restores (table_id, source_backup_arn, source_table_arn, \
          restore_date_time, status, kind, owner_generation, heartbeat_at) \
          VALUES (?, 'arn:legacy', 'arn:aws:dynamodb:us-east-1:123456789012:table/Music', {NOW}, \
          'RUNNING', 'legacy', 7, '1970-01-01T00:00:00.000Z')",
         NOW = crate::backup_catalog::NOW
-    ))
+    )))
     .bind(&legacy.table_id)
     .execute(&engine.pool)
     .await

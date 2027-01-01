@@ -25,10 +25,7 @@ fn index_write(name: &str) -> ThrottleResult {
 
 /// The refusal of a provisioned table's own bucket.
 fn table_cause() -> ThrottleCause {
-    ThrottleCause::Table {
-        on_demand: false,
-        capped: false,
-    }
+    ThrottleCause::Table { on_demand: false }
 }
 
 /// A manager with one provisioned table "tbl" and its `indexes`.

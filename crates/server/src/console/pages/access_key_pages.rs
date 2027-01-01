@@ -64,7 +64,7 @@ pub async fn create_access_key(
 <div class="secret-box">{}</div>
 <p><strong>Secret Access Key:</strong></p>
 <div class="secret-box">{}</div>
-<p style="margin-top:0.5rem;color:#991b1b;font-weight:600">
+<p class="con-key-warning">
 Save the secret key now. It cannot be retrieved later.
 </p>
 </div>

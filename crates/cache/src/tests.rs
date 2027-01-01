@@ -619,15 +619,9 @@ async fn refresh_dropped_when_hard_miss_races() {
     // discarded by the identity guard, NOT inserted on top of n=3.
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // 6. Subsequent reads still see n=3. The post-hard-miss entry is ~150ms
-    // old now (well within the 200ms hard TTL). If the refresh had clobbered,
-    // we'd see n=2 here.
-    let v4 = cache.get("k".into()).await.unwrap().unwrap();
-    assert_eq!(
-        v4, "n=3",
-        "stale refresh must not overwrite the post-hard-miss value"
-    );
-
+    // 6. Check metrics immediately after the slow refresh finishes, before any
+    // subsequent read. The slow refresh (n=2) must have been dropped by the
+    // identity guard, not written back.
     let m = cache.metrics().snapshot();
     assert_eq!(
         m.refresh_success, 0,
@@ -636,6 +630,15 @@ async fn refresh_dropped_when_hard_miss_races() {
     assert!(
         m.refresh_dropped_epoch >= 1,
         "the slow refresh must be counted as dropped; got {m:?}"
+    );
+
+    // 7. Subsequent reads still see n=3. The post-hard-miss entry is ~150ms
+    // old now (well within the 200ms hard TTL). If the refresh had clobbered,
+    // we'd see n=2 here.
+    let v4 = cache.get("k".into()).await.unwrap().unwrap();
+    assert_eq!(
+        v4, "n=3",
+        "stale refresh must not overwrite the post-hard-miss value"
     );
 }
 
@@ -814,7 +817,12 @@ async fn try_pass_through_validates_config() {
 /// not a panic. moka's `try_get_with` returns `Arc<E>` for racing callers; we
 /// surface each follower's own owned `E`. With single-flight, all 8 racing
 /// callers share one loader invocation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// Errors are not cached, so a caller that first runs after the load ended
+/// starts a second one. A paused current-thread runtime advances the clock
+/// only once every task waits, so all 8 callers join the in-flight load
+/// before the loader's sleep ends, however slow the runner (#1072).
+#[tokio::test(start_paused = true)]
 async fn concurrent_hard_miss_errors_are_returned_to_each_caller() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_loader = calls.clone();

@@ -5,8 +5,9 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TimeToLiveSpecificationOutput,
-    TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
+    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TableDescription, TableStatus,
+    TimeToLiveDescription, TimeToLiveSpecification, TimeToLiveSpecificationOutput,
+    TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput, epoch_seconds_now,
 };
 use extenddb_core::validation::validate_table_name;
 use extenddb_storage::error::StorageError;
@@ -15,10 +16,34 @@ use serde_json::Value;
 use crate::OperationContext;
 use crate::serialize_output;
 
+/// Gate a `DescribeTimeToLive` request on the table's catalog status.
+///
+/// The service refuses the call while the table is `CREATING` or `DELETING`,
+/// with one sentence that names the state, and serves it while the table is
+/// `ACTIVE` or `UPDATING`. Measured: `DELETING` on 2026-10-25 on three tables,
+/// the refusal coming back before and after an `UpdateTimeToLive` inside the
+/// same window; `CREATING` and `UPDATING` on 2026-10-26, five calls each.
+/// `UpdateTimeToLive` has no equivalent refusal, so the gate is on this path
+/// only.
+fn check_describe_status(status: TableStatus) -> Result<(), DynamoDbError> {
+    let state = match status {
+        TableStatus::Creating => "CREATING",
+        TableStatus::Deleting => "DELETING",
+        TableStatus::Active | TableStatus::Updating => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::error_message(
+            extenddb_core::error::ErrorMessageKey::DescribeTtlInState,
+            &[state],
+        ),
+    ))
+}
+
 /// Handle `DescribeTimeToLive` — return TTL configuration for a table.
 ///
 /// # Errors
 ///
+/// Returns `ValidationException` if the table is `CREATING` or `DELETING`.
 /// Returns `ResourceNotFoundException` if the table does not exist.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_describe_time_to_live(
@@ -29,6 +54,15 @@ pub async fn handle_describe_time_to_live(
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     validate_table_name(&input.table_name, &ctx.limits)?;
+
+    // The TTL columns live on the catalog row, which outlives the status
+    // change, so the read below answers for a DELETING table too: the status
+    // is what decides, and the key-info read cannot supply it.
+    let status = crate::table_lifecycle::read_table_description(&input.table_name, ctx)
+        .await
+        .map_err(storage_to_dynamo)?
+        .table_status;
+    check_describe_status(status)?;
 
     let desc = ctx
         .storage
@@ -42,30 +76,22 @@ pub async fn handle_describe_time_to_live(
     serialize_output(&output)
 }
 
-/// Handle `UpdateTimeToLive` — enable or disable TTL on a table attribute.
-///
-/// When enabling, kicks off creation of a `PostgreSQL` expression index on the
-/// TTL attribute. When disabling, marks TTL disabled (sweeper stops) then
-/// drops the index.
-///
-/// # Errors
-///
-/// Returns `ValidationException` if the attribute name is empty, or if TTL
-/// is already in the requested state (idempotency check).
-/// Returns `ResourceNotFoundException` if the table does not exist.
-/// Returns `InternalServerError` on storage failures.
 /// Gate an `UpdateTimeToLive` request on the table's current TTL state.
 ///
 /// A table mid-transition rejects further changes: the backfill and the queue
 /// drain are both keyed to the current generation, and admitting a toggle now
 /// would race them. The client retries once the transition lands (matching
-/// DynamoDB, which also refuses updates in ENABLING and DISABLING). Steady
-/// states reject only the idempotent no-op, as before.
+/// DynamoDB, which also refuses updates in ENABLING and DISABLING).
+///
+/// With TTL enabled, a request that names another attribute is refused in
+/// both forms, and the message carries the stored name. The comparison is
+/// byte-exact: `DynamoDB` refuses `TTL` and `ttl ` for a table enabled on
+/// `ttl`. Steady states otherwise reject only the idempotent no-op.
 fn check_ttl_transition(
-    current: TimeToLiveStatus,
-    requested_enabled: bool,
+    current: &TimeToLiveDescription,
+    requested: &TimeToLiveSpecification,
 ) -> Result<(), DynamoDbError> {
-    match current {
+    match current.time_to_live_status {
         TimeToLiveStatus::Enabling | TimeToLiveStatus::Disabling => {
             Err(DynamoDbError::ValidationException(
                 "Time to live is being updated for this table. Retry the request once the \
@@ -73,16 +99,40 @@ fn check_ttl_transition(
                     .to_owned(),
             ))
         }
-        TimeToLiveStatus::Enabled if requested_enabled => Err(DynamoDbError::ValidationException(
-            "TimeToLive is already enabled".to_owned(),
-        )),
-        TimeToLiveStatus::Disabled if !requested_enabled => Err(
+        TimeToLiveStatus::Enabled => match current.attribute_name.as_deref() {
+            Some(stored) if stored != requested.attribute_name => {
+                Err(DynamoDbError::ValidationException(format!(
+                    "TimeToLive is active on a different AttributeName: current AttributeName \
+                     is {stored}"
+                )))
+            }
+            _ if requested.enabled => Err(DynamoDbError::ValidationException(
+                "TimeToLive is already enabled".to_owned(),
+            )),
+            _ => Ok(()),
+        },
+        TimeToLiveStatus::Disabled if !requested.enabled => Err(
             DynamoDbError::ValidationException("TimeToLive is already disabled".to_owned()),
         ),
-        _ => Ok(()),
+        TimeToLiveStatus::Disabled => Ok(()),
     }
 }
 
+/// Handle `UpdateTimeToLive`: enable or disable TTL on a table attribute.
+///
+/// When enabling, kicks off creation of a `PostgreSQL` expression index on the
+/// TTL attribute. When disabling, marks TTL disabled (sweeper stops) then
+/// drops the index.
+///
+/// # Errors
+///
+/// Returns `ValidationException` if the attribute name is empty, if TTL is
+/// already in the requested state (idempotency check), or if TTL is enabled
+/// on an attribute other than the one the request names.
+/// Returns `ResourceNotFoundException` if the table does not exist or is
+/// `CREATING` and less than 2 s old, and `ResourceInUseException` on an older
+/// `CREATING` table or a restore target (see [`refusal_for_status`]).
+/// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
     body: Value,
     ctx: &OperationContext,
@@ -93,18 +143,15 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    // S4: Idempotency check — DynamoDB rejects enabling TTL when already
-    // enabled, and disabling when already disabled.
     let current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
         .await
         .map_err(storage_to_dynamo)?;
 
-    check_ttl_transition(
-        current.time_to_live_status,
-        input.time_to_live_specification.enabled,
-    )?;
+    if let Err(refusal) = check_ttl_transition(&current, &input.time_to_live_specification) {
+        return Err(refusal_by_status(&input.table_name, ctx, refusal, false).await);
+    }
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.
@@ -116,7 +163,8 @@ pub async fn handle_update_time_to_live(
         None
     };
 
-    ctx.storage
+    match ctx
+        .storage
         .update_ttl(
             &ctx.account_id,
             &input.table_name,
@@ -124,9 +172,54 @@ pub async fn handle_update_time_to_live(
             input.time_to_live_specification.enabled,
         )
         .await
-        .map_err(storage_to_dynamo)?;
+    {
+        Ok(()) => {}
+        Err(e @ StorageError::TableNotActive(_)) => {
+            return Err(
+                refusal_by_status(&input.table_name, ctx, storage_to_dynamo(e), true).await,
+            );
+        }
+        Err(e) => return Err(storage_to_dynamo(e)),
+    }
 
-    if input.time_to_live_specification.enabled {
+    // The status decides whether the index work below runs at all. It is read
+    // after the write, so a delete that marked the row at any point before
+    // this read is seen here. A mark that lands after this read and before the
+    // index statements is not: that work then runs on a DELETING table. A
+    // missing row means the delete finished after the write and removed the
+    // row the write landed on, so there is no index left to change. A failed
+    // read skips an enable's index work, with a warning, as a failed index
+    // statement below does: the write is made, and the TTL worker's
+    // pending-index pass builds the index later. A disable's drop runs after
+    // a failed read: skipped, the index would stay on an ACTIVE table on
+    // SQLite and MongoDB, where no later pass drops it (PostgreSQL's TTL
+    // worker drops a disabled table's index on its next pass).
+    let skip_index_ddl =
+        match crate::table_lifecycle::read_table_description(&input.table_name, ctx).await {
+            Ok(desc) => desc.table_status == TableStatus::Deleting,
+            Err(StorageError::TableNotFound(_)) => true,
+            Err(e) if input.time_to_live_specification.enabled => {
+                tracing::warn!("TTL index work skipped for {}: {e}", input.table_name);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "TTL status read failed for {}, the index drop runs: {e}",
+                    input.table_name
+                );
+                false
+            }
+        };
+
+    if skip_index_ddl {
+        // No index DDL for a table being deleted: the delete removes its data
+        // table or collection with the index, so the catalog write above is
+        // the whole change. If it ran, a PostgreSQL DROP INDEX would retry for
+        // up to 5 s behind whatever holds the data table, and the table's
+        // data-plane requests would queue behind each attempt; a MongoDB
+        // create_index on the dropped collection would create the collection
+        // again, and no catalog document would be left to name it.
+    } else if input.time_to_live_specification.enabled {
         // Backends that report ENABLING (Cassandra, PostgreSQL) get the
         // backfill kicked off in the background: it is a full table scan, and
         // awaiting it made the API call take as long as the table is large.
@@ -191,6 +284,66 @@ pub async fn handle_update_time_to_live(
         },
     };
     serialize_output(&output)
+}
+
+/// The answer to an `UpdateTimeToLive` that a TTL state check (`write`
+/// false) or the storage write (`write` true) refused: the one
+/// [`refusal_for_status`] gives for the table's status, or `refusal`. The
+/// status is read only on these paths, so a served request reads it once,
+/// after its write, as before.
+async fn refusal_by_status(
+    table_name: &str,
+    ctx: &OperationContext,
+    refusal: DynamoDbError,
+    write: bool,
+) -> DynamoDbError {
+    let read = crate::table_lifecycle::read_table_description(table_name, ctx).await;
+    if let Err(e) = &read
+        && !matches!(e, StorageError::TableNotFound(_))
+    {
+        tracing::warn!("status read for a refused UpdateTimeToLive on {table_name}: {e}");
+    }
+    refusal_for_status(table_name, &read, epoch_seconds_now(), write).unwrap_or(refusal)
+}
+
+/// The service's answer to a refused `UpdateTimeToLive` on the table `read`
+/// describes at `now`, or `None` to keep the refusal. Measured 2026-12-25 and
+/// 2026-12-30, two tables each:
+///
+/// - A table `CreateTable` is creating answers both forms as missing for its
+///   first 1.4 to 2.9 s, the window a `CreateTable` of its name gets `Table is
+///   being created` ([`crate::table_limits::being_created_at`]). After that an
+///   enable gets `ResourceInUseException` `Attempt to change a resource which
+///   is still in use: Table <name> is being created` and a disable keeps its
+///   TTL state refusal.
+/// - A restore target answers both forms `ResourceInUseException` `Attempt to
+///   change a resource which is still in use`. shortcut: the service answers
+///   it as missing for its first 15 to 35 s; model that with #2157.
+/// - A table that is gone answers as missing.
+///
+/// shortcut: the service serves an enable in the last seconds of `CREATING`,
+/// a restore target's too; not modelled, since the end of the window is not
+/// known ahead.
+fn refusal_for_status(
+    table_name: &str,
+    read: &Result<TableDescription, StorageError>,
+    now: f64,
+    write: bool,
+) -> Option<DynamoDbError> {
+    let missing = || storage_to_dynamo(StorageError::TableNotFound(table_name.to_owned()));
+    match read {
+        Err(StorageError::TableNotFound(_)) => Some(missing()),
+        Ok(desc) if desc.table_status != TableStatus::Creating => None,
+        Ok(desc) if desc.restore_summary.is_some() => Some(DynamoDbError::ResourceInUseException(
+            "Attempt to change a resource which is still in use".to_owned(),
+        )),
+        Ok(desc) if crate::table_limits::being_created_at(desc, now) => Some(missing()),
+        Ok(_) if write => Some(DynamoDbError::ResourceInUseException(format!(
+            "Attempt to change a resource which is still in use: Table {table_name} is being \
+             created"
+        ))),
+        Ok(_) | Err(_) => None,
+    }
 }
 
 /// Validate a TTL attribute name.
@@ -269,23 +422,177 @@ mod tests {
         assert!(validate_ttl_attribute_name(&max).is_ok());
     }
 
+    /// DescribeTimeToLive is refused while the table is CREATING or DELETING,
+    /// with the service's sentence for each byte for byte, and served while it
+    /// is ACTIVE or UPDATING.
+    #[test]
+    fn describe_is_refused_while_creating_or_deleting() {
+        for (status, sentence) in [
+            (
+                TableStatus::Deleting,
+                "Cannot describe time to live while table is in DELETING state: \
+                 Current table state is DELETING",
+            ),
+            (
+                TableStatus::Creating,
+                "Cannot describe time to live while table is in CREATING state: \
+                 Current table state is CREATING",
+            ),
+        ] {
+            match check_describe_status(status).unwrap_err() {
+                DynamoDbError::ValidationException(msg) => assert_eq!(msg, sentence),
+                other => panic!("expected ValidationException for {status:?}, got {other:?}"),
+            }
+        }
+        for status in [TableStatus::Active, TableStatus::Updating] {
+            assert!(
+                check_describe_status(status).is_ok(),
+                "{status:?} must be served"
+            );
+        }
+    }
+
+    /// A refused `UpdateTimeToLive` gets the answer of the table's status.
+    #[test]
+    fn a_refusal_gets_the_answer_of_the_table_status() {
+        use extenddb_core::types::RestoreSummary;
+        let table = |status, created: f64, restored: bool| -> Result<_, StorageError> {
+            Ok(TableDescription {
+                table_status: status,
+                creation_date_time: Some(created),
+                restore_summary: restored.then_some(RestoreSummary {
+                    source_backup_arn: None,
+                    source_table_arn: None,
+                    restore_date_time: created,
+                    restore_in_progress: true,
+                }),
+                ..TableDescription::default()
+            })
+        };
+        let missing = "ResourceNotFoundException";
+        let in_use = "ResourceInUseException";
+        let created =
+            "Attempt to change a resource which is still in use: Table t is being created";
+        let restoring = "Attempt to change a resource which is still in use";
+        let now = 1000.0;
+        // (read, write refused, answer class and text; None keeps the refusal)
+        let rows = [
+            (
+                table(TableStatus::Creating, now - 1.0, false),
+                true,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                table(TableStatus::Creating, now - 1.0, false),
+                false,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                table(TableStatus::Creating, now - 3.0, false),
+                true,
+                Some((in_use, created)),
+            ),
+            (table(TableStatus::Creating, now - 3.0, false), false, None),
+            (
+                table(TableStatus::Creating, now - 1.0, true),
+                true,
+                Some((in_use, restoring)),
+            ),
+            (
+                table(TableStatus::Creating, now - 1.0, true),
+                false,
+                Some((in_use, restoring)),
+            ),
+            (
+                table(TableStatus::Creating, now - 60.0, true),
+                false,
+                Some((in_use, restoring)),
+            ),
+            (
+                Err(StorageError::TableNotFound("t".to_owned())),
+                true,
+                Some((missing, "Requested resource not found")),
+            ),
+            (
+                Err(StorageError::TableNotFound("t".to_owned())),
+                false,
+                Some((missing, "Requested resource not found")),
+            ),
+            (table(TableStatus::Active, now - 1.0, false), true, None),
+            (table(TableStatus::Active, now - 1.0, false), false, None),
+            (table(TableStatus::Updating, now - 1.0, false), true, None),
+            (table(TableStatus::Deleting, now - 1.0, false), false, None),
+            (
+                Err(StorageError::Internal("read failed".to_owned())),
+                true,
+                None,
+            ),
+        ];
+        for (read, write, want) in rows {
+            let got = refusal_for_status("t", &read, now, write).map(|e| match e {
+                DynamoDbError::ResourceNotFoundException(m) => (missing, m),
+                DynamoDbError::ResourceInUseException(m) => (in_use, m),
+                other => panic!("{other:?}"),
+            });
+            let want = want.map(|(class, text)| (class, text.to_owned()));
+            assert_eq!(got, want, "{read:?} write {write}");
+        }
+    }
+
     #[test]
     fn transition_gate() {
         use TimeToLiveStatus::{Disabled, Disabling, Enabled, Enabling};
-        // Steady states admit the toggle and reject the no-op.
-        assert!(check_ttl_transition(Disabled, true).is_ok());
-        assert!(check_ttl_transition(Enabled, false).is_ok());
-        assert!(check_ttl_transition(Enabled, true).is_err());
-        assert!(check_ttl_transition(Disabled, false).is_err());
-        // Mid-transition rejects both directions.
-        for state in [Enabling, Disabling] {
-            for requested in [true, false] {
-                let error = check_ttl_transition(state, requested).unwrap_err();
-                assert!(
-                    format!("{error:?}").contains("being updated"),
-                    "expected transition rejection, got {error:?}"
-                );
-            }
+        const BEING_UPDATED: &str = "Time to live is being updated for this table. Retry the \
+                                     request once the current change completes.";
+        const OTHER_ATTRIBUTE: &str =
+            "TimeToLive is active on a different AttributeName: current AttributeName is ttl";
+        const ALREADY_ENABLED: &str = "TimeToLive is already enabled";
+        const ALREADY_DISABLED: &str = "TimeToLive is already disabled";
+        // (stored state, stored name, request Enabled, request name, answer).
+        // The ENABLED rows are what DynamoDB answers for a table enabled on
+        // `ttl` (measured 2026-11-21 in us-east-1); the comparison is
+        // byte-exact, so `TTL` and `ttl ` are other attributes (the handler's
+        // charset check refuses the space before this gate sees it). A disable
+        // with the stored name is admitted: the service's cooldown is a
+        // documented difference. The name check does not apply to
+        // mid-transition rows or to rows without a stored name.
+        let rows = [
+            (Disabled, None, true, "ttl", Ok(())),
+            (Disabled, None, false, "other", Err(ALREADY_DISABLED)),
+            (Enabled, Some("ttl"), true, "ttl", Err(ALREADY_ENABLED)),
+            (Enabled, Some("ttl"), false, "ttl", Ok(())),
+            (Enabled, Some("ttl"), true, "expires", Err(OTHER_ATTRIBUTE)),
+            (Enabled, Some("ttl"), false, "other", Err(OTHER_ATTRIBUTE)),
+            (Enabled, Some("ttl"), true, "TTL", Err(OTHER_ATTRIBUTE)),
+            (Enabled, Some("ttl"), false, "TTL", Err(OTHER_ATTRIBUTE)),
+            (Enabled, Some("ttl"), true, "ttl ", Err(OTHER_ATTRIBUTE)),
+            (Enabled, Some("ttl"), false, "ttl ", Err(OTHER_ATTRIBUTE)),
+            (Enabled, None, true, "ttl", Err(ALREADY_ENABLED)),
+            (Enabled, None, false, "ttl", Ok(())),
+            (Enabling, Some("ttl"), true, "expires", Err(BEING_UPDATED)),
+            (Enabling, Some("ttl"), false, "ttl", Err(BEING_UPDATED)),
+            (Disabling, None, true, "ttl", Err(BEING_UPDATED)),
+            (Disabling, None, false, "other", Err(BEING_UPDATED)),
+        ];
+        for (status, stored, enabled, name, expected) in rows {
+            let current = TimeToLiveDescription {
+                time_to_live_status: status,
+                attribute_name: stored.map(str::to_owned),
+            };
+            let requested = TimeToLiveSpecification {
+                enabled,
+                attribute_name: name.to_owned(),
+            };
+            let result = check_ttl_transition(&current, &requested);
+            let answer: Result<(), &str> = match &result {
+                Ok(()) => Ok(()),
+                Err(DynamoDbError::ValidationException(message)) => Err(message),
+                Err(other) => panic!("{status:?} {stored:?} {enabled} {name:?}: {other:?}"),
+            };
+            assert_eq!(
+                answer, expected,
+                "{status:?} stored {stored:?}, request Enabled={enabled} AttributeName={name:?}"
+            );
         }
     }
 

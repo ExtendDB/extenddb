@@ -15,39 +15,79 @@ pub(crate) mod authz_resource;
 pub mod backup_store;
 pub mod console;
 pub mod dev_credentials;
+pub(crate) mod dev_host_guard;
 pub mod extensions;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
+mod int32_text;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
 mod leading_keys;
 mod listener;
+pub mod log_filter;
 pub mod management;
 mod metrics_endpoint;
+mod parameter_keys;
+#[cfg(unix)]
+pub mod pid_file;
+#[cfg(test)]
+mod presigned_query_tests;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;
 mod request_attributes;
+mod request_figures;
 mod request_helpers;
+mod request_items_quote;
+mod request_parse;
+#[cfg(test)]
+mod request_parse_equivalence_tests;
+#[cfg(test)]
+mod request_parse_memory_tests;
+#[cfg(test)]
+mod request_parse_tail_tests;
+mod request_syntax;
 mod request_tags;
+mod request_utf8;
 mod response;
+mod run_to_completion;
 mod serve;
 mod table_name_gate;
 mod throttle_helpers;
 mod workers;
 
+/// Held by a test that starts a child process, from the start until the
+/// child exits, and by a test that releases a `flock` and then checks that
+/// the lock is free, across the release and the check. A child gets a copy
+/// of every descriptor this process has open when it starts, and the copy
+/// keeps the file's lock until the child execs, so a check made meanwhile
+/// sees the released lock still held.
+#[cfg(all(test, unix))]
+pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The `axum` this server is built with, for a thin binary's extension routers.
 pub use axum;
 pub use console::ConsoleIdentity;
+pub use dev_host_guard::{
+    dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
+    rule_line as dev_host_rule_line,
+};
 pub use extensions::{
     ConsoleTab, ExtensionMountError, Extensions, RequestObserver, RequestRecord,
     validate_console_slugs, validate_extension_prefixes,
 };
+pub use request_parse::REQUEST_WORKER_STACK_SIZE;
+pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
 pub use serve::{
     BuildInfo, CatalogRefusal, JOB_DRAIN_TIMEOUT, LogTarget, RegistrationLost, ServeParams,
-    WORKER_STOP_TIMEOUT, catalog_refusal, log_to_syslog_raw, serve,
+    WORKER_STOP_TIMEOUT, catalog_refusal, check_request_timeout_secs, log_to_syslog_raw, serve,
 };
 
 use std::path::PathBuf;
@@ -95,6 +135,10 @@ pub struct AppState {
     /// is still verified). Only ever true in a `dev-mode` build bound to
     /// loopback; the bin's serve path enforces those preconditions.
     pub dev_mode: bool,
+    /// The names kept from `server.dev_allowed_hosts`, lowercased, for the
+    /// dev-mode host guard (`dev_host_guard`). Empty outside dev mode, where
+    /// the guard is not installed.
+    pub dev_allowed_hosts: std::sync::Arc<[String]>,
     /// Allowed directories for import file operations. Empty means imports
     /// are disabled (secure default).
     pub import_paths: Arc<[Arc<std::path::PathBuf>]>,
@@ -178,9 +222,10 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// `extension_routers` are a thin binary's HTTP routers (see
 /// [`Extensions::http`]). Each is mounted after the built-in routes and before
 /// the response security layer, so an extension response carries the security
-/// headers too. A prefix that is not absolute, is `/`, or collides with a
-/// built-in route or an earlier extension is an error and the server does not
-/// start. `console_tabs` are the thin binary's console pages (see
+/// headers too. A prefix that is not absolute, is `/`, has a segment that
+/// [`Extensions::http`] refuses, or collides with a built-in route or an
+/// earlier extension is an error and the server does not start.
+/// `console_tabs` are the thin binary's console pages (see
 /// [`extensions::ConsoleTab`]); each is nested at `/console/<slug>` behind the
 /// console's session check and listed in the navigation bar. A malformed,
 /// reserved or repeated slug is an error whether or not the console is
@@ -189,6 +234,16 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener
 /// the same way and remove the PID file.
+///
+/// Each request runs to its end on a task of its own, even when its client
+/// has gone. Once the listener stops, this waits up to
+/// `REQUEST_DRAIN_TIMEOUT` for the requests still running and returns
+/// whether they all ended.
+///
+/// The runtime this runs on must give its threads at least
+/// [`REQUEST_WORKER_STACK_SIZE`] of stack: an authenticated request body nested
+/// to the parser's ceiling recurses to that depth on the handling thread, and
+/// Tokio's default 2 MiB overflows there.
 pub async fn start_server(
     listener: tokio::net::TcpListener,
     state: AppState,
@@ -196,19 +251,22 @@ pub async fn start_server(
     tls: Option<ServerTlsConfig>,
     extension_routers: Vec<(String, Router)>,
     console_tabs: Vec<extensions::ConsoleTab>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
     let tls_enabled = state.tls_enabled;
     let request_timeout = state.request_timeout;
     let catalog_store = state.catalog_store.clone();
+    let dev_mode = state.dev_mode;
+    let dev_allowed_hosts = state.dev_allowed_hosts.clone();
     let auth_cache_for_mgmt = state.auth_cache.clone();
     let auth_cache_for_console = state.auth_cache.clone();
     let metrics_for_console = state.metrics.clone();
     let authz_cache_for_mgmt = state.authz_cache.clone();
     let table_key_info_cache_for_mgmt = state.table_key_info_cache.clone();
     let mgmt_region = state.region.clone();
+    let max_policy_document_bytes = state.limits.max_policy_document_bytes;
     let version_info = state.version_info.clone();
     let docs_store = state.docs_store.clone();
     let listen_url = {
@@ -248,6 +306,7 @@ pub async fn start_server(
             table_key_info_cache: table_key_info_cache_for_mgmt,
             region: mgmt_region,
             secure_transport: tls_enabled,
+            max_policy_document_bytes,
         });
         let mgmt_router = management::router().with_state(mgmt_state);
         app = app.nest("/management", mgmt_router);
@@ -268,6 +327,7 @@ pub async fn start_server(
             docs_store: docs_store.clone(),
             auth_cache: auth_cache_for_console,
             metrics: metrics_for_console,
+            max_policy_document_bytes,
             secure_cookies: tls_enabled,
         });
         // With a tab mounted, the console's own fallback is explicit so that
@@ -306,7 +366,15 @@ pub async fn start_server(
                 .nest(&format!("/{}/", tab.slug), slash);
         }
         app = app
-            .nest("/console", console_router)
+            // The Content-Security-Policy layer goes on at the nest, so it
+            // covers every route the console router holds by then.
+            .nest(
+                "/console",
+                console_router.layer(SetResponseHeaderLayer::overriding(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    console::html_policy,
+                )),
+            )
             // Redirect /console/ (trailing slash) to /console so the nested
             // root route matches. Browsers and users naturally add trailing slashes.
             .route(
@@ -321,12 +389,60 @@ pub async fn start_server(
     let app =
         extensions::mount_extensions(app, extension_routers).map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    let requests = run_to_completion::Requests::new(
+        run_to_completion::MAX_REQUESTS_IN_FLIGHT,
+        request_timeout,
+    );
+    let app = with_request_layers(
+        app,
+        admission.clone(),
+        requests.clone(),
+        request_timeout,
+        tls_enabled,
+        dev_mode,
+        dev_allowed_hosts,
+    );
+
+    let served =
+        listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await;
+    // The listener has stopped, so no request can start. Wait for the ones
+    // still running: the caller releases the serving registration only when
+    // they ended.
+    requests
+        .after_listener(served, run_to_completion::REQUEST_DRAIN_TIMEOUT)
+        .await
+}
+
+/// The layers in front of every route, inside out: run the request on a task
+/// of its own, refuse it while the serving registration is lost, in dev mode
+/// refuse a browser or admin request for a foreign host (`dev_host_guard`),
+/// refuse a repeated header, add the security headers, bound the body read,
+/// and add HSTS under TLS.
+pub(crate) fn with_request_layers(
+    app: Router,
+    admission: registration::Admission,
+    requests: run_to_completion::Requests,
+    request_timeout: Duration,
+    tls_enabled: bool,
+    dev_mode: bool,
+    dev_allowed_hosts: std::sync::Arc<[String]>,
+) -> Router {
+    // Every route runs on a task of its own, so a client that closes the
+    // connection does not stop a request part way through its writes.
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        requests,
+        run_to_completion::run_to_completion,
+    ));
     // While the serving registration is lost, every route answers
     // ServiceUnavailable before its handler runs.
     let app = app.layer(axum::middleware::from_fn_with_state(
-        admission.clone(),
+        admission,
         registration::refuse_while_unregistered,
     ));
+
+    // Dev-mode host guard. Added before the security headers so its 403s carry
+    // them; it still runs before every handler and before authentication.
+    let app = dev_host_guard::install(app, dev_mode, dev_allowed_hosts);
 
     // Refuse a repeated host or authorization header on every route, then
     // apply security headers to all routes, built-in and extension (the
@@ -340,16 +456,14 @@ pub async fn start_server(
     let app = apply_security_headers(app).layer(RequestBodyTimeoutLayer::new(request_timeout));
 
     // Add HSTS header only when TLS is enabled.
-    let app = if tls_enabled {
+    if tls_enabled {
         app.layer(SetResponseHeaderLayer::overriding(
             axum::http::header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains"),
         ))
     } else {
         app
-    };
-
-    listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await
+    }
 }
 
 /// GET /health — REQ-OBS-006.

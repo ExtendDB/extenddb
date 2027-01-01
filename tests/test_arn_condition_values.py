@@ -227,7 +227,7 @@ class TestArnValueWrites:
                             {"policy_name": "p", "policy_document": doc})
         assert resp.status_code == 200 and IDENTITY_ERROR in resp.text, resp.text
         role = self._name("arnv-c")
-        resp = console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role, "trust_policy": json.dumps(_trust("ArnEquals", "*"))})
         if resp.status_code == 303:
             self.cleanup.callback(self.mgmt.delete_role, self.account_id, role)

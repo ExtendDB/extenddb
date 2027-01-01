@@ -40,16 +40,16 @@ concurrency:
 
 jobs:
   wasm:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 30
     env:
       # The wasm-pack release to install; the comment on the wasm tooling
-      # steps below says why. README.md's "Building it" describes what one
-      # named wasm-pack release does, so a change of this value needs that
-      # section checked against the new release, and the release it names
+      # steps below says why. docs/webassembly.md's "Building it" describes
+      # what one named wasm-pack release does, so a change of this value needs
+      # that section checked against the new release, and the release it names
       # changed to match.
       WASM_PACK_VERSION: "0.15.1"
     steps:
@@ -58,7 +58,7 @@ jobs:
         with:
           # Pinned, like the clippy job, so a new stable does not change which
           # lints fire. The crates build with the workspace rust-version
-          # (1.91.1); this is the lint/build toolchain, above that floor.
+          # (1.94.0); this is the lint/build toolchain, above that floor.
           toolchain: 1.97.0
           targets: wasm32-unknown-unknown
           components: clippy
@@ -87,11 +87,11 @@ jobs:
       # below, read the description the crate's macros put into the module,
       # and both stop with a "different bindgen format" error when that
       # description's schema version is not their own; the corpus step's
-      # wasm-pack needs a wasm-bindgen of that version too (README.md's
-      # "Building it" says where it looks for one). The cache key holds both
-      # versions, so a cache hit restores tools of those versions and a miss
-      # installs them; both land in ~/.cargo/bin, and a hit skips their
-      # multi-minute compile.
+      # wasm-pack needs a wasm-bindgen of that version too
+      # (docs/webassembly.md's "Building it" says where it looks for one). The
+      # cache key holds both versions, so a cache hit restores tools of those
+      # versions and a miss installs them; both land in ~/.cargo/bin, and a hit
+      # skips their multi-minute compile.
       - name: Read the wasm-bindgen version from Cargo.lock
         id: wasm-bindgen
         run: |
@@ -111,9 +111,14 @@ jobs:
         if: steps.cache-wasm-tools.outputs.cache-hit != 'true'
         env:
           WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
+        # --force: rust-cache above restores ~/.cargo/bin with these binaries
+        # (it archives that directory, and on main they arrive from this
+        # step's cache, so cargo never recorded installing them). On a miss of
+        # this step's cache, cargo refuses to overwrite binaries it did not
+        # install; --force puts the pinned versions over them.
         run: |
-          cargo install --locked --version "$WASM_BINDGEN_VERSION" wasm-bindgen-cli
-          cargo install --locked --version "$WASM_PACK_VERSION" wasm-pack
+          cargo install --locked --force --version "$WASM_BINDGEN_VERSION" wasm-bindgen-cli
+          cargo install --locked --force --version "$WASM_PACK_VERSION" wasm-pack
 
       # Each step below runs `devtools/run-wasm-step <step>`, which holds the
       # step's commands and documents them. Its header says how to run the

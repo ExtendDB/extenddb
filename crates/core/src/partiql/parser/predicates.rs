@@ -4,10 +4,42 @@
 //! The predicates that follow an operand in a condition: `IN`, `BETWEEN`,
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
-use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
+use super::limits::TOO_DEEP;
+use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser, forms};
 use crate::partiql::ast::{CompareOp, Operand, TypeName, WhereExpr};
-use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::operand_types::{ordering_fault, statement_call_fault};
 use crate::types::AttributeValue;
+
+/// For each token, whether it opens a bracket, a brace, a parenthesis or a
+/// bag that holds a comma of its own, outside any of them inside it. One pass
+/// over the statement decides it for every group, so the parse of nested
+/// groups stays linear in their depth.
+pub(super) fn lists(tokens: &[Token]) -> Vec<bool> {
+    let mut lists = vec![false; tokens.len()];
+    let mut open = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::LDoubleAngle => open.push(i),
+            TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::RDoubleAngle => {
+                open.pop();
+            }
+            TokenKind::Comma => {
+                if let Some(&at) = open.last() {
+                    lists[at] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    lists
+}
 
 impl Parser {
     /// `<operand> NOT IN ...` and `NOT BETWEEN ...`, with the current token on
@@ -48,7 +80,174 @@ impl Parser {
             "BETWEEN" => self.between(left)?,
             _ => self.like(left)?,
         };
+        self.refuse_repeated_first_operand(&predicate);
         self.after_predicate(WhereExpr::Not(Box::new(predicate)))
+    }
+
+    /// Keep the refusal of a comparison, `IN`, `BETWEEN` (with or without
+    /// `NOT`) or `contains`, `begins_with` and `attribute_type` whose first
+    /// operand is a path that is repeated among the other operands. Measured
+    /// on DynamoDB 2026-12-01 for `=`, `IN` and `BETWEEN` on a name (`a =
+    /// @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`, `a IN (@a, 2)`, `a
+    /// BETWEEN @a AND 2`; `@` reads as the name) and 2026-12-07 for `<>`,
+    /// `<`, `>=`, `NOT IN`, `NOT BETWEEN` and the nested paths `a.b` and
+    /// `a[0]`, in every statement kind, and 2026-12-08 for every operator
+    /// name below and for the three functions. The text is the one the
+    /// service gives for search filters, without a prefix. The path is
+    /// printed as `[a]`, `[a, b]` or `[a, [0]]`. The operator is named `<>`
+    /// for `<>` and `!=`, `<=`, `>`, `IN` for `NOT IN`, `BETWEEN` for `NOT
+    /// BETWEEN`, and the function's own name.
+    ///
+    /// The first fault in the statement is the one reported: a refusal of an
+    /// ordering operand (see [`ordering_fault`]) in this predicate or an
+    /// earlier one replaces the repeat, and a repeat written first replaces
+    /// the operand refusals after it (measured 2026-12-08).
+    ///
+    /// The three functions taken as an operand of a comparison, `BETWEEN` or
+    /// `IN` get the refusal too, ahead of the predicate that takes them
+    /// (measured 2026-12-13: `b = contains(a, a)`, `b IN [b, contains(a,
+    /// a)]` and `c < contains(a, a)` name `contains`). A call with a fault
+    /// of its own (see [`Parser::call_fault`]), taken as an operand or a
+    /// `begins_with` or `attribute_type` predicate, is refused for that
+    /// fault, and like an ordering operand it replaces a repeat written
+    /// after it (measured 2026-12-13: `begins_with(c, 1) AND d = d` and `c =
+    /// begins_with(yy, 1) AND b = begins_with(zz, zz)` name `begins_with`
+    /// and N; measured 2026-12-14: `begins_with(c, ?)` with an N or a BOOL
+    /// parameter, `b = attribute_exists(a, b)`, `b = attribute_exists(1)`,
+    /// `b = begins_with(a)`, `b = attribute_type(a, 1)`, `b = size(a, b)`,
+    /// `attribute_type(a, 1)`, `attribute_type(a, 'X')` and `attribute_type(a,
+    /// ?)` with an N or a BOOL parameter before `b = contains(a, a)`, and
+    /// `attribute_type(a, 1) AND d = d`, name their own fault).
+    pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
+        if !self.in_where
+            || self.found.distinct_operand.is_some()
+            || self.found.ordering_fault_first
+        {
+            return;
+        }
+        let operands: Vec<&Operand> = match expr {
+            WhereExpr::Compare(left, _, right) => vec![left, right],
+            WhereExpr::Between(value, low, high) => vec![value, low, high],
+            WhereExpr::In(value, items) => std::iter::once(value).chain(items).collect(),
+            _ => Vec::new(),
+        };
+        for operand in operands {
+            let Operand::Function(name, args) = operand else {
+                continue;
+            };
+            if self.call_fault(name, &args.iter().collect::<Vec<_>>()) {
+                self.found.ordering_fault_first = true;
+                return;
+            }
+            if matches!(name.as_str(), "begins_with" | "contains" | "attribute_type")
+                && let [first, other] = args.as_slice()
+            {
+                self.keep_repeat(name, first, other == first);
+                if self.found.distinct_operand.is_some() {
+                    return;
+                }
+            }
+        }
+        if ordering_fault(expr, &self.parameter_values)
+            || matches!(expr, WhereExpr::BeginsWith(first, prefix)
+                if self.call_fault("begins_with", &[first, prefix]))
+            || matches!(expr, WhereExpr::AttributeType(first, other)
+                if self.call_fault("attribute_type", &[first, other]))
+        {
+            self.found.ordering_fault_first = true;
+            return;
+        }
+        let (operator, first, repeated): (&str, &Operand, bool) = match expr {
+            WhereExpr::Compare(first, op, other) => {
+                let symbol = match op {
+                    CompareOp::Eq => "=",
+                    CompareOp::Ne => "<>",
+                    CompareOp::Lt => "<",
+                    CompareOp::Le => "<=",
+                    CompareOp::Gt => ">",
+                    CompareOp::Ge => ">=",
+                };
+                (symbol, first, other == first)
+            }
+            WhereExpr::In(first, items) => ("IN", first, items.iter().any(|o| o == first)),
+            WhereExpr::Between(first, low, high) => (
+                "BETWEEN",
+                first,
+                [low, high].into_iter().any(|o| o == first),
+            ),
+            WhereExpr::BeginsWith(first, other) => ("begins_with", first, other == first),
+            WhereExpr::Contains(first, other) => ("contains", first, other == first),
+            WhereExpr::AttributeType(first, other) => ("attribute_type", first, other == first),
+            _ => return,
+        };
+        self.keep_repeat(operator, first, repeated);
+    }
+
+    /// Whether a call to a condition function has a fault that the checks of
+    /// the condition it is translated into refuse (see
+    /// `check_call_operands`): an operand count the function does not take,
+    /// an operand of `attribute_exists` or `attribute_not_exists` that is not
+    /// a document path, a second operand of `begins_with` or
+    /// `attribute_type`, a literal or a parameter, that the function refuses,
+    /// or an operand of `size` of type N, BOOL or NULL, a literal, a
+    /// parameter or another `size` call, which is checked first (measured
+    /// 2026-12-18: `size(1) = 1 AND d = d` and `size(?) = 1 AND d = d` with
+    /// a BOOL parameter name `size`). The operand types of `begins_with` and
+    /// `attribute_type` are left to the checks of the condition (#2164), and
+    /// so is the operand type of a `size` call written after one of them
+    /// that those checks refuse (measured 2026-12-18: `begins_with(1, c) AND
+    /// size(1) = 1` names `begins_with` in an `ExecuteTransaction` member).
+    ///
+    /// In a member of an `ExecuteTransaction` request the fault is the
+    /// statement's refusal, without the prefix that names an expression, and
+    /// the transaction names the member's position for it (measured
+    /// 2026-12-14: an UPDATE member with `b = attribute_exists(1)` alone,
+    /// with `b = contains(a, a)` after the call, or followed by a member with
+    /// `b = contains(a, a)`, and one with `begins_with(c, 1)` followed by
+    /// that member, are each refused for the call in
+    /// `TransactStatements[0]`). `ExecuteStatement` and `BatchExecuteStatement`
+    /// leave the fault to the checks of the condition.
+    fn call_fault(&mut self, name: &str, args: &[&Operand]) -> bool {
+        if !forms::CONDITION_FUNCTIONS.contains(&name) {
+            return false;
+        }
+        if name == "size"
+            && let [Operand::Function(inner, inner_args)] = args
+            && inner == "size"
+            && self.call_fault(inner, &inner_args.iter().collect::<Vec<_>>())
+        {
+            return true;
+        }
+        let params = &self.parameter_values;
+        let Some(message) = statement_call_fault(name, args, params, name == "size") else {
+            self.found.call_type_deferred |=
+                statement_call_fault(name, args, params, true).is_some();
+            return false;
+        };
+        // A `size` call of one operand has no fault here but its type.
+        if name == "size" && args.len() == 1 {
+            if self.found.call_type_deferred {
+                return true;
+            }
+            self.note_size_operand_type(&message);
+        }
+        if self.refuse_call_faults {
+            self.found.call_fault = Some(message);
+        }
+        true
+    }
+
+    /// Keep the refusal of `operator` when its first operand is a repeated
+    /// name: a literal or a call is not compared.
+    fn keep_repeat(&mut self, operator: &str, first: &Operand, repeated: bool) {
+        if let Operand::Path(path) = first
+            && repeated
+        {
+            self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
+                operator,
+                &path.printed(),
+            ));
+        }
     }
 
     /// The rest of `<operand> BETWEEN <low> AND <high>` after BETWEEN
@@ -191,6 +390,17 @@ impl Parser {
                 items
             }
             TokenKind::LParen => {
+                // A query in the parentheses is read for syntax faults and
+                // otherwise refused for its operands (measured 2026-11-16: `a
+                // IN (SELECT a FROM "t")`). The brackets form keeps the
+                // SELECT refusal.
+                if matches!(self.nth_kind(1),
+                    Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT"))
+                {
+                    self.in_query()?;
+                    self.refuse_after_query()?;
+                    return Ok(WhereExpr::In(value, Vec::new()));
+                }
                 self.bump();
                 let mut items = vec![self.in_member()?];
                 while self.eat(&TokenKind::Comma) {
@@ -210,6 +420,114 @@ impl Parser {
         }
         self.count_in_operands(items.len());
         Ok(WhereExpr::In(value, items))
+    }
+
+    /// A query in parentheses after IN, with the current token on its `(`. A
+    /// syntax fault in the query is the answer; a query never closed is
+    /// `Expected RIGHT_PAREN`. Anything else (a clause the query does not
+    /// read such as LIMIT, a refusal of what parsed) is skipped to the closing
+    /// parenthesis and refused with the operands IN takes, ahead of the
+    /// refusals the rest of the statement finds, and the parse reads on so
+    /// that a syntax fault after the query still wins.
+    fn in_query(&mut self) -> PResult<()> {
+        let start = self.pos;
+        let close = self.query_close(start);
+        self.bump();
+        self.bump();
+        // The query's own table, refusals and clause flags are not the
+        // statement's.
+        let found = std::mem::take(&mut self.found);
+        let saved = (
+            self.table.clone(),
+            self.in_where,
+            self.after_where,
+            self.operators,
+            self.operator_refusals,
+        );
+        let read = self.nested(Nest::Group, |p| p.select(false));
+        self.found = found;
+        (
+            self.table,
+            self.in_where,
+            self.after_where,
+            self.operators,
+            self.operator_refusals,
+        ) = saved;
+        if let Err(e) = read
+            && e.is_syntax()
+            && (e.message == TOO_DEEP || self.stopped_at_a_fault(close))
+        {
+            return Err(e);
+        }
+        self.pos = start;
+        if self.skip_parenthesized() {
+            self.defer(IN_OPERANDS);
+            Ok(())
+        } else {
+            Err(ParseError::well_formed("Expected RIGHT_PAREN"))
+        }
+    }
+
+    /// After the query's `)`: a comparison, BETWEEN, LIKE or IN is the IN
+    /// text at once, ahead of the syntax fault the token would be after a
+    /// predicate (measured 2026-12-15: `pk IN (SELECT pk FROM "t") = 1`, `<
+    /// 1`, `BETWEEN 1 AND 2`, `LIKE 'a'`, `IN (1)` and the same in an UPDATE
+    /// WHERE). The operand after a comparison is read, so `= = 1` is
+    /// "Unexpected operator" as on the service. Anything else is left to
+    /// the rest of the statement.
+    /// shortcut: only the operand after a comparison is read, not what follows
+    /// it, which the service may report first; unmeasured.
+    fn refuse_after_query(&mut self) -> PResult<()> {
+        let comparison = matches!(
+            self.peek().kind,
+            TokenKind::Eq
+                | TokenKind::Ne
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+        );
+        if comparison {
+            self.bump();
+            self.operand()?;
+        } else if !["BETWEEN", "LIKE", "IN"].iter().any(|k| self.is_keyword(k)) {
+            return Ok(());
+        }
+        Err(ParseError::new(IN_OPERANDS))
+    }
+
+    /// The index of the parenthesis closing the one at token `start`, or
+    /// none when it is never closed.
+    fn query_close(&self, start: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (i, t) in self.tokens.iter().enumerate().skip(start) {
+            match t.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the read of a query after IN, which closes at token `close`,
+    /// failed where the service also reports a fault: at or before the
+    /// closing parenthesis, or anywhere when the query is never closed.
+    /// shortcut: the query is read as a statement's is, so what it reads less
+    /// than the service does (a `?`, a sign or a group in the select list) is
+    /// not reported as a fault, and the caller answers it as it does a query
+    /// it skips. Upgrade when the select list reads any expression.
+    fn stopped_at_a_fault(&self, close: Option<usize>) -> bool {
+        close.is_none_or(|c| self.pos <= c)
+            && !matches!(
+                self.peek().kind,
+                TokenKind::Param | TokenKind::Minus | TokenKind::LParen
+            )
     }
 
     /// The members of an IN list up to the token that closes it, which is
@@ -250,28 +568,7 @@ impl Parser {
     /// Whether the parentheses opening at the current token hold a comma of
     /// their own, outside any bracket, brace or parenthesis inside them.
     pub(super) fn list_in_parentheses_ahead(&self) -> bool {
-        let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
-            match token.kind {
-                TokenKind::LParen
-                | TokenKind::LBracket
-                | TokenKind::LBrace
-                | TokenKind::LDoubleAngle => depth += 1,
-                TokenKind::RParen
-                | TokenKind::RBracket
-                | TokenKind::RBrace
-                | TokenKind::RDoubleAngle => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return false;
-                    }
-                }
-                TokenKind::Comma if depth == 1 => return true,
-                TokenKind::Eof => return false,
-                _ => {}
-            }
-        }
-        false
+        self.lists[self.pos]
     }
 
     /// A list literal written in parentheses, at `path` inside the value

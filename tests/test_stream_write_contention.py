@@ -29,7 +29,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import HandshakeRetryClient, scoped_table
 
 WRITERS = 8
 OPS_PER_WRITER = 60
@@ -54,7 +54,9 @@ UNAVAILABLE_PAUSE = 0.05
 
 @pytest.fixture(scope="module")
 def raw_client(endpoint_url):
-    """A client that never retries, so every failure is seen."""
+    """A client that never retries, so every failure is seen, except that a
+    request whose TLS handshake failed is sent again (tests/conftest.py,
+    `call_with_handshake_retry`): the server never read it."""
     kwargs: dict = {
         "service_name": "dynamodb",
         "region_name": os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
@@ -67,7 +69,7 @@ def raw_client(endpoint_url):
         kwargs["endpoint_url"] = endpoint_url
         if endpoint_url.startswith("https://"):
             kwargs["verify"] = False
-    return boto3.client(**kwargs)
+    return HandshakeRetryClient(boto3.client(**kwargs))
 
 
 @pytest.fixture(scope="module")
@@ -115,6 +117,15 @@ def stream_gsi_table(dynamodb_client):
         StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
     ) as name:
         yield name
+
+
+def test_the_writers_client_is_the_handshake_retry_wrapper(raw_client):
+    """Checks the type only; the retry itself is covered in
+    test_conftest_handshake_retry.py. The four race tests send their writes
+    through `raw_client`, and a handshake failure of one writer's new
+    connection must not fail the test (#1477). The fixture needs no running
+    server."""
+    assert isinstance(raw_client, HandshakeRetryClient)
 
 
 def _run_writers(count: int, body) -> list:
@@ -278,10 +289,16 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
     this covers. A put that has spent its retry budget answers 503
     ServiceUnavailable on the PutItem arm, and so does a batch of which no
     request could be applied; the SDKs retry both, and the batch arm retries
-    it here.
+    it here. The service answers 200 to every batch of this test. On a
+    Cassandra TTL table a batch put that loses this race past its retries is
+    a conflict, so a batch of which no request applied answers 500 there
+    (#2695); the batch arm retries that 500 on Cassandra only.
     """
     prefix = f"batch-{uuid.uuid4().hex[:8]}-"
     raced = {"pk": {"S": f"{prefix}raced"}}
+    retryable = {"503 ServiceUnavailable"}
+    if _backend() == "cassandra":
+        retryable.add("500 InternalServerError")
 
     def body(i: int) -> tuple[list[str], int, int]:
         failures: list[str] = []
@@ -301,8 +318,9 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
                     # rounds put the side key first. Both answer 200 with the
                     # request that could not be applied in UnprocessedItems
                     # and the other request applied. A batch of which no
-                    # request could be applied answers 503 ServiceUnavailable,
-                    # which the SDKs retry, so the loop retries it too.
+                    # request could be applied answers 503 (500 on
+                    # Cassandra), which the SDKs retry, so the loop retries
+                    # it too.
                     pending = (
                         [raced_req, side_req] if raced_first else [side_req, raced_req]
                     )
@@ -313,7 +331,7 @@ def test_batch_writes_racing_puts_on_a_stream_table_never_fail(
                         try:
                             r = raw_client.batch_write_item(RequestItems={stream_table: pending})
                         except ClientError as e:
-                            if _error_code(e) != "503 ServiceUnavailable":
+                            if _error_code(e) not in retryable:
                                 raise
                             time.sleep(REPLAY_PAUSE)
                             continue
@@ -389,11 +407,12 @@ def test_transactions_on_a_stream_table_all_commit(
     such a conflict has to run again; a server that reports the conflict as an
     error, whether 500 or 503, fails here.
 
-    After 50 attempts the MongoDB backend cancels a transaction with a
-    TransactionConflict reason on every operation (the answer for sustained
-    contention in docs/differences-from-dynamodb.md). Nothing was applied, so
-    the writer sends the transaction again, up to REPLAY_PASSES times, and the
-    checks at the end show each transaction applied once.
+    After 1,000 attempts or 10 seconds, whichever comes first, the MongoDB
+    backend cancels a transaction with a TransactionConflict reason on every
+    operation (the answer for sustained contention in
+    docs/differences-from-dynamodb.md). Nothing was applied, so the writer
+    sends the transaction again, up to REPLAY_PASSES times, and the checks at
+    the end show each transaction applied once.
     """
     prefix = f"txn-{uuid.uuid4().hex[:8]}-"
     for i in range(TXN_WRITERS):

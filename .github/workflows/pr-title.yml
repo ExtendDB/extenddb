@@ -1,0 +1,69 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Checks that a PR title is a conventional commit subject
+# (devtools/check-pr-title). Squash is the only merge method and a squash
+# commit takes the PR title as its subject (CONTRIBUTING.md). The release
+# automation tracked in #1395 will build the changelog from those subjects.
+#
+# The title is read from the event payload and reaches the script through
+# the environment, never by interpolation into the script source. The job
+# checks out devtools/ (in cone mode, also the files at the repository
+# root) from the default branch, so a PR that edits the checker is checked
+# by main's version, and a PR whose base has no checker yet (an older PR,
+# or one stacked on another branch) still gets one. This file itself runs
+# from the PR's merge ref, as every pull_request workflow does, so a change
+# to it is protected only by the review of .github/. Until main has a
+# checker (the PR that adds it, and PRs stacked on it), the job uses the
+# PR's own copy; that trusts the PR no more than running this file from
+# its merge ref already does. The job holds no credential. It runs again when the title is edited. In a merge queue run
+# there is no PR title to check, and the job is skipped, which counts as
+# passing.
+
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  conventional:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out devtools from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: devtools
+          persist-credentials: false
+
+      - name: Check out the PR's devtools, while the default branch has no checker
+        if: hashFiles('devtools/check-pr-title') == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: devtools
+          path: pr-head
+          persist-credentials: false
+
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          CHECKER=devtools/check-pr-title
+          if [[ ! -f "$CHECKER" ]]; then
+            CHECKER=pr-head/devtools/check-pr-title
+            echo "::notice::the default branch has no ${CHECKER#pr-head/} yet; using this PR's copy"
+          fi
+          python3 "$CHECKER" "$TITLE"

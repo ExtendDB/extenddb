@@ -20,18 +20,32 @@ publish = false
 # `cargo build -p extenddb-wasm-adapter` (the wasm build-check) work.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# The engine is taken with its default features off (the workspace entry), so
+# this crate names the search-inequality-filters feature for the engine, core
+# and the SQLite backend together. Without it the engine would compile the
+# extended search grammar out while core and the backend compile it in, and
+# the browser build would serve the equality-only grammar.
+# devtools/compile-out-search-inequality-filters removes it from this default
+# list as from the others.
+default = ["search-inequality-filters"]
+search-inequality-filters = [
+    "extenddb-core/search-inequality-filters",
+    "extenddb-engine/search-inequality-filters",
+    "extenddb-storage-sqlite/search-inequality-filters",
+]
+
 [dependencies]
 extenddb-auth = { workspace = true }
 extenddb-core = { workspace = true }
-# The workspace entry turns the engine's default features off and this crate
-# asks for none, so a build of this crate alone (`-p extenddb-wasm-adapter`,
-# native or wasm32) has no `partiql` feature; a native build of the whole
-# workspace has it, because the server asks for the engine's defaults. The
-# browser build's refusal of the PartiQL operations does not depend on it:
-# this crate refuses them before dispatch (`unsupported_reason` in
-# src/runtime.rs). The engine's PartiQL surface needs an item authorizer the
-# browser build does not install, and its snapshot path reads the backup
-# runtime, which the wasm engine build does not carry.
+# The workspace entry turns the engine's default features off, and this
+# entry names none of them (the native entry below names `backup`), so a
+# build of this crate alone (`-p extenddb-wasm-adapter`, native or wasm32)
+# has no `partiql` feature; a native build of the whole workspace has it,
+# because the server names `partiql`. The browser build's refusal of the
+# PartiQL operations does not depend on it: this crate refuses them before
+# dispatch (`unsupported_reason` in src/runtime.rs). The engine's PartiQL
+# surface needs an item authorizer the browser build does not install.
 extenddb-engine = { workspace = true }
 extenddb-storage = { workspace = true }
 # The in-browser backend: the SQLite storage engine opened on a `:memory:`
@@ -61,6 +75,13 @@ wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 console_error_panic_hook = "0.1.6"
+
+# Natively the engine serves the store-backed backup operations over the
+# `BackupRuntime` that `Engine` holds (src/runtime.rs), so off wasm32 this
+# crate names the engine's `backup` feature, which the workspace entry leaves
+# off. The wasm32 build does not compile the backup subsystem.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+extenddb-engine = { workspace = true, features = ["backup"] }
 
 # A current-thread runtime drives the adapter's async `submit` in the native
 # tests (the browser build uses `wasm-bindgen-futures` instead). Scoped to

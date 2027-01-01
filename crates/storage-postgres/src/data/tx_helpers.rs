@@ -7,15 +7,16 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
-    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, item_size_bytes,
+    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, TableKeyInfo,
+    item_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{SortKeyValue, parse_sk, pk_to_text, sk_column, sk_info};
+use extenddb_storage::util::{SortKeyValue, sk_column, sk_info};
 
 use super::index::db_error;
-use super::{data_table_name, json_to_item};
+use super::key_text::{parse_sk, pk_to_text};
+use super::{data_table_name, item_to_json, json_to_item};
 
 /// Fetch a single item within an existing transaction.
 pub(super) async fn fetch_item_in_tx(
@@ -40,15 +41,15 @@ pub(super) async fn fetch_item_in_tx(
         let sk_col = sk_column(sk_type);
         let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
         let row: Option<(serde_json::Value,)> =
-            bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &mut **tx)?;
+            bind_sk_fetch_optional!(sqlx::AssertSqlSafe(sql), pk_text.as_ref(), &sk, &mut **tx)?;
         row.map(|(v,)| v)
     } else {
         let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1");
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .fetch_optional(&mut **tx)
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(db_error)?;
         row.map(|(v,)| v)
     };
 
@@ -79,11 +80,11 @@ pub(super) async fn fetch_item_for_update(
         let sql =
             format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 FOR UPDATE");
         let row: Option<(serde_json::Value,)> =
-            bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &mut **tx)?;
+            bind_sk_fetch_optional!(sqlx::AssertSqlSafe(sql), pk_text.as_ref(), &sk, &mut **tx)?;
         row.map(|(v,)| v)
     } else {
         let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 FOR UPDATE");
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .fetch_optional(&mut **tx)
             .await
@@ -106,8 +107,7 @@ pub(super) async fn upsert_item_in_tx(
         .get(pk_name)
         .ok_or_else(|| StorageError::Internal("missing partition key".to_owned()))?;
     let pk_text = pk_to_text(pk_value)?;
-    let item_json =
-        serde_json::to_value(item).map_err(|e| StorageError::Internal(e.to_string()))?;
+    let item_json = item_to_json(item)?;
 
     if let Some((sk_name, sk_type)) = sk_info(&key_info.key_schema, &key_info.attribute_definitions)
     {
@@ -120,13 +120,19 @@ pub(super) async fn upsert_item_in_tx(
             "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES ($1, $2, $3) \
              ON CONFLICT (pk, {sk_col}) DO UPDATE SET item_data = EXCLUDED.item_data"
         );
-        bind_sk_execute!(&sql, pk_text.as_ref(), &sk, &item_json, &mut **tx)?;
+        bind_sk_execute!(
+            sqlx::AssertSqlSafe(sql),
+            pk_text.as_ref(),
+            &sk,
+            &item_json,
+            &mut **tx
+        )?;
     } else {
         let sql = format!(
             "INSERT INTO {ddb_table} (pk, item_data) VALUES ($1, $2) \
              ON CONFLICT (pk) DO UPDATE SET item_data = EXCLUDED.item_data"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .bind(&item_json)
             .execute(&mut **tx)
@@ -158,8 +164,7 @@ pub(super) async fn insert_item_if_absent_in_tx(
         .get(pk_name)
         .ok_or_else(|| StorageError::Internal("missing partition key".to_owned()))?;
     let pk_text = pk_to_text(pk_value)?;
-    let item_json =
-        serde_json::to_value(item).map_err(|e| StorageError::Internal(e.to_string()))?;
+    let item_json = item_to_json(item)?;
 
     let rows_affected = if let Some((sk_name, sk_type)) =
         sk_info(&key_info.key_schema, &key_info.attribute_definitions)
@@ -173,13 +178,20 @@ pub(super) async fn insert_item_if_absent_in_tx(
             "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES ($1, $2, $3) \
              ON CONFLICT (pk, {sk_col}) DO NOTHING"
         );
-        bind_sk_execute!(&sql, pk_text.as_ref(), &sk, &item_json, &mut **tx)?.rows_affected()
+        bind_sk_execute!(
+            sqlx::AssertSqlSafe(sql),
+            pk_text.as_ref(),
+            &sk,
+            &item_json,
+            &mut **tx
+        )?
+        .rows_affected()
     } else {
         let sql = format!(
             "INSERT INTO {ddb_table} (pk, item_data) VALUES ($1, $2) \
              ON CONFLICT (pk) DO NOTHING"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .bind(&item_json)
             .execute(&mut **tx)
@@ -213,21 +225,21 @@ pub(super) async fn delete_item_in_tx(
         let sql = format!("DELETE FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
         let deleted = match &sk {
             SortKeyValue::S(s) => {
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(pk_text.as_ref())
                     .bind(s)
                     .execute(&mut **tx)
                     .await
             }
             SortKeyValue::N(n) => {
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(pk_text.as_ref())
                     .bind(n)
                     .execute(&mut **tx)
                     .await
             }
             SortKeyValue::B(b) => {
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(pk_text.as_ref())
                     .bind(b)
                     .execute(&mut **tx)
@@ -238,7 +250,7 @@ pub(super) async fn delete_item_in_tx(
         Ok(deleted.rows_affected())
     } else {
         let sql = format!("DELETE FROM {ddb_table} WHERE pk = $1");
-        let deleted = sqlx::query(&sql)
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .execute(&mut **tx)
             .await
@@ -380,15 +392,11 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         })
         .collect();
 
-    // Build images based on view type.
-    let new_image = match capture.view_type {
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-        _ => None,
-    };
-    let old_image = match capture.view_type {
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-        _ => None,
-    };
+    // The shard's stream decides the view type, not the capture, which can
+    // come from key info cached before the stream was replaced.
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(shard_id, capture.view_type);
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
 
     let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
@@ -432,7 +440,7 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
             // Set when the record is numbered, after this write commits.
             sequence_number: String::new(),
             size_bytes: size,
-            stream_view_type: capture.view_type,
+            stream_view_type: view_type,
         },
         user_identity: capture.user_identity.clone(),
     };
@@ -442,9 +450,10 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
     // batch adds up that length (`NUMBER_BATCH_BYTES` in stream_engine.rs).
     // It is the record's size before TOAST compresses it, which is what the
     // numbering copies and rewrites; `pg_column_size` would give the
-    // compressed size.
-    let record_text =
-        serde_json::to_string(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
+    // compressed size. The text is that of the stored form
+    // (`catalog_json::to_catalog_json`), since jsonb refuses the `\u0000`
+    // escape, so the length counts the escaped strings.
+    let record_text = crate::catalog_json::to_catalog_json(&record)?.to_string();
     let record_bytes = i64::try_from(record_text.len()).unwrap_or(i64::MAX);
 
     // The record waits in stream_pending, with no sequence number, until this
@@ -485,18 +494,21 @@ pub(super) async fn check_idempotency_token_in_tx(
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
-    let row: Option<(String, bool)> = sqlx::query_as(
+    // `created_at` is read as `TableKeyInfo::creation_date_time` is read
+    // (`ddl.rs`): epoch seconds of the `TIMESTAMPTZ`, microseconds.
+    let row: Option<(String, bool, f64)> = sqlx::query_as(
         r"WITH ins AS (
             INSERT INTO idempotency_tokens (account_id, token, fingerprint)
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
                 WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
-            RETURNING fingerprint, TRUE AS inserted
+            RETURNING fingerprint, TRUE AS inserted,
+                EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
-          SELECT fingerprint, inserted FROM ins
+          SELECT fingerprint, inserted, created_epoch FROM ins
           UNION ALL
-          SELECT fingerprint, FALSE AS inserted
+          SELECT fingerprint, FALSE AS inserted, EXTRACT(EPOCH FROM created_at)::FLOAT8
           FROM idempotency_tokens
           WHERE account_id = $1
             AND token = $2
@@ -512,8 +524,12 @@ pub(super) async fn check_idempotency_token_in_tx(
     .map_err(db_error)?;
 
     match row {
-        Some((_, true)) | None => Ok(()),
-        Some((stored, false)) if stored == fingerprint => Err(StorageError::IdempotentReplay),
-        Some((_, false)) => Err(StorageError::IdempotentMismatch),
+        Some((_, true, _)) | None => Ok(()),
+        Some((stored, false, created_at)) if stored == fingerprint => {
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(created_at),
+            })
+        }
+        Some((_, false, _)) => Err(StorageError::IdempotentMismatch),
     }
 }

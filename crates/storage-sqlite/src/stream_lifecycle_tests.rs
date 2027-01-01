@@ -239,10 +239,17 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
     assert_eq!(arns, [new_arn.as_str(), old_arn.as_str()]);
 
     // Each ARN accepts only its own shards.
-    engine
+    let ending = engine
         .validate_shard(ACCOUNT, &old_arn, &closed.shards[0].shard_id)
         .await
         .unwrap();
+    assert!(ending.is_some(), "a closed shard has an ending");
+    assert_eq!(
+        ending,
+        closed.shards[0]
+            .sequence_number_range
+            .ending_sequence_number
+    );
     for (arn, shard) in [
         (&old_arn, &new.shards[0].shard_id),
         (&new_arn, &closed.shards[0].shard_id),
@@ -479,4 +486,146 @@ async fn a_disable_refused_on_a_disabled_stream_closes_the_shards_it_left_open()
     .unwrap();
     assert_eq!(closed_by_enable, 4);
     engine.pool.close().await;
+}
+
+/// A refused disable writes none of the request's other members, on a table
+/// that never had a stream (the transaction rolls back) and on one whose
+/// stream is already disabled (the transaction commits the shard close). The
+/// engine refuses TableClass beside a stream change before storage is
+/// reached; OnDemandThroughput reaches this path through it.
+#[tokio::test]
+async fn a_refused_disable_writes_no_other_member() {
+    let engine = engine().await;
+    create(&engine, "never", false).await;
+    create(&engine, "off", true).await;
+    set_stream(&engine, "off", serde_json::json!({"StreamEnabled": false}))
+        .await
+        .unwrap();
+    for name in ["never", "off"] {
+        let input = serde_json::json!({
+            "TableName": name,
+            "StreamSpecification": {"StreamEnabled": false},
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 100},
+        });
+        match engine
+            .update_table(ACCOUNT, serde_json::from_value(input).unwrap())
+            .await
+        {
+            Err(StorageError::Validation(m)) => {
+                assert_eq!(
+                    m,
+                    format!("Table has no stream to disable: TableName: {name}")
+                );
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let table = describe_table(&engine, name).await;
+        assert_eq!(table.table_class_summary, None, "{name}");
+        assert_eq!(table.on_demand_throughput, None, "{name}");
+    }
+    engine.pool.close().await;
+}
+
+/// The `StreamViewType` and the `v` of the new and old image of every record,
+/// oldest first. `None` is a missing image.
+type Views = Vec<(String, Option<String>, Option<String>)>;
+
+async fn record_views(engine: &SqliteEngine) -> Views {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT record_data FROM stream_records ORDER BY sequence_number")
+            .fetch_all(&engine.pool)
+            .await
+            .unwrap();
+    rows.iter()
+        .map(|r| {
+            let v: serde_json::Value = serde_json::from_str(r).unwrap();
+            let d = &v["dynamodb"];
+            let image_v = |k: &str| {
+                d.get(k)
+                    .and_then(|i| i["v"]["S"].as_str())
+                    .map(str::to_owned)
+            };
+            (
+                d["StreamViewType"].as_str().unwrap().to_owned(),
+                image_v("NewImage"),
+                image_v("OldImage"),
+            )
+        })
+        .collect()
+}
+
+async fn put_v(engine: &SqliteEngine, pk: &str, v: &str, view_type: StreamViewType) {
+    let key_info = engine.table_key_info(ACCOUNT, "t698").await.unwrap();
+    let item = serde_json::from_value(serde_json::json!({"pk": {"S": pk}, "v": {"S": v}})).unwrap();
+    let capture = StreamCapture {
+        view_type,
+        user_identity: None,
+        region: "us-east-1".into(),
+    };
+    engine
+        .put_item(
+            &key_info,
+            item,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&capture),
+        )
+        .await
+        .unwrap();
+}
+
+/// A write whose capture came from key info cached before a disable and an
+/// enable records with the new stream's view type and the right image of each
+/// side (the old item in the old image, the new item in the new image), for
+/// every pair of earlier and new view types.
+#[tokio::test]
+async fn a_stale_capture_records_with_the_view_type_of_the_stream_it_lands_in() {
+    use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
+    let engine = engine().await;
+    create(&engine, "t698", true).await;
+    let s = |x: Option<&str>| x.map(str::to_owned);
+    let name = |v: StreamViewType| {
+        serde_json::to_value(v)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut earlier = NewAndOldImages;
+    for (n, view) in [KeysOnly, NewAndOldImages, NewImage, OldImage, KeysOnly]
+        .into_iter()
+        .enumerate()
+    {
+        set_stream(&engine, "t698", serde_json::json!({"StreamEnabled": false}))
+            .await
+            .unwrap();
+        set_stream(
+            &engine,
+            "t698",
+            serde_json::json!({"StreamEnabled": true, "StreamViewType": name(view)}),
+        )
+        .await
+        .unwrap();
+        let before = record_views(&engine).await.len();
+        let pk = format!("k{n}");
+        put_v(&engine, &pk, "1", earlier).await;
+        put_v(&engine, &pk, "2", earlier).await;
+        let views = record_views(&engine).await;
+        let (new_1, new_2, old_2) = (
+            matches!(view, NewImage | NewAndOldImages).then_some("1"),
+            matches!(view, NewImage | NewAndOldImages).then_some("2"),
+            matches!(view, OldImage | NewAndOldImages).then_some("1"),
+        );
+        assert_eq!(
+            views[before..],
+            [
+                (name(view), s(new_1), None),
+                (name(view), s(new_2), s(old_2)),
+            ],
+            "stale capture {earlier:?} on a {view:?} stream"
+        );
+        earlier = view;
+    }
 }

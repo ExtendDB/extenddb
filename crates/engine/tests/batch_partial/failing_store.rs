@@ -1,6 +1,6 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! A storage double whose per-key data calls fail with a chosen service error
+//! A storage double whose per-key data calls fail with a chosen storage error
 //! for a chosen set of partition key values and succeed for every other key,
 //! recording the writes it applied.
 
@@ -31,9 +31,9 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished,
     IdempotencyKey, ItemPairResult, JobClaim, JobPermit, LegacyBackupReader, MaintenanceClaim,
-    MetadataEngine, QueryResult, RestoreEngine, RestoreRequest, SnapshotEngine, StreamCapture,
-    StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot, TransactGetOp,
-    TransactWriteOp, TtlTableInfo, WorkerStore,
+    MetadataEngine, QueryResult, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    StreamCapture, StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot,
+    TransactGetOp, TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
 };
 use futures::stream::BoxStream;
 
@@ -47,7 +47,7 @@ pub enum Applied {
     Delete(String),
 }
 
-/// A storage double whose per-key calls fail with a chosen service error for
+/// A storage double whose per-key calls fail with a chosen storage error for
 /// a chosen set of partition key values and succeed for every other key.
 pub struct FailingStore {
     /// Tables the double knows, with whether each has a local secondary index.
@@ -55,7 +55,7 @@ pub struct FailingStore {
     /// Items served by `get_item`, by partition key value.
     items: BTreeMap<String, Item>,
     /// Partition key values whose data calls fail, with the error each gets.
-    failing: HashMap<String, DynamoDbError>,
+    failing: HashMap<String, StorageError>,
     /// The error `failing_on` gives a key.
     error: DynamoDbError,
     /// Writes that reached the backend, in call order.
@@ -65,7 +65,7 @@ pub struct FailingStore {
 impl FailingStore {
     pub fn new(error: DynamoDbError) -> Self {
         Self {
-            tables: HashMap::from([("T".to_owned(), true), ("U".to_owned(), false)]),
+            tables: HashMap::from([("TTT".to_owned(), true), ("UUU".to_owned(), false)]),
             items: BTreeMap::new(),
             failing: HashMap::new(),
             error,
@@ -94,24 +94,42 @@ impl FailingStore {
         self
     }
 
+    /// Items whose `v` attribute holds `bytes` characters.
+    pub fn with_sized_items(mut self, pks: &[String], bytes: usize) -> Self {
+        for pk in pks {
+            let mut it = key(pk);
+            it.insert("v".to_owned(), AttributeValue::S("x".repeat(bytes)));
+            self.items.insert(pk.clone(), it);
+        }
+        self
+    }
+
     pub fn failing_on(mut self, pks: &[&str]) -> Self {
         for pk in pks {
-            self.failing.insert((*pk).to_owned(), self.error.clone());
+            self.failing
+                .insert((*pk).to_owned(), StorageError::Service(self.error.clone()));
         }
         self
     }
 
     /// The data calls for `pk` fail with `error`.
     pub fn failing_with(mut self, pk: &str, error: DynamoDbError) -> Self {
+        self.failing
+            .insert(pk.to_owned(), StorageError::Service(error));
+        self
+    }
+
+    /// The data calls for `pk` fail with the storage error `error`. The
+    /// server's `handle_request` test uses it; the engine's tests do not.
+    #[allow(dead_code)]
+    pub fn failing_storage(mut self, pk: &str, error: StorageError) -> Self {
         self.failing.insert(pk.to_owned(), error);
         self
     }
 
     /// The error the data calls for this key or item fail with, if any.
     fn failure(&self, key_or_item: &Item) -> Option<StorageError> {
-        self.failing
-            .get(&pk_of(key_or_item))
-            .map(|e| StorageError::Service(e.clone()))
+        self.failing.get(&pk_of(key_or_item)).cloned()
     }
 
     pub fn applied(&self) -> Vec<Applied> {
@@ -128,13 +146,13 @@ pub fn table_arn(table: &str) -> String {
 }
 
 /// The three throttle errors a backend can report, each with its service
-/// message and one reason naming table T: the provisioned capacity error,
+/// message and one reason naming table TTT: the provisioned capacity error,
 /// the on-demand `ThrottlingException` and the account `RequestLimitExceeded`.
 pub fn throttle_errors(reason: &str) -> [DynamoDbError; 3] {
     let reasons = || {
         vec![ThrottlingReason {
             reason: reason.to_owned(),
-            resource: table_arn("T"),
+            resource: table_arn("TTT"),
         }]
     };
     [
@@ -194,6 +212,7 @@ pub fn key_info(table: &str, has_lsi: bool) -> TableKeyInfo {
         local_secondary_indexes: Vec::new(),
         stream_specification: None,
         vector_indexes: Vec::new(),
+        creation_date_time: 0.0,
     }
 }
 
@@ -287,6 +306,7 @@ impl DataEngine for FailingStore {
         &self,
         _key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
         let result = if let Some(e) = self.failure(key) {
             Err(e)
@@ -340,6 +360,7 @@ impl DataEngine for FailingStore {
         _limit: Option<i64>,
         _exclusive_start_key: Option<&Item>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }
@@ -352,6 +373,7 @@ impl DataEngine for FailingStore {
         _segment: Option<i64>,
         _total_segments: Option<i64>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }
@@ -378,7 +400,7 @@ impl DataEngine for FailingStore {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<TransactWriteImages, StorageError>> {
         unimplemented!("not exercised")
     }
 
@@ -538,7 +560,7 @@ impl StreamEngine for FailingStore {
         _account_id: &str,
         _stream_arn: &str,
         _shard_id: &str,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
         unimplemented!("not exercised")
     }
     fn latest_sequence_number(
