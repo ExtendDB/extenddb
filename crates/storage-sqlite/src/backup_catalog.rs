@@ -2082,18 +2082,22 @@ mod write_lock_tests {
         }
     }
 
-    /// With a heartbeat period of 300 ms, the test takes the engine write
+    /// With a heartbeat period of 1 s, the test takes the engine write
     /// lock the moment CreateBackup answers CREATING and holds it for three
     /// periods. The timer's first beat and the job's re-check before the
     /// manifest queue behind it; their bound starts once they hold the lock
     /// (`heartbeat_within`), so both confirm when the lock is released and
     /// the backup ends AVAILABLE with its manifest in the store. With the
-    /// bound over the whole call the first beat ends the job as a lost claim
-    /// ("the heartbeat did not return within 0 s") and the row stays
-    /// CREATING.
+    /// bound over the whole call the re-check, first in the lock's queue,
+    /// ends the job as a lost claim during the hold ("the heartbeat did not
+    /// return within 1 s"), before the test's check that the job waits on
+    /// the lock. After the release each `UPDATE` must still return within
+    /// one period on the wall clock, so an `UPDATE` slower than a period
+    /// there, as under a hold of the test process, also ends the job as a
+    /// lost claim; with a period of 300 ms a loaded host did that (#2931).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_writer_holding_the_lock_past_two_periods_delays_the_beat_and_ends_no_job() {
-        let period = Duration::from_millis(300);
+        let period = Duration::from_secs(1);
         let f = fixture(
             JobSettings {
                 heartbeat_interval: period,
