@@ -324,7 +324,7 @@ The management web console (`/console/*`) implements:
 
 ## Login Rate Limiting
 
-The console login form, the management API (HTTP Basic auth) and the `/metrics` endpoint share one set of limits on failed logins. Attempts are stored in the catalog's `login_attempts` table, so every surface sees the same history. On Cassandra they are stored in two tables: `login_attempts_by_principal`, partitioned by its `principal` column, and `login_attempts_by_source`, partitioned by the source address.
+The console login form, the management API (HTTP Basic auth) and the `/metrics` endpoint share one set of limits on failed logins. Attempts are stored in the catalog's `login_attempts` table, so every surface sees the same history. On Cassandra they are stored in two tables: `login_attempts_by_principal`, partitioned by its `principal` column, and `login_attempts_by_source`, partitioned by the source address. There, catalog migration 17 empties `login_attempts` and keeps the table. After the migration, no release reads or writes it.
 
 - **5 failures per user and source address in 15 minutes.** After the fifth wrong password for a user from one address, further attempts for that user from that address are answered `429 Too Many Requests` until the oldest failure is 15 minutes old. Attempts for the same user from other addresses are not affected, so a third party who knows an admin's name cannot lock the admin out.
 - **20 failures per source address in 15 minutes**, counted over all users. This caps guessing from one address at 20 passwords per 15 minutes however many names it tries.
