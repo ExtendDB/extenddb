@@ -141,7 +141,8 @@ pub fn new_shared_hlc(instance_id: &str) -> SharedHlc {
 /// A sequence number taken for a stream record of one shard that is not
 /// stored yet. Until it is dropped, [`read_limit`] keeps `get_stream_records`
 /// below it on that shard. A write keeps it until the batch that stores the
-/// record returns, in the task of [`run_record_batches`].
+/// record returns, in the task of `data::write_batches` that runs the write's
+/// batches, which a single-item write or delete may split over several.
 #[must_use]
 pub struct UnstoredSequence {
     hlc: SharedHlc,
@@ -250,47 +251,6 @@ pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
     clock.generate()
 }
 
-/// Send `batches`, the last of which stores the stream record whose number
-/// `unstored` holds, in a task that owns the hold until the batches return.
-/// A caller dropped while they run (a client that disconnects) does not
-/// release the number, and the record the batches store later is still
-/// above the reader's position. With no hold the batches run on the caller's
-/// task.
-///
-/// # Errors
-/// Returns the driver's error of the first batch that fails.
-pub async fn run_record_batches(
-    session: &Arc<crate::cassandra_util::CassandraSession>,
-    batches: Vec<cdrs_tokio::query::QueryBatch>,
-    unstored: Option<UnstoredSequence>,
-    account_id: &str,
-) -> Result<(), cdrs_tokio::error::Error> {
-    use crate::cassandra_util::PolicySession as _;
-
-    let held = unstored.is_some();
-    let session = Arc::clone(session);
-    let account_id = account_id.to_owned();
-    let run = async move {
-        if held {
-            crate::test_hooks::before_stream_record_batch(&account_id).await;
-        }
-        for batch in batches {
-            session.run_batch(batch).await?;
-        }
-        drop(unstored);
-        Ok(())
-    };
-    if !held {
-        return run.await;
-    }
-    match tokio::spawn(run).await {
-        Ok(result) => result,
-        Err(error) => Err(cdrs_tokio::error::Error::General(format!(
-            "stream record batch task: {error}"
-        ))),
-    }
-}
-
 /// Compute the shard ID for a given partition key and table ID.
 ///
 /// Uses CRC32 hash modulo shard count, matching the PostgreSQL reference
@@ -301,6 +261,39 @@ pub fn assign_shard_id(partition_key: &str, table_id: &str) -> String {
     let hash = crc32fast::hash(partition_key.as_bytes());
     let idx = (hash as usize) % SHARDS_PER_STREAM as usize;
     format!("shardId-{table_id}-{idx:012}")
+}
+
+/// Make a stored record carry what its stream's view type allows: the view
+/// type a labelled shard id names, or the record's own for a legacy id.
+///
+/// A record keeps only the images of the capture it was written with and a
+/// write cannot get the others back. When the capture holds every image the
+/// stream names, the record drops the extra ones and takes the stream's view
+/// type. Otherwise it keeps the capture's view type, so it never names an
+/// image it lacks.
+pub fn conform_to_stream(record: &mut StreamRecord, shard_id: &str) {
+    let own = record.dynamodb.stream_view_type;
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(shard_id, own);
+    let holds = own == StreamViewType::NewAndOldImages
+        || own == view_type
+        || view_type == StreamViewType::KeysOnly;
+    if !holds {
+        return;
+    }
+    let data = &mut record.dynamodb;
+    if !matches!(
+        view_type,
+        StreamViewType::NewImage | StreamViewType::NewAndOldImages
+    ) {
+        data.new_image = None;
+    }
+    if !matches!(
+        view_type,
+        StreamViewType::OldImage | StreamViewType::NewAndOldImages
+    ) {
+        data.old_image = None;
+    }
+    data.stream_view_type = view_type;
 }
 
 /// Zero sequence number used as the starting point for new shards.
@@ -412,14 +405,15 @@ pub fn stream_record_statement_with_identity(
         })
         .collect();
 
-    let new_image = match capture.view_type {
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-        _ => None,
-    };
-    let old_image = match capture.view_type {
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-        _ => None,
-    };
+    // The record keeps the images the capture names, so its size is what a
+    // write of that view type has always cost inside the LOGGED BATCH. When the
+    // capture is older than the stream (key info cached before a disable and an
+    // enable), `conform_to_stream` drops the images the stream excludes on read.
+    // shortcut: a capture narrower than its stream keeps its own view type on
+    // read, because a write does not read the shard rows; upgrade by reading the
+    // table's current stream view type in the write path.
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(capture.view_type, old_item, new_item);
 
     let size = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
 
@@ -461,6 +455,135 @@ pub fn stream_record_statement_with_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record holds the images its capture names and no more, so a write on
+    /// a KEYS_ONLY stream stays as small as it was before the view type was
+    /// taken from the stream.
+    #[test]
+    fn a_record_holds_only_the_images_its_capture_names() {
+        use extenddb_core::types::{
+            AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType,
+        };
+        let schema = vec![KeySchemaElement {
+            attribute_name: "pk".to_owned(),
+            key_type: KeyType::Hash,
+        }];
+        let key_info = TableKeyInfo {
+            table_name: "t".to_owned(),
+            account_id: "123456789012".to_owned(),
+            table_id: "tid".to_owned(),
+            key_schema: schema.clone(),
+            base_key_schema: schema,
+            attribute_definitions: vec![AttributeDefinition {
+                attribute_name: "pk".to_owned(),
+                attribute_type: ScalarAttributeType::S,
+            }],
+            has_lsi: false,
+            global_secondary_indexes: Vec::new(),
+            local_secondary_indexes: Vec::new(),
+            vector_indexes: Vec::new(),
+            stream_specification: None,
+            creation_date_time: 0.0,
+        };
+        let item = |v: &str| -> Item {
+            [
+                ("pk".to_owned(), AttributeValue::S("a".into())),
+                ("v".to_owned(), AttributeValue::S(v.into())),
+            ]
+            .into()
+        };
+        let identity = StreamRecordIdentity {
+            event_id: "e".into(),
+            sequence_number: "1".into(),
+            created_at_ms: 0,
+        };
+        for (view, new_image, old_image) in [
+            (StreamViewType::KeysOnly, false, false),
+            (StreamViewType::NewImage, true, false),
+            (StreamViewType::OldImage, false, true),
+            (StreamViewType::NewAndOldImages, true, true),
+        ] {
+            let capture = StreamCapture {
+                view_type: view,
+                user_identity: None,
+                region: "us-east-1".into(),
+            };
+            let statement = stream_record_statement_with_identity(
+                "ks",
+                "tid",
+                &key_info,
+                Some(&item("old")),
+                Some(&item("new")),
+                &capture,
+                &identity,
+                60,
+            )
+            .unwrap();
+            assert_eq!(statement.contains("\"NewImage\""), new_image, "{view:?}");
+            assert_eq!(statement.contains("\"OldImage\""), old_image, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn conform_to_stream_drops_the_images_the_stream_excludes() {
+        use extenddb_storage::stream_lineage::shard_id;
+        const TID: &str = "0865b556-c8dd-433c-bb2a-f6a8fb6b6e65";
+        let item: Item = [("pk".to_owned(), AttributeValue::S("a".into()))].into();
+        let record = |own| StreamRecord {
+            event_id: String::new(),
+            event_name: StreamEventName::Modify,
+            event_version: "1.1".into(),
+            event_source: "aws:dynamodb".into(),
+            aws_region: "us-east-1".into(),
+            dynamodb: StreamRecordData {
+                approximate_creation_date_time: 0,
+                keys: item.clone(),
+                new_image: matches!(
+                    own,
+                    StreamViewType::NewImage | StreamViewType::NewAndOldImages
+                )
+                .then(|| item.clone()),
+                old_image: matches!(
+                    own,
+                    StreamViewType::OldImage | StreamViewType::NewAndOldImages
+                )
+                .then(|| item.clone()),
+                sequence_number: String::new(),
+                size_bytes: 0,
+                stream_view_type: own,
+            },
+            user_identity: None,
+        };
+        let id = |view| shard_id(TID, "2026-10-24T08:54:14.037", view, 0).unwrap();
+        let conformed = |own, stream_id: &str| {
+            let mut r = record(own);
+            conform_to_stream(&mut r, stream_id);
+            (
+                r.dynamodb.stream_view_type,
+                r.dynamodb.new_image.is_some(),
+                r.dynamodb.old_image.is_some(),
+            )
+        };
+        use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
+        assert_eq!(
+            conformed(NewAndOldImages, &id(KeysOnly)),
+            (KeysOnly, false, false)
+        );
+        assert_eq!(
+            conformed(NewAndOldImages, &id(NewImage)),
+            (NewImage, true, false)
+        );
+        assert_eq!(conformed(NewImage, &id(KeysOnly)), (KeysOnly, false, false));
+        // The capture lacks an image the stream names: the record stays as captured.
+        assert_eq!(conformed(NewImage, &id(OldImage)), (NewImage, true, false));
+        assert_eq!(conformed(OldImage, &id(NewImage)), (OldImage, false, true));
+        assert_eq!(
+            conformed(KeysOnly, &id(NewAndOldImages)),
+            (KeysOnly, false, false)
+        );
+        let legacy = format!("shardId-{TID}-{:012}", 0);
+        assert_eq!(conformed(OldImage, &legacy), (OldImage, false, true));
+    }
 
     #[test]
     fn test_sequence_ordering() {

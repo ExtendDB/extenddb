@@ -33,7 +33,7 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, Item, KeySchemaElement,
     KeyType, ScalarAttributeType, TableKeyInfo, UpdateTableInput,
 };
-use extenddb_storage::{DataEngine, TableEngine};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine};
 use extenddb_storage_postgres::{PostgresConfig, PostgresEngine};
 use fixture::{ACCOUNT, REGION, base_conn, shipped_migrations};
 use sqlx::PgPool;
@@ -441,6 +441,38 @@ async fn queue_row_for_a_row_the_backfill_wrote_is_applied() {
         index_rows(&s.db, &index_id).await,
         expected_rows(&s.db, &table_id).await
     );
+    s.cleanup().await;
+}
+
+/// A catalog with no delay row applies index rows in the write, so an index read
+/// sent right after a put finds the item, as the service does.
+#[tokio::test]
+async fn a_catalog_with_no_delay_row_applies_index_rows_in_the_write() {
+    let test = "a_catalog_with_no_delay_row_applies_index_rows_in_the_write";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let s = scratch().await;
+    let key_info = create_table(&s).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settings \
+         WHERE key IN ('index_propagation_delay_ms', 'gsi_propagation_delay_ms')",
+    )
+    .fetch_one(&s.db)
+    .await
+    .expect("count delay rows");
+    assert_eq!(rows, 0, "a fresh catalog must hold no delay row");
+    add_gsi(&s, false).await;
+    let (table_id, index_id, _) = ids(&s.db).await;
+    put(&s, &key_info, item(1, Some("v"), None)).await;
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM gsi_pending")
+        .fetch_one(&s.db)
+        .await
+        .expect("queue depth");
+    assert_eq!(queued, 0, "the put must not queue the index row");
+    let expected = expected_rows(&s.db, &table_id).await;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(index_rows(&s.db, &index_id).await, expected);
     s.cleanup().await;
 }
 
@@ -1164,7 +1196,10 @@ async fn a_write_to_a_dropped_data_table_is_table_not_found() {
             .map(|_| "ok")
             .unwrap_or("an error other than TableNotFound")
     );
-    let get = s.engine.get_item(&key_info, &item(1, None, None)).await;
+    let get = s
+        .engine
+        .get_item(&key_info, &item(1, None, None), ReadOptions::default())
+        .await;
     assert!(
         matches!(
             get,

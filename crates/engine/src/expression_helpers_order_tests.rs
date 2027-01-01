@@ -74,6 +74,12 @@ fn placeholder_and_operand_faults_beat_the_count() {
             format!("{} OR #v < :b", chain(150)),
             "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL",
         ),
+        // Measured 2026-12-18 (#1209), 304 operators.
+        (
+            "D1",
+            format!("{} OR size(:b) = :v", chain(151)),
+            "Incorrect operand type for operator or function; operator or function: size, operand type: BOOL",
+        ),
         // Under the cap, measured on Scan (2026-11-19; PutItem gives the same
         // text for w10 as [w12]): the first fault in the order of the text,
         // with the operands of a node before the node.
@@ -146,13 +152,14 @@ fn syntax_error_beats_the_count() {
     );
 }
 
-/// `#v` is defined; `:v`, `:p` and `:s` are S values.
+/// `#v` is defined; `:v`, `:p` and `:s` are S values and `:n` is an N.
 fn key_maps() -> ExpressionMaps {
     let names = HashMap::from([("#v".to_owned(), "v".to_owned())]);
     let values = HashMap::from([
         (":v".to_owned(), AttributeValue::S("x".to_owned())),
         (":p".to_owned(), AttributeValue::S("p1".to_owned())),
         (":s".to_owned(), AttributeValue::S("s1".to_owned())),
+        (":n".to_owned(), AttributeValue::N("1".to_owned())),
     ]);
     build_expression_maps(Some(&names), Some(&values))
 }
@@ -199,6 +206,34 @@ fn key_condition_placeholder_fault_beats_the_count() {
     );
 }
 
+/// A reserved word in a key condition is a fault of the ordered walk, and the
+/// `enforce_reserved_keywords` limit switches it off. Measured 2026-12-24
+/// (us-east-1) on Query, each request twice.
+#[test]
+fn key_condition_reserved_word_is_reported_in_written_order() {
+    let mut limits = LimitsConfig::default();
+    let maps = key_maps();
+    let err_of =
+        |expr: &str, limits: &LimitsConfig| match parse_key_condition_expr(expr, &maps, limits) {
+            Err(DynamoDbError::ValidationException(msg)) => msg,
+            other => panic!("{expr}: got {other:?}"),
+        };
+    let nope = "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :nope";
+    let reserved = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: name";
+    let size = "Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N";
+    assert_eq!(err_of("pk = :nope AND name = :s", &limits), nope);
+    assert_eq!(err_of("pk = :p OR sk = :nope", &limits), nope);
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), reserved);
+    assert_eq!(err_of("pk = :p OR name = :s", &limits), reserved);
+    assert_eq!(err_of("size(:n) = :s AND name = :s", &limits), size);
+    assert_eq!(
+        err_of("((pk = :p)) AND name = :s", &limits),
+        "Invalid KeyConditionExpression: The expression has redundant parentheses;"
+    );
+    limits.enforce_reserved_keywords = false;
+    assert_eq!(err_of("name = :s AND pk = :nope", &limits), nope);
+}
+
 #[test]
 fn key_condition_syntax_errors_come_before_the_key_rules() {
     // Measured 2026-11-19 (us-east-1) on Query, probe cases in the first
@@ -233,6 +268,53 @@ fn key_condition_syntax_errors_come_before_the_key_rules() {
     }
 }
 
+/// A clause that is a `size` call or starts with one: the semantic pass of a
+/// condition runs first, so the first fault in the order of the expression
+/// is reported, and a key condition with none gets the nested operation text
+/// (measured 2026-12-19 on Query, us-east-1, each twice; the cases are the
+/// rows of that measurement, with the S `:p` and `:v` here).
+#[test]
+fn key_condition_size_clause_gets_the_condition_checks_first() {
+    let size_of = |code: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: size, operand type: {code}"
+        )
+    };
+    let rows = [
+        ("R01", "pk = :p AND size(:n) = :v", size_of("N")),
+        (
+            "R06",
+            "pk = :p AND size(:s) = :v",
+            "KeyConditionExpressions cannot contain nested operations".to_owned(),
+        ),
+        ("R09", "size(:n) = :v AND pk = :p", size_of("N")),
+        (
+            "R12",
+            "pk = :p AND size(:n) BETWEEN :v AND :v",
+            size_of("N"),
+        ),
+        ("R20", "pk = :p OR size(:n) = :v", size_of("N")),
+        ("R34", "pk = :p AND size(:n) IN (:v)", size_of("N")),
+        ("R35", "pk = :p AND NOT size(:n) = :v", size_of("N")),
+        (
+            "R37",
+            "pk = :p AND size(:n)",
+            "The function is not allowed to be used this way in an expression; function: size"
+                .to_owned(),
+        ),
+    ];
+    let limits = LimitsConfig::default();
+    let maps = key_maps();
+    for (case, expr, want) in rows {
+        let err = parse_key_condition_expr(expr, &maps, &limits).unwrap_err();
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg)
+                if *msg == format!("Invalid KeyConditionExpression: {want}")),
+            "{case}: got {err:?}"
+        );
+    }
+}
+
 #[test]
 fn projection_syntax_error_quotes_the_source() {
     // [d27]
@@ -243,4 +325,109 @@ fn projection_syntax_error_quotes_the_source() {
         if msg == "Invalid ProjectionExpression: Syntax error; token: \",\", near: \", , #v\""),
         "got {err:?}"
     );
+}
+
+/// A reserved word in an update is a fault of the ordered walk, and the
+/// `enforce_reserved_keywords` limit switches it off.
+#[test]
+fn update_reserved_word_follows_the_limit() {
+    let maps = build_expression_maps(None, None);
+    let mut limits = LimitsConfig::default();
+    let err = parse_update_expr_checked("REMOVE out", &maps, &limits, false).unwrap_err();
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(msg)
+            if msg == "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out"),
+        "got {err:?}"
+    );
+    limits.enforce_reserved_keywords = false;
+    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits, false).is_ok());
+}
+
+fn update_err(expr: &str) -> String {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default(), false) {
+        Err(DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("{expr}: got {other:?}"),
+    }
+}
+
+/// 150 nested calls around `call`, so `call` is the 151st call, the one that
+/// crosses the limit.
+fn crossing_call(call: &str) -> String {
+    format!("{}{call}{}", "list_append(b, ".repeat(150), ")".repeat(150))
+}
+
+/// `SET out = :n, b = (` then `steps` calls, each with its second operand in
+/// a group, around `:n`.
+fn call_groups(steps: usize) -> String {
+    format!(
+        "SET out = :n, b = ({}:n{})",
+        "if_not_exists(b, (".repeat(steps),
+        "))".repeat(steps)
+    )
+}
+
+fn deep(levels: usize) -> String {
+    let open = "list_append(b, ".repeat(levels);
+    let close = ")".repeat(levels);
+    format!("{open}:n{close}")
+}
+
+/// The ordered walk, not a token pass, decides between two faults: a bad
+/// function name written before a reserved word wins (measured 2026-12-15).
+#[test]
+fn update_function_name_before_reserved_word() {
+    assert_eq!(
+        update_err("SET a = foo(:n), out = :n"),
+        "Invalid UpdateExpression: Invalid function name; function: foo"
+    );
+}
+
+/// A reserved word written ahead of the call that crosses the nesting limit
+/// is reported ahead of the crossing's own refusal (measured 2026-12-16,
+/// UpdateItem, twice each).
+#[test]
+fn update_reserved_word_before_the_depth_crossing() {
+    let reserved =
+        "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out";
+    for expr in [
+        format!("SET out = :n, b = {}", deep(151)),
+        format!("REMOVE out SET b = {}", deep(151)),
+        format!("SET a.out = {}", deep(151)),
+        format!("SET out = :n, a = {}", deep(151).replace(":n)", "foo(:n))")),
+        format!("SET b = list_append(out, {})", deep(150)),
+        format!("SET out = :n, a = {}", crossing_call("foo(:n)")),
+        format!("SET out = :n, a = {}", crossing_call("size(:n)")),
+        // The 151st level is the group of a function operand (measured
+        // 2026-12-24, 75 and 76 steps of a call and a group).
+        call_groups(75),
+        call_groups(76),
+    ] {
+        assert_eq!(update_err(&expr), reserved, "{expr}");
+    }
+    assert_eq!(
+        update_err(&format!("SET b = {}", deep(151))),
+        "Invalid UpdateExpression: expression nesting depth exceeded"
+    );
+}
+
+/// With the reserved word check off, the crossing is refused with the depth
+/// text, not the call name or a reserved word.
+#[test]
+fn update_depth_crossing_with_reserved_check_off() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let limits = LimitsConfig {
+        enforce_reserved_keywords: false,
+        ..LimitsConfig::default()
+    };
+    let expr = format!("SET out = :n, b = {}", deep(151));
+    match parse_update_expr_checked(&expr, &maps, &limits, false) {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
+            msg,
+            "Invalid UpdateExpression: expression nesting depth exceeded"
+        ),
+        other => panic!("got {other:?}"),
+    }
 }

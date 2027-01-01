@@ -400,3 +400,104 @@ fn query_filter_may_not_name_a_key_of_the_queried_schema() {
         reject_query_filter_on_key(&kc(vec![("gsk", cond("EQ", vec![s("x")]))]), &gsi).is_err()
     );
 }
+
+/// A non-key entry is left to `refuse_non_key_entry`, which names the RANGE
+/// attribute (measured 2026-12-14: `{pk, zz}` on a pk/sk table answers
+/// `missed key schema element: sk`; on a table with no RANGE attribute the
+/// handler's count rule answers first, so the HASH attribute is the fallback).
+#[test]
+fn a_non_key_entry_is_refused_naming_the_range_attribute() {
+    let ss = ss_schema();
+    let hash_only = schema(&[("pk", KeyType::Hash, ScalarAttributeType::S)]);
+    let entries = || {
+        kc(vec![
+            ("pk", cond("EQ", vec![s("a")])),
+            ("zz", cond("EQ", vec![s("x")])),
+        ])
+    };
+    assert!(key_error(&entries(), &ss).is_none());
+    for (key_schema, hash_or_range) in [(&ss.0, "sk"), (&hash_only.0, "pk")] {
+        assert_eq!(
+            refuse_non_key_entry(&entries(), key_schema)
+                .unwrap_err()
+                .to_string(),
+            DynamoDbError::ValidationException(format!(
+                "Query condition missed key schema element: {hash_or_range}"
+            ))
+            .to_string()
+        );
+    }
+    let key_only = kc(vec![
+        ("pk", cond("EQ", vec![s("a")])),
+        ("sk", cond("EQ", vec![s("b")])),
+    ]);
+    assert!(refuse_non_key_entry(&key_only, &ss.0).is_ok());
+}
+
+/// The service reads `:_kc_pk` and its like as plain placeholders of the
+/// request (measured 2026-12-24). A name the desugar gives its values must be
+/// one that a request placeholder cannot hold, so it never replaces a value
+/// the filter reads.
+#[test]
+fn desugared_key_condition_names_cannot_be_written_in_a_request() {
+    // A request placeholder is one or more of `[A-Za-z0-9_]`.
+    let writable = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let ss = ss_schema();
+    let two_hashes = schema(&[
+        ("a", KeyType::Hash, ScalarAttributeType::S),
+        ("b", KeyType::Hash, ScalarAttributeType::S),
+    ]);
+    let sk_ops = [
+        ("EQ", vec![s("1")]),
+        ("GE", vec![s("1")]),
+        ("BEGINS_WITH", vec![s("1")]),
+        ("BETWEEN", vec![s("1"), s("2")]),
+    ];
+    let mut seen = 0;
+    for (op, values) in sk_ops {
+        let conditions = kc(vec![
+            ("pk", cond("EQ", vec![s("a")])),
+            ("sk", cond(op, values)),
+        ]);
+        let (_, maps) = desugar_key_conditions(&conditions, &ss.0, &ss.1).expect("desugars");
+        for name in maps.values.keys() {
+            seen += 1;
+            assert!(!writable(name), "{op}: {name} can be written in a request");
+        }
+    }
+    let conditions = kc(vec![
+        ("a", cond("EQ", vec![s("x")])),
+        ("b", cond("EQ", vec![s("y")])),
+    ]);
+    let (_, maps) =
+        desugar_key_conditions(&conditions, &two_hashes.0, &two_hashes.1).expect("desugars");
+    for name in maps.values.keys() {
+        seen += 1;
+        assert!(!writable(name), "{name} can be written in a request");
+    }
+    // Non-equalities on a key schema with several RANGE attributes are renamed
+    // with a per-clause prefix.
+    let ranges = schema(&[
+        ("a", KeyType::Hash, ScalarAttributeType::S),
+        ("r1", KeyType::Range, ScalarAttributeType::S),
+        ("r2", KeyType::Range, ScalarAttributeType::S),
+    ]);
+    for (op, values) in [
+        ("GE", vec![s("1")]),
+        ("BEGINS_WITH", vec![s("1")]),
+        ("BETWEEN", vec![s("1"), s("2")]),
+    ] {
+        let conditions = kc(vec![
+            ("a", cond("EQ", vec![s("x")])),
+            ("r1", cond("EQ", vec![s("m")])),
+            ("r2", cond(op, values)),
+        ]);
+        let (_, maps) =
+            desugar_key_conditions(&conditions, &ranges.0, &ranges.1).expect("desugars");
+        for name in maps.values.keys() {
+            seen += 1;
+            assert!(!writable(name), "{op}: {name} can be written in a request");
+        }
+    }
+    assert_eq!(seen, 21, "every desugared value was checked");
+}

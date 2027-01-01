@@ -33,6 +33,8 @@ use sha2::Sha256;
 use crate::capacity_helpers;
 use crate::request_limits::{MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
+mod canonical;
+
 /// Pre-processed write operation with parsed expressions and resolved table info.
 pub(crate) enum PreparedOp {
     Put {
@@ -276,6 +278,21 @@ impl PreparedOp {
         }
     }
 
+    /// The top-level refusal of an `Update` whose statement alone exceeds the
+    /// item size limit; any other operation passes.
+    fn validate_update_statement_size(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        match self {
+            Self::Update { actions, maps, .. } => {
+                extenddb_core::validation::validate_update_statement_size(
+                    actions,
+                    maps,
+                    limits.max_item_size_bytes,
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The per-item cancellation reason for an `Update` that names a key
     /// attribute in one of its actions, or `None`. The service reports it as a
     /// `ValidationError` reason, not as a top-level exception (measured).
@@ -378,16 +395,22 @@ impl PreparedOp {
 /// item, comes before the paths of every later item, and an `Update`'s before
 /// its own paths. A `Put` reports its own paths first. A later pass reports
 /// these faults, so the pass checks no path of a later item (measured
-/// 2026-12-12 and 2026-12-13).
+/// 2026-12-12 and 2026-12-13). An `Update` sized past the limit by its
+/// statement is a top-level refusal, ahead of that item's key attribute and
+/// path faults; an earlier index key fault or vector fault holds the sizing
+/// back, as it holds back the paths (after an earlier vector fault, 2026-12-30).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
+    strict_vector_bound: bool,
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
-        let bad_index_key = check_paths && op.supplies_bad_index_key();
-        let bad_vector =
-            check_paths && crate::transact_write_items::vector_write_check(op).is_err();
+        let raw_index_key = op.supplies_bad_index_key();
+        let raw_vector =
+            crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
+        let bad_index_key = check_paths && raw_index_key;
+        let bad_vector = check_paths && raw_vector;
         let path_reason = || {
             let own_fault_first =
                 (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
@@ -395,8 +418,16 @@ pub(crate) fn key_pass_failure(
                 .then(|| op.key_path_reason())
                 .flatten()
         };
-        if let Some(reason) = op
-            .key_schema_reason(limits)
+        let schema_reason = op.key_schema_reason(limits);
+        // An Update sized past the limit by its statement is a top-level
+        // refusal. It comes after the same item's key schema fault and an
+        // earlier item's index key fault, and ahead of that item's key
+        // attribute and path faults, and of every later item (measured
+        // 2026-12-23).
+        if schema_reason.is_none() && check_paths {
+            op.validate_update_statement_size(limits)?;
+        }
+        if let Some(reason) = schema_reason
             .or_else(|| op.key_update_reason())
             .or_else(path_reason)
         {
@@ -532,6 +563,20 @@ pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token
 /// `ExecuteTransaction` write calls `handle_transact_write_items` with its
 /// `ReturnConsumedCapacity`, so this fingerprint decides its replays too.
 ///
+/// The hashed array holds each member in the form of its meaning (see
+/// `canonical::canonical_member`), since the service replays a retry that
+/// writes the same members in another form, and an `ExecuteTransaction`
+/// statement sent again as the member it runs as (measured 2026-12-17). The
+/// expressions are parsed with `limits`, as validation parsed them. A member
+/// hashes as in the versions that hashed each member as written when it has
+/// none of these: a `ConditionExpression` or an `UpdateExpression`, an
+/// `ExpressionAttributeNames` or `ExpressionAttributeValues` map, a number
+/// spelt other than as stored, a `B` or `BS` value without its `=` padding,
+/// a set out of order and `ReturnValuesOnConditionCheckFailure` `NONE`. Any
+/// other member does not: a token that such a version stored for it answers
+/// `IdempotentParameterMismatchException` to an identical retry on this
+/// version, and the other way round.
+///
 /// Versions before this change hashed the items alone. A retry replays only
 /// when its fingerprint equals the stored one. A token stored before an
 /// upgrade or a downgrade therefore answers as follows while the backend
@@ -559,6 +604,7 @@ pub(crate) fn compute_fingerprint(
     token: &str,
     return_consumed_capacity: ReturnConsumedCapacity,
     return_item_collection_metrics: ReturnItemCollectionMetrics,
+    limits: &LimitsConfig,
 ) -> String {
     let items = body.get("TransactItems").unwrap_or(&Value::Null);
     // The service replays a retry that writes the members of an object in
@@ -571,6 +617,14 @@ pub(crate) fn compute_fingerprint(
     // client's order: its token for a request whose members were not in name
     // order no longer matches.
     let mut sorted = items.clone();
+    if let Value::Array(actions) = &mut sorted {
+        for action in actions.iter_mut().filter_map(Value::as_object_mut) {
+            action
+                .values_mut()
+                .filter_map(Value::as_object_mut)
+                .for_each(|member| canonical::canonical_member(member, limits));
+        }
+    }
     sorted.sort_all_objects();
     // serde_json::to_string on a Value is infallible — all Value variants
     // are representable as JSON. Using unwrap_or_default as a defensive fallback.
@@ -632,6 +686,16 @@ pub(crate) fn validate_no_key_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fingerprint at the default limits.
+    fn compute_fingerprint(
+        body: &Value,
+        token: &str,
+        rcc: ReturnConsumedCapacity,
+        ricm: ReturnItemCollectionMetrics,
+    ) -> String {
+        super::compute_fingerprint(body, token, rcc, ricm, &LimitsConfig::default())
+    }
 
     /// Each row's fingerprint under token "tok-1" is the one a build without
     /// serde_json's `preserve_order` feature stored before every build kept
@@ -711,10 +775,10 @@ mod tests {
         }
     }
 
-    const NO_RCC: ReturnConsumedCapacity = ReturnConsumedCapacity::None;
-    const NO_RICM: ReturnItemCollectionMetrics = ReturnItemCollectionMetrics::None;
+    pub(super) const NO_RCC: ReturnConsumedCapacity = ReturnConsumedCapacity::None;
+    pub(super) const NO_RICM: ReturnItemCollectionMetrics = ReturnItemCollectionMetrics::None;
 
-    fn fp(body: &Value, token: &str) -> String {
+    pub(super) fn fp(body: &Value, token: &str) -> String {
         compute_fingerprint(body, token, NO_RCC, NO_RICM)
     }
 
@@ -844,5 +908,49 @@ mod tests {
         assert_ne!(size, total);
         assert_ne!(both, total);
         assert_ne!(both, size);
+    }
+
+    /// An `Update` on `u1` whose statement is `SET c = :v`, 1 + `size` bytes.
+    fn statement_update(size: usize, finished_item_sizing: bool) -> PreparedOp {
+        let values = HashMap::from([(":v".to_owned(), AttributeValue::S("x".repeat(size)))]);
+        let mut maps = crate::expression_helpers::build_expression_maps(None, Some(&values));
+        maps.finished_item_sizing = finished_item_sizing;
+        let tokens = extenddb_core::expression::tokenize("SET c = :v").unwrap();
+        PreparedOp::Update {
+            key_info: crate::batch_write_item::scripted::table("t"),
+            key: extenddb_core::types::Item::from([(
+                "pk".to_owned(),
+                AttributeValue::S("u1".to_owned()),
+            )]),
+            actions: extenddb_core::expression::parse_update(&tokens).unwrap(),
+            condition: None,
+            maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }
+    }
+
+    /// The key pass holds an `Update` statement to the configured item size
+    /// limit, and a PartiQL member is not held to it.
+    #[test]
+    fn the_key_pass_sizes_an_update_statement_at_the_configured_limit() {
+        let limits = LimitsConfig {
+            max_item_size_bytes: 10,
+            ..LimitsConfig::default()
+        };
+        assert!(matches!(
+            key_pass_failure(&[statement_update(9, false)], &limits, true),
+            Ok(None)
+        ));
+        match key_pass_failure(&[statement_update(10, false)], &limits, true) {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, extenddb_core::validation::ITEM_SIZE_TO_UPDATE_EXCEEDED);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            key_pass_failure(&[statement_update(10, true)], &limits, false),
+            Ok(None)
+        ));
     }
 }

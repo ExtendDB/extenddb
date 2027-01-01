@@ -13,12 +13,13 @@
 # packaging/npm/package.json. Every release is a minor release unless a
 # commit's `Release-As: X.Y.Z` footer names another version
 # (`always-bump-minor`). Every push to main rebuilds the PR on the new main
-# (`always-update`), and two more jobs then finish it with the changes
-# release-please cannot make: Cargo.lock, the four license notices, and the
-# migration freeze (devtools/freeze-migrations). When the release PR merges,
-# release-please creates the tag vX.Y.Z on the merge commit and a draft
-# release, and the publish job dispatches release-publish.yml with the tag;
-# packaging/README.md, "Publishing with release-publish.yml".
+# (`always-update`), and three more jobs then finish it with the changes
+# release-please cannot make: Cargo.lock, the four license notices, the
+# migration freeze (devtools/freeze-migrations), and the upgrade manual with
+# the release's notes (devtools/upgrade-notes assemble). When the release PR
+# merges, release-please creates the tag vX.Y.Z on the merge commit and a
+# draft release, and the publish job dispatches release-publish.yml with the
+# tag; packaging/README.md, "Publishing with release-publish.yml".
 #
 # Jobs, and why they are split:
 #
@@ -41,9 +42,10 @@
 #                    `Release-As:` footer of a commit on main since that
 #                    tag names. Then
 #                    regenerates Cargo.lock and the license notices and runs
-#                    devtools/freeze-migrations. It holds no credential:
-#                    cargo runs build scripts and installs cargo-about, so
-#                    the result leaves the job as a patch artifact.
+#                    devtools/freeze-migrations. It holds no secret, and its
+#                    GITHUB_TOKEN only reads contents: cargo runs build
+#                    scripts and installs cargo-about, so the result leaves
+#                    the job as a patch artifact.
 #
 #   publish          After a release, dispatches release-publish.yml from
 #                    main with the tag, with GITHUB_TOKEN: a dispatch is
@@ -52,21 +54,41 @@
 #                    that workflow_run starts, so the publish run is a
 #                    dispatch.
 #
+#   assemble-notes   Runs devtools/upgrade-notes assemble for the release
+#                    PR's version on the parent of the recorded commit: it
+#                    makes the edits of
+#                    docs/manuals/upgrade-notes/manual-edits.toml, moves the
+#                    note files into the upgrade manual and deletes them. It
+#                    first checks that main, fetched to a depth of 200,
+#                    reaches the parent, and refuses otherwise. Then it runs
+#                    the parent's devtools/upgrade-notes, and reads the
+#                    release PR's branch as data. The only other code it
+#                    runs is the pinned actions/upload-artifact. Its
+#                    GITHUB_TOKEN has no permission. The result leaves the
+#                    job as a patch artifact, and the patch's SHA-256
+#                    digest as the job's output.
+#
 #   push-release-pr  Applies that patch, refuses it unless the index then
 #                    holds only content changes to the files that
 #                    .github/release-pr-files.txt lists and
 #                    the content changes are workspace versions in
 #                    Cargo.lock and the license notices and the migration
-#                    freeze, and pushes one commit to the release PR's
-#                    branch. It runs no project code, and it mints the App
-#                    token only after the checks, for the push.
+#                    freeze. Then it applies the patch of assemble-notes,
+#                    whose digest must match that job's output, and pushes
+#                    one commit to the release PR's branch. It runs no
+#                    project code, and it mints the App token only after
+#                    the checks, for the push.
+#
+# Every job also has the token of the Actions runtime, which the permissions
+# of GITHUB_TOKEN do not limit. With it a step can upload artifacts to the run
+# and write cache entries in main's scope.
 #
 # Off until configured. The App's client id is the repository variable
-# RELEASE_APP_CLIENT_ID and its private key the secret
-# RELEASE_APP_PRIVATE_KEY of the `release-please` environment, whose
-# deployment branch rule is `branch: main` and which has no required
-# reviewers and administrator bypass off. Without the variable every job
-# is skipped; packaging/README.md, "The release PR", says when to set it.
+# RELEASE_APP_CLIENT_ID. Its private key is in AWS Secrets Manager, read
+# through an OIDC role that trusts only the `release-please` environment,
+# whose deployment branch rule is `branch: main` and which has no required
+# reviewers and administrator bypass off. Without the variable every job is
+# skipped; packaging/README.md, "The release PR", says when to set it.
 # The App needs read and write access to contents, pull requests, issues
 # (release-please labels its PR) and workflows (see the release-please
 # job's token).
@@ -97,6 +119,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-please
+    permissions:
+      contents: read
+      id-token: write   # OIDC role that reads the App key from Secrets Manager
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -106,12 +131,27 @@ jobs:
       pr: ${{ steps.release.outputs.pr }}
       pr_head: ${{ steps.head.outputs.sha }}
     steps:
+      - name: Assume the App-key role via OIDC
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::975306274793:role/ExtendDBReleaseApp
+          role-session-name: extenddb-release-please-${{ github.run_id }}
+          role-duration-seconds: 900   # one secret read; the minimum session
+          aws-region: us-east-1
+
+      - name: Read the App private key from Secrets Manager
+        # Masked in the log, line by line as well as whole.
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: RELEASE_APP,extenddb/release-app
+          parse-json-secrets: true
+
       - name: Mint a GitHub App token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          private-key: ${{ env.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
@@ -120,10 +160,28 @@ jobs:
           # workflows permission when the commit adds or modifies a file
           # under .github/workflows relative to main, which it does once
           # main has moved past it with a workflow change. push-release-pr
-          # asks only for contents, but it holds the same private key, so
-          # any step there could mint a token with every permission of the
+          # asks only for contents, but it reads the same private key, so
+          # it could mint a token with every permission of the
           # installation.
           permission-workflows: write
+
+      # The first two steps put the key and the AWS credentials in the job's
+      # environment, which every later step inherits. release-please-action
+      # needs only the token, so this step clears the credentials and every
+      # variable the secrets action exported (it lists them in
+      # SECRETS_LIST_CLEAN_UP). A later step can still request an OIDC token
+      # and read the key again, since the job has id-token: write.
+      # release-please-action is pinned to a commit, and its token already
+      # has every permission of the App.
+      - name: Drop the App key and the AWS credentials
+        run: |
+          set -euo pipefail
+          {
+            jq -r '.[] | . + "="' <<< "${SECRETS_LIST_CLEAN_UP:-[]}"
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
 
       - name: Run release-please
         id: release
@@ -382,12 +440,75 @@ jobs:
           path: ${{ runner.temp }}/release-pr.patch
           retention-days: 1
 
+  assemble-notes:
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The repository is public, so git fetches it with no token, and the job
+    # needs no actions/checkout.
+    permissions: {}
+    outputs:
+      digest: ${{ steps.assemble.outputs.digest }}
+    steps:
+      # Besides the pinned actions/upload-artifact, the job runs code of
+      # commits on main only: this workflow file, and devtools/upgrade-notes
+      # of the release PR's parent once the next step finds that parent on
+      # main. Of the release PR's branch it reads the recorded commit's
+      # manifest, parent and tree as data. release-please bases the branch on
+      # main's head when it runs, so the parent is this run's commit, or a
+      # newer one when main moved during the run, and a fetch of main to a
+      # depth of 200 holds it.
+      - name: Fetch main and the release PR's head
+        env:
+          PR_HEAD: ${{ needs.release-please.outputs.pr_head }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --no-tags --depth=200 "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "$PR_HEAD" "+refs/heads/main:refs/remotes/origin/main"
+
+      # assemble refuses a version that is not above the workspace version,
+      # and release-please's commit raises that version, so the command runs
+      # on that commit's parent, with the parent's own devtools/upgrade-notes,
+      # whose ROOT is then the parent's tree. release-please changes no file
+      # under docs/manuals, so the patch applies to its commit, which the last
+      # lines check.
+      - name: Assemble the upgrade notes for the release PR's version
+        id: assemble
+        env:
+          PR_HEAD: ${{ needs.release-please.outputs.pr_head }}
+        run: |
+          set -euo pipefail
+          PARENT=$(git rev-parse "${PR_HEAD}^")
+          git merge-base --is-ancestor "$PARENT" refs/remotes/origin/main \
+            || { echo "::error::main, fetched to a depth of 200, does not reach the parent ${PARENT} of the release PR's commit, so its code does not run here"; exit 1; }
+          git checkout -q --detach "$PARENT"
+          VERSION=$(git show "${PR_HEAD}:.release-please-manifest.json" | jq -r '."."')
+          python3 -I devtools/upgrade-notes assemble "$VERSION"
+          git add --all docs/manuals
+          git diff --cached --stat
+          git diff --cached --binary --no-renames > "$RUNNER_TEMP/upgrade-notes.patch"
+          GIT_INDEX_FILE="$RUNNER_TEMP/release-pr.index" git read-tree "$PR_HEAD"
+          GIT_INDEX_FILE="$RUNNER_TEMP/release-pr.index" git apply --cached --check "$RUNNER_TEMP/upgrade-notes.patch"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/upgrade-notes.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the patch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upgrade-notes-patch
+          path: ${{ runner.temp }}/upgrade-notes.patch
+          retention-days: 1
+
   push-release-pr:
-    needs: [release-please, prepare-release-pr]
+    needs: [release-please, prepare-release-pr, assemble-notes]
     if: needs.prepare-release-pr.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-please
+    permissions:
+      contents: read
+      id-token: write   # OIDC role that reads the App key from Secrets Manager
     # The commit and the branch come from the release-please job, not from
     # prepare-release-pr, which runs build scripts and so cannot be trusted
     # with them.
@@ -406,6 +527,12 @@ jobs:
         with:
           name: release-pr-patch
           path: ${{ runner.temp }}/patch
+
+      - name: Download the upgrade notes patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-notes-patch
+          path: ${{ runner.temp }}/notes
 
       - name: Apply the patch; refuse anything but content changes to the allowed files
         run: |
@@ -527,13 +654,55 @@ jobs:
           sys.exit(1 if errors else 0)
           EOF
 
+      # assemble-notes runs only the code of a commit on main, so its patch
+      # needs no content check here. Its job output pins the patch:
+      # another job of this run, such as a build script in
+      # prepare-release-pr, could replace the artifact with the runtime
+      # token. release-pr.yml checks the files of the commit.
+      - name: Apply the upgrade notes patch that assemble-notes made
+        env:
+          DIGEST: ${{ needs.assemble-notes.outputs.digest }}
+        run: |
+          set -euo pipefail
+          PATCH="$RUNNER_TEMP/notes/upgrade-notes.patch"
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "::error::assemble-notes gave no patch digest"; exit 1; }
+          echo "${DIGEST}  ${PATCH}" | sha256sum --check --quiet --strict - \
+            || { echo "::error::the upgrade notes patch is not the one that assemble-notes made"; exit 1; }
+          git apply --index "$PATCH"
+          git diff --cached --stat
+
+      - name: Assume the App-key role via OIDC
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::975306274793:role/ExtendDBReleaseApp
+          role-session-name: extenddb-push-release-pr-${{ github.run_id }}
+          role-duration-seconds: 900   # one secret read; the minimum session
+          aws-region: us-east-1
+
+      - name: Read the App private key from Secrets Manager
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: RELEASE_APP,extenddb/release-app
+          parse-json-secrets: true
+
       - name: Mint a GitHub App token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          private-key: ${{ env.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
+
+      - name: Drop the App key and the AWS credentials
+        run: |
+          set -euo pipefail
+          {
+            jq -r '.[] | . + "="' <<< "${SECRETS_LIST_CLEAN_UP:-[]}"
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
 
       - name: Commit and push to the release PR's branch
         env:
@@ -553,7 +722,7 @@ jobs:
           BOT_ID=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git commit -q -s -m "chore(release): update Cargo.lock, license notices and the migration freeze" \
+          git commit -q -s -m "chore(release): update Cargo.lock, license notices, the migration freeze and the upgrade manual" \
             -m "Made by the release workflow's push-release-pr job."
           # The token is used here only, not stored in .git/config. Not
           # forced: if the branch moved after the check above, the push

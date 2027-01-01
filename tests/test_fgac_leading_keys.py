@@ -100,6 +100,10 @@ ONE_PER_KEY = (
     "Invalid KeyConditionExpression: "
     "KeyConditionExpressions must only contain one condition per key"
 )
+NOT_KEY_FIRST = (
+    "Invalid condition in KeyConditionExpression: "
+    "begins_with operator must have the key attribute as its first operand"
+)
 
 
 # The values a Query on the multi-attribute key table may name; each query
@@ -460,6 +464,46 @@ class TestLeadingKeys:
                 err = e.value.response["Error"]
                 assert (err["Code"], err["Message"]) == (
                     "ValidationException", ONE_PER_KEY), (label, kce)
+
+    # A begins_with whose first operand is a value, beside a second condition
+    # on pk. The key condition checks read the clauses in the order they are
+    # written. When the second condition comes first, every principal gets the
+    # one-condition-per-key error before the IAM decision. When the call comes
+    # first, the request goes on to the IAM decision with no LeadingKeys
+    # value: a ForAnyValue allow and no policy deny it, and the owner and a
+    # ForAllValues allow get the refusal of the call. The service gave the
+    # owner these answers on 2026-12-18 (us-east-1, twice). Its answers to the
+    # other principals are not measured. Columns: owner, ForAnyValue,
+    # ForAllValues, no policy; a denial is compared by its code alone.
+    _ONE = ("ValidationException", ONE_PER_KEY)
+    _FIRST = ("ValidationException", NOT_KEY_FIRST)
+    _DENIED = ("AccessDeniedException", None)
+    VALUE_FIRST_BESIDE_A_DUPLICATE = [
+        ("pk = :own AND pk = :other AND begins_with(:s, sk)", _ONE, _ONE, _ONE, _ONE),
+        ("pk = :own AND pk = :other AND begins_with(:s, sk) AND pk.x = :own",
+         _ONE, _ONE, _ONE, _ONE),
+        ("begins_with(:s, sk) AND pk = :own AND pk = :other", _FIRST, _DENIED, _FIRST, _DENIED),
+    ]
+
+    def test_value_first_begins_with_beside_a_duplicate(self, table):
+        clients = [
+            self._user_client([("all", ALLOW_ALL)]),
+            self._user_client([("lk", self._leading_keys_policy("ForAnyValue", [OWN], table))]),
+            self._user_client([("lk", self._leading_keys_policy("ForAllValues", [OWN], table))]),
+            self._user_client([]),
+        ]
+        values = {":own": {"S": OWN}, ":other": {"S": OTHER}, ":s": {"S": "x"}}
+        failures = []
+        for kce, *answers in self.VALUE_FIRST_BESIDE_A_DUPLICATE:
+            for who, client, (code, message) in zip(
+                    ("owner", "ForAnyValue", "ForAllValues", "no policy"), clients, answers):
+                with pytest.raises(ClientError) as e:
+                    client.query(TableName=table, KeyConditionExpression=kce,
+                                 ExpressionAttributeValues=values)
+                err = e.value.response["Error"]
+                if (err["Code"], message and err["Message"]) != (code, message):
+                    failures.append(f"{who}, {kce}: {err['Code']}: {err['Message']}")
+        assert not failures, "\n".join(failures)
 
     def test_non_equality_partition_with_sort_clause_is_refused(self, table):
         # The fix binds the partition operand of these shapes; the engine still
@@ -1369,6 +1413,14 @@ class TestLeadingKeys:
                 num_table: {"Keys": [{"pk": {"N": str(1000 + i)}} for i in range(41)]}}),
             "BatchGetItem 101 tables": lambda c: c.batch_get_item(RequestItems={
                 f"{table}-{i}": {"Keys": [other_key]} for i in range(101)}),
+            # The fault of a body over the total comes ahead of the count
+            # (measured 2026-12-17), so ahead of authorization too.
+            "BatchGetItem two tables with a projection fault": lambda c: c.batch_get_item(
+                RequestItems={
+                    table: {"Keys": [{"pk": {"S": OTHER}, "sk": {"S": f"o{i}"}}
+                                     for i in range(60)],
+                            "ProjectionExpression": "a,,b"},
+                    num_table: {"Keys": [{"pk": {"N": str(1000 + i)}} for i in range(41)]}}),
             "BatchWriteItem 26 tables": lambda c: c.batch_write_item(RequestItems={
                 f"{table}-{i}": [{"PutRequest": {"Item": other_key}}] for i in range(26)}),
             "TransactWriteItems empty": lambda c: c.transact_write_items(TransactItems=[]),

@@ -32,6 +32,7 @@ mod vector_validated {
 
     fn index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -180,6 +181,7 @@ mod vector_validated {
     #[test]
     fn search_schema_attribute_wrong_type_is_rejected() {
         let index = VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -215,6 +217,7 @@ mod vector_validated {
     #[test]
     fn search_schema_type_mismatch_message_matches_the_service_exactly() {
         let index = VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -253,6 +256,7 @@ mod vector_validated {
     #[test]
     fn unrelated_update_is_not_rejected_by_a_pre_existing_mistyped_value() {
         let index = VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -681,6 +685,62 @@ fn set_intermediate_map_path_missing_fails() {
     values.insert("v".into(), AttributeValue::S("hello".into()));
     let result = apply("SET a.b.c = :v", &mut item, HashMap::new(), values);
     assert!(result.is_err());
+}
+
+/// A SET path through a list index past the end of the list, with more path
+/// elements after the index, is invalid for update, as a path through a
+/// missing map key is. So is a path through an element that an earlier SET
+/// clause of the update appends. `k` is `[4, 5]`, `e` is `[]`, `m` is
+/// `{x: 1}`, the item has no `zz`, and `:m` is `{}` (measured 2026-11-20,
+/// 2026-12-13 for `k[2]` and `e[0]`, and 2026-12-18 for two clauses,
+/// us-east-1, `UpdateItem`, each request twice). The ADD form is in
+/// `update_add_parent_tests.rs`.
+#[test]
+fn a_path_through_a_list_index_past_the_end() {
+    const INVALID: &str =
+        "The document path provided in the update expression is invalid for update";
+    let n = |v: &str| AttributeValue::N(v.to_owned());
+    let stored = BTreeMap::from([
+        ("k".to_owned(), AttributeValue::L(vec![n("4"), n("5")])),
+        ("e".to_owned(), AttributeValue::L(Vec::new())),
+        (
+            "m".to_owned(),
+            AttributeValue::M(BTreeMap::from([("x".to_owned(), n("1"))])),
+        ),
+    ]);
+    let values = HashMap::from([
+        ("v".to_owned(), n("1")),
+        ("m".to_owned(), AttributeValue::M(BTreeMap::new())),
+    ]);
+    let refused = |expression: &str| {
+        let mut item = stored.clone();
+        let result = apply(expression, &mut item, HashMap::new(), values.clone());
+        assert!(
+            matches!(&result, Err(DynamoDbError::ValidationException(m)) if m == INVALID),
+            "`{expression}`: {result:?}"
+        );
+        item
+    };
+    for expression in [
+        "SET k[5].x = :v",
+        "SET k[5][0] = :v",
+        "SET k[2].x = :v",
+        "SET e[0].x = :v",
+        "SET m.q.x = :v",
+        "SET k[2].x = :v, k[5] = :m",
+    ] {
+        assert_eq!(refused(expression), stored, "`{expression}`");
+    }
+    // The first clause appends to the item before the second one fails, and
+    // the caller drops the item of a failed update.
+    for expression in [
+        "SET k[5] = :m, k[2].x = :v",
+        "SET k[3] = :m, k[2].x = :v",
+        "SET e[5] = :m, e[0].x = :v",
+        "SET k[5] = :m, k[2].x = zz",
+    ] {
+        refused(expression);
+    }
 }
 
 #[test]

@@ -37,6 +37,8 @@
 //! half the stack of a server worker thread (see `nesting_forms` in the
 //! tests).
 
+pub(super) use crate::expression::{MAX_IN_OPERANDS, too_many_in_operands};
+
 use super::{PResult, ParseError, Parser, Statement};
 
 /// The longest statement the service accepts, in characters: 8192 run and
@@ -49,10 +51,6 @@ pub const MAX_STATEMENT_LENGTH: usize = 8192;
 /// values of an UPDATE may hold, counted apart (see
 /// `Parser::count_value_operator`).
 pub const MAX_OPERATORS: usize = 300;
-
-/// The most members an IN list may hold (measured 2026-11-02: 101 and 1000
-/// members are refused, naming the count).
-pub const MAX_IN_OPERANDS: usize = 100;
 
 /// The containers (maps and lists) a literal value may sit inside. A value
 /// inside this many is refused, naming its path (measured 2026-11-02 for a
@@ -126,13 +124,6 @@ pub fn too_many_operators() -> String {
         "The expression contains too many operators; operator count: {}",
         MAX_OPERATORS + 1
     )
-}
-
-/// The refusal of an IN list with `members` members, more than
-/// [`MAX_IN_OPERANDS`].
-#[must_use]
-pub fn too_many_in_operands(members: usize) -> String {
-    format!("The IN operator is provided with too many operands; number of operands: {members}")
 }
 
 /// The refusal of a literal value at `path` that sits inside

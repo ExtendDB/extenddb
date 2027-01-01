@@ -7,10 +7,10 @@
 //! OR with a condition on a key attribute on either side, and at every IN on a
 //! key attribute (one disjunct per value), and AND distributes over the split.
 //! A condition that tests another attribute, with a key attribute after it
-//! (`a = sk`, `a IN [sk]`), is not on a key attribute and splits no OR
-//! (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)` is refused for
-//! sk in the filter, not as overlapping). The service then takes the
-//! disjuncts in order (measured 2026-11-02):
+//! (`a = sk`, `a IN [sk]`, `contains(a, sk)`), is not on a key attribute and
+//! splits no OR (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)`
+//! is refused for sk in the filter, not as overlapping). The service then
+//! takes the disjuncts in order (measured 2026-11-02):
 //!
 //! * A disjunct reads by key when it holds one distinct equality of the
 //!   partition key with a literal or parameter and no other predicate on the
@@ -436,8 +436,7 @@ pub const SCALAR_KEY_REFUSAL: &str = "Key attributes must be scalars; list rando
      allowed: Key ";
 
 /// The refusal of a path into a key attribute among the conditions a write
-/// checks against its item, before the key's name (see
-/// [`condition_key_path`]).
+/// checks against its item, before the key's name.
 pub use crate::expression::CONDITION_KEY_REFUSAL;
 
 /// The key attribute of a condition of a write's WHERE that tests a path
@@ -454,25 +453,30 @@ pub fn path_tested_against_values<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -
     roles::value_test_of_path_into_key(expr, keys)
 }
 
-/// The key attribute the refusal of a path into a key attribute among a
-/// write's other conditions names: the sort key when any of `conditions`
-/// reads a path into it, else the partition key when one reads a path into
-/// that (measured 2026-11-05: `NOT pk.c = 1 AND NOT sk.d = 1`, either way
-/// round, and `pk.c = sk.d` name sk; `pk.c = 1 OR sk = 'b'` names pk).
-/// These are the conditions [`path_tested_against_values`] does not take:
-/// OR, NOT, a function of the path, IS MISSING, IS NOT, and the path
-/// compared with another path.
+/// Whether a condition function other than `size` is an operand of the
+/// WHERE with a key attribute of the target as an argument. The service
+/// reads `begins_with` of the sort key there as the sort key condition, and
+/// returns other items than the BOOL of the call selects (measured
+/// 2026-12-13: with `pk = 'p'`, `b = begins_with(sk, 's2')` returns no item
+/// where an item with a false `b` does not begin with s2, and `b IN
+/// [begins_with(sk, 's2')]` refuses sk in the filter), so a SELECT with such
+/// a call keeps the refusal of a call as an operand.
 #[must_use]
-pub fn condition_key_path<'a>(conditions: &[&'a WhereExpr], keys: KeyNames<'_>) -> Option<&'a str> {
-    let mut named = Vec::new();
+pub fn call_operand_names_key(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    roles::call_operand_names_key(expr, keys)
+}
+
+/// The attribute that each path of `conditions` into a map member or a list
+/// element starts at, in statement order: through OR, NOT, a function of the
+/// path, IS MISSING, IS NOT, and the path compared with another path, which
+/// are the conditions [`path_tested_against_values`] does not take.
+#[must_use]
+pub fn where_path_roots<'a>(conditions: impl IntoIterator<Item = &'a WhereExpr>) -> Vec<String> {
+    let mut roots = Vec::new();
     for condition in conditions {
-        roles::keys_with_paths_into_them(condition, keys, &mut named);
+        roles::path_roots(condition, &mut roots);
     }
-    named
-        .iter()
-        .find(|name| keys.sort == Some(**name))
-        .or_else(|| named.first())
-        .copied()
+    roots.into_iter().map(str::to_owned).collect()
 }
 
 /// The refusal of a path into the key attribute `key`.

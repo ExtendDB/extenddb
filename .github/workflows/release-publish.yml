@@ -4,9 +4,9 @@
 # Publishes one release from an existing tag vX.Y.Z on main: it builds and
 # publishes the three backend image candidates, the dev image and the npm
 # candidates, checks each of them, promotes the backend images, moves npm
-# `latest`, publishes the crates to crates.io, and adds the published
-# artifacts to the draft release. packaging/README.md, "Publishing with
-# release-publish.yml", has the steps and the setup.
+# `latest`, publishes the crates to crates.io, adds the published artifacts
+# to the draft release, and publishes the release. packaging/README.md,
+# "Publishing with release-publish.yml", has the steps and the setup.
 #
 # What starts a run: a workflow_dispatch from main with the tag.
 #   - release.yml dispatches it when release-please has created the tag and
@@ -65,7 +65,12 @@
 #   crates             Calls release-crates after promote-postgres, whose
 #                      promoted image the crates gate reads.
 #   notes              Runs when every other job succeeded. Writes the
-#                      published artifacts into the draft release.
+#                      published artifacts into the draft release, then
+#                      publishes it: as the latest release when
+#                      move_latest, else with --latest=false. It edits the
+#                      release with the release App's token, which it
+#                      mints in the release-please environment as
+#                      release.yml does, and refuses a published release.
 # A failure in one artifact stops that artifact's later jobs and notes. A
 # PostgreSQL image failure also stops crates, because its gate reads the
 # promoted extenddb-postgres:X.Y.Z.
@@ -466,8 +471,7 @@ jobs:
       tag: ${{ needs.target.outputs.tag }}
 
   # Writes what was published into the draft release, between two markers,
-  # so a rerun replaces its own block. A maintainer reads the draft, adds
-  # any notes, and publishes it.
+  # so a rerun replaces its own block, and then publishes the release.
   notes:
     needs:
       - target
@@ -503,8 +507,15 @@ jobs:
            (needs.npm-latest.result == 'skipped' && needs.target.outputs.move_latest == 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The release App's token edits the release. GitHub refuses a release
+    # edit with GITHUB_TOKEN when the tagged commit adds or modifies a file
+    # under .github/workflows relative to main, which it does once main has
+    # changed a workflow file after it. The token is minted as release.yml
+    # mints it, through the OIDC role that trusts only this environment.
+    environment: release-please
     permissions:
-      contents: write   # edit the draft release
+      contents: read
+      id-token: write   # OIDC role that reads the App key from Secrets Manager
     steps:
       - name: Check out the tagged commit (upgrade manual)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -512,13 +523,10 @@ jobs:
           ref: ${{ needs.target.outputs.sha }}
           persist-credentials: false
 
-      - name: Write the published artifacts into the draft release
+      - name: Write the notes of the published artifacts
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.target.outputs.tag }}
           VERSION: ${{ needs.target.outputs.version }}
-          MOVE_LATEST: ${{ needs.target.outputs.move_latest }}
           POSTGRES: ${{ needs.image-postgres.outputs.digest }}
           MONGODB: ${{ needs.image-mongodb.outputs.digest }}
           CASSANDRA: ${{ needs.image-cassandra.outputs.digest }}
@@ -570,6 +578,49 @@ jobs:
           EOF
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Assume the App-key role via OIDC
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::975306274793:role/ExtendDBReleaseApp
+          role-session-name: extenddb-release-notes-${{ github.run_id }}
+          role-duration-seconds: 900   # one secret read; the minimum session
+          aws-region: us-east-1
+
+      - name: Read the App private key from Secrets Manager
+        # Masked in the log, line by line as well as whole.
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: RELEASE_APP,extenddb/release-app
+          parse-json-secrets: true
+
+      - name: Mint a GitHub App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ env.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      # As in release.yml: the later steps need only the token.
+      - name: Drop the App key and the AWS credentials
+        run: |
+          set -euo pipefail
+          {
+            jq -r '.[] | . + "="' <<< "${SECRETS_LIST_CLEAN_UP:-[]}"
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
+
+      - name: Write the notes into the draft release and publish it
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.target.outputs.tag }}
+          MOVE_LATEST: ${{ needs.target.outputs.move_latest }}
+        run: |
+          set -euo pipefail
           # A published release is left as it is; its notes are a
           # maintainer's. The block above is in the job summary.
           DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft) \
@@ -599,9 +650,18 @@ jobs:
           gh release edit "$TAG" --notes-file new-body.md
           LATEST_FLAG="--latest"
           [[ "$MOVE_LATEST" == "true" ]] || LATEST_FLAG="--latest=false"
+          # A higher release published since target ran stays the latest.
+          if [[ "$LATEST_FLAG" == "--latest" ]]; then
+            CURRENT=$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name)
+            if [[ "$(printf '%s\n%s\n' "$TAG" "$CURRENT" | sort -V | tail -1)" != "$TAG" ]]; then
+              echo "::warning::the latest release is ${CURRENT}, which is higher than ${TAG}; ${TAG} does not become the latest release"
+              LATEST_FLAG="--latest=false"
+            fi
+          fi
+          gh release edit "$TAG" --draft=false "$LATEST_FLAG"
           {
             echo ""
-            echo "### Draft release ${TAG} updated"
+            echo "### Published release ${TAG} (${LATEST_FLAG})"
             echo ""
-            echo "Read it, add any notes, and publish it: \`gh release edit ${TAG} --draft=false ${LATEST_FLAG}\`."
+            echo "Add the highlights to its body by hand."
           } >> "$GITHUB_STEP_SUMMARY"

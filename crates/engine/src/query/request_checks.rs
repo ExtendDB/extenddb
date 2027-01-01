@@ -58,7 +58,7 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
-    let input: QueryInput = match serde_json::from_value(body) {
+    let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;
@@ -68,8 +68,14 @@ pub(super) fn check_request(
 
     let has_cond_op = input.conditional_operator.is_some();
 
+    // Values over the size limit come first, ahead of an empty
+    // FilterExpression or KeyConditionExpression (measured 2026-12-15).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        limits,
+    )?;
     // An empty FilterExpression, then an empty KeyConditionExpression, is
-    // rejected up front, before the expression-parameter-usage checks and
+    // rejected next, before the expression-parameter-usage checks and
     // the Select check (matching real DynamoDB; see
     // `expression_helpers::empty`).
     crate::expression_helpers::empty::refuse_empty_expression(
@@ -126,7 +132,7 @@ pub(super) fn check_request(
     let (filter, filter_maps) =
         if let Some(qf) = input.query_filter.as_ref().filter(|qf| !qf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(qf, cond_op)?;
+            let (expr, fmaps) = desugar_filter(qf, cond_op, "queryFilter")?;
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
@@ -147,6 +153,14 @@ pub(super) fn check_request(
                         &filter,
                         ExpressionKind::Filter,
                         limits.max_expression_operators,
+                    )?;
+                    // The size of the filter with its names and values
+                    // follows the count (measured 2026-12-15).
+                    extenddb_core::expression::check_resolved_expression_size(
+                        expr,
+                        &maps,
+                        ExpressionKind::Filter,
+                        limits,
                     )?;
                     (Some(filter), None)
                 }

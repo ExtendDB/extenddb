@@ -44,6 +44,11 @@
 //! * a pause in a write that stores a stream record, between taking the
 //!   record's sequence number and the batch that stores the record, so a test
 //!   can store a record with a higher number in that gap and read the shard;
+//! * a pause in UpdateTable between its read of the row and its write of
+//!   the `tables` row, so a test can change the row in that gap and see the
+//!   write's conditions and the refusal after an unapplied write, and a
+//!   pause after that write applied, before the description is read, so a
+//!   test can move the row to DELETING in that gap and see the answer;
 //! * a pause in a TTL sweep between taking the REMOVE record's number and
 //!   the claim LWT, so a test can read the shard while only the taken number
 //!   holds it;
@@ -202,7 +207,7 @@ mod armed {
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
         pub(super) before_takeover_write: HashMap<String, Arc<Pause>>,
-        pub(super) read_timeouts: HashMap<String, usize>,
+        pub(super) read_timeouts: HashMap<String, (usize, usize)>,
         pub(super) before_restore_takeover: HashMap<String, Arc<Pause>>,
         pub(super) before_restore_registration: HashMap<String, Arc<Pause>>,
         pub(super) restore_batch_size: HashMap<String, usize>,
@@ -225,6 +230,8 @@ mod armed {
         pub(super) gsi_worker_before_wait: HashMap<String, Arc<Pause>>,
         pub(super) before_stream_record_batch: HashMap<String, Arc<Pause>>,
         pub(super) before_ttl_claim: HashMap<String, Arc<Pause>>,
+        pub(super) before_update_table_write: HashMap<String, Arc<Pause>>,
+        pub(super) after_update_table_write: HashMap<String, Arc<Pause>>,
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
         pub(super) rollback_write_failures: std::collections::HashSet<(String, String)>,
@@ -357,12 +364,14 @@ pub fn set_heartbeat_interval(account_id: &str, interval: Duration) {
     });
 }
 
-/// Make the next `count` reads of the data table `table` (`<keyspace>.items_<id>`)
-/// answer a `ReadTimeout` without reaching Cassandra.
+/// Make `count` reads whose CQL names `table` (`<keyspace>.<table>`, or the
+/// start of such a name, such as `<keyspace>.items_` for every data table),
+/// the ones after its next `after` reads, answer a `ReadTimeout` without
+/// reaching Cassandra. The reads are those sent with `PolicySession::run`.
 #[cfg(feature = "test-hooks")]
-pub fn time_out_reads(table: &str, count: usize) {
+pub fn time_out_reads(table: &str, after: usize, count: usize) {
     armed::with_hooks(|hooks| {
-        hooks.read_timeouts.insert(table.to_owned(), count);
+        hooks.read_timeouts.insert(table.to_owned(), (after, count));
     });
 }
 
@@ -1198,6 +1207,57 @@ pub fn pause_before_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
     pause
 }
 
+/// Arm a pause in the next UpdateTable of `account_id`, after it read the row
+/// and before it writes the `tables` row. The pause is taken once and then
+/// disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_update_table_write(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_update_table_write
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for the UpdateTable write of
+/// `account_id`.
+pub(crate) async fn before_update_table_write(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.before_update_table_write.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
+/// Arm a pause in the next UpdateTable of `account_id`, after its write of
+/// the `tables` row applied. The pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_update_table_write(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_update_table_write
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause after the UpdateTable write of
+/// `account_id`.
+pub(crate) async fn after_update_table_write(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.after_update_table_write.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
 /// Hold here if a test armed a pause for a TTL claim of `account_id`.
 pub(crate) async fn before_ttl_claim(account_id: &str) {
     #[cfg(feature = "test-hooks")]
@@ -1263,15 +1323,22 @@ pub(crate) fn heartbeat_interval(account_id: &str) -> Duration {
 pub(crate) fn read_timeout(query: &str) -> Option<cdrs_tokio::error::Error> {
     #[cfg(feature = "test-hooks")]
     {
-        let table = armed::with_hooks(|hooks| {
-            let table = hooks
+        let timed_out = armed::with_hooks(|hooks| {
+            let (_, (after, count)) = hooks
                 .read_timeouts
-                .keys()
-                .find(|table| query.contains(table.as_str()))?
-                .clone();
-            take_loss(&mut hooks.read_timeouts, &table).then_some(())
+                .iter_mut()
+                .find(|(table, _)| query.contains(table.as_str()))?;
+            if *after > 0 {
+                *after -= 1;
+                None
+            } else if *count > 0 {
+                *count -= 1;
+                Some(())
+            } else {
+                None
+            }
         });
-        if table.is_some() {
+        if timed_out.is_some() {
             return Some(read_error(0x1200));
         }
     }

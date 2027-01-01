@@ -26,7 +26,9 @@
 //! file. The MongoDB row uses the replica set at `EXTENDDB_TEST_MONGODB_URI`,
 //! a URI without a password, on which no `init` created the catalog database;
 //! without it the row reports a skip, and `EXTENDDB_TEST_MONGODB_REQUIRED`
-//! turns the skip into a failure, as for the MongoDB storage tests.
+//! turns the skip into a failure, as for the MongoDB storage tests. A second
+//! MongoDB row adds a session token to the URI's options, which the refusal
+//! does not show.
 
 #![cfg(any(
     feature = "postgres",
@@ -449,6 +451,22 @@ fn catalog_check_writes_nothing_to_the_catalog() {
                 Some(uri),
             ))
         }),
+        // The refusal hides the value of an option that holds a secret.
+        (
+            cfg!(feature = "mongodb"),
+            "mongodb, a session token in the options",
+            |_| {
+                let uri = std::env::var("EXTENDDB_TEST_MONGODB_URI")
+                    .ok()
+                    .filter(|uri| !uri.trim().is_empty())?;
+                let joined = format!("{uri}{}", if uri.contains('?') { '&' } else { '?' });
+                let token = "authMechanismProperties=AWS_SESSION_TOKEN:TokZq7Wx9Vb";
+                Some((
+                    format!("[storage.mongodb]\nconnection_string = \"{joined}{token}\"\n"),
+                    Some(format!("{joined}authMechanismProperties=***")),
+                ))
+            },
+        ),
     ];
     for &(_, row, catalog) in rows.iter().filter(|row| row.0) {
         let dir = ConfigDir::new();

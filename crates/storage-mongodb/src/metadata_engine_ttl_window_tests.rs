@@ -32,7 +32,7 @@ async fn sweep(engine: &MongoEngine, key_info: &TableKeyInfo) -> BTreeSet<String
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs() as i64;
-    let items = find_expired(&coll, "ttl", now, 100, SMALL)
+    let items = find_expired(&coll.clone_with_type(), "ttl", now, 100, SMALL)
         .await
         .expect("sweep");
     let mut found = BTreeSet::new();

@@ -86,8 +86,9 @@ The ExtendDB container runs as an unprivileged user and is designed to run
 with a read-only root filesystem. The serving container needs only the
 generated configuration and TLS files, not the Cassandra superuser password.
 
-ExtendDB connects to Cassandra over plain TCP; the driver is built without
-TLS. Run ExtendDB and Cassandra on a private network.
+ExtendDB connects to Cassandra in plaintext unless `[storage.cassandra.tls]`
+is set in its configuration, with the CA that signed the node certificates.
+Without the section, run ExtendDB and Cassandra on a private network.
 
 For a complete deployment guide, upgrades, and an optional local reference
 stack, see

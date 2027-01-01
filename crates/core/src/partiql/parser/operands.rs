@@ -3,6 +3,7 @@
 
 //! Paths and operands: the signs and arithmetic of an operand and the term it starts with.
 
+use super::condition::is_word;
 use super::limits::Nest;
 use super::{LITERAL_ROOT, PResult, ParseError, Parser, forms, terms};
 use crate::expression::list_index_range_refusal;
@@ -147,6 +148,7 @@ impl Parser {
                 // j]`; a bracket left open wins over a refusal of what it
                 // holds, as `m[-1` and `m[k.j` show)
                 if !self.eat(&TokenKind::RBracket) {
+                    self.note_unread_operator();
                     return Err(ParseError::well_formed("Expected RIGHT_BRACKET"));
                 }
                 if !in_a_target && self.brackets == Brackets::Target {
@@ -454,6 +456,73 @@ impl Parser {
         self.operand_tail(left)
     }
 
+    /// Note an operator that the parser does not read, after an operand or
+    /// a literal in a SET value, where the parse stops: a `+` or `-` after
+    /// one `+` or `-`; `*`, `/`, `%`, `||`, a comparison, AND, OR, IN,
+    /// BETWEEN or LIKE after an operand, and NOT before IN, LIKE or
+    /// BETWEEN; any of them after a member of a list, a map or a bag, a
+    /// literal in parentheses or a path index. The service reads such an
+    /// operator when an operand follows it, and a BETWEEN when an AND
+    /// follows it before the SET and REMOVE clauses end. Otherwise it gives
+    /// its own syntax error. Measured 2026-12-16 after a held SET call
+    /// refusal with `y + 1 + 1`, `y * 2`, `y || 'a'`, the six comparisons,
+    /// `y AND z`, `y IN [1]`, `y NOT IN [1]`, `y BETWEEN 1 AND 2`,
+    /// `[y + 1]`, `{'k': y < 1}`, `<<1 + 1 + 1>>` and `y[0 + 1]`, and with
+    /// `y *`, `y AND`, `y IN`, `y BETWEEN 1`, `[y +]` and `{'k': y <}`
+    /// (#887, see [`Parser::note_unread_value`]).
+    pub(super) fn note_unread_operator(&mut self) {
+        let word = |i: usize, words: &[&str]| words.iter().any(|w| is_word(self.tokens.get(i), w));
+        let at = self.pos
+            + usize::from(
+                word(self.pos, &["NOT"]) && word(self.pos + 1, &["IN", "LIKE", "BETWEEN"]),
+            );
+        let operator = matches!(
+            self.tokens[at].kind,
+            TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::Concat
+                | TokenKind::Eq
+                | TokenKind::Ne
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+        ) || word(at, &["AND", "OR", "IN", "LIKE"])
+            || word(at, &["BETWEEN"])
+                && (at + 1..self.tokens.len())
+                    .take_while(|&i| !self.clauses_end_at(i))
+                    .any(|i| word(i, &["AND"]));
+        let operand = !self.clauses_end_at(at + 1)
+            && !matches!(
+                self.tokens.get(at + 1).map(|t| &t.kind),
+                Some(
+                    TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::RBrace
+                        | TokenKind::RDoubleAngle
+                        | TokenKind::Comma
+                )
+            );
+        if operator && operand {
+            self.note_unread_value();
+        }
+    }
+
+    /// Whether the SET and REMOVE clauses end at token `i`: at a clause
+    /// keyword that can follow them, a semicolon or the end of the
+    /// statement.
+    fn clauses_end_at(&self, i: usize) -> bool {
+        matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            None | Some(TokenKind::Eof | TokenKind::Semicolon)
+        ) || ["WHERE", "SET", "REMOVE", "RETURNING"]
+            .iter()
+            .any(|w| is_word(self.tokens.get(i), w))
+    }
+
     /// The arithmetic after `left`, the first term of an operand, if any.
     pub(super) fn operand_tail(&mut self, left: Operand) -> PResult<Operand> {
         if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
@@ -471,11 +540,15 @@ impl Parser {
             self.open_operators -= 1;
             let right = right?;
             self.note_arithmetic(&left, &right);
+            self.note_unread_operator();
             return Ok(Operand::Arith(Box::new(left), op, Box::new(right)));
         }
         // `*`, `/`, `%` and `||` in a condition read like `+` and `-`.
         // Elsewhere they are not measured: `/`, `%` and `||` keep the answer
-        // they had when they did not lex, and `*` is left for the caller.
+        // they had when they did not lex, and `*` is left for the caller. In
+        // a SET value the parse stops at each of them, and at the other
+        // operators that [`Parser::note_unread_operator`] names.
+        self.note_unread_operator();
         let op = match self.peek().kind {
             TokenKind::Star if self.in_where => "*",
             TokenKind::Slash => "/",
@@ -698,6 +771,9 @@ impl Parser {
                     } else {
                         None
                     };
+                    if lname == "count" && matches!(self.nth_kind(2), Some(TokenKind::Star)) {
+                        self.note_unread_value();
+                    }
                     self.bump();
                     // In a condition an argument may hold a LIKE (see
                     // [`Parser::argument_with_like`]).
