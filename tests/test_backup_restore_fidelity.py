@@ -1097,13 +1097,15 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
     with fewer items fails.
 
     The server does not run such a request when it reads the reset together
-    with the request. DynamoDB does not always run a restore whose client
-    closed the connection early either. It created no target for 12
-    restores whose client closed the connection right after the send (20
-    Dec 2026). With a client whose 1 ms read timeout closed the connection,
-    it created the target in 2 of 2 runs on 9 Dec 2026. Both targets
-    reached ACTIVE with every item. On 20 Dec 2026 it created the target in
-    1 of 6 runs. A server that runs the request creates the target before
+    with the request. DynamoDB runs a restore whose client closed the
+    connection early only sometimes. It created no target for 12 restores
+    whose client closed the connection right after the send (20 Dec 2026).
+    With this test's reset, it created the target in 3 of 10 runs, and each
+    target reached ACTIVE with every item (1 Jan 2027). With a client whose
+    1 ms read timeout closed the connection, it created the target in 2 of
+    2 runs on 9 Dec 2026. Both targets reached ACTIVE with every item. It
+    created the target in 1 of 6 runs on 20 Dec 2026 and in 1 of 5 on 1 Jan
+    2027. A server that runs the request creates the target before
     it answers, after a wait of up to 30 s for a backup job slot. So the
     test waits 60 s for the target before it accepts that the server did
     not run the request.
