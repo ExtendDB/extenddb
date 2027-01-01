@@ -25,18 +25,24 @@ enum Kind {
 }
 
 impl Region {
-    /// `len` zeroed bytes from the heap.
-    pub(super) fn heap(len: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(len, super::SLOT_BYTES)
-            .expect("a slot count that fits in memory");
+    /// `len` zeroed bytes from the heap, or the `alloc` refusal when the
+    /// allocator has no such block.
+    pub(super) fn heap(len: usize) -> Result<Self, LockError> {
+        let refused = || LockError {
+            bytes: len,
+            call: "alloc",
+            errno: 0,
+        };
+        let layout =
+            std::alloc::Layout::from_size_align(len, super::SLOT_BYTES).map_err(|_| refused())?;
         // SAFETY: `len >= 32`, so the layout has a non-zero size.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self {
+        let ptr = NonNull::new(ptr).ok_or_else(refused)?;
+        Ok(Self {
             ptr,
             len,
             kind: Kind::Heap(layout),
-        }
+        })
     }
 
     pub(super) fn ptr(&self) -> *mut u8 {

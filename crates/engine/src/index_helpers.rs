@@ -8,6 +8,7 @@ use extenddb_core::types::{
     DescribeTableInput, IndexInfo, IndexStatus, Item, KeySchemaElement, ProjectionType,
     TableKeyInfo, VectorIndexDescription,
 };
+use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
 
@@ -69,10 +70,10 @@ pub fn apply_index_projection(
 
 /// `Select=ALL_ATTRIBUTES` against a GSI whose projection is not `ALL`.
 ///
-/// A Query without an `ExclusiveStartKey` checks this early. With one, the
-/// start key checks come first (measured 2026-10-23: an outside start key on
-/// a KEYS_ONLY GSI with `Select=ALL_ATTRIBUTES` answers the start key
-/// sentence), so the handler calls this again after them.
+/// Query checks this after all of its key condition, Select, empty key
+/// value, `QueryFilter` key and start key checks: the service reports each
+/// of those first (measured 2026-10-23 for an outside start key, which
+/// answers the start key sentence, and 2026-11-12 for the others).
 ///
 /// # Errors
 ///
@@ -108,13 +109,14 @@ pub enum VectorIndexReadRefusal {
     NotSupported,
 }
 
-/// Classify a vector index (or its absence) for a Query/Scan refusal.
+/// Classify a vector index (or its absence) for a Query/Scan refusal, and for
+/// the `SearchVectors` refusal of a backfilling index.
 ///
 /// Mirrors the measured lifecycle: ACTIVE and CREATING-while-backfilling are
 /// recognized as vector indexes; every other state reads as index-not-found,
-/// matching how `SearchVectors` treats a non-ACTIVE index as absent. The
-/// backfilling arm requires CREATING so a stale `Backfilling` member on any
-/// other status cannot resurrect the backfilling wording.
+/// as `SearchVectors` answers for it too. The backfilling arm requires
+/// CREATING so a stale `Backfilling` member on any other status cannot
+/// resurrect the backfilling wording.
 pub fn classify_vector_index_read(
     vector_index: Option<&VectorIndexDescription>,
 ) -> VectorIndexReadRefusal {
@@ -124,6 +126,61 @@ pub fn classify_vector_index_read(
             VectorIndexReadRefusal::Backfilling
         }
         _ => VectorIndexReadRefusal::NotFound,
+    }
+}
+
+/// The answer for a GSI or LSI name that storage reported missing (`err`) on
+/// the table `key_info` describes.
+///
+/// The key info can be older than the table: read before a `DeleteTable`
+/// that then removed the index rows, or kept by the key-info cache after the
+/// control plane removed the table, since that removal does not reach the
+/// cache. A `CreateTable` of the same name gives a new table id, so key info
+/// read before it names the old id. The catalog is therefore asked for the
+/// table again. A table it no longer has, or has under another id, is
+/// answered as a read on a missing table (`ResourceNotFoundException`) and its
+/// cache entry is dropped; the table it still has keeps `err`. The extra read
+/// runs only for an index name that does not resolve.
+pub async fn unresolved_index_error(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    err: StorageError,
+) -> StorageError {
+    match ctx
+        .storage
+        .table_key_info(&ctx.account_id, &key_info.table_name)
+        .await
+    {
+        Ok(current) if current.table_id == key_info.table_id => err,
+        Ok(_) | Err(StorageError::TableNotFound(_)) => {
+            ctx.auth_cache
+                .invalidate_table_key_info(&ctx.account_id, &key_info.table_name)
+                .await;
+            StorageError::TableNotFound(key_info.table_name.clone())
+        }
+        // A failed read is a fault, not a reason to refuse the index name.
+        Err(
+            e @ (StorageError::Internal(_)
+            | StorageError::Transient(_)
+            | StorageError::Connection(_)),
+        ) => e,
+        Err(_) => err,
+    }
+}
+
+/// `result` of a Query or Scan data read, with an `IndexNotFound` (the
+/// backend resolved the index again by the table id and missed) answered by
+/// [`unresolved_index_error`].
+pub async fn index_read_result<T>(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    result: Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    match result {
+        Err(err @ StorageError::IndexNotFound(_)) => {
+            Err(unresolved_index_error(ctx, key_info, err).await)
+        }
+        other => other,
     }
 }
 
@@ -160,6 +217,11 @@ pub async fn classify_unresolved_index_read(
         )
         .await
         .map_err(crate::create_table::storage_err_to_dynamo)?;
+    // A table created again under the name has another id; the caller then
+    // answers for the table the key info named.
+    if table.table_id != key_info.table_id {
+        return Ok(VectorIndexReadRefusal::NotFound);
+    }
     Ok(classify_vector_index_read(
         table
             .vector_indexes
@@ -170,14 +232,59 @@ pub async fn classify_unresolved_index_read(
     ))
 }
 
+/// The vector indexes of `key_info` that allocate resources (`CREATING` with
+/// `Backfilling` false), for a write whose answer gives the per-index
+/// breakdown, the only answer that carries vector charges. A write charges
+/// such an index nothing (measured 2026-12-16 and 2026-12-17).
+///
+/// An index the key info read `ACTIVE` is charged without a catalog read: an
+/// index only moves from `CREATING` to `ACTIVE`, and an `UpdateTable` that adds
+/// one drops the cached key info. For any other index the phase is read from
+/// the catalog, as in [`classify_unresolved_index_read`], because the key-info
+/// cache does not follow the build task's flip. When the read fails, every
+/// index is charged.
+pub async fn allocating_vector_indexes(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    rcc: extenddb_core::types::ReturnConsumedCapacity,
+) -> Vec<String> {
+    if rcc != extenddb_core::types::ReturnConsumedCapacity::Indexes
+        || key_info.vector_indexes.iter().all(|vi| vi.active)
+    {
+        return Vec::new();
+    }
+    let input = DescribeTableInput {
+        table_name: key_info.table_name.clone(),
+    };
+    let Ok(table) = ctx.storage.describe_table(&ctx.account_id, input).await else {
+        return Vec::new();
+    };
+    let described = table.vector_indexes.unwrap_or_default();
+    key_info
+        .vector_indexes
+        .iter()
+        .filter(|vi| !vi.active)
+        .filter(|vi| {
+            classify_vector_index_read(described.iter().find(|d| d.index_name == vi.index_name))
+                == VectorIndexReadRefusal::NotFound
+        })
+        .map(|vi| vi.index_name.clone())
+        .collect()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use extenddb_core::types::{
         DistanceFunction, IndexStatus, Projection, VectorAttribute, VectorIndexDescription,
     };
 
-    fn description(index_status: IndexStatus, backfilling: Option<bool>) -> VectorIndexDescription {
+    /// The vector index `vidx` at the given status, as the engine's tests
+    /// describe it.
+    pub(crate) fn description(
+        index_status: IndexStatus,
+        backfilling: Option<bool>,
+    ) -> VectorIndexDescription {
         VectorIndexDescription {
             index_name: "vidx".to_owned(),
             vector_attribute: VectorAttribute {

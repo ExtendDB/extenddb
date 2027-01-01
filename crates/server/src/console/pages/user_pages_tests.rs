@@ -26,6 +26,7 @@ fn session(identity: CallerIdentity) -> SessionData {
     SessionData {
         identity,
         csrf_token: "csrf-token".to_owned(),
+        tabs: std::sync::Arc::from(Vec::new()),
     }
 }
 
@@ -145,6 +146,39 @@ async fn admin_page_shows_the_whole_user() {
     ] {
         assert!(body.contains(shown), "the page lacks {shown:?}: {body}");
     }
+}
+
+#[tokio::test]
+async fn a_policy_named_a_dot_segment_has_no_delete_form() {
+    // `policies/../delete` resolves in a browser to the delete of the user.
+    let mut user = detail();
+    user.policies = vec!["..".to_owned(), ".".to_owned(), "new".to_owned()];
+    let body = body_text(render_user_page(
+        &session(admin()),
+        ACCOUNT,
+        USER,
+        Some(&user),
+    ))
+    .await;
+
+    assert!(!body.contains("policies/../delete"), "{body}");
+    assert!(!body.contains("policies/./delete"), "{body}");
+    assert!(
+        body.contains("extenddb manage delete-user-policy"),
+        "{body}"
+    );
+    assert!(body.contains("policies/new/delete"), "{body}");
+}
+
+#[test]
+fn a_policy_delete_form_confirms_through_data_confirm_not_onsubmit() {
+    // The CSP does not run inline handlers, so `onsubmit` would delete on one click.
+    let form = crate::console::pages::policy_delete_form("user", "123", "u", "p-1");
+    assert!(
+        form.contains(r#"data-confirm="Delete policy p-1?""#),
+        "{form}"
+    );
+    assert!(!form.contains("onsubmit"), "{form}");
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@
 //! Handles the complete `DynamoDB` expression grammar including identifiers,
 //! `#name` references, `:value` placeholders, operators, and keywords.
 
+use super::redundant_parens::parens_ahead;
 use crate::error::DynamoDbError;
 
 /// Token produced by the tokenizer.
@@ -58,7 +59,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, DynamoDbError> {
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the token count exceeds `max_tokens`.
+/// Returns `ValidationException` if the token count exceeds `max_tokens`, or
+/// for input that is not empty and holds only spaces, tabs, line feeds or
+/// carriage returns (the syntax error with the whole input in `near`).
 pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>, DynamoDbError> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
@@ -134,6 +137,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty name reference '#'",
                     ));
@@ -151,6 +155,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, None)?;
                     return Err(validation_err(
                         "Invalid expression: empty value placeholder ':'",
                     ));
@@ -171,9 +176,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 // List index numbers are parsed as identifiers for bracket access
                 push_token(
                     &mut tokens,
@@ -182,6 +185,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, None)?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(validation_err(&format!(
                     "Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -193,13 +197,26 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
         }
     }
 
+    // The empty string passes as an empty list: a caller gives it its own
+    // message first (`parse_condition_checked`), or passes an absent
+    // expression as `""` (`check_unused_names` for a SearchVectors request
+    // with names and no expression). Only whitespace is refused here.
+    if tokens.is_empty() && !input.is_empty() {
+        return Err(validation_err(&end_of_expression_error(input)));
+    }
     Ok(tokens)
+}
+
+pub(super) fn syntax_error(token: &str, near: &str) -> String {
+    format!("Syntax error; token: \"{token}\", near: \"{near}\"")
 }
 
 /// Tokenize with an expression type prefix for DynamoDB-compatible error messages.
 ///
 /// On invalid characters, produces: `"Invalid {expr_type}: Syntax error; token: "{tok}", near: "{near}"`
 /// On empty input, produces: `"Invalid {expr_type}: The expression can not be empty;"`
+/// On input of spaces, tabs, line feeds and carriage returns only, produces
+/// `"Invalid {expr_type}: "` and the syntax error with the whole input in `near`.
 pub fn tokenize_for(
     input: &str,
     max_tokens: usize,
@@ -284,6 +301,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \"#\", near: \"#\""
                     )));
@@ -301,6 +319,7 @@ pub fn tokenize_for(
                     i += 1;
                 }
                 if i == start {
+                    parens_ahead(&tokens, Some(kind))?;
                     return Err(DynamoDbError::ValidationException(format!(
                         "Invalid {kind}: Syntax error; token: \":\", near: \":\""
                     )));
@@ -321,9 +340,7 @@ pub fn tokenize_for(
             }
             c if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
                 push_token(
                     &mut tokens,
                     Token::Ident(input[start..i].to_owned()),
@@ -331,6 +348,7 @@ pub fn tokenize_for(
                 )?;
             }
             _ => {
+                parens_ahead(&tokens, Some(kind))?;
                 let (ch, near) = unknown_character(input, i, prev_start);
                 return Err(DynamoDbError::ValidationException(format!(
                     "Invalid {kind}: Syntax error; token: \"{ch}\", near: \"{near}\""
@@ -341,7 +359,31 @@ pub fn tokenize_for(
             prev_start = Some(tok_start);
         }
     }
+    if tokens.is_empty() {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Invalid {kind}: {}",
+            end_of_expression_error(input)
+        )));
+    }
     Ok(tokens)
+}
+
+/// The syntax error for an expression of spaces, tabs, line feeds and
+/// carriage returns only, the characters the tokenizers skip. Amazon
+/// `DynamoDB` reads the end of the expression where it expects the first
+/// token, and reports the whole input as the `near` window. Recorded in
+/// #1817 for `" "` on five members: `FilterExpression` (Query, Scan),
+/// `KeyConditionExpression` (Query), `ConditionExpression` (`PutItem`,
+/// `UpdateItem`, `DeleteItem`, `TransactWriteItems`), `UpdateExpression`
+/// (`UpdateItem`, `TransactWriteItems`) and `ProjectionExpression` (Query,
+/// Scan, `GetItem`, `BatchGetItem`, `TransactGetItems`). The comment of
+/// 2026-12-10 on #839 and a comparison with us-east-1 on 2026-12-12, each
+/// request twice, give the same text with the whole input in `near` for two
+/// spaces, a tab, a line feed, a carriage return, a mix of the four and runs
+/// of spaces up to 4096. The same comparison covers `SearchVectors`. Each
+/// caller gives an empty expression its own message first.
+fn end_of_expression_error(input: &str) -> String {
+    syntax_error("<EOF>", input)
 }
 
 fn push_token(
@@ -358,8 +400,12 @@ fn push_token(
     Ok(())
 }
 
+/// A name written in an expression starts with a letter. Amazon `DynamoDB`
+/// refuses a name that starts with `_` as a syntax error at the `_`, and
+/// takes `_` after the first character and in a `#name` or `:value`
+/// (measured 2026-11-14 and 2026-11-18).
 fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
+    c.is_ascii_alphabetic()
 }
 
 fn is_ident_char(c: u8) -> bool {
@@ -423,9 +469,24 @@ fn next_token_end(input: &str, from: usize) -> Option<usize> {
         b'(' | b')' | b'[' | b']' | b',' | b'.' | b'+' | b'-' | b'=' | b'<' | b'>' => i + 1,
         b'#' | b':' => run(i + 1, is_ident_char),
         c if is_ident_start(c) => run(i, is_ident_char),
-        c if c.is_ascii_digit() => run(i, |b| b.is_ascii_digit()),
+        c if c.is_ascii_digit() => number_end(bytes, i),
         _ => i + input[i..].chars().next().map_or(1, char::len_utf8),
     })
+}
+
+/// The end of the number token that starts at `start`, a digit. Amazon
+/// `DynamoDB` reads `0` as a number of its own and any other number as a run
+/// of digits, so `01` is the tokens `0` and `1` (measured 2026-12-24: `a = 01`
+/// answers token "0", near "= 01"; `a = 10` answers token "10").
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    if bytes[start] == b'0' {
+        return start + 1;
+    }
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
 }
 
 fn keyword_or_ident(word: &str) -> Token {

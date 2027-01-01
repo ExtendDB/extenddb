@@ -49,9 +49,10 @@ pub(crate) const ACTIVE_POLL: Duration = Duration::from_secs(1);
 /// not, so going idle while a drop is deferred would leave the row
 /// `DELETING` until the idle pass (up to 60 s after the holder is gone).
 ///
-/// A pass probes each due `DELETING` table for holders and skips a held one
-/// without waiting on it, and drops a free one under
-/// `delete_table::SYNC_DROP_LOCK_TIMEOUT` (1 s), so a pass costs a probe per
+/// A pass probes each due `DELETING` table for holders and skips one whose
+/// holder is still there `worker_store::HOLDER_RECHECK` (50 ms) later, without
+/// waiting on its lock, and drops the others under
+/// `delete_table::SYNC_DROP_LOCK_TIMEOUT` (1 s), so a pass costs two probes per
 /// held table rather than a lock wait per held table. Staying active
 /// therefore bounds the time from a holder's release to its table's drop at
 /// about `active_poll` (plus the pass in progress, which is short), whatever

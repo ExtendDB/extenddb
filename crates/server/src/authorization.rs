@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use extenddb_auth::AuthIdentity;
 use extenddb_auth::policy::context::{RequestContext, RequestParams};
 use extenddb_auth::policy::evaluator::{
-    AuthzDecision, evaluate_policies_arc, explicit_deny_matches_arc,
+    AuthzDecision, DenySource, PolicyKind, deny_source_arc, evaluate_policies_arc,
 };
 use extenddb_core::error::DynamoDbError;
 use extenddb_storage::management_store::OpError;
@@ -156,7 +156,7 @@ async fn check_user_authorization(
             "Authorization denied"
         );
         let principal = format!("arn:aws:iam::{account_id}:user/{user_name}");
-        let explicit = explicit_deny_matches_arc(
+        let source = deny_source_arc(
             &identity_policies,
             boundary.as_deref(),
             None,
@@ -168,7 +168,7 @@ async fn check_user_authorization(
             &principal,
             &action,
             &target.supplied,
-            explicit,
+            source,
         )))
     }
 }
@@ -209,10 +209,10 @@ async fn check_role_authorization(
         wrap_created_at(cache.fetch_role_created_at(account_id, role_name)),
     )?;
 
+    // The service names a refused role session by its STS ARN in the denial.
+    let principal = format!("arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}");
     let mut params = params;
-    params.principal_arn = Some(format!(
-        "arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}"
-    ));
+    params.principal_arn = Some(principal.clone());
     params.principal_account = Some(account_id.to_owned());
     // A role session's principal type is AssumedRole; the service does not
     // populate aws:username for it, so username stays None (absent).
@@ -252,15 +252,12 @@ async fn check_role_authorization(
         Ok(())
     } else {
         tracing::warn!(
-            principal =
-                format!("arn:aws:iam::{account_id}:assumed-role/{role_name}/{session_name}"),
+            principal = principal,
             action = action,
             resource = resource_arn,
             "Authorization denied"
         );
-        let principal =
-            format!("arn:aws:iam::{account_id}:assumed-role/{role_name}/{session_name}");
-        let explicit = explicit_deny_matches_arc(
+        let source = deny_source_arc(
             &identity_slice,
             boundary.as_deref(),
             session_policy.as_deref(),
@@ -272,7 +269,7 @@ async fn check_role_authorization(
             &principal,
             &action,
             &target.supplied,
-            explicit,
+            source,
         )))
     }
 }
@@ -282,25 +279,30 @@ async fn check_role_authorization(
 // ---------------------------------------------------------------------------
 
 /// Build the AccessDeniedException message in the form the service uses, which
-/// depends on why the request was denied. `action` already carries the
+/// names the policy type that refused the request and whether a Deny statement
+/// in it matched (see `deny_source_arc`). `action` already carries the
 /// `dynamodb:` prefix; `resource_arn` is the resource as the caller supplied
-/// it, partition, service and region included. An explicit Deny statement yields "with an explicit deny
-/// in an identity-based policy"; any other denial yields "because no
-/// identity-based policy allows the <action> action", measured against live
-/// DynamoDB.
+/// it, partition, service and region included. The identity and session
+/// policy texts are measured against live DynamoDB; the permissions boundary
+/// texts follow the IAM documentation.
 pub(crate) fn deny_message(
     principal: &str,
     action: &str,
     resource_arn: &str,
-    explicit: bool,
+    source: DenySource,
 ) -> String {
     let head = format!(
         "User: {principal} is not authorized to perform: {action} on resource: {resource_arn}"
     );
-    if explicit {
-        format!("{head} with an explicit deny in an identity-based policy")
+    let (article, kind) = match source.kind {
+        PolicyKind::Identity => ("an", "identity-based policy"),
+        PolicyKind::PermissionsBoundary => ("a", "permissions boundary"),
+        PolicyKind::Session => ("a", "session policy"),
+    };
+    if source.explicit {
+        format!("{head} with an explicit deny in {article} {kind}")
     } else {
-        format!("{head} because no identity-based policy allows the {action} action")
+        format!("{head} because no {kind} allows the {action} action")
     }
 }
 
@@ -393,22 +395,48 @@ async fn fetch_session_data_and_tags_by_key(
         },
     )?;
 
-    // Merge: start from a clone of role tags (we need to mutate-and-overlay
-    // session tags). The clone happens once per request even if the session
-    // is absent — acceptable; merging into-place is the simplest semantics.
+    // A role session is evaluated with its own data or not at all.
+    let Some(data) = session_data else {
+        tracing::warn!(
+            account = account_id,
+            role = role_name,
+            access_key_id = access_key_id,
+            "Authorization: the role session is no longer stored; request refused"
+        );
+        return Err(session_gone());
+    };
     let mut tags: HashMap<String, String> = (*role_tags).clone();
-    let mut session_policy = None;
-    let mut token_issue_time = None;
-    if let Some(data) = session_data {
-        session_policy = data.session_policy.clone();
-        token_issue_time = data.token_issue_time.clone();
-        // Merge session tags (session wins on conflict). The session_data
-        // value is shared via Arc; iterate borrowed and clone-on-insert.
-        for (k, v) in &data.session_tags {
-            tags.insert(k.clone(), v.clone());
-        }
+    // Merge session tags (session wins on conflict). The session_data
+    // value is shared via Arc; iterate borrowed and clone-on-insert.
+    for (k, v) in &data.session_tags {
+        tags.insert(k.clone(), v.clone());
     }
-    Ok((session_policy, tags, token_issue_time))
+    Ok((
+        data.session_policy.clone(),
+        tags,
+        data.token_issue_time.clone(),
+    ))
+}
+
+/// The refusal of a request signed by a role session that is no longer
+/// stored.
+///
+/// `AssumeRole` returns credentials only after it has stored the session,
+/// and authentication reads a role session's key from that stored session
+/// (or from the credential cache, which holds what it read). The session's
+/// data is missing only when the session was removed between
+/// authentication's read and this one: by a DeleteRole, on this server or on
+/// another that shares the catalog, or by the `MongoDB` TTL index on a
+/// database clock ahead of the server's. Evaluating the request as the role
+/// alone would drop the session policy, the session tags and
+/// `aws:TokenIssueTime`, which grants more than the session holds. The
+/// request is refused with the answer authentication gives for a key it no
+/// longer finds, which is the service's answer for a session access key that
+/// does not resolve (measured 2026-12-10).
+fn session_gone() -> DynamoDbError {
+    DynamoDbError::UnrecognizedClientException(
+        "The security token included in the request is invalid.".to_owned(),
+    )
 }
 
 /// The value of `aws:SourceIp` for a request that arrived from `peer`.
@@ -449,6 +477,9 @@ mod source_ip_tests {
 #[cfg(test)]
 mod tests {
     use super::deny_message;
+    use extenddb_auth::policy::evaluator::{DenySource, PolicyKind};
+
+    const IDENTITY: PolicyKind = PolicyKind::Identity;
 
     const P: &str = "arn:aws:iam::444455556666:user/alice";
     const R: &str = "arn:aws:dynamodb:us-east-1:444455556666:table/bb";
@@ -456,7 +487,15 @@ mod tests {
     #[test]
     fn explicit_deny_message_matches_service() {
         assert_eq!(
-            deny_message(P, "dynamodb:TagResource", R, true),
+            deny_message(
+                P,
+                "dynamodb:TagResource",
+                R,
+                DenySource {
+                    kind: IDENTITY,
+                    explicit: true
+                }
+            ),
             "User: arn:aws:iam::444455556666:user/alice is not authorized to perform: \
              dynamodb:TagResource on resource: arn:aws:dynamodb:us-east-1:444455556666:table/bb \
              with an explicit deny in an identity-based policy"
@@ -466,7 +505,15 @@ mod tests {
     #[test]
     fn implicit_deny_message_matches_service() {
         assert_eq!(
-            deny_message(P, "dynamodb:GetItem", R, false),
+            deny_message(
+                P,
+                "dynamodb:GetItem",
+                R,
+                DenySource {
+                    kind: IDENTITY,
+                    explicit: false
+                }
+            ),
             "User: arn:aws:iam::444455556666:user/alice is not authorized to perform: \
              dynamodb:GetItem on resource: arn:aws:dynamodb:us-east-1:444455556666:table/bb \
              because no identity-based policy allows the dynamodb:GetItem action"
@@ -479,6 +526,9 @@ mod arn_value_tests;
 
 #[cfg(test)]
 mod session_data_tests;
+
+#[cfg(test)]
+mod deny_message_tests;
 
 #[cfg(test)]
 mod resource_tag_tests {
@@ -502,9 +552,10 @@ mod resource_tag_tests {
         "Action":["dynamodb:DescribeTable","dynamodb:DescribeStream","dynamodb:DescribeBackup"],
         "Resource":"*","Condition":{"StringEquals":{"aws:ResourceTag/k":"v"}}}]}"#;
 
-    /// User `u` and role `r` are allowed DescribeTable, DescribeStream and
-    /// DescribeBackup only when `aws:ResourceTag/k` is `v`, with the table, the
-    /// stream and the backup ARN all carrying `k=v` in the store.
+    /// User `u` and role `r` (signed by session key `ASIAEXAMPLEKEY`) are
+    /// allowed DescribeTable, DescribeStream and DescribeBackup only when
+    /// `aws:ResourceTag/k` is `v`, with the table, the stream and the backup
+    /// ARN all carrying `k=v` in the store.
     fn store() -> Arc<CountingAuthzStore> {
         let s = CountingAuthzStore::default();
         s.user_policies.lock().unwrap().insert(
@@ -514,6 +565,16 @@ mod resource_tag_tests {
         s.role_policies.lock().unwrap().insert(
             (ACCOUNT.to_owned(), "r".to_owned()),
             vec![POLICY.to_owned()],
+        );
+        // The session of role `r` that signs the role's requests, with no
+        // session policy or tags.
+        s.session_data.lock().unwrap().insert(
+            "ASIAEXAMPLEKEY".to_owned(),
+            Some(extenddb_storage::authorization_store::SessionData {
+                session_policy: None,
+                session_tags: Vec::new(),
+                created_at: None,
+            }),
         );
         for arn in [TABLE, STREAM, BACKUP] {
             s.resource_tags

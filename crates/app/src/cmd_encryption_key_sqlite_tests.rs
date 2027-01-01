@@ -101,9 +101,15 @@ impl Deployment {
         bootstrapper.create_catalog_db().await.expect("catalog db");
         bootstrapper.create_data_db().await.expect("data db");
         let migrations = extenddb_storage::migrations::installed().expect("installed");
-        crate::cmd_init::init_on_runner(bootstrapper.as_ref(), migrations, "test", &mut |_| {})
-            .await
-            .expect("init");
+        crate::cmd_init::init_on_runner(
+            bootstrapper.as_ref(),
+            migrations,
+            "test",
+            (None, None),
+            &mut |_| {},
+        )
+        .await
+        .expect("init");
 
         let keks = [1u8, 2, 3].map(|n| {
             let path = dir.path().join(format!("kek-{n}"));

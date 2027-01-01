@@ -147,19 +147,13 @@ impl Parser {
     /// its refusal goes in `deferred` (see [`SelectStatement::projection_error`]).
     /// A reserved word gets the answer it gets where any term starts, and a
     /// path may have any number of steps (measured 2026-11-02: `SELECT m.a.b`
-    /// runs).
+    /// runs). A call is refused at the called name's span as written, so a
+    /// quoted name counts its quotes (measured 2026-11-23: `"size"(a)` is at
+    /// 1:8:6, `size(a)` at 1:8:4).
     fn projection_path(&mut self, deferred: &mut Option<String>) -> PResult<Path> {
         if let Some(e) = self.select_list_keyword() {
             return Err(e);
         }
-        let (line, column) = {
-            let t = self.peek();
-            (t.line, t.column)
-        };
-        let root_len = match &self.peek().kind {
-            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => s.len(),
-            _ => 0,
-        };
         // `COUNT(*)` and the like: a function call is not a projectable path
         // component. Checked before the path is read because a keyword such as
         // COUNT is not a name. An argument list that is never closed is
@@ -177,7 +171,7 @@ impl Parser {
                 Some(TokenKind::LParen)
             )
         {
-            let message = format!("Unexpected path component at {line}:{column}:{root_len}");
+            let message = format!("Unexpected path component at {}", self.span());
             self.bump();
             if !self.skip_parenthesized() {
                 return Err(ParseError::new(message));
@@ -216,7 +210,7 @@ impl Parser {
     /// Consume a parenthesized group starting at the current `(`, nested groups
     /// included. Returns false, having consumed the rest of the statement,
     /// when the group is never closed.
-    fn skip_parenthesized(&mut self) -> bool {
+    pub(super) fn skip_parenthesized(&mut self) -> bool {
         let mut depth = 0usize;
         loop {
             match self.peek().kind {
@@ -325,6 +319,23 @@ impl Parser {
     /// of it.
     pub(super) fn dml_target_rest(&mut self, table: &str, update: bool) -> PResult<()> {
         let rest = self.path_steps_after_table()?;
+        self.defer_dml_path(table, &rest, update);
+        Ok(())
+    }
+
+    /// [`Parser::dml_target_rest`] with the aliases read between the path and
+    /// its refusal, as in a SELECT, so an alias refusal comes ahead of the
+    /// path one (`UPDATE "t"."" AT x` and `DELETE FROM
+    /// "t"."gsi1" AT x` are "Aliasing is not supported"). For an UPDATE or a
+    /// DELETE that the table name starts.
+    fn dml_target_and_aliases(&mut self, table: &str, update: bool) -> PResult<()> {
+        let rest = self.path_steps_after_table()?;
+        self.source_aliases()?;
+        self.defer_dml_path(table, &rest, update);
+        Ok(())
+    }
+
+    fn defer_dml_path(&mut self, table: &str, rest: &[String], update: bool) {
         let mut components = vec![table];
         components.extend(rest.iter().map(String::as_str));
         if let Some(refusal) = from_path::refusal(&components) {
@@ -336,7 +347,6 @@ impl Parser {
                 self.defer(from_path::ON_INDEX);
             }
         }
-        Ok(())
     }
 
     fn insert(&mut self) -> PResult<InsertStatement> {
@@ -389,8 +399,7 @@ impl Parser {
 
     fn update(&mut self) -> PResult<UpdateStatement> {
         let table = self.table_name()?;
-        self.dml_target_rest(&table, true)?;
-        self.optional_alias()?;
+        self.dml_target_and_aliases(&table, true)?;
         let clauses = self.dml_clauses()?;
         // An UPDATE without WHERE parses; execution refuses it with the
         // full-key message, and a transaction cancels at that member with a
@@ -400,7 +409,7 @@ impl Parser {
         } else {
             None
         };
-        let returning = self.returning(false)?;
+        let returning = self.returning()?;
         Ok(UpdateStatement {
             table,
             sets: clauses.sets,
@@ -408,6 +417,9 @@ impl Parser {
             set_members: clauses.set_members,
             where_clause,
             returning,
+            operator_count_refused: false,
+            set_call_refusal: None,
+            sets_within_operator_limit: 0,
         })
     }
 
@@ -416,15 +428,28 @@ impl Parser {
             return Err(ParseError::well_formed("Expected FROM after DELETE"));
         }
         let table = self.table_name()?;
-        self.dml_target_rest(&table, false)?;
-        self.optional_alias()?;
+        let read_from = self.pos;
+        self.dml_target_and_aliases(&table, false)?;
+        // Only WHERE, RETURNING and the end may follow an `AT` or a `BY`
+        // alias (`AT x AT y`, `AT x foo`, `AT x.y`,
+        // `AT x AS y`, `BY x BY y`, `AT x 1` and `AT x SET` are "Unexpected
+        // token after expression").
+        if self.tokens[read_from..self.pos]
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("AT") || w.eq_ignore_ascii_case("BY")))
+            && !(self.is_keyword("WHERE")
+                || self.is_keyword("RETURNING")
+                || matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof))
+        {
+            return Err(self.trailing_error());
+        }
         if !self.eat_keyword("WHERE") {
             return Err(ParseError::new(
                 "Where clause does not contain a mandatory equality on all key attributes",
             ));
         }
         let where_clause = self.where_expr()?;
-        let returning = self.returning(true)?;
+        let returning = self.returning()?;
         Ok(DeleteStatement {
             table,
             where_clause,
@@ -432,42 +457,32 @@ impl Parser {
         })
     }
 
-    /// The RETURNING clause of an UPDATE, or of a DELETE when `delete`.
-    pub(super) fn returning(&mut self, delete: bool) -> PResult<Option<Returning>> {
+    /// The RETURNING clause of an UPDATE or a DELETE. A clause that does not
+    /// start with `(MODIFIED | ALL) (NEW | OLD)` is a syntax error, so it comes
+    /// ahead of every other refusal (measured on us-east-1 for UPDATE and
+    /// DELETE with `RETURNING BOGUS` and `RETURNING ALL NEWX *`, #886 review).
+    pub(super) fn returning(&mut self) -> PResult<Option<Returning>> {
         if !self.eat_keyword("RETURNING") {
             return Ok(None);
         }
-        let old_new;
         let modified = self.eat_keyword("MODIFIED");
-        if self.eat_keyword("ALL") {
-            old_new = match self.old_or_new() {
-                // A syntax error (measured 2026-11-02 with `RETURNING ALL` at
-                // the end of a DELETE). An UPDATE's is not measured.
-                Err(_) if delete => {
-                    return Err(ParseError::well_formed(
-                        "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
-                    ));
-                }
-                old_new => old_new?,
-            };
-            self.eat(&TokenKind::Star);
-            Ok(Some(match (modified, old_new) {
-                (false, false) => Returning::AllOld,
-                (false, true) => Returning::AllNew,
-                (true, false) => Returning::ModifiedOld,
-                (true, true) => Returning::ModifiedNew,
-            }))
-        } else if modified {
-            old_new = self.old_or_new()?;
-            self.eat(&TokenKind::Star);
-            Ok(Some(if old_new {
-                Returning::ModifiedNew
-            } else {
-                Returning::ModifiedOld
-            }))
-        } else {
-            Err(ParseError::new("Invalid returning clause"))
+        if !modified && !self.eat_keyword("ALL") {
+            return Err(Self::returning_element());
         }
+        let new = self.old_or_new()?;
+        self.eat(&TokenKind::Star);
+        Ok(Some(match (modified, new) {
+            (false, false) => Returning::AllOld,
+            (false, true) => Returning::AllNew,
+            (true, false) => Returning::ModifiedOld,
+            (true, true) => Returning::ModifiedNew,
+        }))
+    }
+
+    fn returning_element() -> ParseError {
+        ParseError::well_formed(
+            "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
+        )
     }
 
     /// Returns true for NEW, false for OLD.
@@ -477,7 +492,7 @@ impl Parser {
         } else if self.eat_keyword("NEW") {
             Ok(true)
         } else {
-            Err(ParseError::new("Invalid returning clause"))
+            Err(Self::returning_element())
         }
     }
 

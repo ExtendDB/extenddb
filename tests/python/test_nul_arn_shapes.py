@@ -22,9 +22,16 @@ not exist in every ARN field the cross-account check reads, and in
 `TableName` of the control-plane operations whatever the ARN's shape; the
 item operations, the transaction members and `BatchGetItem` refuse it as a
 validation error after the shape, vendor, region and table segment checks.
-"""
 
-import time
+The table segment length rows of `TestArnCheckOrder` were measured on
+2026-11-20 and 2026-11-21 (us-east-1), and its rows with an empty account,
+partition or region, its batch key rows and its rows of another region on
+2026-12-13 (us-east-1). Its rows of a vendor or region fault with an empty
+table segment were measured on 2026-11-20, and the batch key of 85 U+1F600,
+the empty table segment of another region and the rows of
+`AFTER_THE_MEMBERS` for the review of 2026-12-14 (us-east-1). The rows of a
+table segment of 3 or 255 characters are derived.
+"""
 
 import pytest
 from botocore.exceptions import ClientError
@@ -32,6 +39,7 @@ from botocore.exceptions import ClientError
 from helpers import (
     PITR_REFUSAL,
     assert_validation,
+    list_streams,
     unique_name,
     wait_for_active,
     wait_for_deleted,
@@ -46,6 +54,8 @@ FRAME = (
     "Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
 )
 TABLE_OF_ARN = "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+MIN_LENGTH = "Table name of ARN must have length greater than or equal to 3"
+MAX_LENGTH = "Table name of ARN must have length less than or equal to 255"
 MAP_KEYS_ARN = (
     "Map keys must satisfy constraint: [Valid resource name or resource arn must be given. "
     "Valid resource arn format is "
@@ -420,6 +430,114 @@ SHAPES = {
     "s3t": ("t", "s3"),
     "s3table": ("table/t830name", "s3"),
 }
+# (table segment, DescribeTable). DescribeTable counts the segment in UTF-16
+# code units, the item operations in UTF-8 bytes: one U+1F600 is 2 code units
+# and 4 bytes.
+TABLE_SEGMENT_LENGTH = {
+    "empty": ("", MIN_LENGTH),
+    "two": ("ab", MIN_LENGTH),
+    "star": ("a*", MIN_LENGTH),
+    "long": ("x" * 256, MAX_LENGTH),
+    "emoji": ("\U0001F600", MIN_LENGTH),
+    "space": ("a b", TABLE_OF_ARN),
+}
+# (account, table segment, BatchWriteItem denied). BatchGetItem answers every
+# key with the map-key constraint; BatchWriteItem answers a key of another,
+# an empty or a malformed account with `Access is denied`. None is the
+# caller's account. A key counts its table segment in UTF-8 bytes: 85 U+1F600
+# are 340 bytes and 170 UTF-16 code units.
+BATCH_KEY_LENGTH = {
+    "own-two": (None, "ab", False),
+    "own-long": (None, "x" * 256, False),
+    "foreign-two": (FOREIGN, "ab", True),
+    "foreign-long": (FOREIGN, "x" * 256, True),
+    "five-digits-two": ("12345", "ab", True),
+    "empty-account-two": ("", "ab", True),
+    "foreign-emoji": ("111122223333", "\U0001F600" * 85, True),
+}
+# The rows where the service checks the vendor or the region of a `TableName`
+# ARN before the length of an empty table segment: (vendor, region of the ARN
+# or None for the caller's, constraint).
+BEFORE_THE_LENGTH = {
+    "vendor": ("s3", None, "Invalid vendor code"),
+    "region": ("dynamodb", "upper", "Invalid AWS region"),
+}
+
+
+def _puts(count):
+    return [{"PutRequest": {"Item": {"pk": {"S": str(i)}}}} for i in range(count)]
+
+
+def _put_member(arn):
+    return [{"Put": {"TableName": arn, "Item": {"pk": {"S": "a"}}}}]
+
+
+SINGLE_ACCOUNT = "Invalid request! All tables in the request must be from a single account."
+LIMIT_BELOW_ONE = (
+    "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1"
+)
+# Rows for a table ARN in the caller's account whose table name is `ab` or 256
+# `x`: the operation, the request for the ARN `a` and a table ARN `b` of
+# another account, and the end of the answer. None stands for the length text
+# at the member's location (measured 2026-11-20). The service answers 101
+# keys, 26 write requests, a 37-character `ClientRequestToken`, a second
+# account and a `Limit` of 0 on Scan and Query before the length (measured in
+# the review of 2026-12-14, each request twice). The BatchGetItem and
+# BatchWriteItem keys alone are the `own-` rows of BATCH_KEY_LENGTH.
+AFTER_THE_MEMBERS = {
+    "write": ("transact_write_items", lambda a, b: {"TransactItems": _put_member(a)}, None),
+    "token": (
+        "transact_write_items",
+        lambda a, b: {"TransactItems": _put_member(a), "ClientRequestToken": "t" * 37},
+        "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy "
+        "constraint: Member must have length less than or equal to 36",
+    ),
+    "keys101": (
+        "batch_get_item",
+        lambda a, b: {"RequestItems": {a: {"Keys": [{"pk": {"S": str(i)}} for i in range(101)]}}},
+        ".member.Keys' failed to satisfy constraint: "
+        "Member must have length less than or equal to 100",
+    ),
+    "puts26": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {a: _puts(26)}},
+        "' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: "
+        "[Member must have length less than or equal to 25, "
+        "Member must have length greater than or equal to 1]",
+    ),
+    "second-account": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {a: _puts(1), b: _puts(1)}},
+        SINGLE_ACCOUNT,
+    ),
+    "second-account-first": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {b: _puts(1), a: _puts(1)}},
+        SINGLE_ACCOUNT,
+    ),
+    "scan": ("scan", lambda a, b: {"TableName": a}, None),
+    "query": (
+        "query",
+        lambda a, b: {
+            "TableName": a,
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "a"}},
+        },
+        None,
+    ),
+    "scan-limit0": ("scan", lambda a, b: {"TableName": a, "Limit": 0}, LIMIT_BELOW_ONE),
+    "query-limit0": (
+        "query",
+        lambda a, b: {
+            "TableName": a,
+            "Limit": 0,
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "a"}},
+        },
+        LIMIT_BELOW_ONE,
+    ),
+}
 
 
 class TestArnCheckOrder:
@@ -427,6 +545,9 @@ class TestArnCheckOrder:
     2026-11-07. The control-plane operations answer an account that is not
     the caller's before anything else. The item operations check the shape,
     the vendor, the region, the table segment and the account, in that order.
+    A table segment outside 3 to 255 gets a length sentence before the
+    pattern sentence (measured 2026-11-20 and 2026-11-21), and an empty
+    account comes before the length (measured 2026-12-13).
     On PostgreSQL the control-plane rows with U+0000 in the account of a shape
     `arn::parse` rejects answered 500 `Internal server error` before the gate
     answered them itself."""
@@ -500,6 +621,19 @@ class TestArnCheckOrder:
             (_arn(caller, BAD_ACCOUNTS[0], "table/t830" + NUL + "name"), TABLE_OF_ARN),
             (_arn(caller, BAD_ACCOUNTS[2], "table/t830" + NUL + "name"), TABLE_OF_ARN),
             (_arn(caller, "", "table/t830name"), "Invalid subscriber ID"),
+            (_arn(caller, own, "table/"), MIN_LENGTH),
+            (_arn(caller, own, "table/ab"), MIN_LENGTH),
+            (_arn(caller, own, "table/a*"), MIN_LENGTH),
+            (_arn(caller, own, "table/" + "x" * 256), MAX_LENGTH),
+            (_arn(caller, own, "table/\U0001F600"), TABLE_OF_ARN),
+            (_arn(caller, own, "table/a b"), TABLE_OF_ARN),
+            # An empty account comes before the length, and an empty table
+            # segment with an empty partition or region keeps the frame.
+            (_arn(caller, "", "table/"), "Invalid subscriber ID"),
+            (_arn(caller, "", "table/ab"), "Invalid subscriber ID"),
+            (_arn(caller, "", "table/" + "x" * 256), "Invalid subscriber ID"),
+            (f"arn::dynamodb:{caller['region']}:{own}:table/", FRAME),
+            (_arn(caller, own, "table/", region=""), FRAME),
         ]
         key = {"pk": {"S": "a"}}
         for arn, constraint in cases:
@@ -513,6 +647,96 @@ class TestArnCheckOrder:
                 f"1 validation error detected: Value '{arn}' at "
                 f"'transactItems.1.member.get.tableName' failed to satisfy constraint: {constraint}",
             )
+
+    @pytest.mark.parametrize("row", list(TABLE_SEGMENT_LENGTH))
+    def test_table_segment_length_comes_before_the_pattern(self, raw_client, caller, row):
+        segment, constraint = TABLE_SEGMENT_LENGTH[row]
+        arn = _arn(caller, caller["account"], "table/" + segment)
+        _at_table_name(_raises(lambda: raw_client.describe_table(TableName=arn)), arn, constraint)
+
+    @pytest.mark.parametrize("row", list(BATCH_KEY_LENGTH))
+    def test_batch_keys_with_a_table_segment_of_a_bad_length(self, raw_client, caller, row):
+        account, segment, denied = BATCH_KEY_LENGTH[row]
+        arn = _arn(caller, caller["account"] if account is None else account, "table/" + segment)
+        key = {"pk": {"S": "a"}}
+        get = _raises(lambda: raw_client.batch_get_item(RequestItems={arn: {"Keys": [key]}}))
+        write = _raises(
+            lambda: raw_client.batch_write_item(RequestItems={arn: [{"PutRequest": {"Item": key}}]})
+        )
+        for exc in [get] if denied else [get, write]:
+            assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
+            assert exc.response["Error"]["Message"].endswith(
+                f"' at 'requestItems' failed to satisfy constraint: {MAP_KEYS_ARN}"
+            ), exc.response["Error"]["Message"]
+        if denied:
+            _assert_denied(write)
+
+    @pytest.mark.parametrize("segment", ["ab", "x" * 256], ids=["two", "long"])
+    @pytest.mark.parametrize("row", list(AFTER_THE_MEMBERS))
+    def test_the_counts_token_and_accounts_come_before_the_length(
+        self, raw_client, caller, row, segment
+    ):
+        operation, request, answer = AFTER_THE_MEMBERS[row]
+        arn = _arn(caller, caller["account"], "table/" + segment)
+        other = _arn(caller, FOREIGN, "table/t830name")
+        exc = _raises(lambda: getattr(raw_client, operation)(**request(arn, other)))
+        if answer is None:
+            location = "tableName"
+            if operation == "transact_write_items":
+                location = "transactItems.1.member.put.tableName"
+            length = MIN_LENGTH if len(segment) < 3 else MAX_LENGTH
+            assert_validation(
+                exc,
+                f"1 validation error detected: Value '{arn}' at '{location}' failed to satisfy "
+                f"constraint: {length}",
+            )
+            return
+        assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
+        assert exc.response["Error"]["Message"].endswith(answer), exc.response["Error"]["Message"]
+
+    @pytest.mark.parametrize("row", list(BEFORE_THE_LENGTH))
+    def test_vendor_and_region_come_before_the_length(self, raw_client, caller, row):
+        service, region, constraint = BEFORE_THE_LENGTH[row]
+        region = caller["region"].upper() if region == "upper" else None
+        arn = _arn(caller, caller["account"], "table/", service, region=region)
+        key = {"pk": {"S": "a"}}
+        _at_table_name(_raises(lambda: raw_client.get_item(TableName=arn, Key=key)), arn, constraint)
+        assert_validation(
+            _raises(lambda: raw_client.describe_table(TableName=arn)),
+            f"1 validation error detected: {constraint} in '{arn}'",
+        )
+
+    @pytest.mark.parametrize("length", [3, 255])
+    def test_a_table_segment_of_3_or_255_characters_has_no_length_fault(
+        self, raw_client, caller, length
+    ):
+        arn = _arn(caller, caller["account"], "table/" + "x" * length)
+        exc = _raises(lambda: raw_client.get_item(TableName=arn, Key={"pk": {"S": "a"}}))
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400, exc.response
+        assert exc.response["Error"]["Code"] == "ResourceNotFoundException", exc.response["Error"]
+
+    @pytest.mark.parametrize("segment", ["ab", "x" * 256, ""], ids=["two", "long", "empty"])
+    def test_backup_operations_answer_another_region_before_the_length(
+        self, raw_client, caller, segment
+    ):
+        region = "us-west-2" if caller["region"] != "us-west-2" else "us-east-1"
+        arn = _arn(caller, caller["account"], "table/" + segment, region=region)
+        for call in [
+            lambda: raw_client.create_backup(TableName=arn, BackupName="b830"),
+            lambda: raw_client.list_backups(TableName=arn),
+        ]:
+            assert_validation(
+                _raises(call), f"1 validation error detected: Invalid AWS region in '{arn}'"
+            )
+
+    def test_another_region_with_nul_in_the_table_segment_gets_a_validation_error(
+        self, raw_client, caller
+    ):
+        region = "us-west-2" if caller["region"] != "us-west-2" else "us-east-1"
+        arn = _arn(caller, caller["account"], "table/a" + NUL, region=region)
+        exc = _raises(lambda: raw_client.get_item(TableName=arn, Key={"pk": {"S": "a"}}))
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400, exc.response
+        assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
 
     def test_empty_account_in_batch_keys(self, raw_client, caller):
         arn = _arn(caller, "", "table/t830name")
@@ -530,19 +754,6 @@ class TestArnCheckOrder:
         assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400
 
 
-def _list_streams(client, **params):
-    """ListStreams, sent again after a ThrottlingException (the service's rate
-    for this operation is low)."""
-    for attempt in range(5):
-        try:
-            return client.list_streams(**params)
-        except ClientError as e:
-            if e.response["Error"]["Code"] != "ThrottlingException" or attempt == 4:
-                raise
-            time.sleep(2 * (attempt + 1))
-    raise AssertionError("unreachable")
-
-
 class TestListStreamsExclusiveStartStreamArn:
     """Storage reads the start ARN's table segment and label. U+0000 in either
     answered 500 `Internal server error` on PostgreSQL."""
@@ -557,7 +768,7 @@ class TestListStreamsExclusiveStartStreamArn:
         ]:
             for extra in [{}, {"TableName": caller["name"]}]:
                 with pytest.raises(ClientError) as exc:
-                    _list_streams(raw_streams_client, ExclusiveStartStreamArn=start, **extra)
+                    list_streams(raw_streams_client, ExclusiveStartStreamArn=start, **extra)
                 assert_validation(exc.value, "Invalid StreamArn")
 
     def test_nul_in_the_account_or_region_is_accepted(self, raw_streams_client, caller):
@@ -566,7 +777,7 @@ class TestListStreamsExclusiveStartStreamArn:
             f"{_table_arn(caller, caller['account'], table=caller['name'], region='us-ea' + NUL + 'st-1')}"
             f"/stream/{LABEL}",
         ]:
-            resp = _list_streams(raw_streams_client, ExclusiveStartStreamArn=start, Limit=1)
+            resp = list_streams(raw_streams_client, ExclusiveStartStreamArn=start, Limit=1)
             assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200
             assert "Streams" in resp
 
@@ -587,15 +798,15 @@ class TestListStreamsTableName:
                 {"ExclusiveStartStreamArn": start, "TableName": name},
             ]:
                 with pytest.raises(ClientError) as exc:
-                    _list_streams(raw_streams_client, **params)
+                    list_streams(raw_streams_client, **params)
                 assert_validation(exc.value, LIST_STREAMS_NAME)
 
     def test_table_name_length(self, raw_streams_client):
         for name in ["a", "ab", "a" * 256]:
             with pytest.raises(ClientError) as exc:
-                _list_streams(raw_streams_client, TableName=name)
+                list_streams(raw_streams_client, TableName=name)
             assert_validation(exc.value, LIST_STREAMS_NAME)
         for name in ["abc", "a" * 255]:
-            resp = _list_streams(raw_streams_client, TableName=name)
+            resp = list_streams(raw_streams_client, TableName=name)
             assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200
             assert resp["Streams"] == []

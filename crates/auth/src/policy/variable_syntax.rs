@@ -51,7 +51,7 @@
 //! value is compared as written, as before.
 
 use super::document::{
-    ConditionOperator, PolicyDocument, PolicyParseError, ResourceMatch, base_operator,
+    ConditionOperator, PolicyDocument, PolicyParseError, ResourceMatch, base_operator, by_name,
 };
 use serde_json::Value;
 
@@ -109,13 +109,14 @@ fn is_version_2012(raw: &Value) -> bool {
 }
 
 /// Every `(operator name, key, values)` entry of the raw statement's
-/// `Condition` block.
+/// `Condition` block, in name order of operator and then key, so a check
+/// that stops at the first fault reports the same one on every build.
 fn raw_conditions(stmt: &Value) -> Vec<(&str, &str, &Value)> {
     let mut out = Vec::new();
     if let Some(Value::Object(ops)) = stmt.get("Condition") {
-        for (op, keys) in ops {
+        for (op, keys) in by_name(ops) {
             if let Value::Object(keys) = keys {
-                for (key, values) in keys {
+                for (key, values) in by_name(keys) {
                     out.push((op.as_str(), key.as_str(), values));
                 }
             }

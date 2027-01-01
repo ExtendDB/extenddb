@@ -46,8 +46,8 @@
 //! does not change the format. Most of their optional members are omitted when absent; `OnDemandThroughput`
 //! is not, and writes `null` for an absent `MaxReadRequestUnits` or
 //! `MaxWriteRequestUnits` (`{"MaxReadRequestUnits":100,
-//! "MaxWriteRequestUnits":null}`), which is its wire serialization and part
-//! of format version 1. The checked-in golden manifests under
+//! "MaxWriteRequestUnits":null}`), which is its derived serialization and part
+//! of format version 1 (an answer leaves the member out). The checked-in golden manifests under
 //! `testdata/extenddb-manifest/` pin the exact bytes, and two tests pin each
 //! type's members and each enum's values, so a change to one of those
 //! shared types fails a test here (the testdata README says which test
@@ -2384,8 +2384,10 @@ mod tests {
         let good = sample_manifest();
         good.validate_identity().unwrap();
 
+        // A trailing newline parses (`trim_backup_arn`), and the spelling is
+        // still not the canonical one.
         let mut padded = good.clone();
-        padded.backup_arn = format!(" {}\n", good.backup_arn);
+        padded.backup_arn = format!("{}\n", good.backup_arn);
         let err = padded.validate_identity().unwrap_err();
         assert!(err.to_string().contains("canonical"), "{err}");
 

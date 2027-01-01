@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The called half of the keyless signing selftest. keyless-signing-selftest
-# calls this file through workflow_call, as release-publish.yml will call the
+# calls this file through workflow_call, as release-publish.yml calls the
 # release workflows, and the job here signs a throwaway image with the real
 # .github/actions/sign-image action. It proves four things about a
 # signature made in a called workflow, which the published `cosign verify`

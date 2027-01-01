@@ -15,6 +15,51 @@ fn duplicate_bag_members_are_named() {
     );
 }
 
+#[test]
+fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
+    for (sql, list, path) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
+            "1, 1",
+            "root.v",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
+            "2, 1, 1",
+            "root[0]",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
+            "1E+2, 1E+2",
+            "root",
+        ),
+    ] {
+        assert_eq!(
+            err(sql),
+            format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under {path}"
+            ),
+            "{sql}"
+        );
+    }
+}
+
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;
@@ -422,6 +467,26 @@ fn other_contents_of_brackets_are_refused() {
             "List index is not within the allowable range; index: [-1] at 1:41:1".to_owned(),
         ),
         (
+            "m[2147483648] = 1",
+            "List index is not within the allowable range; index: [2147483648] at 1:40:10"
+                .to_owned(),
+        ),
+        (
+            "m[99999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:20"
+                .to_owned(),
+        ),
+        (
+            "m[02147483648] = 1",
+            "List index is not within the allowable range; index: [2147483648] at 1:40:11"
+                .to_owned(),
+        ),
+        (
+            "m[099999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:21"
+                .to_owned(),
+        ),
+        (
             "m[-1.5] = 1",
             "Unexpected path component at 1:41:3".to_owned(),
         ),
@@ -444,5 +509,40 @@ fn other_contents_of_brackets_are_refused() {
     assert_eq!(
         condition("m[k.j] = 1e126"),
         "Unexpected path component at 1:40:1"
+    );
+}
+
+#[test]
+fn an_empty_bag_is_refused_ahead_of_a_later_fault() {
+    let bag = "Empty bags are not supported";
+    let key = "WHERE pk = 'h'";
+    for sql in [
+        format!("UPDATE \"t\" SET v = <<>>, w = -b {key}"),
+        format!("UPDATE \"t\" SET w = -b, v = <<>> {key}"),
+        format!("UPDATE \"t\" SET v = {{'x': <<>>, 'x': 1}} {key}"),
+        format!("UPDATE \"t\" SET a = 1 {key} AND v = <<>> AND x = 1e126"),
+        "INSERT INTO \"t\" VALUE {'pk': 'i', 'v': <<>>, 'w': size(m)}".to_owned(),
+    ] {
+        assert_eq!(err(&sql), bag, "{sql}");
+    }
+}
+
+#[test]
+fn a_set_call_is_refused_ahead_of_a_later_hard_refusal() {
+    assert_eq!(
+        err("UPDATE \"t\" SET a = size(m), w = <<'a','a'>> WHERE pk = 'h'"),
+        "The function is not allowed in an update expression; function: size"
+    );
+    assert_eq!(
+        err("UPDATE \"t\" SET w = -b, a = size(m) WHERE pk = 'h'"),
+        "The function is not allowed in an update expression; function: size"
+    );
+}
+
+#[test]
+fn a_fault_written_before_an_empty_bag_keeps_its_place() {
+    assert_eq!(
+        err("UPDATE \"t\" SET w = -0.0, v = <<>> WHERE pk = 'h'"),
+        "Negative zero decimal is not supported under key root at 1:21:3"
     );
 }

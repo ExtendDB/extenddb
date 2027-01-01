@@ -79,7 +79,7 @@ use crate::data::vector_index::{
 };
 use crate::data::{
     BoundValue, all_sort_key_info, data_table_name, index_table_name, insert_index_row_multi,
-    item_has_index_keys, project_item_for_index, sk_bound,
+    item_fits_index, project_item_for_index, sk_bound,
 };
 use crate::sqlite_util::is_unique_violation;
 
@@ -332,7 +332,7 @@ impl SqliteEngine {
                 }
             })?;
             for idx in &plan.indexes {
-                if !item_has_index_keys(&item, &idx.key_schema) {
+                if !item_fits_index(&item, &idx.key_schema, &shape.attribute_definitions) {
                     continue;
                 }
                 let idx_sks = all_sort_key_info(&idx.key_schema, &shape.attribute_definitions);

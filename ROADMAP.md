@@ -28,4 +28,4 @@ Open a [feature request](https://github.com/extenddb/extenddb/issues/new?templat
 
 ## Release cadence
 
-ExtendDB follows semantic versioning. Minor releases target a roughly monthly cadence. Patch releases ship as needed for bug fixes and security updates.
+ExtendDB follows semantic versioning. Minor releases target a roughly monthly cadence. Bug fixes and security fixes ship in the next release, and earlier releases get no fixes (see [Support](docs/versioning.md#support)).

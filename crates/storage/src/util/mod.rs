@@ -9,16 +9,21 @@
 mod arn;
 mod backup_id;
 mod catalog_version;
+mod control_chars;
 mod key;
+#[cfg(test)]
+mod key_merge_tests;
 mod prefix;
 mod scan_segment;
 mod shard_stream;
+mod table_class;
+mod throughput;
 mod warm_throughput;
 
 pub use arn::{
     ARN_PARTITION, SHARD_DOES_NOT_EXIST, STREAM_DOES_NOT_EXIST, format_stream_label, index_arn,
     new_stream_label, parse_stream_arn, shard_does_not_exist, stream_arn, stream_does_not_exist,
-    stream_not_found, table_arn,
+    stream_label_creation_date_time, stream_not_found, table_arn,
 };
 pub use backup_id::{
     BackupArnError, BackupArnParts, MAX_BACKUP_ARN_LEN, backup_arn, backup_creation_date_time,
@@ -26,6 +31,10 @@ pub use backup_id::{
     is_backup_resource_arn, new_backup_id, parse_backup_arn,
 };
 pub use catalog_version::check_stored_catalog_version;
+pub use control_chars::{
+    escape_control, escape_json_keys, escape_json_strings, needs_escape, unescape_control,
+    unescape_json_keys, unescape_json_strings,
+};
 pub use key::SortKeyValue;
 pub use key::{
     composite_pk_to_text, effective_attribute_definitions, encode_netstring_composite,
@@ -35,6 +44,8 @@ pub use key::{
 pub use prefix::string_prefix_upper_bound;
 pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
+pub use table_class::{class_change_in_window, table_class_updates};
+pub use throughput::{TableThroughputRecord, table_throughput_description};
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,
     warm_throughput_record_for_update, warm_throughput_record_json, warm_throughput_updating_until,
@@ -127,6 +138,44 @@ pub fn capacity_change_in_window(table_name: &str) -> StorageError {
         "Attempt to change a resource which is still in use: Table IOPS are currently \
          being updated. Table: {table_name}"
     ))
+}
+
+/// The refusal of a DeleteTable on a table with an index build in flight: a
+/// global secondary index that is `CREATING`, or a vector index that an
+/// UpdateTable is still building. The service answers both with this text
+/// (measured in us-east-1 on 2026-12-12, twice for each kind of index).
+#[must_use]
+pub fn delete_table_index_build_in_flight() -> StorageError {
+    StorageError::IndexesInUse(
+        "Attempt to change a resource which is still in use: Cannot delete table while \
+         indexes are being created, updated, or deleted."
+            .to_owned(),
+    )
+}
+
+/// The refusal `UpdateTable` gives a table whose catalog status is `status`.
+/// A `DELETING` table (measured 2026-10-24) and a table that `CreateTable` is
+/// still creating (`CREATING` and not a `restore_target`, measured
+/// 2026-12-18) get their own sentences; every other status but `ACTIVE` gets
+/// `TableNotActive`. Each store passes what the read that refuses the table
+/// returned, so the answer cannot come from a later status.
+///
+/// # Errors
+///
+/// The refusal, for every status but `ACTIVE`.
+pub fn refuse_unless_active(
+    status: &str,
+    restore_target: bool,
+    table_name: &str,
+) -> Result<(), StorageError> {
+    match status {
+        "ACTIVE" => Ok(()),
+        "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
+        "CREATING" if !restore_target => {
+            Err(StorageError::TableBeingCreated(table_name.to_owned()))
+        }
+        _ => Err(StorageError::TableNotActive(table_name.to_owned())),
+    }
 }
 
 /// The UpdateTable response's status: `UPDATING` only when the request opened
