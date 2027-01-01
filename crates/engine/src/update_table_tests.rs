@@ -859,19 +859,22 @@ async fn an_index_units_update_is_checked_against_the_table() {
     let one = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
     let keys = json!([{"AttributeName": "pk", "KeyType": "HASH"},
                       {"AttributeName": "sk", "KeyType": "RANGE"}]);
-    let attributes = json!([{"AttributeName": "pk", "AttributeType": "S"},
-                            {"AttributeName": "sk", "AttributeType": "S"},
-                            {"AttributeName": "g", "AttributeType": "S"},
-                            {"AttributeName": "l", "AttributeType": "S"}]);
+    let mut attributes = json!([{"AttributeName": "pk", "AttributeType": "S"},
+                                {"AttributeName": "sk", "AttributeType": "S"},
+                                {"AttributeName": "g", "AttributeType": "S"}]);
     crate::handle_create_table(
-        json!({"TableName": "od", "BillingMode": "PAY_PER_REQUEST", "KeySchema": keys,
+        json!({"TableName": "odt", "BillingMode": "PAY_PER_REQUEST", "KeySchema": keys,
                "AttributeDefinitions": attributes, "GlobalSecondaryIndexes": [gsi(None)]}),
         &ctx,
     )
     .await
-    .expect("CreateTable od");
+    .expect("CreateTable odt");
+    attributes
+        .as_array_mut()
+        .expect("a list")
+        .push(json!({"AttributeName": "l", "AttributeType": "S"}));
     crate::handle_create_table(
-        json!({"TableName": "pt", "BillingMode": "PROVISIONED", "KeySchema": keys,
+        json!({"TableName": "ptt", "BillingMode": "PROVISIONED", "KeySchema": keys,
                "AttributeDefinitions": attributes, "ProvisionedThroughput": one,
                "GlobalSecondaryIndexes": [gsi(Some(one.clone()))],
                "LocalSecondaryIndexes": [{"IndexName": "lsi1",
@@ -881,13 +884,13 @@ async fn an_index_units_update_is_checked_against_the_table() {
         &ctx,
     )
     .await
-    .expect("CreateTable pt");
+    .expect("CreateTable ptt");
     let update = |table: &str, index: &str, read: i64, write: i64| {
         json!({"TableName": table, "GlobalSecondaryIndexUpdates": [{"Update": {
             "IndexName": index,
             "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}}]})
     };
-    let mut switch = update("od", "gsi", 3, 3);
+    let mut switch = update("odt", "gsi", 3, 3);
     switch["BillingMode"] = json!("PROVISIONED");
     switch["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 3, "WriteCapacityUnits": 3});
     let answer = |e: DynamoDbError| (e.error_type().to_owned(), e.message().to_owned());
@@ -898,17 +901,17 @@ async fn an_index_units_update_is_checked_against_the_table() {
             "UpdateGlobalSecondaryIndex is not yet supported",
         ),
         (
-            update("pt", "lsi1", 5, 5),
+            update("ptt", "lsi1", 5, 5),
             "ValidationException",
             "Cannot update an index that is not a GlobalSecondaryIndex: lsi1",
         ),
         (
-            update("pt", "nope", 5, 5),
+            update("ptt", "nope", 5, 5),
             "ResourceNotFoundException",
-            "Requested resource not found: Index nope for table pt",
+            "Requested resource not found: Index nope for table ptt",
         ),
         (
-            update("pt", "gsi", 1, 1),
+            update("ptt", "gsi", 1, 1),
             "ValidationException",
             "The provisioned throughput for the index gsi will not change.",
         ),
@@ -921,7 +924,7 @@ async fn an_index_units_update_is_checked_against_the_table() {
         assert_eq!(got_type, want_type, "{request}: {got}");
         assert!(got.starts_with(want_start), "{request}: {got}");
     }
-    let body = handle_update_table(update("pt", "gsi", 1, 2), &ctx)
+    let body = handle_update_table(update("ptt", "gsi", 1, 2), &ctx)
         .await
         .expect("a change of one unit is stored");
     let pt = &body["TableDescription"]["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"];
