@@ -1092,13 +1092,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: the restore runs to its end, and the target appears within 30 s
-    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
+    state: no target appears, or the target reaches ACTIVE with every item.
+    A target that stays CREATING or reaches ACTIVE with fewer items fails.
 
-    The server runs each request to its end on a task of its own, so a
-    disconnect after the request was sent does not cancel it. Before the
-    copy was detached, PostgreSQL lost a restore whose client went away
-    mid-copy and SQLite left its target CREATING until restart.
+    DynamoDB does either, measured with this client: the target was CREATING
+    within 1 s and then ACTIVE with every item in 2 of 2 runs on 9 Dec 2026,
+    and appeared in 1 of 6 runs on 20 Dec 2026. A server that runs the
+    request creates the target before it answers, after a wait of up to 30 s
+    for a backup job slot, so the test waits 60 s for the target before it
+    accepts that the server did not run the request.
+
+    Once the server starts a request, it runs it to its end on a task of its
+    own, so a disconnect does not stop it part way. Before the copy was
+    detached, PostgreSQL lost a restore whose client went away mid-copy and
+    SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1118,17 +1125,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        assert _table_appears(dynamodb_client, target, timeout=30), (
-            f"the restore into {target} did not appear within 30 s of the disconnect"
+        ran = _table_appears(dynamodb_client, target, timeout=60)
+        if ran:
+            _wait_for_restore(
+                dynamodb_client,
+                target,
+                large_backup["backup_arn"],
+                large_backup["source_arn"],
+                large_backup["created_at"],
+            )
+            assert _count(dynamodb_client, target) == LARGE_ITEMS
+        print(
+            "disconnected restore: "
+            + ("ran, ACTIVE with every item" if ran else "not run, no target in 60 s")
         )
-        _wait_for_restore(
-            dynamodb_client,
-            target,
-            large_backup["backup_arn"],
-            large_backup["source_arn"],
-            large_backup["created_at"],
-        )
-        assert _count(dynamodb_client, target) == LARGE_ITEMS
     finally:
         _cleanup(dynamodb_client, None, target)
 
