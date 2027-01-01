@@ -32,6 +32,8 @@ Migration 12, `unique_access_key_ids`, gives the MongoDB `access_keys` collectio
 
 Migration 15, `table_class_updates`, adds a nullable `table_class_updates` column to the `tables` catalog table on PostgreSQL, SQLite and Cassandra. It holds the times of a table's `TableClass` changes of the last 30 days. UpdateTable counts them. After two changes it refuses a `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS` with no other member, the class in force included. It serves a `TableClass` beside another member as before, and it does not count it. The note for #2013 in [Behavior Changes by Release](#behavior-changes-by-release) has the details. Tables created before the migration have no recorded change. On MongoDB it changes nothing, since the catalog collections have no validator, and the ledger records it as not applicable, which counts as additive. Migration 15 is breaking on PostgreSQL, SQLite and Cassandra: to go back to a release without it there, restore the backup taken before the upgrade. On MongoDB a 1.2.0 server serves the migrated catalog, so a rollback there needs only the 1.2.0 binary (see [Rollback Procedure](#rollback-procedure)).
 
+Migration 16, `idempotency_token_ttl`, gives the MongoDB `idempotency_tokens` collection a TTL index of 600 s, `created_at_-1`, in place of the 540 s index `created_at_1` that migration 1 created. A `TransactWriteItems` token is then kept for 10 minutes, as on the service. It does not apply on the other backends, where `extenddb migrate --yes` records it as not applicable. On MongoDB, migration 16 is breaking: to go back to a release without it, restore the backup taken before the upgrade (see [Rollback Procedure](#rollback-procedure)).
+
 Configure `[backup.store]` before the release that stops creating in-catalog backups. The [Backup and Restore manual](14-backup-and-restore.md) covers choosing and securing a store, the recovery figures, the restore drill, catalog-loss recovery and what to do with in-catalog backups. This section says what the upgrade changes. In this release, CreateBackup and RestoreTableFromBackup work as follows:
 
 - On PostgreSQL, SQLite and MongoDB, CreateBackup writes to the configured store. There it is asynchronous, as on the service. The response is `CREATING`, and the backup becomes `AVAILABLE` when the upload ends. So a client that creates a backup and then deletes it has to poll DescribeBackup first. 0.1.14 and earlier releases returned `AVAILABLE`.
@@ -1270,6 +1272,32 @@ A downgrade to an earlier version, for each table that is still `CREATING` when 
 **What changed** (#2494). An `UpdateItem` request with an `AttributeUpdates` entry whose `Action` is outside its set still gets a `ValidationException` with HTTP status 400. The message now ends `Member must satisfy enum value set: [ADD, DELETE, PUT]`, the order that Amazon DynamoDB lists (measured on 2026-12-19). 1.2.0 listed the actions as `[ADD, PUT, DELETE]`. ExtendDB accepts the same actions as before.
 
 **Who is affected.** A client or a test that matches the full text of this message. No catalog migration or configuration change is required.
+
+### v1.3.0: a `BatchExecuteStatement` statement that fails with a throttle, a limit or an internal server error carries the code that the API Reference lists for it
+
+**What changed** (#536, which brought the commits of #529 to `main`). The
+`BatchStatementError` type of the API Reference lists the codes that a
+failed statement can carry. In a `BatchExecuteStatement` response, a
+statement that fails with an error in the table below now carries the code
+that the table gives for it. 1.2.0 gave each of them `ValidationError`.
+
+| Error | `Code` |
+|---|---|
+| `InternalServerError` | `InternalServerError` |
+| `ProvisionedThroughputExceededException` | `ProvisionedThroughputExceeded` |
+| `ThrottlingException` | `ThrottlingError` |
+| `RequestLimitExceeded` | `RequestLimitExceeded` |
+| `ItemCollectionSizeLimitExceededException` | `ItemCollectionSizeLimitExceeded` |
+
+The message does not change.
+
+**Who is affected.** With the backends in this repository, the change applies
+to a statement that fails with an internal server error. A client that reads
+the `Code` of that statement finds `InternalServerError` where 1.2.0 sent
+`ValidationError`. For a storage fault the message is `Internal server error`
+in both releases. The other four errors reach a statement only from a backend
+that returns them through `StorageError::Service`. No catalog migration or
+configuration change is required.
 
 ### v1.3.0: `Scan` checks its values against the number rules, before the table lookup and the IAM decision
 

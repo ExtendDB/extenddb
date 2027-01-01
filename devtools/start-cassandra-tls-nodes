@@ -29,6 +29,7 @@ import sys
 import time
 
 IMAGE = "cassandra:4.1"
+PULL_IMAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "pull-image")
 READY = "Starting listening for CQL clients"
 
 # The guide's block, with require_client_auth set per node.
@@ -133,6 +134,8 @@ def main():
     nodes = [(f"{prefix}-tls", port, "false", "node.pem"),
              (f"{prefix}-mtls", port + 1, "true", "node.pem"),
              (f"{prefix}-dns", port + 2, "false", "dns.pem")]
+    # Standard output is the job's $GITHUB_ENV.
+    subprocess.run([PULL_IMAGE, IMAGE], stdout=sys.stderr, check=True)
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for name, node_port, _, _ in nodes:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)

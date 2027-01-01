@@ -147,6 +147,11 @@ pub(super) async fn build_state_with(
 }
 
 pub(super) async fn call(state: &Arc<AppState>, operation: &str, body: Value) -> (u16, Value) {
+    call_raw(state, operation, body.to_string()).await
+}
+
+/// `call` with the body sent as the JSON text `body`.
+pub(super) async fn call_raw(state: &Arc<AppState>, operation: &str, body: String) -> (u16, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -154,13 +159,15 @@ pub(super) async fn call(state: &Arc<AppState>, operation: &str, body: Value) ->
             .parse()
             .expect("target header"),
     );
-    let response = super::handle_request(
+    // Boxed: the request future is too large for a test thread's stack in a
+    // debug build once a test holds a few of them.
+    let response = Box::pin(super::handle_request(
         State(state.clone()),
         "/".parse().expect("uri"),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
         headers,
-        Ok(Bytes::from(body.to_string())),
-    )
+        Ok(Bytes::from(body)),
+    ))
     .await;
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)

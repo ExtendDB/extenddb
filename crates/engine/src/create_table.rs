@@ -131,7 +131,7 @@ pub async fn handle_create_table(
     // key schema, the attribute definitions, the indexes, a GSI's throughput
     // and the stream (measured 2026-11-18, 2026-12-14 and 2026-12-18).
     check_sse_specification(input.sse_specification.as_ref())?;
-    validate_create_table_definition(&input, &ctx.limits)?;
+    validate_create_table_definition(&input, &ctx.limits, enum_faults.null_projections())?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
     // here, once, rather than in each backend. Storing the empty list would make
@@ -392,16 +392,36 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
     }
 }
 
+/// Whether `e` says the table is missing: the engine's own `TableNotFound`, or
+/// a backend's `ResourceNotFoundException` inside `Service`. Call it from a
+/// read that answers a missing table in its own way, not with the mapping's
+/// answer, so that a backend's not-found gets that answer too. The reads that
+/// call it are the server's key schema read and the PartiQL catalog snapshot,
+/// which both come before the IAM decision, and the table checks of
+/// `CreateBackup`, of a restore's target name and of the continuous backups
+/// operations.
+#[must_use]
+pub fn is_missing_table(e: &extenddb_storage::error::StorageError) -> bool {
+    use extenddb_storage::error::StorageError;
+    matches!(
+        e,
+        StorageError::TableNotFound(_)
+            | StorageError::Service(DynamoDbError::ResourceNotFoundException(_))
+    )
+}
+
 /// The client error inside a [`StorageError::Service`], as every mapping in
-/// the engine returns it. The backend already classified the failure and
-/// chose the message, so the error keeps its variant and message, and it is
-/// not logged as a storage fault. The one rule the engine keeps for itself is
-/// the item and the write units on a conditional check error: they are
-/// dropped here, as the generic path drops the item of the engine's own
-/// `ConditionFailed` and counts no units for it, and only
-/// [`storage_err_to_dynamo_with_ccf`] counts the units of the item and
-/// returns it, to a request that set `ReturnValuesOnConditionCheckFailure` to
-/// `ALL_OLD`.
+/// the engine returns it. The create-backup mapping changes a backend's
+/// `ResourceNotFoundException` to `TableNotFoundException`, its answer for a
+/// missing table, and sends every other class here. The backend already
+/// classified the failure and chose the message, so the error keeps its
+/// variant and message, and it is not logged as a storage fault. The one rule
+/// the engine keeps for itself is the item and the write units on a
+/// conditional check error: they are dropped here, as the generic path drops
+/// the item of the engine's own `ConditionFailed` and counts no units for it,
+/// and only [`storage_err_to_dynamo_with_ccf`] counts the units of the item
+/// and returns it, to a request that set `ReturnValuesOnConditionCheckFailure`
+/// to `ALL_OLD`.
 ///
 /// [`StorageError::Service`]: extenddb_storage::error::StorageError::Service
 pub(crate) fn service_err_to_dynamo(e: DynamoDbError) -> DynamoDbError {
