@@ -932,9 +932,6 @@ async fn recover_stale_backfills(
         // pass writes the heartbeat again: another server's scan takes the
         // index once its heartbeat is older than the stale threshold, and
         // the backfill writes its first heartbeat after its first page.
-        // The pass writes no heartbeat after the wait before the backfill:
-        // there, a plain write would create the row again of a GSI that
-        // UpdateTable deleted after the CREATE TABLE.
         schema_agreed(engine, &index_name, shutdown).await;
         crate::data::ddl::write_backfill_heartbeat(
             &engine.session,

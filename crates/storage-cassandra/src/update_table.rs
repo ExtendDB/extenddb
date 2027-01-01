@@ -316,7 +316,7 @@ impl CassandraEngine {
         let base_key_schema: Vec<extenddb_core::types::KeySchemaElement>;
         let base_attr_defs: Vec<extenddb_core::types::AttributeDefinition>;
         let mut gsi_creates: Vec<(String, String)> = Vec::new(); // (index_id, index_name)
-        let mut gsi_deletes: Vec<String> = Vec::new(); // index_names
+        let mut gsi_deletes: Vec<String> = Vec::new(); // index_ids
 
         if let Some(updates) = &input.global_secondary_index_updates {
             base_key_schema = serde_json::from_str(&ks_json)
@@ -1081,11 +1081,6 @@ impl CassandraEngine {
                     held_id,
                 )
                 .await;
-            }
-            // With no tables row change, nothing else of the request is
-            // written yet.
-            if table_cols.is_empty() {
-                self.restore_index_units(table_id, &written_units).await;
             }
             return Err(e);
         }
