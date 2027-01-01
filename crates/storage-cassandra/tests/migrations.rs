@@ -1040,9 +1040,12 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
 /// `CassandraAuthorizer` that role has no DROP on the catalog keyspace, so
 /// the migration empties `login_attempts` with TRUNCATE and keeps it. A
 /// failed login that the role records afterwards counts once in each new
-/// table, and `login_attempts` stays empty.
+/// table, and `login_attempts` stays empty. A node with
+/// `AllowAllAuthenticator` refuses a role with a password, so there the test
+/// returns early.
 #[tokio::test]
 async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_made() {
+    use cdrs_tokio::types::IntoRustByName;
     use extenddb_storage::bootstrapper::Bootstrapper;
     use extenddb_storage::management_store::RateLimitStore;
     use extenddb_storage_cassandra::engine::CassandraEngine;
@@ -1052,6 +1055,19 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
         return;
     }
     let session = session().await;
+    let authenticator: String = session
+        .query("SELECT value FROM system_views.settings WHERE name = 'authenticator'")
+        .await
+        .expect("read system_views.settings")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| rows.first()?.get_r_by_name("value").ok())
+        .expect("the authenticator");
+    if authenticator.ends_with("AllowAllAuthenticator") {
+        eprintln!("skipping: the node runs {authenticator} and refuses a role with a password");
+        return;
+    }
     let (prefix, _drops) = new_prefix("approle");
     let catalog = format!("{prefix}_catalog");
     let role = format!("{prefix}_app");
