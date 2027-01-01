@@ -51,8 +51,10 @@ do, and the operator's log counts a documented condition among storage faults.
 Add `StorageError::Service(DynamoDbError)`, marked `#[error(transparent)]`,
 and make every engine function that maps a `StorageError` to a client error
 return it through one function, `create_table::service_err_to_dynamo`:
-unchanged, and without the fault log line. That function applies the one rule
-the engine keeps for the payload. A `ConditionalCheckFailedException` loses its
+unchanged, and without the fault log line. The create-backup mapping changes a
+backend's `ResourceNotFoundException` to `TableNotFoundException`, its answer
+for a missing table (below). `service_err_to_dynamo` applies the one rule the
+engine keeps for the payload. A `ConditionalCheckFailedException` loses its
 item, as the engine's own `ConditionFailed` does on the generic path, and only
 the conditional check mapping returns the item, to a request that set
 `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`.
@@ -65,10 +67,16 @@ that the API Reference lists for that class (`BatchStatementError`).
 and return the entry as unprocessed for the client to send again; the storage
 design (`docs/design/04-component-storage.md`, Error Types) states the rule
 this puts on a backend's writes.
-The server reads a table's key schema before the IAM decision, which needs it
-for `dynamodb:LeadingKeys`, so that read treats a `ResourceNotFoundException`
-as a missing table: a caller the IAM decision refuses gets the refusal, not the
-backend's not-found.
+`create_table::is_missing_table` treats a backend's `ResourceNotFoundException`
+as a missing table. Five reads that answer a missing table in their own way,
+not with the mapping's answer, call it. Two of them come before the IAM
+decision. The server reads a table's key schema, which the decision needs for
+`dynamodb:LeadingKeys`. The PartiQL operations read the table of each
+statement. A caller the IAM decision refuses gets the refusal and not the
+backend's not-found. A `BatchExecuteStatement` statement on a missing table
+gets its own entry. The table checks of `CreateBackup` and the continuous
+backups operations answer `TableNotFoundException`. The check of a restore's
+target name lets a missing table pass.
 
 ## Rationale
 
