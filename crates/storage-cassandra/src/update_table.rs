@@ -9,13 +9,15 @@ use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, UpdateTableInput,
+    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, TableStatus,
+    UpdateTableInput,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
     changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -35,7 +37,8 @@ impl CassandraEngine {
             &format!(
                 "SELECT table_id, table_status, key_schema, attribute_definitions, \
                  billing_mode, provisioned_throughput, stream_specification, stream_label, \
-                 table_class, status_transition_at, table_class_updates \
+                 table_class, status_transition_at, table_class_updates, on_demand_throughput, \
+                 restore_source_backup_arn \
                  FROM {catalog_ks}.tables WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
@@ -46,14 +49,9 @@ impl CassandraEngine {
 
         let status: String =
             crate::cassandra_util::get_column(&row, "table_status", "update_table")?;
-        // A DELETING table has its own sentence on the service (measured
-        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
-        if status == "DELETING" {
-            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
-        }
-        if status != "ACTIVE" {
-            return Err(StorageError::TableNotActive(input.table_name.clone()));
-        }
+        let restore_source: Option<String> =
+            row.get_by_name("restore_source_backup_arn").ok().flatten();
+        refuse_unless_active(&status, restore_source.is_some(), &input.table_name)?;
         let table_id: String = crate::cassandra_util::get_column(&row, "table_id", "update_table")?;
         let ks_json: String =
             crate::cassandra_util::get_column(&row, "key_schema", "update_table")?;
@@ -137,6 +135,10 @@ impl CassandraEngine {
         // class changes sent at the same moment no more than the limit apply,
         // and none is left uncounted.
         let class_read: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
+        // The stored units text a request that sets units reads. Its write is
+        // conditional on it, so of decreases sent at the same moment with no
+        // window (a delay of 0) each one counts.
+        let units_read: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
         let updating = if input.table_class.is_some()
             && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
         {
@@ -164,7 +166,9 @@ impl CassandraEngine {
                         None,
                         None,
                         None,
+                        None,
                         Some(class_read.as_deref()),
+                        None,
                     )
                     .await?;
                 }
@@ -173,7 +177,7 @@ impl CassandraEngine {
         };
 
         // Collect column updates for `tables`. These will be executed as a single
-        // LWT UPDATE ... IF EXISTS to avoid mixing plain/LWT writes on a row
+        // LWT UPDATE to avoid mixing plain/LWT writes on a row
         // created with IF NOT EXISTS. See ADR-0021.
         let mut table_cols: Vec<(&'static str, Value)> = Vec::new();
         // Separate plain batch for `indexes` (plain INSERT/DELETE, no LWT mixing issue).
@@ -214,10 +218,10 @@ impl CassandraEngine {
         };
 
         if let Some(pt) = &input.provisioned_throughput {
-            let stored_pt: Option<String> =
-                row.get_by_name("provisioned_throughput").ok().flatten();
             let record = TableThroughputRecord::for_update(
-                stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
+                units_read
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
                 stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
                 updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
@@ -238,10 +242,14 @@ impl CassandraEngine {
             add_update!("table_class_updates", updates.as_str());
         }
 
-        if let Some(odt) = &input.on_demand_throughput {
-            let odt_json =
-                serde_json::to_string(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
-            add_update!("on_demand_throughput", odt_json.as_str());
+        // The on-demand ceilings, merged over the ones read here. The table
+        // LWT below is conditional on the text read, and merges again when
+        // another UpdateTable wrote first.
+        let on_demand_read: Option<String> = row.get_by_name("on_demand_throughput").ok().flatten();
+        if let Some(json) =
+            on_demand_json(&input, stored.pay_per_request, on_demand_read.as_deref())?
+        {
+            add_update!("on_demand_throughput", json.as_str());
         }
 
         if let Some(at) = updating_until {
@@ -527,11 +535,16 @@ impl CassandraEngine {
                 &input,
                 table_cols,
                 warm_read,
+                on_demand_read,
                 indexes_batch,
                 indexes_batch_has_statements,
                 pending_stream,
                 capacity_change.then_some(transition_at),
                 input.table_class.is_some().then_some(class_read.as_deref()),
+                input
+                    .provisioned_throughput
+                    .is_some()
+                    .then_some(units_read.as_deref()),
                 &table_id,
                 &gsi_creates,
                 &gsi_deletes,
@@ -551,6 +564,16 @@ impl CassandraEngine {
             );
         }
         outcome.map(|mut desc| {
+            // The description is read after the write, and a DeleteTable can
+            // claim the row in between. The request applied to a row that was
+            // not DELETING, which the service answers with its status then.
+            if desc.table_status == TableStatus::Deleting {
+                desc.table_status = if updating_until.is_some() {
+                    TableStatus::Updating
+                } else {
+                    TableStatus::Active
+                };
+            }
             answer_status(&mut desc, opens_window);
             desc
         })
@@ -567,11 +590,13 @@ impl CassandraEngine {
         input: &UpdateTableInput,
         mut table_cols: Vec<(&'static str, Value)>,
         mut warm_read: Option<String>,
+        mut on_demand_read: Option<String>,
         indexes_batch: BatchQueryBuilder,
         indexes_batch_has_statements: bool,
         pending_stream: Option<crate::stream_lifecycle::PendingStream>,
         transition_read: Option<Option<i64>>,
         class_read: Option<Option<&str>>,
+        units_read: Option<Option<&str>>,
         table_id: &str,
         gsi_creates: &[(String, String)],
         gsi_deletes: &[String],
@@ -616,12 +641,16 @@ impl CassandraEngine {
         }
 
         // Execute tables update as a single LWT, conditional on the values the
-        // request read (`tables_write_condition`), or IF EXISTS.
+        // request read (`tables_write_condition`).
         // This avoids mixing plain/LWT writes on the tables row (created with IF NOT EXISTS).
         if !table_cols.is_empty() {
+            crate::test_hooks::before_update_table_write(account_id).await;
             let warm_col = table_cols
                 .iter()
                 .position(|(col, _)| *col == "warm_throughput");
+            let on_demand_col = table_cols
+                .iter()
+                .position(|(col, _)| *col == "on_demand_throughput");
             let mut attempts = 0;
             let applied = loop {
                 let written = self
@@ -631,11 +660,13 @@ impl CassandraEngine {
                         &table_cols,
                         table_id,
                         warm_col.map(|_| warm_read.as_deref()),
+                        on_demand_col.map(|_| on_demand_read.as_deref()),
                         pending_stream
                             .as_ref()
                             .map(|p| (p.read_specification.as_deref(), p.read_label.as_deref())),
                         transition_read,
                         class_read,
+                        units_read,
                     )
                     .await
                     .inspect_err(|_e| {
@@ -658,13 +689,14 @@ impl CassandraEngine {
                 if written {
                     break Ok(true);
                 }
-                if let Some(read) = transition_read
+                if (transition_read.is_some() || units_read.is_some())
                     && let Err(e) = self
                         .refuse_capacity_change_in_window(
                             account_id,
                             &input.table_name,
                             table_id,
-                            read,
+                            transition_read,
+                            units_read,
                         )
                         .await
                 {
@@ -681,17 +713,19 @@ impl CassandraEngine {
                 // - The row is gone, or it holds a table created again under
                 //   the same name.
                 // - A stream change committed after this request read the row.
-                // - Another UpdateTable wrote the warm throughput after this
-                //   request read it.
+                // - Another UpdateTable wrote the warm throughput or the
+                //   on-demand ceilings after this request read them.
                 // The loop retries only the last case, merged again over what
-                // that request wrote. The merge answers TableNotFound for the
-                // first case, and with a stream change pending the second ends
-                // the loop too; the code below answers both. A stream change
-                // that finds its table and stream fields as it read them ran
-                // into a warm throughput write.
-                let (Some(col), Some(spec)) = (warm_col, input.warm_throughput.as_ref()) else {
+                // that request wrote, the ceilings with the billing mode read
+                // again. The warm merge answers TableNotFound for the first
+                // case and the read of the ceilings finds it, so either ends
+                // the loop; with a stream change pending the second ends the
+                // loop too. The code below answers both. A stream change that
+                // finds its table and stream fields as it read them ran into
+                // one of those writes.
+                if warm_col.is_none() && on_demand_col.is_none() {
                     break Ok(false);
-                };
+                }
                 if let Some(pending) = &pending_stream {
                     match self
                         .stream_condition_fields(account_id, &input.table_name)
@@ -708,27 +742,49 @@ impl CassandraEngine {
                 attempts += 1;
                 if attempts >= crate::warm_throughput::MERGE_ATTEMPTS {
                     break Err(StorageError::Internal(
-                        "warm throughput: the record changed on every attempt to merge the \
-                         request"
+                        "warm throughput or on-demand ceilings: the record changed on every \
+                         attempt to merge the request"
                             .to_owned(),
                     ));
                 }
-                match self
-                    .merged_table_warm_throughput(
-                        account_id,
-                        &input.table_name,
-                        table_id,
-                        spec,
-                        input.provisioned_throughput.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(merge) => {
-                        table_cols[col].1 = Value::from(merge.merged.as_str());
-                        warm_read = merge.read;
+                if let (Some(col), Some(spec)) = (warm_col, input.warm_throughput.as_ref()) {
+                    match self
+                        .merged_table_warm_throughput(
+                            account_id,
+                            &input.table_name,
+                            table_id,
+                            spec,
+                            input.provisioned_throughput.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(merge) => {
+                            table_cols[col].1 = Value::from(merge.merged.as_str());
+                            warm_read = merge.read;
+                        }
+                        Err(StorageError::TableNotFound(_)) => break Ok(false),
+                        Err(e) => break Err(e),
                     }
-                    Err(StorageError::TableNotFound(_)) => break Ok(false),
-                    Err(e) => break Err(e),
+                }
+                if let Some(col) = on_demand_col {
+                    match self.on_demand_fields(account_id, &input.table_name).await {
+                        Ok(Some((id, pay_per_request, read)))
+                            if id.as_deref() == Some(table_id) =>
+                        {
+                            table_cols[col].1 =
+                                match on_demand_json(input, pay_per_request, read.as_deref()) {
+                                    Ok(Some(json)) => Value::from(json.as_str()),
+                                    // The request leaves the ceilings as read.
+                                    Ok(None) => {
+                                        crate::warm_throughput::condition_value(read.as_deref())
+                                    }
+                                    Err(e) => break Err(e),
+                                };
+                            on_demand_read = read;
+                        }
+                        Ok(_) => break Ok(false),
+                        Err(e) => break Err(e),
+                    }
                 }
             };
             // A condition that stays false means the row was deleted between
@@ -787,6 +843,7 @@ impl CassandraEngine {
                 }
                 return Err(StorageError::TableNotFound(input.table_name.clone()));
             }
+            crate::test_hooks::after_update_table_write(account_id).await;
         }
 
         // Execute indexes batch (plain INSERT/DELETE — no LWT mixing issue).
@@ -925,8 +982,10 @@ impl CassandraEngine {
 
     /// One attempt of `update_table`'s write of the `tables` row: `UPDATE ...
     /// SET` the columns of `set`, conditional on [`tables_write_condition`].
-    /// `true` when the write applied. Public for the direct tests, which run
-    /// it against a row that does not exist.
+    /// `true` when the write applied. `TableBeingDeleted` when it did not
+    /// apply because the row of table `table_id` is DELETING, as the
+    /// unapplied answer's columns show. Public for the direct tests, which run
+    /// it against a missing, a DELETING and an ACTIVE row.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn write_tables_row(
@@ -936,9 +995,11 @@ impl CassandraEngine {
         set: &[(&'static str, Value)],
         table_id: &str,
         warm_read: Option<Option<&str>>,
+        on_demand_read: Option<Option<&str>>,
         stream_read: Option<(Option<&str>, Option<&str>)>,
         transition_read: Option<Option<i64>>,
         class_read: Option<Option<&str>>,
+        units_read: Option<Option<&str>>,
     ) -> Result<bool, StorageError> {
         let set_clause = set
             .iter()
@@ -948,9 +1009,11 @@ impl CassandraEngine {
         let (condition, condition_values) = tables_write_condition(
             table_id,
             warm_read,
+            on_demand_read,
             stream_read,
             transition_read,
             class_read,
+            units_read,
         );
         let cql = format!(
             "UPDATE {}.tables SET {set_clause} \
@@ -964,25 +1027,44 @@ impl CassandraEngine {
         let result =
             crate::cassandra_util::query_lwt(&self.session, &cql, QueryValues::SimpleValues(vals))
                 .await?;
-        crate::cassandra_util::lwt_applied(&result)
+        if crate::cassandra_util::lwt_applied(&result)? {
+            return Ok(true);
+        }
+        // An unapplied answer carries the row's condition columns, none when
+        // the row is gone.
+        let row = result
+            .response_body()
+            .map_err(|e| StorageError::Internal(format!("update_table response_body: {e}")))?
+            .into_rows()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(row) = row {
+            let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            let status: Option<String> = row.get_by_name("table_status").ok().flatten();
+            if id.as_deref() == Some(table_id) && status.as_deref() == Some("DELETING") {
+                return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+            }
+        }
+        Ok(false)
     }
 
     /// The refusal of a capacity change whose conditional write of the
     /// `tables` row did not apply because another change opened an UPDATING
-    /// window after this request read `read` from the row. `Ok` when the row
-    /// of table `table_id` still holds `read`.
+    /// window, or changed the units, after this request read `window_read` and
+    /// `units_read` from the row. `Ok` when the row of table `table_id` still
+    /// holds them.
     async fn refuse_capacity_change_in_window(
         &self,
         account_id: &str,
         table_name: &str,
         table_id: &str,
-        read: Option<i64>,
+        window_read: Option<Option<i64>>,
+        units_read: Option<Option<&str>>,
     ) -> Result<(), StorageError> {
         let catalog_ks = self.catalog_keyspace();
         let row = crate::cassandra_util::query_rows_serial::<StorageError>(
             &self.session_arc(),
             &format!(
-                "SELECT table_id, status_transition_at FROM {catalog_ks}.tables \
+                "SELECT table_id, status_transition_at, provisioned_throughput FROM {catalog_ks}.tables \
                  WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, table_name),
@@ -996,7 +1078,11 @@ impl CassandraEngine {
         };
         let id: Option<String> = row.get_by_name("table_id").ok().flatten();
         let at: Option<i64> = row.get_by_name("status_transition_at").ok().flatten();
-        if id.as_deref() == Some(table_id) && at.is_some() && at != read {
+        let units: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
+        if id.as_deref() == Some(table_id)
+            && (window_read.is_some_and(|read| at.is_some() && at != read)
+                || units_read.is_some_and(|read| units.as_deref() != read))
+        {
             return Err(capacity_change_in_window(table_name));
         }
         Ok(())
@@ -1039,6 +1125,53 @@ impl CassandraEngine {
         }
         Ok(())
     }
+
+    /// The `table_id` of the `tables` row, whether the table is
+    /// `PAY_PER_REQUEST`, and its `on_demand_throughput` text, read with
+    /// SERIAL consistency. `None` when the row is gone.
+    async fn on_demand_fields(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<Option<(Option<String>, bool, Option<String>)>, StorageError> {
+        let row = crate::cassandra_util::query_rows_serial::<StorageError>(
+            &self.session_arc(),
+            &format!(
+                "SELECT table_id, billing_mode, on_demand_throughput FROM {}.tables \
+                 WHERE account_id = ? AND table_name = ?",
+                self.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+            "update_table on-demand throughput re-read",
+        )
+        .await?
+        .into_iter()
+        .next();
+        Ok(row.map(|r| {
+            let billing_mode: Option<String> = r.get_by_name("billing_mode").ok().flatten();
+            (
+                r.get_by_name("table_id").ok().flatten(),
+                billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+                r.get_by_name("on_demand_throughput").ok().flatten(),
+            )
+        }))
+    }
+}
+
+/// The text `update_table` stores in `tables.on_demand_throughput` when
+/// `input` applies to a table that stores `read` and is `PAY_PER_REQUEST`
+/// when `pay_per_request` ([`UpdateTableInput::on_demand_after`]). `None`
+/// leaves the column as stored.
+fn on_demand_json(
+    input: &UpdateTableInput,
+    pay_per_request: bool,
+    read: Option<&str>,
+) -> Result<Option<String>, StorageError> {
+    let stored = read.and_then(|s| serde_json::from_str(s).ok());
+    input
+        .on_demand_after(pay_per_request, stored.as_ref())
+        .map(|odt| serde_json::to_string(&odt).map_err(|e| StorageError::Internal(e.to_string())))
+        .transpose()
 }
 
 /// The condition of `update_table`'s write of the `tables` row and the values
@@ -1058,27 +1191,29 @@ impl CassandraEngine {
 /// `transition_read` is the `status_transition_at` a capacity change read: a
 /// window that another change opened since fails the write. `class_read` is
 /// the `table_class_updates` a request that names a `TableClass` read: a
-/// class change that another request counted since fails the write. With none of
-/// the four, the write is conditional on the row existing.
+/// class change that another request counted since fails the write.
+/// `on_demand_read` is the on-demand ceilings text the request read, when the
+/// write carries `on_demand_throughput`. With none of the five, the write is
+/// conditional on `table_id` alone. Every write also requires a status other
+/// than DELETING, so a DeleteTable claim that lands after the request read the
+/// row is not overwritten.
 fn tables_write_condition(
     table_id: &str,
     warm_read: Option<Option<&str>>,
+    on_demand_read: Option<Option<&str>>,
     stream_read: Option<(Option<&str>, Option<&str>)>,
     transition_read: Option<Option<i64>>,
     class_read: Option<Option<&str>>,
+    units_read: Option<Option<&str>>,
 ) -> (String, Vec<Value>) {
-    let mut parts = Vec::new();
-    let mut values = Vec::new();
-    if warm_read.is_some()
-        || stream_read.is_some()
-        || transition_read.is_some()
-        || class_read.is_some()
-    {
-        parts.push("table_id = ?");
-        values.push(Value::from(table_id));
-    }
+    let mut parts = vec!["table_id = ?", "table_status != 'DELETING'"];
+    let mut values = vec![Value::from(table_id)];
     if let Some(read) = warm_read {
         parts.push("warm_throughput = ?");
+        values.push(crate::warm_throughput::condition_value(read));
+    }
+    if let Some(read) = on_demand_read {
+        parts.push("on_demand_throughput = ?");
         values.push(crate::warm_throughput::condition_value(read));
     }
     if let Some((specification, label)) = stream_read {
@@ -1095,8 +1230,9 @@ fn tables_write_condition(
         parts.push("table_class_updates = ?");
         values.push(Value::from(read));
     }
-    if parts.is_empty() {
-        return ("IF EXISTS".to_owned(), values);
+    if let Some(read) = units_read {
+        parts.push("provisioned_throughput = ?");
+        values.push(crate::warm_throughput::condition_value(read));
     }
     (format!("IF {}", parts.join(" AND ")), values)
 }
@@ -1107,6 +1243,7 @@ mod tests {
 
     const TID: &str = "550e8400-e29b-41d4-a716-446655440000";
     const WARM: &str = r#"{"ReadUnitsPerSecond":12000,"WriteUnitsPerSecond":4000}"#;
+    const ODT: &str = r#"{"MaxReadRequestUnits":5,"MaxWriteRequestUnits":9}"#;
     const SPEC: &str = r#"{"StreamEnabled":true,"StreamViewType":"KEYS_ONLY"}"#;
     const LABEL: &str = "2026-11-09T18:00:00.000";
 
@@ -1114,29 +1251,45 @@ mod tests {
         warm_read: Option<Option<&str>>,
         stream_read: Option<(Option<&str>, Option<&str>)>,
     ) -> (String, Vec<Value>) {
-        condition_with_window(warm_read, stream_read, None)
+        condition_of(warm_read, None, stream_read, None)
     }
 
-    fn condition_with_window(
+    fn condition_of(
         warm_read: Option<Option<&str>>,
+        on_demand_read: Option<Option<&str>>,
         stream_read: Option<(Option<&str>, Option<&str>)>,
         transition_read: Option<Option<i64>>,
     ) -> (String, Vec<Value>) {
-        let (text, values) =
-            tables_write_condition(TID, warm_read, stream_read, transition_read, None);
+        let (text, values) = tables_write_condition(
+            TID,
+            warm_read,
+            on_demand_read,
+            stream_read,
+            transition_read,
+            None,
+            None,
+        );
         assert_eq!(text.matches('?').count(), values.len(), "{text}");
         (text, values)
     }
 
     /// The condition of the `tables` write and the values it binds, in order,
     /// with neither a WarmThroughput nor a stream change, with each alone, and
-    /// with both. Every case with a part is also conditional on `table_id`,
-    /// bound first.
+    /// with both, and with on-demand ceilings and a capacity change. Every
+    /// case is also conditional on `table_id`, bound first, and on a status
+    /// other than DELETING.
     #[test]
     fn the_tables_write_condition_binds_its_values_in_the_order_of_its_parts() {
-        assert_eq!(condition(None, None), ("IF EXISTS".to_owned(), vec![]));
+        assert_eq!(
+            condition(None, None),
+            (
+                "IF table_id = ? AND table_status != 'DELETING'".to_owned(),
+                vec![Value::from(TID)]
+            )
+        );
 
-        let warm_only = "IF table_id = ? AND warm_throughput = ?".to_owned();
+        let warm_only =
+            "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ?".to_owned();
         assert_eq!(
             condition(Some(Some(WARM)), None),
             (warm_only.clone(), vec![Value::from(TID), Value::from(WARM)])
@@ -1146,11 +1299,35 @@ mod tests {
             (warm_only, vec![Value::from(TID), Value::Null])
         );
 
+        // On-demand ceilings bind the text read: null on a table created
+        // without them.
+        let on_demand =
+            "IF table_id = ? AND table_status != 'DELETING' AND on_demand_throughput = ?"
+                .to_owned();
+        assert_eq!(
+            condition_of(None, Some(Some(ODT)), None, None),
+            (on_demand.clone(), vec![Value::from(TID), Value::from(ODT)])
+        );
+        assert_eq!(
+            condition_of(None, Some(None), None, None),
+            (on_demand, vec![Value::from(TID), Value::Null])
+        );
+        assert_eq!(
+            condition_of(Some(Some(WARM)), Some(Some(ODT)), None, None),
+            (
+                "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ? \
+                 AND on_demand_throughput = ?"
+                    .to_owned(),
+                vec![Value::from(TID), Value::from(WARM), Value::from(ODT)]
+            )
+        );
+
         // A table created without a stream has both stream columns null, so
         // its first enable binds two nulls. `table_id` keeps a row that does
         // not exist from meeting the condition.
-        let stream_only =
-            "IF table_id = ? AND stream_specification = ? AND stream_label = ?".to_owned();
+        let stream_only = "IF table_id = ? AND table_status != 'DELETING' \
+             AND stream_specification = ? AND stream_label = ?"
+            .to_owned();
         assert_eq!(
             condition(None, Some((None, None))),
             (
@@ -1169,7 +1346,7 @@ mod tests {
         assert_eq!(
             condition(Some(Some(WARM)), Some((Some(SPEC), None))),
             (
-                "IF table_id = ? AND warm_throughput = ? AND stream_specification = ? \
+                "IF table_id = ? AND table_status != 'DELETING' AND warm_throughput = ? AND stream_specification = ? \
                  AND stream_label = ?"
                     .to_owned(),
                 vec![
@@ -1183,13 +1360,14 @@ mod tests {
 
         // A capacity change binds the `status_transition_at` it read: null on
         // a table that never opened a window.
-        let window = "IF table_id = ? AND status_transition_at = ?".to_owned();
+        let window = "IF table_id = ? AND table_status != 'DELETING' AND status_transition_at = ?"
+            .to_owned();
         assert_eq!(
-            condition_with_window(None, None, Some(None)),
+            condition_of(None, None, None, Some(None)),
             (window.clone(), vec![Value::from(TID), Value::Null])
         );
         assert_eq!(
-            condition_with_window(None, None, Some(Some(1_764_000_000_000))),
+            condition_of(None, None, None, Some(Some(1_764_000_000_000))),
             (
                 window,
                 vec![Value::from(TID), Value::from(1_764_000_000_000_i64)]
@@ -1198,11 +1376,22 @@ mod tests {
 
         // A counted TableClass change binds the `table_class_updates` it
         // read: null on a table whose class never changed.
-        let class = "IF table_id = ? AND table_class_updates = ?".to_owned();
+        let class =
+            "IF table_id = ? AND table_status != 'DELETING' AND table_class_updates = ?".to_owned();
         for read in [None, Some("[1797000000]")] {
             assert_eq!(
-                tables_write_condition(TID, None, None, None, Some(read)),
+                tables_write_condition(TID, None, None, None, None, Some(read), None),
                 (class.clone(), vec![Value::from(TID), Value::from(read)])
+            );
+        }
+
+        // A request that sets units binds the `provisioned_throughput` it
+        // read: null on a table with no stored units.
+        let units = "IF table_id = ? AND table_status != 'DELETING' AND provisioned_throughput = ?";
+        for read in [None, Some(r#"{"ReadCapacityUnits":5}"#)] {
+            assert_eq!(
+                tables_write_condition(TID, None, None, None, None, None, Some(read)),
+                (units.to_owned(), vec![Value::from(TID), Value::from(read)])
             );
         }
     }

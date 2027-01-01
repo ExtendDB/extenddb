@@ -31,6 +31,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
+use extenddb_core::serde_helpers::BOOLEAN_TEXTS;
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
     read_request,
@@ -271,21 +272,24 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
         })
 }
 
-/// The strings the service reads as a boolean, in any ASCII case: the first
-/// five as true, the others as false. It refuses every other string with
-/// `SerializationException`. Measured 2026-11-10 for each of them in
-/// `UpdateContinuousBackups` `PointInTimeRecoveryEnabled`, 2026-11-11 for
-/// `"yes"` and `"TRUE"` in `GetItem` `ConsistentRead` and `"no"` in `Query`
-/// `ScanIndexForward`, and 2026-11-23 on `Query` for `"T"`, `"0"` and the
-/// refused `"on"`.
-const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
-
-/// Whether the service reads the string `text` as a boolean, one of
-/// [`BOOLEAN_TEXTS`] in any ASCII case.
-pub(crate) fn reads_as_boolean(text: &str) -> bool {
-    BOOLEAN_TEXTS
+/// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
+/// its refusal of a string it does not read as one.
+pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
+    let at = BOOLEAN_TEXTS
         .iter()
-        .any(|word| word.eq_ignore_ascii_case(text))
+        .position(|word| word.eq_ignore_ascii_case(text))
+        .ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+    Ok(at < 5)
+}
+
+/// Whether the service reads the string `text` as a boolean (see
+/// [`boolean_text`]).
+pub(crate) fn reads_as_boolean(text: &str) -> bool {
+    boolean_text(text).is_ok()
 }
 
 /// The deserializer's `SerializationException` for `body` as a `T`, unless it
@@ -317,6 +321,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             body,
             values.unwrap_or(&Map::new()),
             validate_no_parameter_mix,
+            false,
         );
     }
 

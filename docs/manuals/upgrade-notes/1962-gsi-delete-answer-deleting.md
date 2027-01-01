@@ -1,5 +1,0 @@
-### UpdateTable lists a deleted GSI at DELETING in its answer
-
-**What changed** (refs #1962). An `UpdateTable` that deletes a global secondary index now answers with the index in `GlobalSecondaryIndexes` at `IndexStatus` `DELETING`, in the place the table listed it. The entry has only `IndexArn`, `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and `ProvisionedThroughput`. Its `ProvisionedThroughput` has the index's `ReadCapacityUnits` and `WriteCapacityUnits`, with `NumberOfDecreasesToday` 0. DynamoDB answers the same way (measured 2026-12-18). Earlier releases left the index out of the answer, and left out `GlobalSecondaryIndexes` when the index was the table's only one. `DescribeTable` does not change: it no longer lists the index right after the request, where DynamoDB lists it `DELETING` until the index is gone.
-
-**Who is affected.** A client that reads the `UpdateTable` answer of an index delete, for example to check that the index is gone. A client that expects every listed index to carry `KeySchema` and `Projection`. No catalog migration and no configuration change is required.

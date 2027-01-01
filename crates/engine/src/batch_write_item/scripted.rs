@@ -170,7 +170,7 @@ impl DataEngine for Scripted {
 // --- fixtures ---------------------------------------------------------------
 
 /// A hash-only table keyed by a string `pk`.
-pub(super) fn table(name: &str) -> TableKeyInfo {
+pub(crate) fn table(name: &str) -> TableKeyInfo {
     let key_schema = vec![KeySchemaElement {
         attribute_name: "pk".to_owned(),
         key_type: KeyType::Hash,
@@ -272,6 +272,15 @@ pub(crate) async fn batch_that_applies_nothing_after_a_connection_error()
     let items = json!({"t": [put("a"), put("b")]});
     let err = rejected(run(&data, items, &["t"], found(&["t"])).await);
     (err, data.writes())
+}
+
+/// A batch of two puts that both meet a held item, so nothing is applied and
+/// the batch answers 500.
+pub(crate) async fn batch_that_applies_nothing_after_a_conflict() -> DynamoDbError {
+    let held = || Err(StorageError::TransactionConflict("held".to_owned()));
+    let data = Scripted::new(vec![held(), held()]);
+    let items = json!({"t": [put("a"), put("b")]});
+    rejected(run(&data, items, &["t"], found(&["t"])).await)
 }
 
 /// The body of a batch that must have been answered with a 200.

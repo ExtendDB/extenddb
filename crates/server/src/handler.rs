@@ -13,10 +13,12 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
+use self::expected_nesting::{
+    bare_nesting_text, expected_nesting_is_bare, older_form, older_form_expected,
+};
 use crate::AppState;
 use crate::request_helpers::{
-    authorize_request, extract_operation, extract_table_name, metric_table_name,
+    acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
 use crate::response::{
     error_response, record_error_metrics, record_refused_request, success_response,
@@ -115,12 +117,16 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither builds a tree; the first holds at most about six
+    // recurse, and so does a shallower one the parser refuses for an invalid
+    // UTF-8 byte or a lone surrogate escape in a string. Neither builds a tree; the first holds at most about six
     // copies of the body besides the caller's (the retry's copy and the
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
     // stack of the open containers (see request_parse), and the body is parsed once the caller is
-    // authenticated (#1416). No check before authentication reads a member of
+    // authenticated (#1416). `SearchVectors` skips this check because the
+    // service authenticates it before reading the body (measured 2026-12-19:
+    // unsigned, a cut SearchVectors body is MissingAuthenticationTokenException).
+    // No check before authentication reads a member of
     // the body: the operation comes from the X-Amz-Target header, and the
     // table name, ARN and limit checks run in `authorize_request`.
     // Do not parse the body into a tree above this line: the handler test in
@@ -128,8 +134,9 @@ pub(crate) async fn handle_request(
     // `authenticate` (#1416). The test counts the heap of the calling thread
     // only, so a tree built on another thread (`std::thread::scope` in the
     // check, `spawn_blocking` above it) is not seen by it.
-    let depth = crate::request_parse::nesting_depth(&body);
-    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    let (depth, first_value_depth) = crate::request_parse::nesting_depths(&body);
+    let pre_auth_check =
+        crate::request_parse::check_before_authentication_for_operation(&body, depth, &operation);
     if let Err(e) = pre_auth_check {
         return error_response(&e, &request_id);
     }
@@ -190,7 +197,7 @@ pub(crate) async fn handle_request(
             &request_id,
             &operation,
             known_operation,
-            depth,
+            first_value_depth,
         ),
     )
     .await;
@@ -253,62 +260,46 @@ pub(crate) async fn handle_request(
                 &result.metrics.throttled_tables,
             );
 
-            let m = &result.metrics;
-            if let Some(ref tn) = metric_table {
-                if m.read_capacity_units > 0.0 {
-                    state.metrics.record(
-                        extenddb_core::metrics::MetricName::ConsumedReadCapacityUnits,
-                        m.read_capacity_units,
-                        Some(&account_id),
-                        Some(tn),
-                        m.index_name.as_deref(),
-                        Some(&operation),
-                    );
-                }
-                if m.write_capacity_units > 0.0 {
-                    state.metrics.record(
-                        extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits,
-                        m.write_capacity_units,
-                        Some(&account_id),
-                        Some(tn),
-                        m.index_name.as_deref(),
-                        Some(&operation),
-                    );
-                }
-                if m.returned_item_count > 0 {
-                    state.metrics.record_returned_items(
-                        &account_id,
-                        tn,
-                        &operation,
-                        m.returned_item_count,
-                    );
-                }
-                if m.returned_bytes > 0 {
-                    state.metrics.record_returned_bytes(
-                        &account_id,
-                        tn,
-                        &operation,
-                        m.returned_bytes,
-                    );
-                }
-            }
-            // Throttle buckets stay keyed by the name the request sent, which
-            // is the name they were registered under above.
-            if let Some(ref tn) = table_name {
-                state.throttle.consume_with_partition(
-                    &account_id,
-                    tn,
-                    m.read_capacity_units,
-                    m.write_capacity_units,
-                    partition_value.as_deref(),
-                );
-            }
+            record_consumed(
+                &state,
+                &account_id,
+                &operation,
+                metric_table.as_deref(),
+                table_name.as_deref(),
+                partition_value.as_deref(),
+                &result.metrics,
+            );
 
             succeeded = true;
             extenddb_core::types::order_answer(&operation, &mut result.body);
             success_response(&result.body, &request_id)
         }
         Err(e) => {
+            // A write whose condition failed consumed the write units of the
+            // item the condition was checked on, with or without
+            // `ReturnConsumedCapacity`, though the answer carries none. They
+            // count in the metrics of `metric_table`, the `TableName` of a
+            // DeleteItem, PutItem or UpdateItem, which is empty for
+            // ExecuteStatement. The write throttle takes none of them: on a
+            // table of 1 write unit, the service refused none of 300 back to
+            // back DeleteItems whose condition failed on an item of 2,996
+            // bytes, nor 100 such PutItems and 100 such UpdateItems (measured
+            // 2026-12-19).
+            let units = e.condition_check_write_units();
+            if units > 0.0 {
+                record_consumed(
+                    &state,
+                    &account_id,
+                    &operation,
+                    metric_table.as_deref(),
+                    None,
+                    None,
+                    &extenddb_engine::DispatchMetrics {
+                        write_capacity_units: units,
+                        ..Default::default()
+                    },
+                );
+            }
             // A batch whose every entry was throttled counts in
             // `ThrottledRequests` under its table when it names one table,
             // and under the operation alone when it names more (measured
@@ -518,16 +509,20 @@ async fn serve_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(body, depth) {
-        Ok(input) => input,
-        Err(error) => {
-            return Err(Refused {
-                error,
-                account_id: Some(account_id.to_string()),
-                table_name: None,
-            });
-        }
-    };
+    let mut input: Value =
+        match crate::request_parse::parse_request_value_for_operation(body, depth, operation) {
+            Ok(input) => input,
+            Err(error) => {
+                return Err(Refused {
+                    error,
+                    account_id: Some(account_id.to_string()),
+                    table_name: None,
+                });
+            }
+        };
+    crate::request_parse::mark_integer_members(operation, body, &mut input);
+    crate::int32_text::truncate_int32_members(operation, body, &mut input);
+    crate::request_figures::mark_capacity_figures(operation, body, &mut input);
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
@@ -577,35 +572,34 @@ async fn serve_request(
     }
 
     // A SearchVectors request is checked before it is authorized, as far as
-    // the checks need no table: the body, IndexName, SearchVector, TopK, the
-    // expression maps, the projection and the search condition. They run once
-    // the table name passes `check_table_name_chars`, or at once for a body
-    // that lacks a required member, which the service names before it refuses
-    // a name. Otherwise a table name outside its pattern answers first, from
-    // `authorize_request`, and no length check applies to the table name here
-    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
-    // answers ahead of that pattern check, as the gate passes it on to these
-    // checks. The checked request goes to the engine at dispatch, so the
-    // checks run once. A failure is recorded in the request metrics as an
-    // engine error is: the error, the request count and the latency segments,
-    // the checks' time as the dispatch segment.
+    // the checks need no table: the body, the member bounds, the table and
+    // index names, TopK, the expression maps, the projection and the search
+    // condition. A table ARN gets the gate's ARN rules among the name checks,
+    // as one clause with no count in front, as the service answers it. The
+    // checked request goes to the engine at dispatch, so the checks run once.
+    // A failure is recorded in the request metrics as an engine error is: the
+    // error, the request count and the latency segments, the checks' time as
+    // the dispatch segment.
     let mut checked_search = None;
-    if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(
-            operation,
-            &input,
-            &account_id,
-            &state.region,
-        )
-        .is_ok()
-            || extenddb_engine::search_vectors_lacks_required_member(&input))
-    {
+    if operation == "SearchVectors" {
         let check_start = std::time::Instant::now();
+        let table_arn = |arn: &str| {
+            crate::arn_gate::check_table_name_arn(operation, arn, &account_id, &state.region)
+                .map_err(|e| match e {
+                    DynamoDbError::ValidationException(m) => DynamoDbError::ValidationException(
+                        m.strip_prefix("1 validation error detected: ")
+                            .map_or(m.clone(), str::to_owned),
+                    ),
+                    other => other,
+                })
+        };
         match extenddb_engine::check_search_vectors_request(
             &input,
+            body,
             &state.storage,
             &account_id,
             &state.limits,
+            &table_arn,
         )
         .await
         {
@@ -668,8 +662,13 @@ async fn serve_request(
                 // A request refused here (a table name or ARN that breaks the
                 // rules, a batch outside its count limits, an IAM denial)
                 // records UserErrors and RequestCount, as a request the engine
-                // refuses does. A storage fault of the key info lookup records
-                // SystemErrors in place of UserErrors.
+                // refuses does. A single-item request with a value of the
+                // wrong JSON type gets that fault first, as the service reads
+                // the body before it checks anything, and it records
+                // UserErrors. A name refused beside a body of the older form
+                // gets that form's answer. Otherwise a storage fault of the
+                // key info lookup records SystemErrors in place of UserErrors.
+                let e = extenddb_engine::single_item_refusal(operation, &input, &state.limits, e);
                 record_refused_request(&state.metrics, &e, &account_id, operation);
                 return Err(Refused {
                     error: e,
@@ -707,7 +706,10 @@ async fn serve_request(
         item_authorizer: Some(item_authorizer),
     };
 
-    let table_name = extract_table_name(&input);
+    // The table the throttle checks and charges: the request's `TableName`
+    // only when the operation acts on the table it names. A stray member in a
+    // batch, transaction or PartiQL request names no table (#1536, #1688).
+    let table_name = extract_table_name(&input).filter(|_| acts_on_table_name(operation));
     // The table the metrics are recorded under: the request's `TableName` only
     // when the operation acts on the table it names and the name passes the
     // table name rules, with a table ARN reduced to its name. See
@@ -806,6 +808,7 @@ async fn serve_request(
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
     let bare_nesting = expected_nesting_is_bare(older, &input);
+    let older_expected = older_form_expected(older, &input);
 
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
@@ -849,6 +852,10 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if let Some(expected) = &older_expected {
+        dispatch_result = dispatch_result
+            .map_err(|err| extenddb_engine::older_form_expected_fault(expected, err));
     }
     if bare_nesting {
         dispatch_result = dispatch_result.map_err(bare_nesting_text);
@@ -928,6 +935,62 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Record the units, items and bytes `m` counts in the metrics of
+/// `metric_table`, and take its units from the throttle buckets of
+/// `table_name`. The buckets stay keyed by the name the request sent, which is
+/// the name the throttle segment registered them under.
+fn record_consumed(
+    state: &AppState,
+    account_id: &str,
+    operation: &str,
+    metric_table: Option<&str>,
+    table_name: Option<&str>,
+    partition_value: Option<&str>,
+    m: &extenddb_engine::DispatchMetrics,
+) {
+    if let Some(tn) = metric_table {
+        if m.read_capacity_units > 0.0 {
+            state.metrics.record(
+                extenddb_core::metrics::MetricName::ConsumedReadCapacityUnits,
+                m.read_capacity_units,
+                Some(account_id),
+                Some(tn),
+                m.index_name.as_deref(),
+                Some(operation),
+            );
+        }
+        if m.write_capacity_units > 0.0 {
+            state.metrics.record(
+                extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits,
+                m.write_capacity_units,
+                Some(account_id),
+                Some(tn),
+                m.index_name.as_deref(),
+                Some(operation),
+            );
+        }
+        if m.returned_item_count > 0 {
+            state
+                .metrics
+                .record_returned_items(account_id, tn, operation, m.returned_item_count);
+        }
+        if m.returned_bytes > 0 {
+            state
+                .metrics
+                .record_returned_bytes(account_id, tn, operation, m.returned_bytes);
+        }
+    }
+    if let Some(tn) = table_name {
+        state.throttle.consume_with_partition(
+            account_id,
+            tn,
+            m.read_capacity_units,
+            m.write_capacity_units,
+            partition_value,
+        );
+    }
+}
+
 mod expected_nesting;
 
 #[cfg(test)]
@@ -937,8 +1000,16 @@ mod request_scope_tests;
 #[cfg(test)]
 mod start_server_tests;
 #[cfg(test)]
+mod stray_table_name_tests;
+#[cfg(test)]
 mod throttle_wire_tests;
 
 #[cfg(test)]
 #[path = "handler_member_order_tests.rs"]
 mod member_order_tests;
+
+#[cfg(test)]
+mod failed_condition_tests;
+
+#[cfg(test)]
+mod search_vectors_name_tests;

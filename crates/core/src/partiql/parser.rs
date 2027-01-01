@@ -22,6 +22,7 @@ mod statements;
 mod terms;
 mod walk;
 
+use super::values::SetTokens;
 pub use limits::{
     MAX_OPERATORS, MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators,
 };
@@ -239,12 +240,15 @@ fn parse_attempt_into(
         nesting: Nesting::new(inline),
         operators: 0,
         value_operators: 0,
+        sets_within_operator_limit: 0,
         value_start: 0,
         open_operators: 0,
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
         number_sets: Vec::new(),
+        set_tokens: None,
+        set_calls_seen: Default::default(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -328,6 +332,9 @@ struct Parser {
     /// The operators of the SET values read so far (see
     /// [`Parser::count_value_operator`]).
     value_operators: usize,
+    /// How many SET assignments were read while `value_operators` was within
+    /// its limit (see [`crate::partiql::ast::UpdateStatement::sets_within_operator_limit`]).
+    sets_within_operator_limit: usize,
     /// The operators of the SET values before the one being read (see
     /// [`Parser::note_arithmetic`]).
     value_start: usize,
@@ -349,6 +356,11 @@ struct Parser {
     /// The number sets read so far: whether each is in the WHERE condition and
     /// its members' texts in the order written.
     number_sets: Vec<(bool, Vec<String>)>,
+    /// What the tokens say about the calls in the SET values, read when the
+    /// first SET value ends (see [`Parser::note_set_value_call`]).
+    set_tokens: Option<SetTokens>,
+    /// How many calls of each name the SET values read so far hold.
+    set_calls_seen: std::collections::HashMap<String, usize>,
 }
 
 impl Parser {

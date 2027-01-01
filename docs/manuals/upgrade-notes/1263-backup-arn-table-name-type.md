@@ -1,7 +1,0 @@
-### Backup operations refuse a `BackupArn` or `TableName` of another JSON type first
-
-**What changed** (#1291, fixes #1263). A `BackupArn` on RestoreTableFromBackup, DescribeBackup and DeleteBackup, and a `TableName` on DescribeContinuousBackups and UpdateContinuousBackups, get `SerializationException` when the value is neither a JSON string nor null. The text is `Start of structure or map found where not expected: ` followed by the member's name, `BackupArn` or `TableName`. DynamoDB answers such a value with SerializationException too (measured on 21 November and 3 December 2026). This answer comes before every check of a member's value, on an UpdateContinuousBackups that enables point-in-time recovery too. On RestoreTableFromBackup, a `TargetTableName` of another JSON type is answered first. A null member is still an absent member.
-
-Before this change, the server read such a value as an absent member. A `BackupArn` got `1 validation error detected: Value null at 'backupArn' failed to satisfy constraint: Member must not be null`, and a `TableName` got `The parameter 'TableName' is required but was not present in the request`, unless another check of the request answered first.
-
-**Who is affected.** A client or a test that sends one of these members with another JSON type and matches the earlier error type or text. The HTTP status does not change. No catalog migration or configuration change is required. After a rollback, the server answers such a request as before.

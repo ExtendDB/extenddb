@@ -58,7 +58,8 @@ use crate::backup_engine::{
     RestoreRecord, RestoreRegistration, age_is_stale, restoring_target_filter,
 };
 use crate::data_engine::{
-    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, is_duplicate_key,
+    CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep, catalog_transaction_options,
+    is_duplicate_key,
 };
 
 /// The catalog collection of backup rows.
@@ -643,7 +644,7 @@ impl MongoEngine {
     ) -> Result<DeleteStart, StorageError> {
         let index = self.backup_index();
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
                 .start_transaction()
@@ -741,7 +742,7 @@ impl MongoEngine {
         let backup_arn = registration.backup.backup_arn.as_str();
         let index = self.backup_index();
         let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
+        let tx_options = catalog_transaction_options();
         let generation = new_generation();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
             session
