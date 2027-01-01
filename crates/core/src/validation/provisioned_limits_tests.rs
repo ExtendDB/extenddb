@@ -608,32 +608,5 @@ fn a_capacity_figure_is_read_and_bounded_as_measured() {
     }
 }
 
-/// A `CreateTable` of a table at 5 read and 5 write units, with indexes at 5
-/// read units and these write figures, on the account of
-/// [`measured_limits`]. The sum of the write units saturates at `i64::MAX`,
-/// so each row gets the account sentence with that sum. None of these rows
-/// was measured except the first: `DynamoDB` reads an index figure of
-/// 9223372036854775808 as 9223372036854775807 and answers the per-index
-/// sentence for it (measured 2026-11-16 and 2026-11-18). The rows that would
-/// tell a sum that wraps from other rules need `CreateTable`, so they were
-/// not sent to the service.
-#[test]
-fn the_units_of_a_create_table_are_summed_up_to_i64_max() {
-    let half = 4_611_686_018_427_387_904;
-    for (writes, requested) in [
-        (&[i64::MAX][..], MAX),
-        (&[i64::MAX - 5][..], MAX),
-        (&[i64::MAX - 4][..], MAX),
-        (&[half][..], "4611686018427387909"),
-        (&[half, half][..], MAX),
-    ] {
-        let indexes: Vec<_> = writes
-            .iter()
-            .zip(["a", "b"])
-            .map(|(&w, n)| (n, 5, w))
-            .collect();
-        let input = provisioned_table((5, 5), &indexes);
-        let check = check_create_table_capacity(&input, units(0, 152), &measured_limits(), REGION);
-        assert_eq!(refusal(check), account_write(requested), "{indexes:?}");
-    }
-}
+#[path = "provisioned_limits_wrap_tests.rs"]
+mod wrap;

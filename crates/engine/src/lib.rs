@@ -92,6 +92,8 @@ mod partiql;
 mod per_table_capacity;
 mod pre_dispatch;
 #[cfg(test)]
+mod tag_count_tests;
+#[cfg(test)]
 mod test_context;
 pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
