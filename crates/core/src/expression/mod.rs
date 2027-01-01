@@ -50,8 +50,8 @@ pub use key_paths::{
     update_operand_paths, update_paths,
 };
 pub use kind::{
-    ExpressionKind, check_expression_size, check_expression_size_with,
-    check_expression_values_size, check_resolved_expression_size,
+    ExpressionKind, check_expression_size, check_expression_values_size,
+    check_resolved_expression_size,
 };
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{

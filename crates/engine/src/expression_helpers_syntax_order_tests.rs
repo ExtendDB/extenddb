@@ -33,7 +33,7 @@ const REDUNDANT: &str = "The expression has redundant parentheses;";
 
 fn condition(expr: &str, kind: ExpressionKind) -> String {
     let limits = LimitsConfig::default();
-    message(parse_condition_checked(expr, &maps(), &limits, false, kind))
+    message(parse_condition_checked(expr, &maps(), &limits, kind))
 }
 
 fn key_condition(expr: &str) -> String {
@@ -129,15 +129,9 @@ fn without_the_reserved_word_check_a_syntax_error_still_answers() {
         ..LimitsConfig::default()
     };
     let kind = ExpressionKind::Condition;
-    assert!(parse_condition_checked("status = :v", &maps(), &limits, false, kind).is_ok());
+    assert!(parse_condition_checked("status = :v", &maps(), &limits, kind).is_ok());
     assert_eq!(
-        message(parse_condition_checked(
-            "status",
-            &maps(),
-            &limits,
-            false,
-            kind
-        )),
+        message(parse_condition_checked("status", &maps(), &limits, kind)),
         syntax("ConditionExpression", "<EOF>", "status")
     );
     assert!(parse_projection_expr("status", &limits).is_ok());
