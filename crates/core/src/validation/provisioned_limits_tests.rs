@@ -448,6 +448,60 @@ fn update_table_capacity_replaces_the_table_and_follows_index_changes() {
     assert_eq!(update_table_capacity(&existing, &to_on_demand), None);
 }
 
+/// An index `Update`'s units replace the units the index holds in the total,
+/// also in a request that sets no table throughput.
+#[test]
+fn update_table_capacity_counts_an_index_update_at_its_new_units() {
+    let existing = table(5, 6, vec![gsi("kept", 10, 20), gsi("raised", 1, 1)]);
+    let input = update(&json!({
+        "TableName": "t",
+        "GlobalSecondaryIndexUpdates": [{ "Update": {
+            "IndexName": "raised",
+            "ProvisionedThroughput": { "ReadCapacityUnits": 300, "WriteCapacityUnits": 400 },
+        }}],
+    }));
+    assert!(!changes_provisioned_capacity(&input));
+    assert!(updates_index_capacity(&input));
+    assert_eq!(
+        update_table_capacity(&existing, &input),
+        Some(units(5 + 10 + 300, 6 + 20 + 400))
+    );
+}
+
+/// Measured 2027-01-01 on the measured account (per-table maximum 150,000
+/// read units): an index `Update` at 150,001 read units of an index the
+/// table does not have answers the per-index sentence. A unit at or below
+/// what the index holds is not refused.
+#[test]
+fn an_index_update_above_the_per_table_maximum_is_refused() {
+    let limits = measured_limits();
+    let existing = table(5, 6, vec![gsi("held", 160_000, 1)]);
+    let request = |name: &str, read: i64| {
+        update(&json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{ "Update": {
+                "IndexName": name,
+                "ProvisionedThroughput": { "ReadCapacityUnits": read, "WriteCapacityUnits": 1 },
+            }}],
+        }))
+    };
+    let refused =
+        check_index_update_capacity(&request("nope", 150_001), &existing, &limits, REGION)
+            .expect_err("above the maximum");
+    assert!(
+        matches!(&refused, DynamoDbError::LimitExceededException(m) if m ==
+            "The requested ReadCapacityUnits for index nope, 150001, is above the per index \
+             maximum for the account in us-east-1. Per table maximum: 150000. Refer to the \
+             Amazon DynamoDB Developer Guide for current limits and how to request higher \
+             limits."),
+        "{refused:?}"
+    );
+    check_index_update_capacity(&request("nope", 150_000), &existing, &limits, REGION)
+        .expect("at the maximum");
+    check_index_update_capacity(&request("held", 155_000), &existing, &limits, REGION)
+        .expect("below what the index holds");
+}
+
 /// What the service answered one row of [`CAPACITY_FIGURES`].
 enum Answer {
     /// `Given value <n> for <unit> is out of bounds`.

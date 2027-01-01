@@ -387,6 +387,14 @@ pub async fn handle_update_table(
                 true,
             )?;
         }
+        // An index Update's units are held to the per-table maximum, with the
+        // per-index sentence, ahead of the lookup of the index (measured).
+        extenddb_core::validation::provisioned_limits::check_index_update_capacity(
+            &input,
+            &existing,
+            &ctx.limits,
+            &ctx.region,
+        )?;
         crate::warm_throughput::refuse_updates_of_missing_indexes(&input, &existing)?;
         crate::gsi_updates::refuse_unchanged_index_units(&input, &existing)?;
         refuse_past_the_gsi_limit(&input, &existing, ctx.limits.max_gsis_per_table)?;
@@ -421,6 +429,9 @@ pub async fn handle_update_table(
             {
                 input.warm_throughput = Some(warm);
             }
+        } else if extenddb_core::validation::provisioned_limits::updates_index_capacity(&input) {
+            // An index Update's new units count toward the account maximum.
+            crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
         }
         if !deleted_gsis.is_empty() {
             gsis_before = existing.global_secondary_indexes.unwrap_or_default();

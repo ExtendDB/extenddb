@@ -159,16 +159,29 @@ pub fn changes_provisioned_capacity(input: &UpdateTableInput) -> bool {
             .any(|c| c.provisioned_throughput.is_some())
 }
 
+/// Whether `input` sets the `ProvisionedThroughput` of a global secondary
+/// index the table has, through an index `Update`.
+#[must_use]
+pub fn updates_index_capacity(input: &UpdateTableInput) -> bool {
+    input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.update.as_ref())
+        .any(|u| u.provisioned_throughput.is_some())
+}
+
 /// What the table `existing` and its global secondary indexes would hold once
 /// `input` applies: its throughput or the one `input` sets, the indexes it
-/// keeps and the indexes `input` creates. `None` when `input` sets no
-/// provisioned throughput, or when the table is on-demand afterwards.
+/// keeps (at the units an index `Update` sets, if any) and the indexes
+/// `input` creates. `None` when `input` sets no provisioned throughput, or
+/// when the table is on-demand afterwards.
 #[must_use]
 pub fn update_table_capacity(
     existing: &TableDescription,
     input: &UpdateTableInput,
 ) -> Option<CapacityUnits> {
-    if !changes_provisioned_capacity(input) {
+    if !changes_provisioned_capacity(input) && !updates_index_capacity(input) {
         return None;
     }
     let on_demand_after = match input.billing_mode {
@@ -192,13 +205,25 @@ pub fn update_table_capacity(
         CapacityUnits::of_description(&existing.provisioned_throughput),
         CapacityUnits::of,
     );
+    let updated = |name: &str| {
+        updates
+            .iter()
+            .filter_map(|u| u.update.as_ref())
+            .find(|u| u.index_name == name)
+            .and_then(crate::types::UpdateGsiAction::provisioned_throughput_units)
+    };
     let kept = existing
         .global_secondary_indexes
         .iter()
         .flatten()
         .filter(|gsi| !deleted(&gsi.index_name))
-        .filter_map(|gsi| gsi.provisioned_throughput.as_ref())
-        .map(CapacityUnits::of_description);
+        .filter_map(|gsi| match updated(&gsi.index_name) {
+            Some(units) => Some(CapacityUnits::of(&units)),
+            None => gsi
+                .provisioned_throughput
+                .as_ref()
+                .map(CapacityUnits::of_description),
+        });
     let created = updates
         .iter()
         .filter_map(|u| u.create.as_ref())
@@ -336,6 +361,55 @@ pub fn check_update_table_capacity(
                 Some(current),
                 after,
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `UpdateTable` index `Update` whose `ProvisionedThroughput` puts a
+/// unit above the per-table maximum, with the per-index sentence. The
+/// service answers it ahead of the check that the index exists (measured
+/// 2026-12-09 at 40001 units and 2027-01-01 at 150001 on an index the table
+/// does not have). A unit at or below what the index holds now is not
+/// refused, as for the table's own units.
+///
+/// # Errors
+///
+/// `LimitExceededException` naming the first such unit and its index.
+pub fn check_index_update_capacity(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+    limits: &LimitsConfig,
+    region: &str,
+) -> Result<(), DynamoDbError> {
+    let updates = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.update.as_ref());
+    for update in updates {
+        let Some(requested) = update.provisioned_throughput_units() else {
+            continue;
+        };
+        let requested = CapacityUnits::of(&requested);
+        let held = existing
+            .global_secondary_indexes
+            .iter()
+            .flatten()
+            .find(|gsi| gsi.index_name == update.index_name)
+            .and_then(|gsi| gsi.provisioned_throughput.as_ref())
+            .map_or(CapacityUnits::default(), CapacityUnits::of_description);
+        for unit in Unit::BOTH {
+            let max = unit.table_max(limits);
+            if unit.of(requested) > max && unit.of(requested) > unit.of(held) {
+                return Err(per_table_refusal(
+                    unit,
+                    Some(&update.index_name),
+                    requested,
+                    max,
+                    region,
+                ));
+            }
         }
     }
     Ok(())
