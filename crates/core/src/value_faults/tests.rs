@@ -220,33 +220,32 @@ fn unreadable_values_are_found_at_any_depth() {
 /// A chain of values with two descriptors is read in place: 500 levels of
 /// `{"S": "x", "M": {"a": <next>, ...}}` around 20,000 members. A copy of the
 /// rest of the chain at each level takes more than 10 s and about 4 GB here.
-/// Its memory grows with its time, so the limit is 5 s.
+/// Its memory grows with its time, about 2 GB at 5 s, so a larger limit would
+/// need an input that the copy cannot hold in memory.
 #[test]
 fn a_deep_chain_of_two_descriptors_is_not_copied_at_each_level() {
-    let run = || {
-        let mut value = serde_json::json!({"NULL": false});
-        for _ in 0..500 {
-            let mut members: serde_json::Map<String, serde_json::Value> = (0..40)
-                .map(|i| (format!("f{i}"), serde_json::json!({"S": "v"})))
-                .collect();
-            members.insert("a".to_owned(), value);
-            // `json!` would copy `members`, the chain so far, at each level.
-            let mut level = serde_json::Map::new();
-            level.insert("S".to_owned(), "x".into());
-            level.insert("M".to_owned(), members.into());
-            value = level.into();
-        }
-        assert_eq!(super::fault(&value).as_deref(), Some(NULL));
-    };
+    let mut value = serde_json::json!({"NULL": false});
+    for _ in 0..500 {
+        let mut members: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("f{i}"), serde_json::json!({"S": "v"})))
+            .collect();
+        members.insert("a".to_owned(), value);
+        // `json!` would copy `members`, the chain so far, at each level.
+        let mut level = serde_json::Map::new();
+        level.insert("S".to_owned(), "x".into());
+        level.insert("M".to_owned(), members.into());
+        value = level.into();
+    }
     // The 500 levels need more than the default stack of a test thread.
-    within(Duration::from_secs(5), "the 500 levels", move || {
+    let fault = within(Duration::from_secs(5), "the 500 levels", move || {
         std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(run)
+            .spawn(move || super::fault(&value))
             .unwrap()
             .join()
-            .unwrap();
+            .unwrap()
     });
+    assert_eq!(fault.as_deref(), Some(NULL));
 }
 
 /// A payload of the wrong JSON type is not a fault of the later pass; a fault
