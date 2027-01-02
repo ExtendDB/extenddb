@@ -20,6 +20,7 @@ mod create_table;
 mod credential_store;
 mod data;
 mod delete_table;
+mod delete_table_row;
 pub(crate) mod gsi_queue;
 mod management_store;
 mod metadata_engine;
@@ -139,6 +140,11 @@ pub use delete_table::test_pause::{
     DataDropRetryBound, DeleteTablePause, DeleteTablePoint, arm_delete_table_pause,
     arm_delete_table_pause_at, shorten_data_drop_retry_bound_for_tests,
 };
+/// How long `DeleteTable` waits for another session's lock on the table's
+/// catalog row, for the tests that hold it past and inside the bound.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use delete_table_row::ROW_LOCK_TIMEOUT as DELETE_TABLE_ROW_LOCK_TIMEOUT;
 /// Every migration, as `extenddb migrate --yes` applies them, for the test
 /// harnesses in `tests/` so they do not carry their own copy of the lists.
 #[cfg(feature = "test-hooks")]

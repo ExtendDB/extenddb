@@ -42,13 +42,13 @@ pub(crate) fn ttl_description(
 /// queued behind a timed-out attempt get their locks. Each attempt waits at
 /// most `SYNC_DROP_LOCK_TIMEOUT` (1 s), the bound `DeleteTable` puts on the
 /// stall a queued `ACCESS EXCLUSIVE` request can cause.
-const TTL_DROP_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const TTL_DROP_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long one bounded TTL index drop keeps retrying a lock wait before it
 /// gives up. A disable that gives up still answers 200, and the index stays:
 /// every write still evaluates its `::BIGINT` cast of the old attribute. The
 /// TTL worker's pass (`drop_leftover_ttl_indexes`) retries the drop, and a
 /// re-enable on another attribute replaces it (`create_ttl_index`).
-const TTL_DROP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const TTL_DROP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One attempt at `sql`, a `DROP INDEX`, with the lock wait bounded.
 async fn ttl_drop_attempt(conn: &mut sqlx::PgConnection, sql: &str) -> Result<(), sqlx::Error> {

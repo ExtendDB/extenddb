@@ -2921,6 +2921,10 @@ on_both_layouts!(a_drained_stream_ends_its_transaction);
 /// shared layout it needs one connection, and with a separate data database
 /// one catalog and one data connection from different pools. An open that
 /// took two connections from one pool would wait out the acquire timeout.
+/// Each delete waits on the row for at most its bound
+/// (`DELETE_TABLE_ROW_LOCK_TIMEOUT`); on a runner slow enough that the open
+/// and its drain outlast it, the deletes answer `Transient` and give their
+/// connections back, which this test accepts.
 async fn an_open_needs_one_connection_per_pool(shared: bool) {
     use futures::StreamExt as _;
     let s = scratch_with(shared).await;
@@ -2991,11 +2995,13 @@ async fn an_open_needs_one_connection_per_pool(shared: bool) {
     for result in results {
         match result {
             // A delete that finds the table DELETING is refused, as on the
-            // service.
+            // service; one still waiting when its bound runs out answers
+            // Transient.
             Ok(_)
             | Err(
                 extenddb_storage::error::StorageError::TableNotFound(_)
-                | extenddb_storage::error::StorageError::TableBeingDeleted(_),
+                | extenddb_storage::error::StorageError::TableBeingDeleted(_)
+                | extenddb_storage::error::StorageError::Transient(_),
             ) => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
