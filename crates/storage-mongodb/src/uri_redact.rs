@@ -255,13 +255,31 @@ pub(crate) fn embedded_option(s: &str) -> Option<&str> {
 /// - an `@` only after the first `?`, which [`redact`] reads as the end of a
 ///   password that holds the `?`; the driver reads the text before the `?`
 ///   as hosts and the text after it as options, and prints them in a server
-///   selection error or the write concern refusal.
+///   selection error or the write concern refusal;
+/// - an `@` both before and after the first `?`, which [`redact`] reads as
+///   the end of user information that holds an `@` and the `?`. An option
+///   value that holds an `@` reads the same. The driver ends the user
+///   information at the last `@` before the `?`, so in the first reading it
+///   takes the rest of the password as hosts and options and prints them in
+///   its option messages, a TLS file error, a server selection error (the
+///   hosts too) or the write concern refusal. Any host or option the driver
+///   reads may be such text, so no narrower rule keeps the second reading
+///   and hides the first.
 pub(crate) fn refuse_embedded_option(s: &str) -> Result<(), StorageError> {
     if split(s).is_some_and(|parts| parts.stray.is_some()) {
         return Err(StorageError::Connection(
             "the MongoDB connection string holds an `@` only after its first `?`, which reads \
              as a password that holds an unencoded `?`; the string is not shown. Write a `?` \
              in the password as `%3F`, and an `@` in an option value as `%40`"
+                .to_owned(),
+        ));
+    }
+    if split(s).is_some_and(|parts| last_at_after_query(&s[parts.scheme.len()..]).is_some()) {
+        return Err(StorageError::Connection(
+            "the MongoDB connection string holds an `@` both before and after its first `?`; \
+             an option value that holds an `@` reads the same as user information that holds \
+             an `@` and a `?`, so the string is not shown. Write an `@` in an option value or \
+             in the user information as `%40`, and a `?` in the user information as `%3F`"
                 .to_owned(),
         ));
     }
@@ -276,6 +294,14 @@ pub(crate) fn refuse_embedded_option(s: &str) -> Result<(), StorageError> {
     }
 }
 
+/// The offset of the last `@` of `rest` (a string after its `scheme://`)
+/// when the text after its first `?` holds an `@`. `None` otherwise.
+fn last_at_after_query(rest: &str) -> Option<usize> {
+    rest.split_once('?')
+        .filter(|(_, query)| query.contains('@'))
+        .and_then(|_| rest.rfind('@'))
+}
+
 /// `s` with its password and every option value that may hold a secret
 /// replaced by [`HIDDEN`]. A string with no `://` is not shown at all, as
 /// nothing tells which part of it is secret.
@@ -288,11 +314,7 @@ pub(crate) fn redact(s: &str) -> String {
     let rest = &s[parts.scheme.len()..];
     // An `@` after the first `?`: the user information is read to the last
     // `@`, and the text after it is hidden whole.
-    if let Some(at) = rest
-        .split_once('?')
-        .filter(|(_, query)| query.contains('@'))
-        .and_then(|_| rest.rfind('@'))
-    {
+    if let Some(at) = last_at_after_query(rest) {
         match rest[..at].split_once(':') {
             Some((user, _)) if !user.contains(['/', '?', '@']) => {
                 out.push_str(user);

@@ -90,9 +90,9 @@ async fn destroy_endpoint_has_no_password() {
 
 /// A URI with no credentials, whose query holds `:` and an `@` written as
 /// `%40`, is printed as configured, and one with credentials loses only the
-/// password. A raw `@` only after the first `?` reads as the end of a
-/// password that holds a `?`, and such a string is refused without being
-/// shown.
+/// password. A raw `@` after the first `?` reads as the end of a password
+/// that holds a `?` (and an `@`, when one stands before the `?` too), and
+/// such a string is refused without being shown.
 #[tokio::test]
 async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
     use extenddb_storage::bootstrapper::Bootstrapper;
@@ -106,9 +106,9 @@ async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
         ),
         (
             format!(
-                "mongodb://alice:p%40{SECRET}@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y@z"
+                "mongodb://alice:p%40{SECRET}@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y%40z"
             ),
-            "mongodb://alice:<redacted>@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y@z"
+            "mongodb://alice:<redacted>@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y%40z"
                 .to_owned(),
         ),
     ] {
@@ -136,6 +136,21 @@ async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
     assert_clean(&error);
     assert!(
         error.contains("holds an `@` only after its first `?`"),
+        "{error}"
+    );
+    let file = ConfigFile::new(
+        "endpoint-query-raw-at-both",
+        &format!(
+            "{SECTION}connection_string = \"mongodb://alice:p%40{SECRET}@127.0.0.1:1/?appName=x:y@z\"\n"
+        ),
+    );
+    let Err(error) = MongoBootstrapper::from_config(file.path(), &[]).await else {
+        panic!("a raw `@` both before and after the first `?` was accepted");
+    };
+    let error = error.to_string();
+    assert_clean(&error);
+    assert!(
+        error.contains("holds an `@` both before and after its first `?`"),
         "{error}"
     );
 }
