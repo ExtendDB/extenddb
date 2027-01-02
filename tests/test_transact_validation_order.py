@@ -687,7 +687,10 @@ class TestItemSizePhase:
 # size. A projection path into a key attribute comes after these. The PartiQL
 # read transaction cancels for an empty key value instead, with the reason "The
 # provided key element does not match the schema" (#3218, measured 2027-01-02).
-# Inside a member an empty value comes before a key attribute over its size.
+# There every member gets its own reason in one cancellation: a missing table,
+# a key that does not match the schema and a key over its size (#3258, measured
+# 2027-01-02). Inside a member an empty value comes before a key attribute over
+# its size. The PartiQL rows without an empty value pin the size reasons.
 EMPTY_PK = (
     "One or more parameter values are not valid. The AttributeValue for a key "
     "attribute cannot contain an empty string value. Key: pk"
@@ -698,6 +701,10 @@ HASH_SIZE = (
     "One or more parameter values were invalid: Size of hashkey has exceeded "
     "the maximum size limit of2048 bytes"
 )
+RANGE_SIZE = (
+    "One or more parameter values were invalid: Aggregated size of all range "
+    "keys has exceeded the size limit of 1024 bytes"
+)
 PATH_INTO_PK = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' "
     "are not allowed: Key: pk"
@@ -705,14 +712,16 @@ PATH_INTO_PK = (
 E = {"S": ""}
 LONG = {"S": "a" * 2049}
 NOT_FOUND = ("ResourceNotFoundException", "Requested resource not found")
+NOT_FOUND_REASON = ("ResourceNotFound", "Requested resource not found")
 
 
 def _top(message: str) -> tuple:
     return ("ValidationException", message)
 
 
-def _reasons(*messages: str | None) -> tuple:
-    """A cancellation: None for an item that did not fail, else its reason text."""
+def _reasons(*messages: str | tuple | None) -> tuple:
+    """A cancellation: None for an item that did not fail, else its reason:
+    the text of a ValidationError, or a (code, text) pair."""
     return ("TransactionCanceledException", list(messages))
 
 
@@ -766,9 +775,34 @@ EMPTY_KEY_ROWS = [
                  id="partiql-second-member"),
     pytest.param(_select(("binary", "pk = ? AND sk = 'a'", {"B": b""})), _reasons(MISMATCH),
                  id="partiql-empty-binary"),
+    pytest.param(_select(("hash", "pk = 1"), ("hash", "pk = ''")), _reasons(MISMATCH, MISMATCH),
+                 id="partiql-after-a-mistyped-key"),
+    pytest.param(_select(("hash", "pk = ''"), ("hash", "pk = 1")), _reasons(MISMATCH, MISMATCH),
+                 id="partiql-before-a-mistyped-key"),
+    pytest.param(_select(("missing", "pk = 'a'"), ("hash", "pk = ''")), _reasons(NOT_FOUND_REASON, MISMATCH),
+                 id="partiql-after-a-missing-table"),
+    pytest.param(_select(("hash", "pk = ''"), ("missing", "pk = 'a'")), _reasons(MISMATCH, NOT_FOUND_REASON),
+                 id="partiql-before-a-missing-table"),
+    pytest.param(_select(("hash", "pk = ?", LONG), ("hash", "pk = ''")), _reasons(HASH_SIZE, MISMATCH),
+                 id="partiql-after-an-oversized-key"),
+    pytest.param(_select(("hash", "pk = ''"), ("hash", "pk = ?", LONG)), _reasons(MISMATCH, HASH_SIZE),
+                 id="partiql-before-an-oversized-key"),
+    pytest.param(_select(("hash", "pk = ''"), ("hash", "pk = ''")), _reasons(MISMATCH, MISMATCH),
+                 id="partiql-repeated-item"),
     pytest.param(_select(("table", "pk = '' AND sk = ?", {"S": "b" * 1025})), _reasons(MISMATCH),
                  id="partiql-before-an-oversized-sk"),
+    pytest.param(_select(("table", "pk = 'a' AND sk = ?", {"S": "b" * 1025}), ("hash", "pk = ''")),
+                 _reasons(RANGE_SIZE, MISMATCH), id="partiql-after-an-oversized-sk"),
+    pytest.param(_select(("missing", "pk = ''")), _reasons(NOT_FOUND_REASON), id="partiql-on-a-missing-table"),
     pytest.param(_select(("hash", "pk = ?", LONG)), _reasons(HASH_SIZE), id="partiql-oversized-key"),
+    pytest.param(_select(("hash", "pk = ?", LONG), ("hash", "pk = 1")), _reasons(HASH_SIZE, MISMATCH),
+                 id="partiql-size-beside-a-mistyped-key"),
+    pytest.param(_select(("hash", "pk = ?", LONG), ("missing", "pk = 'a'")), _reasons(HASH_SIZE, NOT_FOUND_REASON),
+                 id="partiql-size-beside-a-missing-table"),
+    pytest.param(_select(("hash", "pk = ?", LONG), ("hash", "pk = ?", {"S": "c" * 2049})),
+                 _reasons(HASH_SIZE, HASH_SIZE), id="partiql-two-oversized-keys"),
+    pytest.param(_select(("hash", "pk = ?", LONG), ("hash", "pk = ?", LONG)), _reasons(HASH_SIZE, HASH_SIZE),
+                 id="partiql-oversized-key-twice"),
 ]
 
 
@@ -810,5 +844,5 @@ def test_empty_key_value(dynamodb_client, key_tables, sent, expected):
     if not cancelled:
         return
     got = [(r["Code"], r.get("Message")) for r in response["CancellationReasons"]]
-    want = [("None", None) if m is None else ("ValidationError", m) for m in detail]
+    want = [("None", None) if m is None else m if isinstance(m, tuple) else ("ValidationError", m) for m in detail]
     assert got == want
