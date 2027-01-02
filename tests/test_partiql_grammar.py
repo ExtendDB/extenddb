@@ -2267,3 +2267,14 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {NOT_IN_UPDATE}"
     )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["1 WHERE pk = 'q'", "SET a = 1 WHERE pk = 'q'", "foo bar WHERE pk = 'q'"],
+)
+def test_a_token_after_a_delete_table_is_a_syntax_error(dynamodb_client, stable, tail):
+    """Measured 2026-12-08 (#1696)."""
+    assert _message(dynamodb_client, f'DELETE FROM "{stable}" {tail}') == (
+        WF + "Unexpected token after expression"
+    )

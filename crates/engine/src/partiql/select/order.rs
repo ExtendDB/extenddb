@@ -34,6 +34,10 @@ pub(super) fn direction(order: Option<&OrderBy>, keys: KeyNames<'_>) -> Directio
     }
 }
 
+/// The refusal of an ORDER BY on a statement with no WHERE.
+pub(in crate::partiql) const ORDER_BY_WITHOUT_WHERE: &str =
+    "Must have WHERE clause in the statement when using ORDER BY clause.";
+
 /// Refuse an ORDER BY of a statement with no WHERE, then the first term of
 /// its list that is a path with steps or a name that is not a key attribute
 /// of what is read, the table's key or the index's. The service makes these
@@ -65,9 +69,7 @@ pub(super) fn check_order_by_terms(
     };
     let refuse = |message: String| Err(DynamoDbError::ValidationException(message));
     if !has_where {
-        return refuse(
-            "Must have WHERE clause in the statement when using ORDER BY clause.".to_owned(),
-        );
+        return refuse(ORDER_BY_WITHOUT_WHERE.to_owned());
     }
     for term in &order.terms {
         match term.path.as_simple() {

@@ -154,15 +154,31 @@ fn the_checks_made_before_authorization_are_known_by_their_refusal() {
          DELETE statements.",
     ] {
         assert!(
-            made_before_authorization(&validation(message), &select),
+            made_before_authorization(&validation(message), &select, Surface::Statement),
             "{message}"
         );
     }
+    // An ORDER BY with no WHERE, in a batch only.
+    let order = validation(ORDER_BY_WITHOUT_WHERE);
+    assert!(made_before_authorization(&order, &select, Surface::Batch));
+    assert!(!made_before_authorization(
+        &order,
+        &select,
+        Surface::Statement
+    ));
     // `SELECT COUNT(*)`, in its statement only.
     let count = parse("SELECT COUNT(*) FROM \"t\"").unwrap();
     let projected = "Unexpected path component at 1:8:5";
-    assert!(made_before_authorization(&validation(projected), &count));
-    assert!(!made_before_authorization(&validation(projected), &select));
+    assert!(made_before_authorization(
+        &validation(projected),
+        &count,
+        Surface::Statement
+    ));
+    assert!(!made_before_authorization(
+        &validation(projected),
+        &select,
+        Surface::Statement
+    ));
 }
 
 #[test]
@@ -181,6 +197,9 @@ fn the_checks_made_after_authorization_are_not() {
         not_found(),
         DynamoDbError::AccessDeniedException(GSI_STRONG_READ.to_owned()),
     ] {
-        assert!(!made_before_authorization(&error, &select), "{error:?}");
+        assert!(
+            !made_before_authorization(&error, &select, Surface::Statement),
+            "{error:?}"
+        );
     }
 }
