@@ -1128,7 +1128,8 @@ impl LegacyBackupReader for SqliteEngine {
                  COALESCE(t.table_arn, \
                    'arn:aws:dynamodb:' || ? || ':' || b.account_id || ':table/' || b.table_name), \
                  b.created_at, \
-                 CAST(json_extract(d.definition, '$.TableCreationDateTime') AS REAL), \
+                 CASE WHEN json_valid(d.definition) \
+                   THEN CAST(json_extract(d.definition, '$.TableCreationDateTime') AS REAL) END, \
                  t.creation_date_time \
                  FROM backups b LEFT JOIN tables t ON t.table_id = b.table_id \
                  LEFT JOIN backup_definitions d ON d.backup_arn = b.backup_arn \
@@ -4441,6 +4442,27 @@ mod restore_tests {
             );
         }
         close_file_engine(file, &path).await;
+    }
+
+    /// A backup whose definition row is not JSON is still described and
+    /// deleted, as the engine's `DeleteBackup` expects of a damaged row.
+    #[tokio::test]
+    async fn a_backup_whose_definition_is_not_json_is_still_deleted() {
+        let engine = engine().await;
+        plain_table(&engine, "src").await;
+        let backup = engine
+            .create(ACCOUNT, "src", "damaged", JobPermit::detached())
+            .await
+            .expect("backup");
+        sqlx::query("UPDATE backup_definitions SET definition = '{not json' WHERE backup_arn = ?")
+            .bind(&backup.backup_arn)
+            .execute(&engine.pool)
+            .await
+            .expect("damage");
+        let described = engine.describe(ACCOUNT, &backup.backup_arn).await;
+        assert!(described.is_ok(), "describe: {described:?}");
+        let deleted = engine.delete(ACCOUNT, &backup.backup_arn).await;
+        assert!(deleted.is_ok(), "delete: {deleted:?}");
     }
 
     /// A configured pool_size the file backend raises is logged once, with
