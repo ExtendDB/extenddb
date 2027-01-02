@@ -521,7 +521,9 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
-    crate::int32_text::truncate_int32_members(operation, body, &mut input);
+    extenddb_engine::truncate_int32_members(operation, &mut input, || {
+        crate::request_parse::member_texts_as_read(body)
+    });
     crate::request_figures::mark_capacity_figures(operation, body, &mut input);
     // The service reads an UpdateContinuousBackups body in written order and
     // answers its first member of another JSON type, or a repeated member,

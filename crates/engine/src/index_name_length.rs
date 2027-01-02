@@ -16,7 +16,9 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{QueryInput, ScanInput};
 use serde_json::Value;
 
-use crate::query_key_values::{shape_fault_first, unreadable::readable_for_shape_check};
+use crate::query_key_values::{
+    QUERY_CONDITIONS, SCAN_CONDITIONS, readable_for_shape_check, shape_fault_first,
+};
 
 const MIN: usize = 3;
 const MAX: usize = 255;
@@ -33,7 +35,12 @@ pub fn check_read_index_name(body: &Value, scan: bool) -> Result<(), DynamoDbErr
         return Ok(());
     };
     check_index_name_length(name).map_err(|length| {
-        let mut body = readable_for_shape_check(body).into_owned();
+        let conditions = if scan {
+            SCAN_CONDITIONS
+        } else {
+            QUERY_CONDITIONS
+        };
+        let mut body = readable_for_shape_check(body, conditions).into_owned();
         // The service answers a missing or null TableName with a
         // ValidationException, so it is not read as a shape fault here.
         if body.get("TableName").is_none_or(Value::is_null) {

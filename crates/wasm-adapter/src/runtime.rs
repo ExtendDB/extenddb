@@ -31,7 +31,10 @@
 //!    engine's pre-dispatch checks. The server makes the operation name check
 //!    of `parse_request` (`extenddb_engine::check_operation`) and `admit` too,
 //!    parses the body with its own parser between them, and authenticates the
-//!    caller before `admit`; this build authenticates no request.
+//!    caller before `admit`; this build authenticates no request. Then it reads
+//!    a decimal `Limit`, `Segment` or `TotalSegments` of a `Scan` or `Query`
+//!    from its written digits (`extenddb_engine::truncate_int32_members`), as
+//!    the server does after its parse.
 //! 3. It passes the request to [`extenddb_engine::dispatch`], with no backup
 //!    store and no import or export paths configured.
 //!
@@ -194,7 +197,13 @@ impl Engine {
         // between them. It authenticates before the last, and makes its other
         // checks (see the module doc) around them; this build authenticates no
         // request and makes none of those.
-        let body = extenddb_engine::parse_request(operation, body_json.as_bytes())?.admit()?;
+        let mut body = extenddb_engine::parse_request(operation, body_json.as_bytes())?.admit()?;
+        // A decimal `Limit`, `Segment` or `TotalSegments` of a Scan or Query
+        // is read from the digits as written, as the server reads it after
+        // its own parse.
+        extenddb_engine::truncate_int32_members(operation, &mut body, || {
+            serde_json::from_str(body_json).ok()
+        });
 
         let ctx = self.operation_context();
         // SearchVectors gets the body bytes too, as the server hands them: a
