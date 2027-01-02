@@ -58,11 +58,11 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
-    let input: QueryInput = match crate::read_body(body) {
+    let input: QueryInput = match crate::query_key_values::read_input(&body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;
-            return Err(crate::deserialize_error(err));
+            return Err(err);
         }
     };
 
