@@ -2388,8 +2388,8 @@ pub fn validate_key_shape_only(
 /// empty value and before the next key attribute (measured 2027-01-02). So an
 /// empty partition key comes ahead of a sort key of the wrong type or over its
 /// size, and a partition key over its size comes ahead of an empty sort key.
-/// `TransactWriteItems` reports the type of every key attribute first (see
-/// [`validate_key_shape_only`]).
+/// ExtendDB's `TransactWriteItems` checks the type of every key attribute
+/// first (see [`validate_key_shape_only`]). DynamoDB does not (#3239).
 ///
 /// # Errors
 ///
