@@ -25,8 +25,10 @@
 //!    value, nothing reads it, or the request carries no expression at all; a
 //!    Unicode decimal digit counts as the digit it stands for;
 //! 6. an empty set and a set with a duplicate member (see `validate_sets`);
-//! 7. the `Select` enum. Both enums invalid answers the
-//!    `ReturnConsumedCapacity` error alone. Beside an empty
+//! 7. the `Select` enum. Beside a `ConditionalOperator`, the size of the
+//!    values, an unused names or values map and the operator's usage and
+//!    value come first (see `conditional_operator_checks`). Both enums
+//!    invalid answers the `ReturnConsumedCapacity` error alone. Beside an empty
 //!    `FilterExpression` this check is left out: the handler refuses the
 //!    empty filter ahead of `Select` (see `defer_select_to_empty_filter`).
 //!
@@ -50,6 +52,7 @@
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ScanInput};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -79,14 +82,17 @@ use crate::query_key_values::{
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    scan_request_checks(body)
+pub fn validate_scan_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    scan_request_checks(body, limits)
         .map_err(|check| shape_fault_first::<ScanInput>(&readable_for_shape_check(body), check))
 }
 
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
-fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
@@ -121,6 +127,44 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
         return Ok(());
     }
+    // So are the checks of a ConditionalOperator; see
+    // `conditional_operator_checks`. Beside an invalid `Select` they run
+    // here, so the server answers them ahead of the IAM decision, as it
+    // answers an invalid `Select` alone.
+    if present(body, "ConditionalOperator") {
+        let select = validate_select(body);
+        if select.is_err() && !read_stops_ahead_of_operator(body) {
+            crate::conditional_operator::conditional_operator_checks(body, "ScanFilter", limits)?;
+        }
+        return select;
+    }
+    validate_select(body)
+}
+
+/// Whether the read of `body` without its `Select` and `ConditionalOperator`
+/// stops at a fault the service reports beside the enums, ahead of the
+/// operator's usage: a null or missing member or a value the read refuses
+/// that is not a set fault, such as an empty `AttributeValue` (measured
+/// 2026-12-24 and 2026-12-31, us-east-1, each request twice: `XOR` with one
+/// filter entry holding such a value beside `"Select": "BOGUS"` lists the
+/// `select` and `conditionalOperator` clauses, and `AND` with no filter and
+/// an empty value in `ExclusiveStartKey` answers the `select` clause). A
+/// member of the wrong JSON type is left to `shape_fault_first`. Any member
+/// can hold such a value, so the whole body is read; this runs only on a
+/// body the service refuses.
+fn read_stops_ahead_of_operator(body: &Value) -> bool {
+    let mut rest = body.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        fields.shift_remove("Select");
+        fields.shift_remove("ConditionalOperator");
+    }
+    crate::read_body::<ScanInput>(rest)
+        .map_err(crate::deserialize_error)
+        .is_err_and(|fault| !crate::conditional_operator::is_set_fault(&fault))
+}
+
+/// The `Select` enum check.
+fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {

@@ -47,6 +47,9 @@ pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
+mod conditional_operator;
+#[cfg(test)]
+mod conditional_operator_order_tests;
 mod create_table;
 mod decimal_digits;
 #[cfg(test)]

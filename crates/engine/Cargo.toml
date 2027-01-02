@@ -59,7 +59,11 @@ extenddb-auth = { workspace = true }
 extenddb-core = { workspace = true }
 extenddb-storage = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `Map::shift_remove`, which the legacy `ConditionalOperator` checks use to
+# take a member out of a parsed body and keep the order of the rest, needs
+# this feature, and the engine must build on its own. The transaction token
+# tests also hold members out of name order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tracing = { workspace = true }
 base64 = { workspace = true }
 uuid = { workspace = true }
@@ -106,9 +110,6 @@ tokio = { workspace = true, features = ["test-util"] }
 extenddb-storage-sqlite = { path = "../storage-sqlite", features = ["test-hooks"] }
 # Scratch directories that are removed when a test panics.
 tempfile = "3"
-# A parsed request keeps its members in the order the client wrote them, so
-# the transaction token tests can hold members out of name order.
-serde_json = { workspace = true, features = ["preserve_order"] }
 # Captures the import and export access log in the tests of its escapes, and
 # counts the fault log lines the error mappings write.
 tracing-subscriber = { workspace = true }

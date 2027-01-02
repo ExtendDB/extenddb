@@ -47,14 +47,30 @@ pub async fn handle_scan(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     // Request-time checks on the raw body, in the service's order; see `scan_request`.
-    crate::scan_request::validate_scan_request_body(&body)?;
+    crate::scan_request::validate_scan_request_body(&body, &ctx.limits)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
-    let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    // An invalid ConditionalOperator waits for its usage check below; see
+    // `conditional_operator`. Beside an invalid Select, `scan_request` has
+    // answered both above.
+    let has_cond_op = crate::query_key_values::present(&body, "ConditionalOperator");
+    let sent = crate::conditional_operator::take_invalid_conditional_operator(&mut body);
+    let input: ScanInput = match crate::read_body(body) {
+        Ok(input) => input,
+        Err(err) => {
+            return Err(crate::conditional_operator::read_fault_or_deferred::<
+                ScanInput,
+            >(
+                crate::deserialize_error(err),
+                sent,
+                "ScanFilter",
+                &ctx.limits,
+            ));
+        }
+    };
 
     // The Filter and Projection expressions and the Segment pairing checks
     // come before the existence check; index resolution, the Select checks
     // that need the index and the key checks stay after it.
-    let has_cond_op = input.conditional_operator.is_some();
 
     // Values over the size limit come next, ahead of an empty
     // FilterExpression (measured 2026-12-15).
@@ -95,6 +111,9 @@ pub async fn handle_scan(
         has_cond_op,
         input.scan_filter.as_ref().map_or(0, HashMap::len),
     )?;
+    if let Some(sent) = &sent {
+        crate::conditional_operator::conditional_operator_value(sent)?;
+    }
 
     // Parse FilterExpression or desugar legacy ScanFilter. The expression
     // form runs the service's ordered semantic walk (references, functions,
