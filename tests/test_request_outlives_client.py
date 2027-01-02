@@ -22,6 +22,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from botocore.awsrequest import AWSRequest
+from botocore.httpsession import get_cert_path
 
 from conftest import wait_for_active
 
@@ -31,10 +32,13 @@ SETTLE_S = 30.0
 
 
 def _send_and_reset(client, operation: str, body: dict) -> None:
-    """Sign ``body`` with ``client``'s signer, send it, wait until the kernel
-    has sent every byte, then reset the connection (SO_LINGER 0) without
-    reading a byte of the answer. A reset sent while bytes are still queued
-    discards them, and the server never receives the request."""
+    """Sign ``body`` with ``client``'s signer, send it to ``client``'s
+    endpoint, wait until the server has acknowledged every byte, then reset
+    the connection (SO_LINGER 0) without reading a byte of the answer. A
+    reset sent while bytes are still queued discards them, and the server
+    never receives the request. It verifies the certificate as ``client``
+    does: against the client's CA bundle, or not at all for a client made
+    with ``verify=False``."""
     url = client.meta.endpoint_url
     req = AWSRequest(
         method="POST",
@@ -62,9 +66,10 @@ def _send_and_reset(client, operation: str, body: dict) -> None:
     raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     sock = raw
     if parts.scheme == "https":
-        context = ssl.create_default_context()
+        verify = client._endpoint.http_session._verify
+        context = ssl.create_default_context(cafile=get_cert_path(verify) if verify else None)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        if host in ("127.0.0.1", "localhost"):
+        if not verify:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         sock = context.wrap_socket(raw, server_hostname=host)
