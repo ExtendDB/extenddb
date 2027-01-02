@@ -285,7 +285,8 @@ fn rows(expected: &[(&str, &str)]) -> Vec<(String, String)> {
 /// A number or a binary value that a pre-#2040 backfill indexed under a
 /// string key loses its row when a synchronous write replaces or deletes
 /// the item, and a number that becomes the string of the same text keeps
-/// exactly one row.
+/// exactly one row. An old image with a boolean or an empty string (no row)
+/// does not fail the write.
 #[tokio::test]
 async fn a_synchronous_write_removes_the_row_of_a_mistyped_key() {
     if crate::helpers::skip_without_cassandra() {
@@ -300,9 +301,18 @@ async fn a_synchronous_write_removes_the_row_of_a_mistyped_key() {
         ("BN", "AQ=="),
         ("A", "6"),
         ("Z", "zz"),
+        ("UB", "ub"),
+        ("UE", "ue"),
+        ("DB", "db"),
     ] {
         f.put(id, gsi_pk).await;
     }
+    f.rewrite_base("UB", AttributeValue::Bool(true)).await;
+    f.drop_index_row("ub", "UB").await;
+    f.rewrite_base("UE", AttributeValue::S(String::new())).await;
+    f.drop_index_row("ue", "UE").await;
+    f.rewrite_base("DB", AttributeValue::Bool(false)).await;
+    f.drop_index_row("db", "DB").await;
     f.rewrite_base("T", AttributeValue::N("5".to_owned())).await;
     f.rewrite_base("D", AttributeValue::N("7".to_owned())).await;
     f.rewrite_base("BN", AttributeValue::B(vec![1])).await;
@@ -324,12 +334,22 @@ async fn a_synchronous_write_removes_the_row_of_a_mistyped_key() {
     f.set_gsi_pk("A", "6").await;
     f.delete("D").await;
     f.delete("BN").await;
+    f.set_gsi_pk("UB", "ub2").await;
+    f.set_gsi_pk("UE", "ue2").await;
+    f.delete("DB").await;
 
     assert_eq!(
         f.index_rows().await,
-        rows(&[("5", "R"), ("6", "A"), ("t2", "T"), ("zz", "Z")]),
+        rows(&[
+            ("5", "R"),
+            ("6", "A"),
+            ("t2", "T"),
+            ("ub2", "UB"),
+            ("ue2", "UE"),
+            ("zz", "Z"),
+        ]),
         "the writes removed the rows of T (N 5), D (N 7) and BN (binary 0x01), \
-         and A (N 6 to \"6\") kept one row"
+         A (N 6 to \"6\") kept one row, and UB, UE and DB (no row) were written"
     );
 }
 

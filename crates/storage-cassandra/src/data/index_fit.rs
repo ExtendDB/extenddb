@@ -45,8 +45,7 @@ pub(crate) fn index_row_addressable(
     index_ks: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> bool {
-    item_has_index_keys(item, index_ks)
-        && composite_pk_to_text(item, index_ks).is_ok_and(|text| !text.is_empty())
+    composite_pk_to_text(item, index_ks).is_ok_and(|text| !text.is_empty())
         && all_sort_key_info(index_ks, attr_defs)
             .iter()
             .all(|&(name, sk_type)| item.get(name).is_some_and(|v| parse_sk(v, sk_type).is_ok()))
@@ -179,6 +178,7 @@ mod tests {
             "number for a string sort key"
         );
         assert!(!addr(&[("g", s("a"))]), "missing sort key");
+        assert!(!addr(&[("r", s("x"))]), "missing partition key");
     }
 
     #[test]

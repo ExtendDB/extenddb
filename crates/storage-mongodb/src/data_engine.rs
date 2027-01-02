@@ -2198,11 +2198,13 @@ impl MongoEngine {
             let idx_coll_name = data_collection_name(&index_id);
             let idx_coll = self.data_db.collection::<StoredDoc>(&idx_coll_name);
 
-            // index_entry_filter fails for an old image whose index partition
-            // key is not a string, number or binary value (a sort key of
-            // another type is left out of the filter). The insert below, the
-            // backfill and the restore write no document for such an image,
-            // so there is none to delete.
+            // index_entry_filter reads only the image. It fails when the
+            // index partition key is missing or is not a string, number or
+            // binary value, and when a number sort key has more than 34
+            // significant digits (a sort key of another type is left out of
+            // the filter). The insert below fails for the same image, and the
+            // backfill and the restore write no document for it, so there is
+            // no document to delete and the error is not one to return.
             if let Some(old) = old_item
                 && item_has_index_keys(old, &idx_key_schema)
                 && let Ok(old_filter) = index_entry_filter(
@@ -2212,8 +2214,8 @@ impl MongoEngine {
                     &key_info.attribute_definitions,
                 )
             {
-                // Propagate the error rather than swallowing it — RFC-0003
-                // §2.2 requires deleting the old entry when a write changes
+                // Propagate the error of delete_one rather than swallowing it.
+                // RFC-0003 §2.2 requires deleting the old entry when a write changes
                 // or removes a GSI key attribute, and RFC-0003 §9.1 forbids
                 // silent side-effect drops. A transient error here would
                 // leave the stale index row live under the old GSI-key
