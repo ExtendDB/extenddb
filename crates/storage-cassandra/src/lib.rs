@@ -58,6 +58,7 @@ pub mod test_hooks;
 mod tls;
 pub mod ttl_worker;
 mod update_table;
+mod update_window;
 mod warm_throughput;
 mod worker_store;
 pub mod workers;

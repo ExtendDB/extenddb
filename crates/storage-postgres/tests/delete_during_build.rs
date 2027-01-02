@@ -63,11 +63,14 @@ async fn race(s: Scratch) {
                     engine
                         .create_table(ACCOUNT, table_input(&name, false))
                         .await?;
-                    sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = $1")
-                        .bind(&name)
-                        .execute(&db)
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    sqlx::query(
+                        "UPDATE tables SET table_status = 'ACTIVE', \
+                         status_transition_at = NULL WHERE table_name = $1",
+                    )
+                    .bind(&name)
+                    .execute(&db)
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
                     engine.update_ttl(ACCOUNT, &name, "exp", true).await?;
                     let build = {
                         let (engine, name) = (engine.clone(), name.clone());

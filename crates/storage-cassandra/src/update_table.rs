@@ -16,8 +16,8 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
     changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
-    warm_throughput_record_json,
+    refuse_unless_active, refuse_update_in_window, table_class_updates,
+    warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -75,6 +75,27 @@ impl CassandraEngine {
                 (rcu, wcu)
             });
 
+        // A change is refused inside a window it reads here, with the text
+        // that names the change that opened it, ahead of the PAY_PER_REQUEST
+        // refusal below (measured 2026-12-24). The write of the `tables` row
+        // of a capacity change is conditional on the window it read, so of
+        // changes sent at the same moment one applies.
+        let transition_at: Option<i64> = row
+            .get_by_name("status_transition_at")
+            .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
+        let stored_table_class: Option<String> = row.get_by_name("table_class").ok().flatten();
+        let stored = StoredCapacity {
+            pay_per_request: stored_bm.as_deref() == Some("PAY_PER_REQUEST"),
+            units: (cur_rcu, cur_wcu),
+            table_class: stored_table_class.as_deref(),
+        };
+        let capacity_change = changes_capacity(&input, &stored);
+        if let Some(change) = self.window_change(&row).await?
+            && let Some(refusal) = refuse_update_in_window(&input, &stored, &change)
+        {
+            return Err(refusal);
+        }
+
         // No-op rejection: PROVISIONED billing with identical throughput values.
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
             && let Some(ref pt) = input.provisioned_throughput
@@ -111,24 +132,6 @@ impl CassandraEngine {
             }
         }
 
-        // A capacity change is refused inside a window it reads here, and its
-        // write of the `tables` row is conditional on the window it read, so
-        // of changes sent at the same moment one applies.
-        let transition_at: Option<i64> = row
-            .get_by_name("status_transition_at")
-            .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
-        let stored_table_class: Option<String> = row.get_by_name("table_class").ok().flatten();
-        let stored = StoredCapacity {
-            pay_per_request: stored_bm.as_deref() == Some("PAY_PER_REQUEST"),
-            units: (cur_rcu, cur_wcu),
-            table_class: stored_table_class.as_deref(),
-        };
-        let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change
-            && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
-        {
-            return Err(capacity_change_in_window(&input.table_name));
-        }
         let opens_window = enters_updating(&input, &stored);
         // Counted on the value read here. The write of the `tables` row below
         // of a request that names a TableClass is conditional on it, so of
@@ -217,15 +220,14 @@ impl CassandraEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                units_read
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
-                stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
-            );
+        if let Some(record) = TableThroughputRecord::for_request(
+            units_read
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            &stored,
+            &input,
+            updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
+        ) {
             let pt_json = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());

@@ -18,6 +18,10 @@
 //!   The table then reports `UPDATING` and the units of the change that
 //!   applied.
 //! - A `DeletionProtectionEnabled` change inside that window answers `ACTIVE`.
+//! - Inside the window of a stream enable, a `TableClass` change, and a
+//!   `TableClass` change or a billing switch on a table with GSI `gi1`, each
+//!   second request and a DeleteTable get the text that names the first
+//!   change (measured in us-east-1 on 2026-12-24 and 2026-12-31).
 //!
 //! With `control_plane_delay_seconds` at 0, the on-demand ceilings
 //! (`UpdateTableInput::on_demand_after`):
@@ -45,8 +49,8 @@ use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
 
 use extenddb_core::types::{
-    CreateTableInput, DescribeTableInput, OnDemandThroughput, TableDescription, TableStatus,
-    UpdateTableInput,
+    CreateTableInput, DeleteTableInput, DescribeTableInput, OnDemandThroughput, TableDescription,
+    TableStatus, UpdateTableInput,
 };
 
 use crate::TableEngine;
@@ -170,9 +174,152 @@ pub async fn run(
         TableStatus::Active,
         "DeletionProtectionEnabled"
     );
+    named_windows(engine, account_id, prefix, set_delay).await;
     decreases(engine, account_id, &format!("{prefix}n"), set_delay).await;
     set_delay("0").await;
     on_demand_ceilings(engine, account_id, prefix).await;
+}
+
+/// The named windows of the module doc, on tables named `<prefix>s`,
+/// `<prefix>k`, `<prefix>g` and `<prefix>h`, left at a delay of 3600.
+async fn named_windows(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    prefix: &str,
+    set_delay: SetDelay<'_>,
+) {
+    let pt5 = json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
+    let mut with_gsi = pt5.clone();
+    with_gsi["AttributeDefinitions"] = json!([{"AttributeName": "pk", "AttributeType": "S"},
+        {"AttributeName": "g", "AttributeType": "S"}]);
+    with_gsi["GlobalSecondaryIndexes"] = json!([{"IndexName": "gi1",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}]);
+    let [stream, class, switch_gsi, class_gsi] =
+        ["s", "k", "g", "h"].map(|suffix| format!("{prefix}{suffix}"));
+    set_delay("0").await;
+    for (table, members) in [
+        (&stream, &pt5),
+        (&class, &pt5),
+        (&switch_gsi, &with_gsi),
+        (&class_gsi, &with_gsi),
+    ] {
+        create(engine, account_id, table, members).await;
+    }
+    set_delay("3600").await;
+    let sia = json!({"TableClass": "STANDARD_INFREQUENT_ACCESS"});
+    for (table, first) in [
+        (
+            &stream,
+            json!({"StreamSpecification":
+            {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}}),
+        ),
+        (&class, sia.clone()),
+        (&switch_gsi, json!({"BillingMode": "PAY_PER_REQUEST"})),
+        (&class_gsi, sia.clone()),
+    ] {
+        let desc = update(engine, account_id, table, &first)
+            .await
+            .unwrap_or_else(|e| panic!("{table} {first}: {e:?}"));
+        assert_eq!(desc.table_status, TableStatus::Updating, "{table} {first}");
+    }
+    let label = describe(engine, account_id, &stream)
+        .await
+        .latest_stream_label
+        .expect("a stream label");
+    let prefix_text = "Attempt to change a resource which is still in use: ";
+    let pt6 = json!({"ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}});
+    let create_gsi = json!({"AttributeDefinitions": [{"AttributeName": "h", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": "gi2",
+        "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}}]});
+    let in_stream =
+        |what: &str| format!("{what} Table: {stream} Stream: {label} Operation: ENABLE");
+    let in_class = |what: &str| {
+        format!(
+            "{what} when a table class update is in progress. Table: {class} \
+             TableClassUpdateInProgress: STANDARD_INFREQUENT_ACCESS"
+        )
+    };
+    let busy = |table: &str| format!("Index is being updated.  Table: {table} Index: gi1");
+    let rows = [
+        (
+            &stream,
+            pt6.clone(),
+            in_stream("Can't change table IOPS when stream status is being updated."),
+        ),
+        (
+            &stream,
+            sia.clone(),
+            in_stream("Can't update table class when stream status is being updated."),
+        ),
+        (
+            &stream,
+            json!({"StreamSpecification": {"StreamEnabled": false}}),
+            in_stream("A stream status change is currently in progress."),
+        ),
+        (
+            &stream,
+            create_gsi.clone(),
+            in_stream("Can't create or delete an index when stream status is being updated."),
+        ),
+        (&class, pt6.clone(), in_class("Can't change table IOPS")),
+        (
+            &class,
+            json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}}),
+            in_class("Can't change stream status"),
+        ),
+        (
+            &class,
+            create_gsi.clone(),
+            in_class("Can't create or delete an index"),
+        ),
+        (
+            &switch_gsi,
+            json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gi1"}}]}),
+            busy(&switch_gsi),
+        ),
+        (
+            &class_gsi,
+            json!({"GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "gi1",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}}}]}),
+            busy(&class_gsi),
+        ),
+    ];
+    for (table, members, want) in rows {
+        match update(engine, account_id, table, &members).await {
+            Err(StorageError::IndexesInUse(m)) => {
+                assert_eq!(m, format!("{prefix_text}{want}"), "{table} {members}");
+            }
+            other => panic!("{table} {members}: {other:?}"),
+        }
+    }
+    let in_indexes = "Cannot delete table while indexes are being created, updated, or deleted.";
+    for (table, want) in [
+        (
+            &stream,
+            "Cannot delete table while stream is being enabled/disabled.".to_owned(),
+        ),
+        (
+            &class,
+            format!("Table: {class} is in the process of being updated."),
+        ),
+        (&switch_gsi, in_indexes.to_owned()),
+        (&class_gsi, in_indexes.to_owned()),
+    ] {
+        let input = DeleteTableInput {
+            table_name: table.clone(),
+        };
+        match engine.delete_table(account_id, input).await {
+            Err(StorageError::IndexesInUse(m)) => {
+                assert_eq!(m, format!("{prefix_text}{want}"), "DeleteTable {table}");
+            }
+            other => panic!("DeleteTable {table}: {other:?}"),
+        }
+    }
 }
 
 /// The on-demand checks of the module doc, on tables named `<prefix>o` and
@@ -363,7 +510,9 @@ fn request(table: &str, members: &Value) -> Value {
 async fn create(engine: &dyn TableEngine, account_id: &str, table: &str, members: &Value) {
     let mut body = request(table, members);
     body["KeySchema"] = json!([{"AttributeName": "pk", "KeyType": "HASH"}]);
-    body["AttributeDefinitions"] = json!([{"AttributeName": "pk", "AttributeType": "S"}]);
+    if body.get("AttributeDefinitions").is_none() {
+        body["AttributeDefinitions"] = json!([{"AttributeName": "pk", "AttributeType": "S"}]);
+    }
     let input: CreateTableInput = serde_json::from_value(body).expect("CreateTable input");
     engine
         .create_table(account_id, input)

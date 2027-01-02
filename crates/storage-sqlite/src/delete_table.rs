@@ -66,6 +66,14 @@ impl SqliteEngine {
         // still caught: the check and the writes are atomic against a
         // concurrent UpdateTable.
         Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
+        // Inside the window of an UpdateTable change, ahead of deletion
+        // protection (measured 2026-12-24).
+        if let Some(change) = Self::window_change(&mut tx, &row.table_id).await? {
+            return Err(extenddb_storage::util::refuse_delete_in_window(
+                &input.table_name,
+                &change,
+            ));
+        }
         if row.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(row.table_arn.clone()));
         }

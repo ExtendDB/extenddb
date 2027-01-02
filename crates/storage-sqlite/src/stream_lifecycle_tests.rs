@@ -47,13 +47,17 @@ async fn create(engine: &SqliteEngine, name: &str, stream: bool) {
     activate(engine, name).await;
 }
 
-/// Finish the control-plane transition the worker would run.
+/// Finish the control-plane transition the worker would run, and the
+/// `UPDATING` window of a change.
 async fn activate(engine: &SqliteEngine, name: &str) {
-    sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = ?")
-        .bind(name)
-        .execute(&engine.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+         WHERE table_name = ?",
+    )
+    .bind(name)
+    .execute(&engine.pool)
+    .await
+    .unwrap();
 }
 
 async fn set_stream(
@@ -350,6 +354,7 @@ async fn a_stream_from_before_labelled_shard_ids_closes_and_is_replaced() {
             .iter()
             .all(|s| s.sequence_number_range.ending_sequence_number.is_some())
     );
+    activate(&engine, "legacy").await;
     let re = set_stream(
         &engine,
         "legacy",

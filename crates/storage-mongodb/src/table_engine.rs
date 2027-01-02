@@ -21,8 +21,8 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
     changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
-    table_class_updates, table_throughput_description,
+    index_arn, merge_attribute_definitions, refuse_update_in_window, reported_status, sk_info,
+    stream_arn, table_arn, table_class_updates, table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -716,6 +716,24 @@ impl MongoEngine {
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
+        // Inside the window of an UpdateTable change ahead of deletion
+        // protection (measured 2026-12-24).
+        let table_filter =
+            doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } };
+        let table_doc = self
+            .catalog_db
+            .collection::<Document>("tables")
+            .find_one(table_filter)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if let Some(table_doc) = table_doc
+            && let Some(change) = self.window_change(&table_doc).await?
+        {
+            return Err(extenddb_storage::util::refuse_delete_in_window(
+                &input.table_name,
+                &change,
+            ));
+        }
         // Check deletion protection
         if desc.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(input.table_name.clone()));
@@ -1013,8 +1031,12 @@ impl MongoEngine {
         };
         let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
         let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
-            return Err(capacity_change_in_window(&input.table_name));
+        // Refused with the text that names the change that opened the window
+        // (measured 2026-12-24).
+        if let Some(change) = self.window_change(&table_doc).await?
+            && let Some(refusal) = refuse_update_in_window(&input, &stored, &change)
+        {
+            return Err(refusal);
         }
         // A request that sets units writes only over the units it read, so of
         // decreases sent at the same moment with no window (a delay of 0) each
@@ -1156,15 +1178,17 @@ impl MongoEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                table_doc
-                    .get("provisioned_throughput")
-                    .and_then(|b| bson::from_bson(b.clone()).ok()),
-                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
-            );
+        // A switch to PAY_PER_REQUEST clears the stored units, so its window
+        // stamp carries none.
+        if let Some(record) = TableThroughputRecord::for_request(
+            table_doc
+                .get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok())
+                .filter(|_| !clear_provisioned_throughput),
+            &stored,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        ) {
             let pt_bson =
                 bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);

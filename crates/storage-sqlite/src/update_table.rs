@@ -20,8 +20,8 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
-    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    effective_attribute_definitions, enters_updating, refuse_unless_active,
+    refuse_update_in_window, table_class_updates, warm_throughput_record_for_create,
     warm_throughput_record_json,
 };
 
@@ -232,6 +232,28 @@ impl SqliteEngine {
             }
         }
 
+        // The description parses the same value. A value it cannot parse
+        // stops the request here, before any write.
+        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
+            .as_deref()
+            .map(|s| crate::table_helpers::parse_json(s, "provisioned_throughput"))
+            .transpose()?;
+        // Decided under the write lock, so of changes sent at the same moment
+        // the first opens the window and the others are refused, with the
+        // text that names the first. The service answers this ahead of the
+        // PAY_PER_REQUEST refusal below (measured 2026-12-24).
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
+            table_class: stored_table_class.as_deref(),
+        };
+        if let Some(change) = Self::window_change(&mut tx, &table_id).await?
+            && let Some(refusal) = refuse_update_in_window(&input, &stored, &change)
+        {
+            return Err(refusal);
+        }
+
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode when
         // the request changes it, otherwise the table's current mode. Real
@@ -251,13 +273,6 @@ impl SqliteEngine {
                 ));
             }
         }
-
-        // The description parses the same value. A value it cannot parse
-        // stops the request here, before any write.
-        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
-            .as_deref()
-            .map(|s| crate::table_helpers::parse_json(s, "provisioned_throughput"))
-            .transpose()?;
 
         // No-op rejection: same PROVISIONED throughput.
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
@@ -285,19 +300,8 @@ impl SqliteEngine {
             }
         }
 
-        // Decided under the write lock, so of capacity changes sent at the
-        // same moment the first opens the window and the others are refused.
-        let stored = StoredCapacity {
-            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: stored_throughput
-                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
-            table_class: stored_table_class.as_deref(),
-        };
         let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
             .is_some_and(|at| at > time::OffsetDateTime::now_utc());
-        if in_window && changes_capacity(&input, &stored) {
-            return Err(capacity_change_in_window(&input.table_name));
-        }
         // Counted under the write lock, so of class changes sent at the same
         // moment no more than the limit apply.
         let class_updates = if input.table_class.is_some() {
@@ -382,13 +386,12 @@ impl SqliteEngine {
             };
             update_col(&mut tx, account_id, &input.table_name, "billing_mode", s).await?;
         }
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                stored_throughput,
-                stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.as_deref().map(timestamp_epoch_seconds),
-            );
+        if let Some(record) = TableThroughputRecord::for_request(
+            stored_throughput,
+            &stored,
+            &input,
+            updating_until.as_deref().map(timestamp_epoch_seconds),
+        ) {
             let j = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             update_col(
@@ -1712,10 +1715,13 @@ mod reconciler_tests {
             .create_table_impl(account, input, false)
             .await
             .expect("create table");
-        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = 't'")
-            .execute(&engine.pool)
-            .await
-            .expect("activate the table");
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+             WHERE table_name = 't'",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("activate the table");
         let stale = engine.table_key_info(account, "t").await.expect("key info");
 
         let update: extenddb_core::types::UpdateTableInput = serde_json::from_value(json!({
@@ -1809,10 +1815,13 @@ mod reconciler_tests {
             .create_table_impl(account, input, false)
             .await
             .expect("create table");
-        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_name = 't'")
-            .execute(&engine.pool)
-            .await
-            .expect("activate the table");
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+             WHERE table_name = 't'",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("activate the table");
         let (table_id,): (String,) =
             sqlx::query_as("SELECT table_id FROM tables WHERE table_name = 't'")
                 .fetch_one(&engine.pool)

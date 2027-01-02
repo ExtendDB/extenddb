@@ -10,9 +10,12 @@
 //! and a reader that knows only the two capacity members ignores the others.
 
 use extenddb_core::types::{
-    ProvisionedThroughput, ProvisionedThroughputDescription, epoch_seconds_now,
+    BillingMode, ProvisionedThroughput, ProvisionedThroughputDescription, UpdateTableInput,
+    epoch_seconds_now,
 };
 use serde::{Deserialize, Serialize};
+
+use super::{StoredCapacity, changes_capacity};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableThroughputRecord {
@@ -34,6 +37,23 @@ pub struct TableThroughputRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub reported_until: Option<f64>,
+    /// The end of the `UPDATING` window that the request which stored this
+    /// record opened, the value it wrote to `status_transition_at`. It names
+    /// a capacity change as the change that opened the window (#1091).
+    #[serde(
+        rename = "WindowUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_until: Option<f64>,
+    /// The change that opened that window. Absent with `window_until` set is
+    /// a units change.
+    #[serde(
+        rename = "WindowCause",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_cause: Option<WindowCause>,
     /// Epoch seconds of the last UpdateTable that lowered a unit.
     #[serde(
         rename = "LastDecreaseDateTime",
@@ -55,6 +75,41 @@ pub struct TableThroughputRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub decrease_counted_from: Option<f64>,
+}
+
+/// The change that opened a table's `UPDATING` window, stored with its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowCause {
+    Units,
+    BillingMode,
+    TableClass,
+    Stream,
+}
+
+impl WindowCause {
+    /// The change of an UpdateTable `input` on a table stored as `stored`
+    /// that opens its window: a billing switch, then a units change, then a
+    /// class change, then a stream change. The service's choice between two
+    /// such members of one request is not measured.
+    #[must_use]
+    pub fn of(input: &UpdateTableInput, stored: &StoredCapacity<'_>) -> Option<Self> {
+        let switches = input
+            .billing_mode
+            .is_some_and(|mode| (mode == BillingMode::PayPerRequest) != stored.pay_per_request);
+        if switches {
+            Some(Self::BillingMode)
+        } else if changes_capacity(input, stored) {
+            Some(Self::Units)
+        } else if input
+            .table_class
+            .as_deref()
+            .is_some_and(|class| class != stored.table_class.unwrap_or("STANDARD"))
+        {
+            Some(Self::TableClass)
+        } else {
+            input.stream_specification.as_ref().map(|_| Self::Stream)
+        }
+    }
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -149,11 +204,41 @@ impl TableThroughputRecord {
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
+            window_until: updating_until,
+            window_cause: None,
             last_decrease_date_time,
             decreases_today,
             decreases_day,
             decrease_counted_from,
         }
+    }
+
+    /// The record an UpdateTable `input` writes over `stored` on a table
+    /// stored as `capacity`, or `None` when it writes none. `updating_until`
+    /// is the end of the window the request opens. A request that opens a
+    /// window stores its end and its cause here, also when it sets no units,
+    /// so the window is named by what opened it (#1091). Readers of the
+    /// column ignore both members, so this needs no catalog migration.
+    #[must_use]
+    pub fn for_request(
+        stored: Option<Self>,
+        capacity: &StoredCapacity<'_>,
+        input: &UpdateTableInput,
+        updating_until: Option<f64>,
+    ) -> Option<Self> {
+        let cause = updating_until.and_then(|_| WindowCause::of(input, capacity));
+        let record = match &input.provisioned_throughput {
+            Some(pt) => Self::for_update(stored, !capacity.pay_per_request, pt, updating_until),
+            None if cause.is_some() => Self {
+                window_until: updating_until,
+                ..stored.unwrap_or_default()
+            },
+            None => return None,
+        };
+        Some(Self {
+            window_cause: cause,
+            ..record
+        })
     }
 
     /// The `ProvisionedThroughput` a description of the table reports at
