@@ -202,12 +202,13 @@ pub struct BackupTableDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub stream_specification: Option<StreamSpecification>,
-    /// The source table's `CreationDateTime` at CreateBackup, as
-    /// DescribeTable reported it, which DescribeBackup reports as
+    /// The source table's `CreationDateTime` at `CreateBackup`, as
+    /// `DescribeTable` reported it, which `DescribeBackup` reports as
     /// `SourceTableDetails.TableCreationDateTime` after the table is deleted
-    /// too. For DescribeBackup only. Written by the SQLite backend, whose
-    /// backup row has no column for it; absent in definitions written before
-    /// this field and in the other backends', which keep the time elsewhere.
+    /// too. For `DescribeBackup` only. Written by `extenddb-storage-sqlite`,
+    /// whose backup row has no column for it; absent in definitions written
+    /// before this field and in the other backends', which keep the time
+    /// elsewhere.
     #[serde(
         rename = "TableCreationDateTime",
         default,

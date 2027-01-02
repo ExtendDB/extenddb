@@ -5,8 +5,8 @@
 //!
 //! A backup snapshots every item's `item_data` into `backup_items` and the
 //! table's definition (secondary indexes, billing mode and throughput, table
-//! class, encryption, and for DescribeBackup only TTL and stream settings and
-//! the table's creation time) into `backup_definitions`.
+//! class, encryption, and for `DescribeBackup` only TTL and stream settings
+//! and the table's creation time) into `backup_definitions`.
 //!
 //! RestoreTableFromBackup receives the target's `CreateTableInput` already
 //! resolved and validated by the engine. It creates the target CREATING and
@@ -257,9 +257,9 @@ fn parse_json<T: serde::de::DeserializeOwned>(s: &str, what: &str) -> Result<T, 
 }
 
 /// `SourceTableDetails.TableCreationDateTime` of a backup: the table's
-/// `CreationDateTime` as DescribeTable reported it at CreateBackup, which the
-/// definition records (`recorded`) and which DynamoDB keeps after the table
-/// is deleted. A backup whose definition does not record it, one taken by an
+/// `CreationDateTime` as `DescribeTable` reported it at `CreateBackup`, which
+/// the definition records (`recorded`) and which `DynamoDB` keeps after the
+/// table is deleted. A backup whose definition does not record it, one taken by an
 /// earlier release, reports the time of the table's row (`table_row`) while
 /// the table exists, and the backup's own creation time once it is gone.
 fn source_table_creation(recorded: Option<f64>, table_row: Option<&str>, backup: f64) -> f64 {
@@ -4344,9 +4344,9 @@ mod restore_tests {
         }
     }
 
-    /// DescribeBackup and the restore source report the backed-up table's
-    /// CreationDateTime as DescribeTable reports it, and keep it once the
-    /// table is deleted, as DynamoDB does (measured in us-east-1 on
+    /// `DescribeBackup` and the restore source report the backed-up table's
+    /// `CreationDateTime` as `DescribeTable` reports it, and keep it once the
+    /// table is deleted, as `DynamoDB` does (measured in us-east-1 on
     /// 2027-01-02). A backup whose definition does not record it, as an
     /// earlier release's does not, reports the table's row while the table
     /// exists and its own creation time after. On both create paths: the
@@ -4384,7 +4384,10 @@ mod restore_tests {
                 .await
                 .expect("describe table");
             let table_time = table.creation_date_time.expect("creation time");
-            assert_eq!(table_time, 1_794_650_400.0);
+            assert!(
+                (table_time - 1_794_650_400.0).abs() < f64::EPSILON,
+                "{table_time}"
+            );
             let recorded = engine
                 .create(ACCOUNT, "src", "recorded", JobPermit::detached())
                 .await

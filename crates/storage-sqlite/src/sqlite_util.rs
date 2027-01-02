@@ -184,7 +184,7 @@ pub(crate) fn timestamp_epoch_seconds(s: &str) -> f64 {
     })
 }
 
-/// A table's `CreationDateTime` as DescribeTable reports it, from the stored
+/// A table's `CreationDateTime` as `DescribeTable` reports it, from the stored
 /// `tables.creation_date_time`: whole epoch seconds; 0 if it does not parse.
 #[allow(clippy::cast_precision_loss)] // epoch seconds fit f64's mantissa
 pub(crate) fn table_creation_epoch_seconds(s: &str) -> f64 {
