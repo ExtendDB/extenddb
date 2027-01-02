@@ -167,7 +167,7 @@ pub fn item_to_document(
 ///
 /// Shared between base tables (`sk_s`/`sk_n`/`sk_b`) and index documents
 /// carrying the base table's sort key (`base_sk_s`/`base_sk_n`/`base_sk_b`).
-fn insert_typed_sk(
+pub(crate) fn insert_typed_sk(
     doc: &mut Document,
     field: &str,
     sk_type: ScalarAttributeType,
