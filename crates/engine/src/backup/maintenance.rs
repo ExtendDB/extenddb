@@ -1480,8 +1480,9 @@ mod tests {
     /// confirmation with the beat in flight, after it the new confirmation.
     /// Read under two locks, the beat's end can fall between the two reads
     /// (the old confirmation, then no beat in flight), which reads lost.
-    /// The reader reads until ten beats ended, not for a fixed time, so a
-    /// hold of the test process does not cut the count. The period is
+    /// The reader reads until thirty beats ended after its own start, not
+    /// for a fixed time, so a hold of the test process or a late start of
+    /// the reader's thread does not cut the count. The period is
     /// 200 ms: a hold that falls between a confirmation and the next
     /// beat's start and outlasts 1.1 periods makes that beat late, and the
     /// claim then reads lost, as the type's doc says for a process stopped
@@ -1501,15 +1502,15 @@ mod tests {
         while beats.load(std::sync::atomic::Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let first = beats.load(std::sync::atomic::Ordering::SeqCst);
         let reader = Arc::clone(&held);
         tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(30);
+            let first = beats.load(std::sync::atomic::Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(60);
             let mut reads = 0_u64;
-            while beats.load(std::sync::atomic::Ordering::SeqCst) - first < 10 {
+            while beats.load(std::sync::atomic::Ordering::SeqCst) - first < 30 {
                 if std::time::Instant::now() >= until {
                     return Err(format!(
-                        "fewer than ten beats ended in 30 s of {reads} reads"
+                        "fewer than thirty beats ended in 60 s of {reads} reads"
                     ));
                 }
                 if let Some(reason) = reader.lost() {
