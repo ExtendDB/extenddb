@@ -63,8 +63,9 @@ pub(crate) async fn transact_get(
     // resolution and the key's numbers (top-level ValidationException), then
     // table lookup (ResourceNotFoundException), then key schema and key size
     // (TransactionCanceledException with a ValidationError reason on the
-    // first offending item and None on every other), then duplicate keys
-    // (top-level ValidationException).
+    // first offending item and None on every other; an empty key value is a
+    // top-level ValidationException), then duplicate keys (top-level
+    // ValidationException).
     // Measured against DynamoDB for #108.
     let mut projections: Vec<Option<Projection>> = Vec::with_capacity(input.transact_items.len());
     let mut key_path_roots: Vec<Vec<String>> = Vec::with_capacity(input.transact_items.len());
@@ -120,27 +121,36 @@ pub(crate) async fn transact_get(
     // limit cancels the transaction with a ValidationError reason on the FIRST
     // offending item and None on every other, even when several keys fail
     // (measured 2026-10-14: items 1 and 3 mistyped report
-    // [ValidationError, None, None]).
-    let first_offender = input
-        .transact_items
-        .iter()
-        .zip(key_infos.iter())
-        .enumerate()
-        .find_map(|(i, (tgi, ki))| {
-            validation::validate_batch_key_only(
-                &tgi.get.key,
+    // [ValidationError, None, None]). An empty key value is a top-level
+    // ValidationException at its item's turn (measured 2027-01-02). The
+    // service cancels the PartiQL form's read for it with another reason, so
+    // that form, which passes a `select` entry per member, keeps it as the
+    // item's reason.
+    let mut first_offender = None;
+    for (i, (tgi, ki)) in input.transact_items.iter().zip(&key_infos).enumerate() {
+        let key = &tgi.get.key;
+        let key_check = if select.is_empty() {
+            validation::validate_transact_get_key(
+                key,
                 &ki.key_schema,
                 &ki.attribute_definitions,
-            )
-            .and_then(|()| {
-                validation::validate_key_size_limits(&tgi.get.key, &ki.key_schema, &ctx.limits)
-            })
-            // A projection path into a key attribute comes after the key
-            // checks of its item (measured 2026-12-12).
-            .and_then(|()| refuse_read_path_into_key(&key_path_roots[i], ki, false))
-            .err()
-            .map(|e| (i, e))
-        });
+                &ctx.limits,
+            )?
+        } else {
+            validation::validate_batch_key_only(key, &ki.key_schema, &ki.attribute_definitions)
+                .and_then(|()| {
+                    validation::validate_key_size_limits(key, &ki.key_schema, &ctx.limits)
+                })
+        };
+        // A projection path into a key attribute comes after the key
+        // checks of its item (measured 2026-12-12).
+        if let Err(err) =
+            key_check.and_then(|()| refuse_read_path_into_key(&key_path_roots[i], ki, false))
+        {
+            first_offender = Some((i, err));
+            break;
+        }
+    }
     if let Some((index, err)) = first_offender {
         let reasons: Vec<CancellationReason> = (0..input.transact_items.len())
             .map(|i| {
