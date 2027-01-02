@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Deserialize)]
@@ -38,17 +38,28 @@ pub async fn create_group(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-    axum::Json(body): axum::Json<CreateGroupRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: CreateGroupRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
-    if !super::is_valid_iam_name(&body.group_name) {
+    if !super::is_valid_path_name(&body.group_name) {
         return op_err_to_response(OpError::Validation(
-            "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 
@@ -157,13 +168,24 @@ pub async fn add_member(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, group_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<AddMemberRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: AddMemberRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     match state
         .catalog_store

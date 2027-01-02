@@ -168,6 +168,19 @@ fn generate_sequence_number(clock: &mut HybridClock) -> String {
 - **No coordination:** Each node maintains independent in-memory state
 - **Future-ready:** HLC pattern supports PITR and replication use cases
 
+Update (#660): a write takes its number before the batch that stores its record, so a write with a higher number can store first. Each server keeps, per shard, the numbers it took whose batches have not returned. GetRecords on that server returns no record at or above the lowest of them. When the shard has none, it returns no record at or above a number taken when the call starts. A later call returns those records in sequence order. The state is in memory and per server, like the clock itself, so it covers the server's own writes and not another server's.
+
+The batch of a request write runs in a task that owns the number, so a client that disconnects during the batch does not release it. The TTL sweep saves the number of a REMOVE record in its queue row, and a later attempt stores the record at that number. After an attempt stops, the server keeps that number held until an attempt on this server stores the record or aborts the work, or 1,800 s (twice the sweep lease) after its last attempt.
+
+Limits:
+
+- A batch that Cassandra applies from its batchlog after the write saw a timeout can store a record below a reader that has passed its number.
+- A TTL retry that runs after the hold ends, 1,800 s after this server's last attempt or after a restart, can store the REMOVE record below a reader that passed its number.
+- When another server runs the retry of a stopped TTL attempt, GetRecords on this server returns no record of that shard above the kept number for up to 1,800 s after this server's last attempt.
+- When a TTL claim LWT fails with a timeout after Paxos commits it, the attempt returns an error before it keeps the saved REMOVE number. Nothing holds the number until a retry keeps it, so the retry can store the record below a reader that passed the number.
+- A server whose clock leads another server's holds that server's readers back by the skew.
+- A LATEST iterator, or an AT_TIMESTAMP iterator past the newest record, starts after the newest stored record, so it does not return a record held below that point (#1686).
+
 ### Shard Assignment
 
 **Fixed 4 shards per stream** (matches PostgreSQL and DynamoDB behavior):
@@ -190,7 +203,7 @@ fn assign_shard(partition_key: &str, table_id: &str) -> String {
 - CRC32 provides stable, deterministic hashing
 - Same partition key always routes to same shard (consistent)
 - Good distribution across shards
-- Uses `table_id` (UUID), not `table_name` — prevents shard ID collision if a table is deleted and recreated with the same name (criterion 8.2)
+- Uses `table_id` (UUID), not `table_name`: prevents shard ID collision if a table is deleted and recreated with the same name (criterion 8.2)
 - Matches PostgreSQL implementation
 
 ### Atomic Stream + Data Writes
@@ -283,7 +296,7 @@ For `StreamViewType` of `OLD_IMAGE` or `NEW_AND_OLD_IMAGES`:
 
 ### OLD_IMAGE Capture
 
-For `StreamViewType` of `OLD_IMAGE` or `NEW_AND_OLD_IMAGES`, the pre-mutation item state is required. This is already guaranteed: index maintenance requires a pre-image read on every write path that can affect indexed attributes. Stream record capture piggybacks on this existing read — no additional round-trip is needed in the common case.
+For `StreamViewType` of `OLD_IMAGE` or `NEW_AND_OLD_IMAGES`, the pre-mutation item state is required. This is already guaranteed: index maintenance requires a pre-image read on every write path that can affect indexed attributes. Stream record capture piggybacks on this existing read; no additional round-trip is needed in the common case.
 
 ### Stream APIs
 
@@ -451,19 +464,19 @@ This refactoring should be done **as part of the Cassandra streams implementatio
 
 ## Resolved Questions
 
-1. **Node ID assignment strategy:** Derived as `crc32(format!("{}:{}", hostname, port)) % 9999 + 1`. Hostname alone is insufficient — multiple instances on the same host listening on different ports must have distinct node IDs. Hostname + port is stable across restarts, requires no configuration, and works correctly in containerized environments where the hostname is a pod/container ID and the port is the service binding. Hash collision (two instances mapping to the same node ID) is not a correctness problem — it only creates a theoretical ordering ambiguity that requires matching timestamp + counter on the same shard simultaneously.
+1. **Node ID assignment strategy:** Derived as `crc32(format!("{}:{}", hostname, port)) % 9999 + 1`. Hostname alone is insufficient: multiple instances on the same host listening on different ports must have distinct node IDs. Hostname + port is stable across restarts, requires no configuration, and works correctly in containerized environments where the hostname is a pod/container ID and the port is the service binding. Hash collision (two instances mapping to the same node ID) is not a correctness problem; it only creates a theoretical ordering ambiguity that requires matching timestamp + counter on the same shard simultaneously.
 
 2. **HLC state persistence:** Not needed. On restart, `now_ms` will always be greater than any previously generated timestamp (restarts take at least 1ms). Clock-going-backwards is handled by clamping to `last_timestamp_ms` and incrementing the counter, with a WARN log.
 
-3. **TTL configuration:** Global setting (`stream_retention_hours`, default 30). Per-stream configuration adds complexity with no practical benefit — DynamoDB itself uses a fixed 24-hour retention.
+3. **TTL configuration:** Global setting (`stream_retention_hours`, default 30). Per-stream configuration adds complexity with no practical benefit; DynamoDB itself uses a fixed 24-hour retention.
 
-4. **Clock skew handling:** Log a WARN if `now_ms < last_timestamp_ms`. Clamp to `last_timestamp_ms` and increment counter. No hard error — the sequence remains valid and ordered.
+4. **Clock skew handling:** Log a WARN if `now_ms < last_timestamp_ms`. Clamp to `last_timestamp_ms` and increment counter. No hard error: the sequence remains valid and ordered.
 
 ## References
 
 - [DynamoDB Streams Documentation](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html)
 - [DynamoDB Streams API Reference](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Operations_Amazon_DynamoDB_Streams.html)
-- [PostgreSQL Reference Implementation](../../extenddb/crates/storage-postgres/src/stream_engine.rs)
+- [PostgreSQL Reference Implementation](https://github.com/ExtendDB/extenddb/blob/main/crates/storage-postgres/src/stream_engine.rs)
 - [Hybrid Logical Clocks Paper](https://cse.buffalo.edu/tech-reports/2014-04.pdf) (Kulkarni et al.)
 
 ---

@@ -14,28 +14,33 @@ the alphabet reads as all bits set, so Y=Q= is the bytes FF F4, and the
 groups ahead of it must hold base64 characters only. A last character with
 bits past the last byte is invalid, and any other value gets no message.
 An item and an expression attribute value may leave the "=" padding out or
-cut it short; a PartiQL parameter may not. Every answer below was measured
-against the service in us-east-1 on 2026-11-20, 2026-11-21 and 2026-11-25,
-each request twice. The table does not exist, so a value the service reads
-gets ResourceNotFoundException. On 2026-11-21 each value with "=" or another
-byte inside, or with more "=" at the end than the padding, went out as
-PutItem both to this missing table and to a table that exists. Each got
-the same answer from both, apart from ResourceNotFoundException for a value
-the service reads. boto3 encodes a binary value itself, so the bodies go
-out as written.
+cut it short; a PartiQL parameter may not. Y=Q= beside a B value without
+its padding, such as AA, gets the length text of AA. The doc of
+read_request in crates/core/src/types/attribute_value.rs gives how
+ExtendDB reads a request and where the service answers otherwise. Every
+answer below was measured against the service in us-east-1 on 2026-11-20,
+2026-11-21, 2026-11-25, 2026-12-13, 2026-12-15 and 2026-12-16, each
+request twice. The table does not exist, so a value the service reads gets
+ResourceNotFoundException. On 2026-11-21 each
+value with "=" or another byte inside, or with more "=" at the end than the
+padding, went out as PutItem both to this missing table and to a table
+that exists. Each got the same answer from both, apart from
+ResourceNotFoundException for a value the service reads. boto3 encodes a
+binary value itself, so the bodies go out as written.
 
 Dual-target: runs against the service and against extenddb with the same
-assertions, except the last test, which runs against extenddb only.
+assertions.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import uuid
 
 import pytest
 
-from conftest import _is_real_dynamodb
+from conftest import scoped_table
 from raw_signed_request import client_post
 
 MISSING = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
@@ -67,9 +72,27 @@ def query(value: dict, **extra) -> tuple[str, str, dict]:
     return f"Query {json.dumps(value)} {json.dumps(extra)}", "Query", body
 
 
+def update(value: dict) -> tuple[str, str, dict]:
+    body = {"TableName": MISSING, "Key": {"pk": {"S": "k"}}, "UpdateExpression": "SET x = :c",
+            "ExpressionAttributeValues": {":c": value}}
+    return f"UpdateItem {json.dumps(value)}", "UpdateItem", body
+
+
 def statement(value: dict) -> tuple[str, str, dict]:
     body = {"Statement": f'SELECT * FROM "{MISSING}" WHERE pk = ?', "Parameters": [value]}
     return f"ExecuteStatement {json.dumps(value)}", "ExecuteStatement", body
+
+
+def request(label: str, operation: str, **members) -> tuple[str, str, dict]:
+    """A request on the missing table with its members in the order given."""
+    return f"{operation} {label}", operation, {"TableName": MISSING, **members}
+
+
+YQ = {"B": "Y=Q="}
+AA = {"B": "AA"}
+KEY = {"pk": {"S": "k"}}
+SK_YQ = {"pk": {"S": "k"}, "sk": YQ}
+FILTER_AA = {"c": {"ComparisonOperator": "EQ", "AttributeValueList": [AA]}}
 
 
 # (request, the service's error code and message, None for no message).
@@ -83,6 +106,10 @@ ROWS = [
     (put({"B": "YWJjZA="}), NOT_FOUND),
     (put({"B": "YWJ"}), length(3)),
     (query({"B": "YQ"}), NOT_FOUND),
+    # Measured 2026-12-13: an UpdateItem value without its padding, in an M
+    # and in a BS.
+    (update({"M": {"y": {"B": "YQ"}}}), NOT_FOUND),
+    (update({"BS": ["YQ"]}), NOT_FOUND),
     (statement({"B": "YQ"}), length(2)),
     (put({"B": "a"}), SHORT),
     (put({"B": "Y"}), SHORT),
@@ -244,6 +271,10 @@ ROWS = [
     (put({"B": "Y\tQ="}), NO_MESSAGE),
     (put({"B": "Y\nQ="}), NO_MESSAGE),
     (put({"B": "Y\u00e9="}), NO_MESSAGE),
+    # Measured 2026-12-15 and 2026-12-16: the groups ahead of the last are
+    # read ahead of the last character check.
+    (put({"B": "!!!!YR=="}), NO_MESSAGE),
+    (put({"B": "YW-jYQ,="}), NO_MESSAGE),
     # Measured 2026-11-21: more "=" at the end than the padding.
     (put({"B": "YQ======"}), NO_MESSAGE),
     (put({"B": "========"}), NO_MESSAGE),
@@ -254,8 +285,73 @@ ROWS = [
     (put({"B": "YQ====="}), length(7)),
 ]
 
+# A B value without its padding beside a value that UNPADDED refuses, such
+# as Y=Q= (see read_request in crates/core/src/types/attribute_value.rs).
+# Measured 2026-12-15 and 2026-12-16. Each label gives the order of the
+# values in the body. The first five rows are the requests of the review of
+# #1355. The last two rows hold only one kind of value and are read.
+SPLIT_ROWS = [
+    (request("x Y=Q=, y AA", "PutItem", Item={**KEY, "x": YQ, "y": AA}), length(2)),
+    (request("BS [Y=Q=, AA]", "PutItem", Item={**KEY, "s": {"BS": ["Y=Q=", "AA"]}}), length(2)),
+    (request(":a Y=Q=, :b YQ=", "UpdateItem", Key=KEY, UpdateExpression="SET a = :a, b = :b",
+             ExpressionAttributeValues={":a": YQ, ":b": {"B": "YQ="}}), length(3)),
+    (request("BS [AA, Y=R=]", "PutItem", Item={**KEY, "s": {"BS": ["AA", "Y=R="]}}), length(2)),
+    (request("BS [AA, Y=Q=, //Q=]", "PutItem",
+             Item={**KEY, "s": {"BS": ["AA", "Y=Q=", "//Q="]}}), length(2)),
+    (request("y AA, x Y=Q=", "PutItem", Item={**KEY, "y": AA, "x": YQ}), length(2)),
+    (request("y AA, x !!!!", "PutItem", Item={**KEY, "y": AA, "x": {"B": "!!!!"}}), length(2)),
+    (request("M {x Y=Q=, y AA}", "PutItem", Item={**KEY, "m": {"M": {"x": YQ, "y": AA}}}),
+     length(2)),
+    (request("M {y AA, x Y=Q=}", "PutItem", Item={**KEY, "m": {"M": {"y": AA, "x": YQ}}}),
+     length(2)),
+    (request("L [Y=Q=, AA]", "PutItem", Item={**KEY, "l": {"L": [YQ, AA]}}), length(2)),
+    (request("L [AA, Y=Q=]", "PutItem", Item={**KEY, "l": {"L": [AA, YQ]}}), length(2)),
+    (request("L [YQ=, AA, Y=Q=]", "PutItem", Item={**KEY, "l": {"L": [{"B": "YQ="}, AA, YQ]}}),
+     length(3)),
+    (request("Item b Y=Q=, :c AA", "PutItem", Item={**KEY, "b": YQ},
+             ConditionExpression="c = :c", ExpressionAttributeValues={":c": AA}), length(2)),
+    (request(":c AA, Item b Y=Q=", "PutItem", ExpressionAttributeValues={":c": AA},
+             ConditionExpression="c = :c", Item={**KEY, "b": YQ}), length(2)),
+    (request("Key sk Y=Q=, :v AA", "UpdateItem", Key=SK_YQ, UpdateExpression="SET x = :v",
+             ExpressionAttributeValues={":v": AA}), length(2)),
+    (request(":v AA, Key sk Y=Q=", "UpdateItem", ExpressionAttributeValues={":v": AA},
+             UpdateExpression="SET x = :v", Key=SK_YQ), length(2)),
+    (request("AttributeUpdates b Y=Q=, Expected c AA", "UpdateItem", Key=KEY,
+             AttributeUpdates={"b": {"Action": "PUT", "Value": YQ}},
+             Expected={"c": {"Value": AA}}), length(2)),
+    (request("Expected c AA, AttributeUpdates b Y=Q=", "UpdateItem", Key=KEY,
+             Expected={"c": {"Value": AA}},
+             AttributeUpdates={"b": {"Action": "PUT", "Value": YQ}}), length(2)),
+    (request("Key sk Y=Q=, :c AA", "DeleteItem", Key=SK_YQ, ConditionExpression="c = :c",
+             ExpressionAttributeValues={":c": AA}), length(2)),
+    (request(":p Y=Q=, ExclusiveStartKey AA", "Query", KeyConditionExpression="pk = :p",
+             ExpressionAttributeValues={":p": YQ}, ExclusiveStartKey={"pk": AA}), length(2)),
+    (request("ExclusiveStartKey AA, :p Y=Q=", "Query", ExclusiveStartKey={"pk": AA},
+             KeyConditionExpression="pk = :p", ExpressionAttributeValues={":p": YQ}), length(2)),
+    (request("Limit 0, :a Y=Q=, :b AA", "Query", KeyConditionExpression="pk = :a AND sk = :b",
+             Limit=0, ExpressionAttributeValues={":a": YQ, ":b": AA}), length(2)),
+    (request(":b Y=Q=, ScanFilter AA", "Scan", FilterExpression="b = :b",
+             ExpressionAttributeValues={":b": YQ}, ScanFilter=FILTER_AA), length(2)),
+    (request("ScanFilter AA, :b Y=Q=", "Scan", ScanFilter=FILTER_AA,
+             FilterExpression="b = :b", ExpressionAttributeValues={":b": YQ}), length(2)),
+    (("BatchGetItem keys Y=Q=, AA", "BatchGetItem",
+      {"RequestItems": {MISSING: {"Keys": [{"pk": YQ}, {"pk": AA}]}}}), length(2)),
+    (("BatchGetItem keys AA, Y=Q=", "BatchGetItem",
+      {"RequestItems": {MISSING: {"Keys": [{"pk": AA}, {"pk": YQ}]}}}), length(2)),
+    (("TransactWriteItems Put Y=Q=, Put AA", "TransactWriteItems", {"TransactItems": [
+        {"Put": {"TableName": MISSING, "Item": {"pk": {"S": "a"}, "b": YQ}}},
+        {"Put": {"TableName": MISSING, "Item": {"pk": {"S": "b"}, "b": AA}}}]}), length(2)),
+    (("TransactWriteItems Put AA, Put Y=Q=", "TransactWriteItems", {"TransactItems": [
+        {"Put": {"TableName": MISSING, "Item": {"pk": {"S": "b"}, "b": AA}}},
+        {"Put": {"TableName": MISSING, "Item": {"pk": {"S": "a"}, "b": YQ}}}]}), length(2)),
+    (request("x YQ, y YQ=", "PutItem", Item={**KEY, "x": {"B": "YQ"}, "y": {"B": "YQ="}}),
+     NOT_FOUND),
+    (request("x Y=Q=, y Y=Q=", "PutItem", Item={**KEY, "x": YQ, "y": YQ}), NOT_FOUND),
+]
 
-@pytest.mark.parametrize("row,expected", ROWS, ids=[row[0] for row, _ in ROWS])
+
+@pytest.mark.parametrize("row,expected", ROWS + SPLIT_ROWS,
+                         ids=[row[0] for row, _ in ROWS + SPLIT_ROWS])
 def test_the_answer_names_what_does_not_decode(dynamodb_client, row, expected):
     _, operation, body = row
     status, payload = client_post(dynamodb_client, operation, body)
@@ -264,16 +360,45 @@ def test_the_answer_names_what_does_not_decode(dynamodb_client, row, expected):
     assert (code, payload.get("message", payload.get("Message"))) == expected, payload
 
 
-@pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: the stored bytes are not measured")
-def test_update_and_insert_store_y_q_as_ff_f4(dynamodb_client, create_and_cleanup_table,
-                                              unique_table_name):
+# The five requests of the review of #1355, which the service refused on a
+# table that exists.
+WRITES = SPLIT_ROWS[:5]
+
+
+@pytest.fixture(scope="module")
+def table(dynamodb_client):
+    """A table keyed on pk (S) for the refused writes and the read back."""
+    with scoped_table(dynamodb_client) as name:
+        yield name
+
+
+@pytest.mark.parametrize("row,expected", WRITES, ids=[row[0] for row, _ in WRITES])
+def test_a_refused_write_stores_nothing(dynamodb_client, table, row, expected):
+    """Each row, sent to a table that exists with a pk of its own, gets the
+    answer it gets on the missing table, and GetItem then finds no item at
+    that pk. On a table that exists the service refused the five requests
+    of the review of #1355 and stored nothing (measured 2026-12-15)."""
+    _, operation, body = row
+    key = {"S": f"split-{uuid.uuid4().hex[:12]}"}
+    body = copy.deepcopy(body)
+    body["TableName"] = table
+    body.get("Item", body.get("Key"))["pk"] = key
+    status, payload = client_post(dynamodb_client, operation, body)
+    code = payload.get("__type", "").rsplit("#", 1)[-1]
+    answer = (status, code, payload.get("message", payload.get("Message")))
+    assert answer == (400, *expected), payload
+    get = {"TableName": table, "Key": {"pk": key}, "ConsistentRead": True}
+    status, payload = client_post(dynamodb_client, "GetItem", get)
+    assert (status, payload.get("Item")) == (200, None), payload
+
+
+def test_update_and_insert_store_y_q_as_ff_f4(dynamodb_client, table):
     """Y=Q= written with UpdateItem SET and with an ExecuteStatement INSERT
-    reads back as //Q=, the bytes FF F4. On the service, both writes read
-    Y=Q= (ResourceNotFoundException on a table that does not exist, measured
-    2026-12-02), but no table was created there to read the stored bytes
-    back, so this test runs against extenddb only."""
-    create_and_cleanup_table()
-    table = unique_table_name
+    reads back as //Q=, the bytes FF F4. On a table that exists, UpdateItem
+    `SET b = :v` and `INSERT ... VALUE {'pk': 'i', 'b': ?}` with
+    {"B": "Y=Q="} answer 200, and GetItem with ConsistentRead returns
+    {"B": "//Q="} (measured 2026-12-15 by the review of #1355, and
+    2026-12-16 on a table keyed on pk and sk, each write twice)."""
     writes = [
         ("u", "UpdateItem", {"TableName": table, "Key": {"pk": {"S": "u"}},
                              "UpdateExpression": "SET b = :v",

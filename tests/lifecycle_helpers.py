@@ -121,6 +121,24 @@ def _patch_config_port(config_path, port):
         f.write(new_content)
 
 
+def _set_run_dir(config_path, run_dir):
+    """Pin the server's PID-file directory to the test's isolated run_dir."""
+    with open(config_path) as f:
+        content = f.read()
+    if re.search(r"^\s*#?\s*run_dir\s*=", content, re.M):
+        content = re.sub(
+            r"^\s*#?\s*run_dir\s*=.*$", f'run_dir = "{run_dir}"', content, count=1, flags=re.M
+        )
+    else:
+        content = content.replace(
+            'bind_addr = "127.0.0.1"',
+            f'bind_addr = "127.0.0.1"\nrun_dir = "{run_dir}"',
+            1,
+        )
+    with open(config_path, "w") as f:
+        f.write(content)
+
+
 def _init_args(cli_env):
     """Return CLI args for extenddb init including all connection details."""
     args = list(_pg_args())
@@ -134,13 +152,16 @@ def _init_args(cli_env):
     return args
 
 
-def _run_extenddb(*args, config=None, timeout=30, check=True, env_override=None, stdin=None):
+def _run_extenddb(
+    *args, config=None, timeout=30, check=True, env_override=None, stdin=None, cwd=None
+):
     """Run a extenddb CLI command and return the CompletedProcess.
 
     Standard input is empty unless `stdin` is an open file, for a command that
     reads one (`encryption-key set-data-connection`). extenddb commands must be
     fully non-interactive.
-    Use env_override to pass EXTENDDB_ADMIN_PASSWORD etc.
+    Use env_override to pass EXTENDDB_ADMIN_PASSWORD etc., and cwd to start
+    the command in another directory.
     """
     cmd = [EXTENDDB_BINARY]
     cmd.extend(args)
@@ -158,6 +179,7 @@ def _run_extenddb(*args, config=None, timeout=30, check=True, env_override=None,
         check=check,
         stdin=subprocess.DEVNULL if stdin is None else stdin,
         env=env,
+        cwd=cwd,
     )
 
 
@@ -206,9 +228,13 @@ def cli_env(tmp_path):
     # Cleanup: stop server if running, destroy, drop database. `--port` keeps
     # `stop` on this fixture's port: a config that was never patched (or never
     # written) resolves to the default port, whose PID file belongs to the
-    # shared test server.
+    # shared test server. It runs in the config's directory, where a
+    # relative `run_dir` resolves.
     try:
-        _run_extenddb("stop", "--port", str(port), config=config_path, check=False, timeout=10)
+        _run_extenddb(
+            "stop", "--port", str(port), config=config_path, check=False, timeout=10,
+            cwd=str(tmp_path),
+        )
     except Exception:
         pass
     try:
@@ -219,6 +245,26 @@ def cli_env(tmp_path):
     # Also drop the data database (catalog name minus _catalog suffix)
     if db_name.endswith("_catalog"):
         _drop_database(db_name[:-len("_catalog")])
+    # Roles a test made: dropped after the databases they may own, so a role
+    # left by a failed test does not stay behind.
+    for role in env.get("roles", []):
+        _drop_role(role)
+
+
+def _drop_role(role):
+    """Drop a role a test made. A failure is a warning, not hidden."""
+    import warnings
+
+    import psycopg2
+
+    try:
+        conn = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+        conn.close()
+    except Exception as e:
+        warnings.warn(f"could not drop the test role {role}: {type(e).__name__}")
 
 
 def _find_free_port():

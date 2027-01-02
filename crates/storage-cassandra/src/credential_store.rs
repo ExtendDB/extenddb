@@ -8,25 +8,16 @@
 //! holder (`extenddb_storage::secret_keys`), which binds each secret to the
 //! fields of its row.
 
+use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cdrs_tokio::cluster::TcpConnectionManager;
-use cdrs_tokio::cluster::session::Session;
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
-use cdrs_tokio::transport::TransportTcp;
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_auth::{CredentialStore, StoredCredential};
 use extenddb_core::error::DynamoDbError;
 use extenddb_storage::secret_keys::{SecretKeys, SecretRow, require_keys};
-
-type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
 
 pub struct CassandraCredentialStore {
     session: Arc<CassandraSession>,
@@ -81,6 +72,14 @@ impl CassandraCredentialStore {
     }
 }
 
+fn lookup_error(error: &cdrs_tokio::error::Error) -> DynamoDbError {
+    <DynamoDbError as crate::cassandra_util::FromDbError>::from_driver(
+        "Internal error during authentication".to_owned(),
+        Stmt::Read,
+        error,
+    )
+}
+
 #[async_trait]
 impl CredentialStore for CassandraCredentialStore {
     async fn lookup_credential(
@@ -116,9 +115,7 @@ impl CassandraCredentialStore {
             .await
             .map_err(|e| {
                 tracing::error!("Credential lookup failed for access key {access_key_id}: {e}");
-                DynamoDbError::InternalServerError(
-                    "Internal error during authentication".to_owned(),
-                )
+                lookup_error(&e)
             })?;
 
         let body = result.response_body().map_err(|e| {
@@ -203,9 +200,7 @@ impl CassandraCredentialStore {
                 tracing::error!(
                     "Session credential lookup failed for access key {access_key_id}: {e}"
                 );
-                DynamoDbError::InternalServerError(
-                    "Internal error during authentication".to_owned(),
-                )
+                lookup_error(&e)
             })?;
 
         let body = result.response_body().map_err(|e| {

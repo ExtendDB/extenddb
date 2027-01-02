@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::helpers::{setup_engine, test_config, unique_test_account, unique_test_id};
+    use crate::helpers::{setup_engine, test_config, unique_dropped_test_account, unique_test_id};
     use extenddb_storage::management_store::ManagementStore;
 
     #[tokio::test]
@@ -17,7 +17,7 @@ mod tests {
         let config = test_config();
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
 
         catalog_store
@@ -105,7 +105,7 @@ mod tests {
         let config = test_config();
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
 
         catalog_store
@@ -207,7 +207,7 @@ mod tests {
         let config = test_config();
         let catalog_store = crate::helpers::create_catalog_store(&engine, &config);
 
-        let account_id = unique_test_account();
+        let (account_id, _dropped) = unique_dropped_test_account();
         let account_name = format!("TestAccount_{}", unique_test_id());
 
         catalog_store

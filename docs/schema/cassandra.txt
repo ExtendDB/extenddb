@@ -219,6 +219,7 @@ column tables.stream_label: text regular
 column tables.stream_specification: text regular
 column tables.table_arn: text regular
 column tables.table_class: text regular
+column tables.table_class_updates: text regular
 column tables.table_id: text regular
 column tables.table_size_bytes: bigint regular
 column tables.table_status: text regular

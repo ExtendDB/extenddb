@@ -40,8 +40,7 @@
 #             against this list.
 #
 #   publish   Runs when the plan has a crate to publish before the first
-#             new crate. A reviewer approves the `crates-io` environment
-#             first. The job packages the crates again without compiling
+#             new crate, in the `crates-io` environment. The job packages the crates again without compiling
 #             them, and runs `devtools/check-crate-packages`. It stops
 #             unless each file has the SHA-256 that verify recorded. Then
 #             rust-lang/crates-io-auth-action exchanges the job's OIDC token
@@ -51,8 +50,8 @@
 #             publishes the crates in dependency order, up to the first new
 #             crate. After each upload, it compares the uploaded package
 #             with the list. The job outputs the first new crate of its own
-#             plan. A token run can publish the gate's new crate while the
-#             job waits for its approval. The job then does not stop.
+#             plan. A token run can publish the gate's new crate between the
+#             gate and this job. The job then does not stop.
 #
 #   index     Runs when no new crate stopped the run, so that the run
 #             published the whole release. The plan of the publish job
@@ -74,20 +73,22 @@
 # commit and one toolchain, cargo writes the same bytes into each package.
 # The publish and index jobs compare those bytes.
 #
-# Trigger: manual workflow_dispatch only. A run that a pushed tag starts uses
-# the workflow file of the tagged commit. That file can be older than the
-# reviewed file on main. A dispatch from main runs the current file against
-# an existing tag.
+# Trigger: workflow_dispatch, or workflow_call from release-publish.yml,
+# which release.yml or a maintainer dispatches. crates.io refuses trusted
+# publishing from a workflow_run or pull_request_target run. There is no tag trigger: a run that a
+# pushed tag starts uses the workflow file of the tagged commit. That file
+# can be older than the reviewed file on main. A dispatch from main runs the
+# current file against an existing tag. Any public repository can call a
+# public reusable workflow, so the gate first refuses to run outside
+# ExtendDB/extenddb.
 #
 # The release depends on two repository settings. packaging/README.md,
 # "Repository settings for crates.io", gives the commands that read them
 # back. A maintainer checks them before adding a trusted publisher.
-#   1. The environment crates-io. It has the four required reviewers of the
-#      other release environments, with prevent self-review, so that the
-#      dispatcher cannot approve the run. It allows deployments from main
-#      only, and it holds no secrets. Admin bypass is off. crates.io never
-#      replaces a version, so even an administrator needs the approval of a
-#      second maintainer to publish.
+#   1. The environment crates-io. It allows deployments from main only,
+#      holds no secrets and has no required reviewers. A dispatched run
+#      waits for the approval job (release-approval, prevent self-review),
+#      so the dispatcher cannot approve it.
 #      gh api repos/ExtendDB/extenddb/environments/crates-io
 #   2. The tag ruleset protect-release-tags. It is active on refs/tags/v*,
 #      blocks the deletion and the update of those tags, and has no bypass
@@ -102,7 +103,10 @@
 # to a run of this workflow from any branch. Then select "Require trusted
 # publishing for all new versions". crates.io matches the workflow filename
 # exactly. A rename of this file stops publishing until every crate's entry
-# names the new file.
+# names the new file. When release-publish.yml calls this workflow,
+# crates.io matches the calling file instead, so each crate also has an
+# entry with workflow filename release-publish.yml and environment
+# crates-io.
 
 name: release-crates
 
@@ -111,6 +115,19 @@ on:
     inputs:
       tag:
         description: 'Existing release tag to publish the crates of, e.g. v0.1.15'
+        required: true
+  # release-publish.yml calls this workflow after the PostgreSQL image is
+  # promoted. crates.io matches a trusted publisher against the calling
+  # workflow's file, so each crate carries a second publisher entry for
+  # release-publish.yml (packaging/README.md).
+  workflow_call:
+    inputs:
+      called:
+        description: 'Set by release-publish.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
+      tag:
+        type: string
         required: true
 
 # No job commits anything, so no job needs to write to the repository. The
@@ -131,7 +148,32 @@ env:
   RUST_TOOLCHAIN: "1.97.0"
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish calls needs
+  # none. The job always runs, in release-auto (no protection rules) when no
+  # approval is needed, because a skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -140,6 +182,15 @@ jobs:
       publish_count: ${{ steps.plan.outputs.publish_count }}
       first_new: ${{ steps.plan.outputs.first_new }}
     steps:
+      - name: Gate - the run is in ExtendDB/extenddb
+        # A call from another repository runs this file there, with that
+        # repository's checkout. Every later job needs this one.
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != "ExtendDB/extenddb" ]]; then
+            echo "::error::this workflow publishes ExtendDB only, not from ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+
       - name: Gate - the run comes from main
         # A dispatch from another branch runs that branch's copy of this
         # file. The branch rule of the environment would stop it only at
@@ -337,8 +388,7 @@ jobs:
     if: needs.gate.outputs.publish_count != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Required reviewers with prevent self-review, no admin bypass, and the
-    # main-only branch rule. Each crate's trusted publisher names this
+    # The main-only branch rule. Each crate's trusted publisher names this
     # environment. So a run outside it cannot get a crates.io token.
     environment: crates-io
     permissions:

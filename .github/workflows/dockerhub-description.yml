@@ -18,8 +18,9 @@
 # edit is sufficient — nobody has to remember a follow-up dispatch (the first
 # Overview sat unpublished for two days because publishing was a separate
 # manual step). Manual dispatch remains for re-publishing without a content
-# change (e.g. after Docker Hub support intervention). Both paths still pause
-# on the `dockerhub` environment gate before anything touches the credential.
+# change (e.g. after Docker Hub support intervention). A dispatch waits for
+# the approval job (release-approval, prevent self-review) before anything
+# touches the credential; a push publishes files that review already passed.
 #
 # Deliberately NOT wired into promote-image or releases: the Overview is
 # version-neutral, so a wording fix should not require a release, and a
@@ -29,9 +30,9 @@
 # list, so a Docker Hub repository that does not exist yet fails loudly for
 # that image alone instead of failing work the run also had to do for the
 # other. `validate` is credential-free and ungated, so a dead link, an
-# oversize file, or a missing Docker Hub repository is discovered before a
-# reviewer approval is spent. `publish` carries the `dockerhub` environment
-# gate, because it uses the same credential that can push images.
+# oversize file, or a missing Docker Hub repository is discovered before
+# `publish` runs. `publish` uses the `dockerhub` environment, the same
+# credential that can push images.
 
 name: Docker Hub description
 
@@ -69,6 +70,31 @@ env:
   HUB_NAMESPACE: extenddb
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that a push to main starts
+  # publishes reviewed files and needs none. The job always runs, in release-
+  # auto (no protection rules) when no approval is needed, because a skipped
+  # job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (github.event_name == 'workflow_dispatch') && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: ./.github/actions/second-person-approval
+
   # Decide which image(s) this run publishes. Dispatch: exactly the chosen
   # image. Push: the image(s) whose Overview file changed in the push,
   # resolved via the compare API rather than a full-history checkout. If the
@@ -131,8 +157,8 @@ jobs:
           echo "images=$IMAGES" >> "$GITHUB_OUTPUT"
           echo "::notice::publishing for: $IMAGES"
 
-  # Credential-free, no environment gate: everything that can be proven
-  # without a secret is proven before a reviewer is asked to approve.
+  # Credential-free, no environment: everything that can be proven without
+  # a secret is proven before the publish job touches the credential.
   validate:
     needs: plan
     runs-on: ubuntu-latest
@@ -252,10 +278,10 @@ jobs:
             exit 1
           fi
 
-  # The only job with the credential, behind the dockerhub environment gate.
-  # By the time a reviewer approves, the content has already passed validation.
+  # The only job with the credential. A dispatched run reaches it only after
+  # the approval job; the content has already passed validation.
   publish:
-    needs: [plan, validate]
+    needs: [plan, validate, approval]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: dockerhub
@@ -323,23 +349,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Hub API v2 wants a session token, then a PATCH on the repository.
+          # Hub API v2 wants a short-lived access token (POST /v2/auth/token,
+          # valid for 10 minutes; /v2/users/login is deprecated), then a PATCH
+          # on the repository.
           TOKEN=$(jq -n --arg u "$DOCKERHUB_USERNAME" --arg p "$DOCKERHUB_TOKEN" \
-              '{username:$u, password:$p}' \
+              '{identifier:$u, secret:$p}' \
             | curl -sS --fail-with-body -X POST \
                 -H 'Content-Type: application/json' \
                 --data @- \
-                https://hub.docker.com/v2/users/login/ \
-            | jq -r '.token')
+                https://hub.docker.com/v2/auth/token \
+            | jq -r '.access_token')
           if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
-            echo "::error::could not obtain a Docker Hub session token"
+            echo "::error::could not obtain a Docker Hub access token"
             exit 1
           fi
+          # The secrets action masks the stored credential, not values derived from it.
+          echo "::add-mask::${TOKEN}"
 
           jq -n --rawfile full "$FILE" --arg short "$SHORT" \
               '{full_description:$full, description:$short}' \
             | curl -sS --fail-with-body -X PATCH \
-                -H "Authorization: JWT ${TOKEN}" \
+                -H "Authorization: Bearer ${TOKEN}" \
                 -H 'Content-Type: application/json' \
                 --data @- \
                 "https://hub.docker.com/v2/repositories/${HUB_NAMESPACE}/${IMAGE}/" \

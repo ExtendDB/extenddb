@@ -6,6 +6,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -49,6 +50,7 @@ impl Serialize for AttributeValue {
             Self::N(v) => map.serialize_entry("N", v)?,
             Self::B(v) => map.serialize_entry("B", &BASE64.encode(v))?,
             Self::SS(v) => map.serialize_entry("SS", &v.iter().collect::<Vec<_>>())?,
+            Self::NS(v) if ITEM_API_ORDER.get() => map.serialize_entry("NS", &numeric_order(v))?,
             Self::NS(v) => map.serialize_entry("NS", &v.iter().collect::<Vec<_>>())?,
             Self::BS(v) => map.serialize_entry("BS", &encoded(v))?,
             Self::Bool(v) => map.serialize_entry("BOOL", v)?,
@@ -58,6 +60,94 @@ impl Serialize for AttributeValue {
         }
         map.end()
     }
+}
+
+thread_local! {
+    /// Set while [`in_answer_order`] writes the error answer of an operation
+    /// that lists number sets by value.
+    static ITEM_API_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the answers of `operation` list the members of each `NS` in
+/// numeric order. `DynamoDB` lists them so in the items that `GetItem`,
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and `SearchVectors`
+/// return, in the `Attributes` of `PutItem`, `UpdateItem` and `DeleteItem`,
+/// and in the item of a failed condition of those writes and of
+/// `TransactWriteItems` (measured 2026-12-15 and 2026-12-16). Every other
+/// answer and the text that the backends store list them in the text order
+/// of the members, as 1.1.0 did. The answers of the `PartiQL` operations and
+/// stream records are among them, where `DynamoDB` uses another order
+/// (#2292). The `PartiQL` operations read and write through the handlers of
+/// these operations, so each transport applies the order to the answer of
+/// the operation that the request names.
+fn lists_number_sets_by_value(operation: &str) -> bool {
+    matches!(
+        operation,
+        "GetItem"
+            | "Query"
+            | "Scan"
+            | "BatchGetItem"
+            | "TransactGetItems"
+            | "SearchVectors"
+            | "PutItem"
+            | "UpdateItem"
+            | "DeleteItem"
+            | "TransactWriteItems"
+    )
+}
+
+/// Put the members of each `NS` in `answer`, the answer of `operation`, in
+/// numeric order when [`lists_number_sets_by_value`] says so. In these
+/// answers an object whose one member is `NS` holding strings is an `NS`
+/// value: an item maps attribute names to objects, and the `Responses` of
+/// `BatchGetItem` maps table names to lists of items.
+pub fn order_answer(operation: &str, answer: &mut serde_json::Value) {
+    fn order(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(serde_json::Value::Array(members)) = map.get_mut("NS")
+                    && members.iter().all(serde_json::Value::is_string)
+                {
+                    members.sort_by_cached_key(|n| {
+                        crate::expression::number_value(n.as_str().unwrap_or_default())
+                    });
+                } else {
+                    map.values_mut().for_each(order);
+                }
+            }
+            serde_json::Value::Array(values) => values.iter_mut().for_each(order),
+            _ => {}
+        }
+    }
+    if lists_number_sets_by_value(operation) {
+        order(answer);
+    }
+}
+
+/// Run `write`, which writes the error answer of `operation`, with the
+/// members of each `NS` it serializes in numeric order when
+/// [`lists_number_sets_by_value`] says so: the item of a failed condition.
+pub fn in_answer_order<R>(operation: &str, write: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ITEM_API_ORDER.set(self.0);
+        }
+    }
+    let _restore = Restore(ITEM_API_ORDER.replace(lists_number_sets_by_value(operation)));
+    write()
+}
+
+/// The members of an `NS` in the order the service lists them in an item
+/// that an item API returns: by value, as the expression evaluator compares
+/// numbers (measured 2026-12-15). A member that is not a number the service
+/// can store comes first, in text order: only a request that the number check
+/// refuses, or an item that an older release stored, can hold one.
+fn numeric_order(set: &BTreeSet<String>) -> Vec<&String> {
+    let mut members: Vec<&String> = set.iter().collect();
+    members.sort_by_cached_key(|n| crate::expression::number_value(n));
+    members
 }
 
 impl<'de> Deserialize<'de> for AttributeValue {
@@ -73,6 +163,8 @@ pub const EMPTY_ATTRIBUTE_VALUE: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
 /// The deserializer's text for a value with more than one type descriptor.
 pub const MULTI_ATTRIBUTE_VALUE: &str = "Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes";
+/// The deserializer's text for an `SS` member that is not a string.
+pub const NULL_SET_MEMBER: &str = "One or more parameter values were invalid: An string set may not have a null string as a member";
 
 /// The service's texts for a `B` value or a `BS` member it cannot decode
 /// (measured 2026-11-20), with its spelling. See [`decode_base64`].
@@ -95,6 +187,13 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
     decode_with(&UNPADDED, text)
 }
 
+/// Whether the standard decoder of [`decode_base64`] reads `text`, without
+/// the service's second reading of a text it refuses (such as `Y=Q=`).
+#[must_use]
+pub fn reads_unpadded(text: &str) -> bool {
+    UNPADDED.decode(text).is_ok()
+}
+
 /// Decode the text of a `B` value or a `BS` member of a PartiQL parameter,
 /// which must carry its `=` padding (measured 2026-11-21).
 pub fn decode_padded_base64(text: &str) -> Result<Vec<u8>, String> {
@@ -105,6 +204,89 @@ pub fn decode_padded_base64(text: &str) -> Result<Vec<u8>, String> {
 /// [`second_reading`].
 fn decode_with(engine: &GeneralPurpose, text: &str) -> Result<Vec<u8>, String> {
     engine.decode(text).or_else(|_| second_reading(text))
+}
+
+/// How the deserializer reads a `B` text or a `BS` member; see
+/// [`read_request`].
+enum Reading {
+    /// Outside [`read_request`]: each value on its own, with
+    /// [`decode_base64`].
+    Value,
+    /// Inside [`read_request`], while [`UNPADDED`] reads each member: the
+    /// first refusal that [`decode_padded_base64`] gives one of them.
+    Unpadded(Option<String>),
+    /// Inside [`read_request`], from the first member that [`UNPADDED`]
+    /// refuses: [`decode_padded_base64`].
+    Padded,
+}
+
+thread_local! {
+    static READING: RefCell<Reading> = const { RefCell::new(Reading::Value) };
+}
+
+/// Run `read`, the deserialization of one request, with one reading of the
+/// request's `B` texts and `BS` members. When [`UNPADDED`] reads each of
+/// them, those are the bytes. When it refuses one, each of them gets the
+/// answer of [`decode_padded_base64`], and the first refusal in the order the
+/// deserializer reads them is the answer. Measured 2026-12-15 and 2026-12-16
+/// in PutItem, UpdateItem, DeleteItem, Query, Scan, BatchGetItem and
+/// TransactWriteItems: `Y=Q=` beside `AA`, in one item, `M`, `L` or `BS` or
+/// in two parts of the request, gets the length text of `AA`. A member that
+/// [`UNPADDED`] reads keeps those bytes: [`decode_padded_base64`] reads the
+/// same bytes from it. A member read again gives the answer of its first
+/// reading.
+///
+/// The deserializer stops at the first fault it meets. For a member that
+/// [`UNPADDED`] reads, the refusal of [`decode_padded_base64`] is the answer
+/// only when the deserializer then reaches a member that [`UNPADDED`]
+/// refuses. A fault of another kind that it meets first is the answer.
+/// DynamoDB answers these requests otherwise (measured 2026-12-16):
+///
+/// - After a `B` text without its padding, a value of the wrong JSON type or
+///   with an unknown type descriptor: DynamoDB answers the length text of
+///   that `B` text (#2330).
+/// - Beside a `B` text that only [`second_reading`] reads, such as `Y=Q=`:
+///   DynamoDB answers the refusal of [`decode_padded_base64`] ahead of a
+///   later empty set, a set with duplicates, an enum fault or the Query
+///   `Limit` check (#2313).
+pub fn read_request<T>(read: impl FnOnce() -> T) -> T {
+    let _scope = Scope(READING.replace(Reading::Unpadded(None)));
+    read()
+}
+
+/// The reading that [`read_request`] replaced, put back when `read` returns
+/// or unwinds.
+struct Scope(Reading);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        READING.set(std::mem::replace(&mut self.0, Reading::Value));
+    }
+}
+
+/// Decode a `B` text or a `BS` member with the reading in effect. A walk of
+/// raw JSON that calls it inside [`read_request`], in the order the
+/// deserializer reads the members, gets the deserializer's answer.
+///
+/// # Errors
+///
+/// The refusal of the reading in effect, empty for no message.
+pub fn decode_member(text: &str) -> Result<Vec<u8>, String> {
+    READING.with_borrow_mut(|reading| match reading {
+        Reading::Value => decode_base64(text),
+        Reading::Padded => decode_padded_base64(text),
+        Reading::Unpadded(noted) => {
+            if let Ok(bytes) = UNPADDED.decode(text) {
+                if noted.is_none() {
+                    *noted = decode_padded_base64(text).err();
+                }
+                return Ok(bytes);
+            }
+            let noted = noted.take();
+            *reading = Reading::Padded;
+            noted.map_or_else(|| decode_padded_base64(text), Err)
+        }
+    })
 }
 
 /// The service's reading of a value the standard decoder refuses: the bytes,
@@ -267,7 +449,10 @@ fn rendered_per_level(message: String) -> String {
 /// The value of one type descriptor: `key` is the descriptor (`S`, `L`, ...)
 /// and `value` its payload. The error is the message; the caller turns it
 /// into its deserializer's error.
-fn from_descriptor(key: &str, value: serde_json::Value) -> Result<AttributeValue, String> {
+pub(crate) fn from_descriptor(
+    key: &str,
+    value: serde_json::Value,
+) -> Result<AttributeValue, String> {
     use serde_json::Value;
     match key {
         "S" => match value {
@@ -286,7 +471,7 @@ fn from_descriptor(key: &str, value: serde_json::Value) -> Result<AttributeValue
             let b64 = value
                 .as_str()
                 .ok_or_else(|| "B value must be a base64 string".to_owned())?;
-            Ok(AttributeValue::B(decode_base64(b64)?))
+            Ok(AttributeValue::B(decode_member(b64)?))
         }
         "SS" => string_set(&value),
         "NS" => number_set(&value),
@@ -433,11 +618,7 @@ fn string_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
     }
     let members: Vec<&str> = arr
         .iter()
-        .map(|v| {
-            v.as_str().ok_or_else(|| {
-                "One or more parameter values were invalid: An string set may not have a null string as a member".to_owned()
-            })
-        })
+        .map(|v| v.as_str().ok_or_else(|| NULL_SET_MEMBER.to_owned()))
         .collect::<Result<_, _>>()?;
     // Listed as Rust's `Debug` prints a list of strings (measured
     // 2026-11-22: U+E000 is printed as `\u{e000}`).
@@ -487,7 +668,7 @@ fn binary_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .iter()
         .map(|v| {
             let b64 = v.as_str().ok_or_else(|| EMPTY_ATTRIBUTE_VALUE.to_owned())?;
-            decode_base64(b64)
+            decode_member(b64)
         })
         .collect::<Result<_, _>>()?;
     let Some(listed) = listed(&members) else {

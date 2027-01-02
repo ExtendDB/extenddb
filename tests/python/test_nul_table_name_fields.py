@@ -188,6 +188,85 @@ class TestSeveralConstraintsAtOnce:
             f"constraint: {MEMBER_PATTERN}",
         )
 
+    # Issue #1019, measured on 2026-11-14 and 2026-11-18 (us-east-1): an emoji
+    # (U+1F600) counts two code units and an é (U+00E9) one.
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(
+                lambda c, t: c.create_table(
+                    TableName=t,
+                    BillingMode="PAY_PER_REQUEST",
+                    AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+                    KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                ),
+                id="CreateTable",
+            ),
+            pytest.param(lambda c, t: c.describe_table(TableName=t), id="DescribeTable"),
+            pytest.param(lambda c, t: c.delete_table(TableName=t), id="DeleteTable"),
+            pytest.param(
+                lambda c, t: c.update_table(TableName=t, BillingMode="PAY_PER_REQUEST"),
+                id="UpdateTable",
+            ),
+            # Issue #1128, measured on 2026-12-24 (us-east-1).
+            pytest.param(lambda c, t: c.describe_time_to_live(TableName=t), id="DescribeTimeToLive"),
+            pytest.param(
+                lambda c, t: c.update_time_to_live(
+                    TableName=t,
+                    TimeToLiveSpecification={"Enabled": True, "AttributeName": "ttl"},
+                ),
+                id="UpdateTimeToLive",
+            ),
+            pytest.param(
+                lambda c, t: c.describe_continuous_backups(TableName=t),
+                id="DescribeContinuousBackups",
+            ),
+            pytest.param(
+                lambda c, t: c.update_continuous_backups(
+                    TableName=t,
+                    PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True},
+                ),
+                id="UpdateContinuousBackups",
+            ),
+            pytest.param(lambda c, t: c.create_backup(TableName=t, BackupName="b1128"), id="CreateBackup"),
+            pytest.param(lambda c, t: c.list_backups(TableName=t), id="ListBackups"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("name", "length_clause"),
+        # Each name was also measured on all ten operations on 2026-12-24
+        # (us-east-1).
+        [
+            pytest.param("\U0001f600" * 2, None, id="2-emoji"),
+            pytest.param("\U0001f600a", None, id="emoji-a"),
+            pytest.param("a\U0001f600", None, id="a-emoji"),
+            pytest.param("\U0001f600\u0000", None, id="emoji-nul"),
+            pytest.param("\U0001f600" * 127 + "a", None, id="127-emoji-a"),
+            pytest.param(
+                "\U0001f600" * 128,
+                "Member must have length less than or equal to 255",
+                id="128-emoji",
+            ),
+            pytest.param(
+                "a" * 254 + "\U0001f600",
+                "Member must have length less than or equal to 255",
+                id="254-a-emoji",
+            ),
+            pytest.param("\u00e9" * 200, None, id="200-e-acute"),
+        ],
+    )
+    def test_utf16_code_units(self, raw_client, call, name, length_clause):
+        with pytest.raises(ClientError) as exc:
+            call(raw_client, name)
+        if length_clause is None:
+            assert_member_pattern(exc.value, "tableName", name)
+            return
+        first, second = (
+            f"Value '{name}' at 'tableName' failed to satisfy constraint: {clause}"
+            for clause in (length_clause, MEMBER_PATTERN)
+        )
+        assert_validation(exc.value, f"2 validation errors detected: {first}; {second}")
+
 
 SHORT = "Member must have length greater than or equal to 3"
 LONG = "Member must have length less than or equal to 255"
@@ -211,8 +290,9 @@ INDEX_NAME_MEMBERS = {
 }
 
 # Measured in us-east-1: #904 on 2026-11-06, #1021 on 2026-11-14 (the emoji
-# names in a CreateTable GSI or LSI and an UpdateTable GSI Create), the other
-# rows on 2026-11-18. DynamoDB lists the two clauses in either order.
+# names in a CreateTable GSI or LSI and an UpdateTable GSI Create), the empty
+# names in a vector index member on 2026-11-20, the other rows on 2026-11-18.
+# DynamoDB lists the two clauses in either order.
 INDEX_NAME_ROWS = [
     pytest.param(member, name, clauses, id=f"{member}-{label}")
     for member in INDEX_NAME_MEMBERS
@@ -222,6 +302,7 @@ INDEX_NAME_ROWS = [
         ("256-chars", "a" * 256, [LONG]),
         ("2-emoji", EMOJI * 2, [SHORT, MEMBER_PATTERN]),
         ("128-emoji", EMOJI * 128, [MEMBER_PATTERN]),
+        ("empty", "", [SHORT, MEMBER_PATTERN]),
     ]
 ] + [
     pytest.param("gsi", "g i", [MEMBER_PATTERN], id="gsi-space"),

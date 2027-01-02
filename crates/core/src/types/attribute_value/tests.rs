@@ -99,6 +99,68 @@ fn number_set_roundtrip() {
     assert_eq!(parsed, val);
 }
 
+/// In the error answer and the answer of an item API, an `NS` is listed in
+/// numeric order, whatever order it was read in, as the service lists the
+/// members of a set that an item API returns (measured 2026-12-15).
+/// Members whose nearest binary64 values are equal keep their exact
+/// order. A member that is not a number goes first. Elsewhere, and after
+/// such an answer, the members keep their text order.
+#[test]
+fn a_number_set_is_written_in_numeric_order() {
+    let low = "-12345678901234567890123456789012345679";
+    let high = "-12345678901234567890123456789012345678";
+    let below = "9999999999999999999999999999999999999.9";
+    let above = "10000000000000000000000000000000000001";
+    let tenth = "-0.1000000000000000055511151231257827";
+    for (read, written) in [
+        (
+            serde_json::json!(["10", "9", "-1", "1.5", "0", "1e2", "0.001", "-0.5"]),
+            serde_json::json!(["-1", "-0.5", "0", "0.001", "1.5", "9", "10", "100"]),
+        ),
+        (
+            serde_json::json!([
+                high, low, above, below, "-0.1", tenth, "-0", "2.5E-3", "-7E1"
+            ]),
+            serde_json::json!([low, high, "-70", tenth, "-0.1", "0", "0.0025", below, above]),
+        ),
+        (
+            serde_json::json!(["1", "abc", "-1"]),
+            serde_json::json!(["abc", "-1", "1"]),
+        ),
+    ] {
+        let value: AttributeValue =
+            serde_json::from_value(serde_json::json!({ "NS": read })).unwrap();
+        let json = in_answer_order("PutItem", || serde_json::to_value(&value)).unwrap();
+        assert_eq!(json, serde_json::json!({ "NS": written }), "{read}");
+        let AttributeValue::NS(set) = &value else {
+            unreachable!()
+        };
+        let text_order = serde_json::json!({ "NS": set.iter().collect::<Vec<_>>() });
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(json, text_order, "{read}");
+        let json = in_answer_order("ExecuteStatement", || serde_json::to_value(&value));
+        assert_eq!(json.unwrap(), text_order, "{read}");
+        // An attribute named `NS` holding an `NS`, and a map whose member
+        // `NS` holds an `SS`.
+        let strings = serde_json::json!({ "M": { "NS": { "SS": ["10", "9"] } } });
+        let mut answer =
+            serde_json::json!({ "Responses": { "tbl": [{ "NS": text_order, "m": strings }] } });
+        order_answer("BatchGetItem", &mut answer);
+        let item = &answer["Responses"]["tbl"][0];
+        assert_eq!(item["NS"], serde_json::json!({ "NS": written }), "{read}");
+        assert_eq!(item["m"], strings, "{read}");
+        let mut answer = serde_json::json!({ "Items": [{ "a": { "L": [text_order] } }] });
+        order_answer("ExecuteStatement", &mut answer);
+        assert_eq!(answer["Items"][0]["a"]["L"][0], text_order, "{read}");
+        let mut answer = serde_json::json!({ "SearchResults": [{ "Item": { "a": text_order } }] });
+        order_answer("SearchVectors", &mut answer);
+        assert_eq!(
+            answer["SearchResults"][0]["Item"]["a"]["NS"], written,
+            "{read}"
+        );
+    }
+}
+
 #[test]
 fn binary_set_roundtrip() {
     let mut set = BTreeSet::new();
@@ -419,6 +481,14 @@ fn empty_map_inside_map_rejected_with_ddb_message() {
     );
 }
 
+/// The service's text for a `B` value of `n` bytes, a length that is not a
+/// multiple of 4.
+fn length<T>(n: usize) -> Result<T, String> {
+    Err(format!(
+        "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
+    ))
+}
+
 /// The service's answer to each `B` value (measured 2026-11-20,
 /// 2026-11-21 for the values with their padding left out or cut short
 /// and for the values with `=` or another character inside, and
@@ -428,14 +498,9 @@ fn empty_map_inside_map_rejected_with_ddb_message() {
 #[test]
 fn a_value_that_is_not_base64_gets_the_service_text() {
     let short = || Err("Buffer is too short for base64 encoding".to_owned());
-    let length = |n: usize| {
-        Err(format!(
-            "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
-        ))
-    };
     let last = || Err("Invalid last non-pad Base64 character dectected".to_owned());
     let none = || Err(String::new());
-    let rows: [(&str, Result<&[u8], String>); 156] = [
+    let rows: [(&str, Result<&[u8], String>); 158] = [
         ("YWJj", Ok(b"abc")),
         ("YQ==", Ok(b"a")),
         ("YWE=", Ok(b"aa")),
@@ -587,6 +652,10 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
         ("Y\tQ=", none()),
         ("Y\nQ=", none()),
         ("Y\u{e9}=", none()),
+        // Measured 2026-12-15 and 2026-12-16: the groups ahead of the last
+        // are read ahead of the last character check.
+        ("!!!!YR==", none()),
+        ("YW-jYQ,=", none()),
         // Measured 2026-11-21: more `=` at the end than the padding.
         ("YQ======", none()),
         ("========", none()),
@@ -643,6 +712,47 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
             .map_err(|e| e.to_string());
         assert_eq!(got, want, "{set}");
     }
+}
+
+/// The service's answer to a request with several `B` texts and `BS`
+/// members (measured 2026-12-15 and 2026-12-16, in PutItem): when the
+/// reader that takes a missing padding refuses one of them, each is read
+/// again with the reader that requires the padding, in request order, and
+/// the first refusal is the answer. Each value here is read in
+/// [`read_request`], as the engine reads a request. No `M` row depends on
+/// the order of its members.
+#[test]
+fn a_request_reads_each_binary_with_one_reader() {
+    use serde_json::json;
+    let b = |text: &str| json!({ "B": text });
+    let rows = [
+        (json!({"M": {"x": b("Y=Q="), "y": b("AA")}}), length(2)),
+        (json!({"L": [b("Y=Q="), b("AA")]}), length(2)),
+        (json!({"L": [b("AA"), b("Y=Q=")]}), length(2)),
+        (json!({"L": [b("YQ="), b("AA"), b("Y=Q=")]}), length(3)),
+        (json!({"BS": ["Y=Q=", "AA"]}), length(2)),
+        (json!({"BS": ["AA", "Y=R="]}), length(2)),
+        (json!({"BS": ["AA", "Y=Q=", "//Q="]}), length(2)),
+        (
+            json!({"M": {"x": b("YQ"), "y": b("YQ=")}}),
+            Ok(json!({"M": {"x": b("YQ=="), "y": b("YQ==")}})),
+        ),
+        (
+            json!({"M": {"x": b("Y=Q="), "y": b("Y=Q=")}}),
+            Ok(json!({"M": {"x": b("//Q="), "y": b("//Q=")}})),
+        ),
+    ];
+    for (value, want) in rows {
+        let got = read_request(|| serde_json::from_value::<AttributeValue>(value.clone()))
+            .map(|value| serde_json::to_value(value).unwrap())
+            .map_err(|e| e.to_string());
+        assert_eq!(got, want, "{value}");
+    }
+    // The reading ends when `read_request` returns or unwinds: outside it,
+    // each text is read on its own, and both texts decode.
+    assert!(std::panic::catch_unwind(|| read_request::<()>(|| panic!())).is_err());
+    let split = json!({"M": {"x": b("Y=Q="), "y": b("AA")}});
+    assert!(serde_json::from_value::<AttributeValue>(split).is_ok());
 }
 
 /// The service's text for a set that holds a member twice (measured
