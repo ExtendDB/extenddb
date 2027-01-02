@@ -27,5 +27,6 @@ fn where_of(sql: &str) -> WhereExpr {
 mod brackets;
 mod conditions;
 mod distinct_operand;
+mod keyword_forms;
 mod statements;
 mod values;

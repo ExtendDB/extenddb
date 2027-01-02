@@ -28,8 +28,10 @@
 //! after the "wasn't well formed" prefix (measured 2026-11-02), so the parser
 //! drops [`LexError::message`]; the message is kept for diagnostics only.
 
+mod ion;
 mod words;
 
+pub use ion::ion_type;
 pub use words::{WordClass, is_function_keyword, word_class};
 
 /// A lexical token with its 1-based line, column and length in the source.
@@ -277,7 +279,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
             '`' => {
-                let Some(close) = chars[i + 1..].iter().position(|&ch| ch == '`') else {
+                let Some(close) = ion::closing_backtick(&chars[i + 1..]) else {
                     return Err(LexError {
                         message: "unterminated Ion literal".to_owned(),
                         line: start_line,
@@ -286,8 +288,17 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     });
                 };
                 let len = close + 2;
+                let text: String = chars[i + 1..i + 1 + close].iter().collect();
+                if ion::ion_type(&text).is_none() {
+                    return Err(LexError {
+                        message: "unreadable Ion literal".to_owned(),
+                        line: start_line,
+                        column: start_col,
+                        length: len,
+                    });
+                }
                 tokens.push(Token {
-                    kind: TokenKind::Ion(chars[i + 1..i + 1 + close].iter().collect()),
+                    kind: TokenKind::Ion(text),
                     line: start_line,
                     column: start_col,
                     length: len,

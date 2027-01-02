@@ -357,6 +357,22 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
     const WHERE: &str = "SELECT * FROM \"t\" WHERE ";
     const INSERT: &str = "INSERT INTO \"t\" VALUE {'pk': 'x', 'v': ";
     let deep = || Err(too_deep());
+    // A backtick literal nested to the length limit is read without
+    // recursion and refused for its type (measured 2026-12-30: 4066 nested
+    // lists at the limit are "Ion Literals are not supported: LIST").
+    let ion = |kind: &str, open: &str, close: &str| {
+        let sql = fill(&format!("{INSERT}`"), open, "1", close, "`}");
+        let width = sql.chars().count() - INSERT.len() - 1;
+        let want = Err(format!(
+            "Ion Literals are not supported: {kind} under key root at 1:{}:{width}",
+            INSERT.len() + 1
+        ));
+        (sql, want)
+    };
+    let (ion_lists, ion_lists_want) = ion("LIST", "[", "]");
+    let (ion_sexps, ion_sexps_want) = ion("SEXP", "(", ")");
+    let (ion_structs, ion_structs_want) = ion("STRUCT", "{a:", "}");
+    let (ion_annotated, ion_annotated_want) = ion("LIST", "a::[", "]");
     let refused_at = |column: usize, length: usize| {
         Err(format!("Unexpected path component at 1:{column}:{length}"))
     };
@@ -375,6 +391,14 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
         fill(&format!("UPDATE \"t\" SET {head}"), open, inner, close, KEY)
     };
     vec![
+        ("backtick lists", ion_lists, ion_lists_want),
+        ("backtick sexps", ion_sexps, ion_sexps_want),
+        ("backtick structs", ion_structs, ion_structs_want),
+        (
+            "annotated backtick lists",
+            ion_annotated,
+            ion_annotated_want,
+        ),
         (
             "queries after IN",
             fill(

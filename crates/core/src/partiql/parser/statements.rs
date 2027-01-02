@@ -373,7 +373,9 @@ impl Parser {
             )));
         }
         self.in_values = true;
+        self.in_item = true;
         let value = self.item_map()?;
+        self.in_item = false;
         self.in_values = false;
         Ok(InsertStatement { table, value })
     }

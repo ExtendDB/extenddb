@@ -312,6 +312,11 @@ impl Parser {
         if !self.at_call() {
             return None;
         }
+        if let TokenKind::Ident(name) = &self.peek().kind
+            && super::terms::is_keyword_form(name, self.nth_kind(1))
+        {
+            return None;
+        }
         let at = self.span();
         let TokenKind::Ident(name) = self.bump().kind else {
             return None;
