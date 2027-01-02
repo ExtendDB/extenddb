@@ -200,7 +200,7 @@ impl SqliteEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
         #[cfg(feature = "test-hooks")]
-        crate::describe_pause::reached(table_name).await;
+        crate::describe_pause::reached(self, table_name).await;
 
         let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"

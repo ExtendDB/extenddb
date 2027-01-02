@@ -150,7 +150,7 @@ async fn a_description_read_across_the_activation_reports_one_status() {
     );
     assert_eq!(states(&engine, TABLE).await, creating);
 
-    let mut pause = crate::describe_pause::arm(TABLE);
+    let mut pause = crate::describe_pause::arm(&engine, TABLE);
     let reached = pause.take_reached();
     let activate = async {
         tokio::time::timeout(std::time::Duration::from_secs(30), reached)
@@ -273,18 +273,14 @@ async fn the_pass_activates_a_table_and_its_indexes_in_one_transaction() {
 #[tokio::test]
 async fn an_added_vector_index_reports_backfilling_false_then_true() {
     use std::time::Duration;
-    // Not `TABLE`: the first test's description pause is keyed by table name
-    // in this process, and a poll of `TABLE` from here can take it (#3219).
-    const ADDED: &str = "describe_added_vector";
     let (engine, _dir) = file_engine(0).await;
     let mut table = input();
-    table.table_name = ADDED.to_owned();
     let update = UpdateTableInput {
         vector_index_updates: Some(vec![VectorIndexUpdate {
             create: table.vector_indexes.take().map(|mut v| v.remove(0)),
             delete: None,
         }]),
-        ..serde_json::from_value(serde_json::json!({ "TableName": ADDED })).expect("update")
+        ..serde_json::from_value(serde_json::json!({ "TableName": TABLE })).expect("update")
     };
     engine
         .create_table_impl(ACCOUNT, table, false)
@@ -324,7 +320,7 @@ async fn an_added_vector_index_reports_backfilling_false_then_true() {
             .describe_table(
                 ACCOUNT,
                 DescribeTableInput {
-                    table_name: ADDED.to_owned(),
+                    table_name: TABLE.to_owned(),
                 },
             )
             .await
