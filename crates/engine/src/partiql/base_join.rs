@@ -71,7 +71,10 @@ impl BaseTableJoin {
         Self::prepare(&ctx.limits, &req.parameters, &terms).map(Some)
     }
 
-    fn prepare(
+    /// The filter `terms` compiled as a read compiles them. A disjunct whose
+    /// filter a key refusal applies to is compiled with it first (see
+    /// `select::read_plan::check_keys`).
+    pub(super) fn prepare(
         limits: &LimitsConfig,
         params: &[AttributeValue],
         terms: &[&WhereExpr],

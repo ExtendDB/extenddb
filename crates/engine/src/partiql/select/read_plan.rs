@@ -19,13 +19,14 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{CompareOp, Operand, OrderBy, WhereExpr};
 use extenddb_core::partiql::plan::{
     Direction, KeyNames, KeyRead, SortCondition, WhereAnalysis, filter_key_refusal, read_order,
-    read_order_in,
+    read_order_in, scalar_key_refusal,
 };
 use extenddb_core::types::{AttributeValue, Item, KeySchemaElement, KeyType, TableKeyInfo};
 use extenddb_core::validation::validate_key_size_limits;
 
 use super::bound_value;
 use super::order::{check_order_by_reads, check_order_by_terms};
+use crate::partiql::base_join::BaseTableJoin;
 use crate::partiql::common;
 
 /// How a `SELECT` reaches its rows.
@@ -219,14 +220,34 @@ pub(in crate::partiql) const MAX_DECOMPOSED_READS: usize = 50;
 /// 'a' AND sk.x = 1)` and `(pk = 'a' AND sk.x = 1) OR x = 1`). The
 /// statement is authorized after these checks: 1, 5 and 6 are made before
 /// authorization and 2, 3 and 4 after it (see `authorize::gate`).
+///
+/// Ahead of all of these, a fault that the compile of a filter finds is
+/// refused in each disjunct read by key whose filter gets a key refusal:
+/// the refusal of 1, or the filter refusal of [`read_refusal`] (measured
+/// 2026-12-20: beside `pk = 'a'`, `(NOT begins_with(sk, 1) OR x = 0)` gets
+/// the operand type refusal of begins_with, also with `pk = 1` in place of
+/// `pk = 'a'`, with `ORDER BY x`, beside an overlapping disjunct and with 51
+/// partition values, and `(NOT sk = 's0' OR size(x, x) = 1)` gets the
+/// operand count refusal of size, also beside a partition value past 2048
+/// bytes). The service makes these checks before it looks up the table. A
+/// filter that no key refusal applies to is compiled when it is read.
 pub(super) fn check_keys(
     analysis: Option<&WhereAnalysis<'_>>,
     order: Option<&OrderBy>,
     keys: KeyNames<'_>,
     key_info: &TableKeyInfo,
+    limits: &LimitsConfig,
     params: &[AttributeValue],
     value_of: &dyn Fn(&Operand) -> Option<AttributeValue>,
 ) -> Result<(), DynamoDbError> {
+    for read in analysis.map(WhereAnalysis::reads).unwrap_or_default() {
+        if scalar_key_refusal(&read.filter, keys).is_some()
+            || filter_key_refusal(&read.filter, keys).is_some()
+        {
+            BaseTableJoin::prepare(limits, params, &read.filter)
+                .map_err(crate::partiql::bare_expression_error)?;
+        }
+    }
     if let Some(message) = analysis.and_then(|analysis| analysis.path_into_key_refusal(keys)) {
         return Err(DynamoDbError::ValidationException(message));
     }
@@ -354,9 +375,15 @@ pub(super) fn check_reads<'a, 'b>(
     }
 }
 
-/// The refusal a disjunct read by key gets when it is read: a key value
-/// longer than the key may be (see [`check_key_sizes`]), else a key
-/// attribute compared with another path in its filter.
+/// The refusal a disjunct read by key gets when it is read: a key attribute
+/// compared with another path in its filter, else a key value longer than
+/// the key may be (see [`check_key_sizes`]). Measured 2026-12-20: `pk =
+/// '<2049 bytes>' AND sk = samesk`, `pk = 'p' AND sk = '<1025 bytes>' AND
+/// samesk = sk` and the same with `(NOT sk = 'r1' OR a = 'x')` in place of
+/// the comparison get the filter refusal. `pk = '<2049 bytes>' AND sk =
+/// samesk` also gets the refusal when every disjunct fails. It and `pk =
+/// '<2049 bytes>' AND (NOT sk = 'r1' OR a = 'x')` get the refusal on the page
+/// that visits the disjunct.
 fn read_refusal(
     read: &KeyRead<'_>,
     keys: KeyNames<'_>,
@@ -364,10 +391,10 @@ fn read_refusal(
     limits: &LimitsConfig,
     params: &[AttributeValue],
 ) -> Option<DynamoDbError> {
-    if let Err(error) = check_key_sizes(read, schema, limits, params) {
-        return Some(error);
+    if let Some(message) = filter_key_refusal(&read.filter, keys) {
+        return Some(DynamoDbError::ValidationException(message));
     }
-    filter_key_refusal(&read.filter, keys).map(DynamoDbError::ValidationException)
+    check_key_sizes(read, schema, limits, params).err()
 }
 
 /// Refuse a key read whose values do not fit the key: on the sort key a

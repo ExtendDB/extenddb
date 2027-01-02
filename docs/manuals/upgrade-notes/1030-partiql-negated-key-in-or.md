@@ -1,0 +1,14 @@
+### A PartiQL `SELECT` read by key refuses an OR that tests a key attribute under a NOT
+
+**What changed** (fixes #1030, measured from 2026-11-14 to 2026-12-20). In a PartiQL `SELECT` that reads by key, an OR such as `(NOT sk = 's0' OR x = 0)` tests a key attribute only under a NOT. Such an OR does not split the WHERE. ExtendDB now keeps such an OR in the filter of the read. It refuses the statement with `ValidationException` and the message `Filter Expression can only contain non-primary key attributes: Primary key attribute: <key>`, as DynamoDB does. Before this change, ExtendDB ran it as a scan and returned the matching items. For example, `SELECT * FROM "t" WHERE pk = 'a' AND (NOT sk = 's0' OR x = 0)` answered HTTP 200 with items, and now gets the refusal for `sk`.
+
+The refusal names one key for the whole filter. On a table and on a local secondary index it names the sort key, and on a global secondary index the partition key. With a path into the key in the OR, as in `(NOT sk = 's0' OR sk.q = 1)`, the statement gets the refusal of a path into a key attribute, `Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key <key>`. A NOT over one condition on a key attribute outside an OR still makes its disjunct a scan. So does `sk <> 's0'` inside an OR, which splits the OR.
+
+Two orders of the refusals of a read by key change for every filter that names a key attribute, as on DynamoDB:
+
+- A fault that the compile of the filter finds comes first. For example, `pk = 'p' AND sk = samesk AND begins_with(a, 1)` gets `Incorrect operand type for operator or function; operator or function: begins_with, operand type: N`. Before this change it got the filter refusal for `sk`.
+- The filter refusal comes ahead of a key value past its size limit. For example, `pk = '<2049 bytes>' AND sk = samesk` gets the filter refusal for `sk`. Before this change it got the refusal of the size of the hash key.
+
+With such an OR, the statement reads by key, so it gets the checks of the keys of a read by key. These are the key type, the ORDER BY terms, overlapping disjuncts and the limit of 50 disjuncts. For an `ExecuteStatement` request, ExtendDB authorizes such a statement as a read by key, once for each partition value. So `dynamodb:LeadingKeys` holds that value, and `dynamodb:FullTableScan` is false. Before this change, ExtendDB authorized it as a scan, with `dynamodb:FullTableScan` true and no `dynamodb:LeadingKeys`. DynamoDB's IAM answer for such a statement is not measured.
+
+**Who is affected.** A client or a test that expects items from such a statement, or the earlier refusal of the two orders above. A caller under a `dynamodb:LeadingKeys` or `dynamodb:FullTableScan` condition that sends such a statement. No catalog migration or configuration change is required.

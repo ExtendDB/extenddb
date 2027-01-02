@@ -224,6 +224,7 @@ pub(super) async fn run(
         stmt.order_by.as_ref(),
         keys,
         &key_info,
+        &ctx.limits,
         &req.parameters,
         &value_of,
     )?;
