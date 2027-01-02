@@ -280,7 +280,6 @@ fn warm_input() -> UpdateTableInput {
     }
 }
 
-#[cfg(feature = "test-hooks")]
 async fn set_column(engine: &CassandraEngine, account_id: &str, assignment: &str) {
     let query = format!(
         "UPDATE {}.tables SET {assignment} WHERE account_id = ? AND table_name = ? IF EXISTS",
@@ -552,6 +551,65 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
         "expected TableBeingCreated({TABLE:?}), got {err:?}"
     );
     remove_row(&engine, &account.account_id).await;
+}
+
+/// DeleteTable of a table that CreateTable is still creating (`CREATING`
+/// with a transition time), with and without deletion protection, is refused
+/// as being created, and the row stays. A `CREATING` row with no transition
+/// time and no restore source, as a restore of 0.1.14 or earlier left its
+/// target, is deleted. The transition time is an hour away, so no sweep of
+/// another test moves the row.
+#[tokio::test]
+async fn delete_table_refuses_a_table_that_create_table_is_creating() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (engine, account, _table) = open_window().await;
+    let delete = || DeleteTableInput {
+        table_name: TABLE.to_owned(),
+    };
+    let in_an_hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock")
+        .as_millis()
+        + 3_600_000;
+    for protected in [false, true] {
+        set_column(
+            &engine,
+            &account.account_id,
+            &format!(
+                "table_status = 'CREATING', status_transition_at = {in_an_hour}, \
+                 deletion_protection_enabled = {protected}"
+            ),
+        )
+        .await;
+        let err = engine
+            .delete_table(&account.account_id, delete())
+            .await
+            .expect_err("DeleteTable of a table that CreateTable is creating");
+        assert!(
+            matches!(&err, StorageError::TableBeingCreated(name) if name == TABLE),
+            "protected={protected}: expected TableBeingCreated({TABLE:?}), got {err:?}"
+        );
+        assert_eq!(
+            status_of(&engine, &account.account_id).await.as_deref(),
+            Some("CREATING"),
+            "protected={protected}"
+        );
+    }
+
+    set_column(
+        &engine,
+        &account.account_id,
+        "deletion_protection_enabled = false",
+    )
+    .await;
+    set_status(&engine, &account.account_id, "CREATING").await;
+    engine
+        .delete_table(&account.account_id, delete())
+        .await
+        .expect("DeleteTable of a CREATING row with no transition time");
+    assert_eq!(status_of(&engine, &account.account_id).await, None);
 }
 
 /// UpdateTimeToLive during the window writes the catalog row, the way the

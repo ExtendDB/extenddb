@@ -93,7 +93,9 @@ mod tests {
             "created table missing from list_tables"
         );
 
-        // Test delete_table
+        // Test delete_table. DeleteTable refuses a table that is still
+        // CREATING, and these tests run no status poller.
+        crate::backup_engine::activate_tables(&engine).await;
         let delete_input = DeleteTableInput {
             table_name: table_name.to_string(),
         };
@@ -442,8 +444,21 @@ mod tests {
         let engine = &isolated.engine;
         let input = || crate::update_item_retry::table_input("t");
         let (first_pause, first) = create_table_paused(engine, &account_id, input()).await;
-        // The storage engine deletes a CREATING table (#603). #1329 refuses
-        // that in the request layer and leaves this delete path as it is.
+        // DeleteTable refuses a table that CreateTable is creating (#603),
+        // and deletes a CREATING row with no transition time, as a restore
+        // of 0.1.14 or earlier left one. The test clears the row's
+        // transition time, so that DeleteTable deletes the table while its
+        // CreateTable is paused.
+        crate::backup_engine::apply(
+            engine,
+            &format!(
+                "UPDATE {}.tables SET status_transition_at = null \
+                 WHERE account_id = ? AND table_name = ? IF EXISTS",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id.as_str(), "t"),
+        )
+        .await;
         engine
             .delete_table(
                 &account_id,

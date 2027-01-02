@@ -178,6 +178,30 @@ pub fn refuse_unless_active(
     }
 }
 
+/// The refusal `DeleteTable` gives a table that `CreateTable` is still
+/// creating: its catalog status is `CREATING` and its row has a scheduled move
+/// to `ACTIVE` (`transition_scheduled`). A restore target has no scheduled
+/// move, and neither has a target that a restore of 0.1.14 or earlier left
+/// `CREATING`: the store's own checks decide those. The service gives this
+/// answer before it checks deletion protection or index builds (measured in
+/// us-east-1 on 2026-11-21, with and without protection, and on 2027-01-02
+/// with a GSI and a vector index `CREATING` with the table), so each store
+/// calls this on the row it deletes, right after its `DELETING` check.
+///
+/// # Errors
+///
+/// `TableBeingCreated`, for a table that `CreateTable` is still creating.
+pub fn refuse_delete_while_creating(
+    status: &str,
+    transition_scheduled: bool,
+    table_name: &str,
+) -> Result<(), StorageError> {
+    if status == "CREATING" && transition_scheduled {
+        return Err(StorageError::TableBeingCreated(table_name.to_owned()));
+    }
+    Ok(())
+}
+
 /// The UpdateTable response's status: `UPDATING` only when the request opened
 /// the window. A request that opens none answers `ACTIVE` inside another
 /// request's window, as the service answers a `DeletionProtectionEnabled`

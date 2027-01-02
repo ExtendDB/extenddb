@@ -105,6 +105,13 @@ impl CassandraEngine {
                 if status == "DELETING" {
                     return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
                 }
+                let transition_at: Option<i64> =
+                    table_row.get_by_name("status_transition_at").ok().flatten();
+                extenddb_storage::util::refuse_delete_while_creating(
+                    &status,
+                    transition_at.is_some(),
+                    &input.table_name,
+                )?;
 
                 // Check deletion protection
                 let deletion_protection: bool = table_row

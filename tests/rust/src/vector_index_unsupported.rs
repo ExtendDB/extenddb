@@ -24,6 +24,7 @@ use aws_smithy_runtime_api::client::identity::Identity;
 use std::time::SystemTime;
 
 use crate::test_base::is_real_dynamodb;
+use crate::vector_index_search::wait_for_active;
 
 fn endpoint() -> String {
     std::env::var("EXTENDDB_TEST_ENDPOINT")
@@ -146,6 +147,14 @@ pub(crate) fn table_name(suffix: &str) -> String {
     format!("vec_wire_{}_{}", suffix, uuid::Uuid::new_v4().simple())
 }
 
+/// Delete `name` once DescribeTable reports it `ACTIVE`. DeleteTable refuses a
+/// table that is still `CREATING`, as DynamoDB does.
+async fn delete_when_active(name: &str) {
+    wait_for_active(name).await;
+    let (status, text) = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    assert_eq!(status, 200, "DeleteTable {name}: {text}");
+}
+
 /// Whether the running backend implements vector indexes.
 ///
 /// Probed by attempting the smallest real vector `CreateTable` and reading the
@@ -177,7 +186,7 @@ async fn backend_supports_vectors() -> bool {
     );
     let (status, text) = call("CreateTable", &body).await;
     if status == 200 {
-        let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+        delete_when_active(&name).await;
         return true;
     }
     if text.contains(NOT_SUPPORTED_INDEXES) {
@@ -318,7 +327,7 @@ async fn create_table_without_vector_indexes_still_succeeds() {
     let (status, text) = call("CreateTable", &body).await;
     assert_eq!(status, 200, "control table must be created, body: {text}");
 
-    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    delete_when_active(&name).await;
 }
 
 /// `UpdateTable` is the second creation path, and the one whose backfill
@@ -358,7 +367,7 @@ async fn update_table_creating_a_vector_index_is_refused() {
     let (status, text) = call("UpdateTable", &body).await;
     assert_validation_exception(status, &text, NOT_SUPPORTED_INDEXES);
 
-    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    delete_when_active(&name).await;
 }
 
 /// Deleting is refused too, deliberately. A backend with no vector support cannot
@@ -390,7 +399,7 @@ async fn update_table_deleting_a_vector_index_is_refused() {
     let (status, text) = call("UpdateTable", &body).await;
     assert_validation_exception(status, &text, NOT_SUPPORTED_INDEXES);
 
-    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    delete_when_active(&name).await;
 }
 
 /// An `UpdateTable` carrying an empty list is not a request for vector indexes.
@@ -426,7 +435,7 @@ async fn update_table_with_an_empty_vector_list_is_not_a_vector_request() {
         "an empty list is no change, so the nothing-specified error is expected: {text}"
     );
 
-    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    delete_when_active(&name).await;
 }
 
 /// `SearchVectors` is refused with its own wording. Checked against a table that
@@ -459,7 +468,7 @@ async fn search_vectors_is_refused() {
     let (status, text) = call("SearchVectors", &body).await;
     assert_validation_exception(status, &text, NOT_SUPPORTED_SEARCH);
 
-    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    delete_when_active(&name).await;
 }
 
 /// `SearchVectors` is a known operation, so an unauthenticated call must fail on

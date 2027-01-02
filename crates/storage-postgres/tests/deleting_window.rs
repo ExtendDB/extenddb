@@ -231,25 +231,26 @@ fn update_input(table: &str) -> UpdateTableInput {
     }
 }
 
+fn table_input(table: &str) -> CreateTableInput {
+    CreateTableInput {
+        table_name: table.to_owned(),
+        key_schema: vec![KeySchemaElement {
+            attribute_name: "pk".to_owned(),
+            key_type: KeyType::Hash,
+        }],
+        attribute_definitions: vec![AttributeDefinition {
+            attribute_name: "pk".to_owned(),
+            attribute_type: ScalarAttributeType::S,
+        }],
+        billing_mode: Some(BillingMode::PayPerRequest),
+        ..Default::default()
+    }
+}
+
 /// Create `table` with a single string hash key, completing inline (delay 0).
 async fn create_table_named(s: &Scratch, table: &str) {
     s.engine
-        .create_table(
-            ACCOUNT,
-            CreateTableInput {
-                table_name: table.to_owned(),
-                key_schema: vec![KeySchemaElement {
-                    attribute_name: "pk".to_owned(),
-                    key_type: KeyType::Hash,
-                }],
-                attribute_definitions: vec![AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                }],
-                billing_mode: Some(BillingMode::PayPerRequest),
-                ..Default::default()
-            },
-        )
+        .create_table(ACCOUNT, table_input(table))
         .await
         .expect("create the table");
     assert_eq!(
@@ -413,6 +414,51 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
         matches!(&err, StorageError::TableBeingCreated(name) if name == TABLE),
         "expected TableBeingCreated({TABLE:?}), got {err:?}"
     );
+
+    s.cleanup().await;
+}
+
+/// DeleteTable of a table that CreateTable is still creating, with and
+/// without deletion protection, is refused as being created, and the row
+/// stays CREATING.
+#[tokio::test]
+async fn delete_table_refuses_a_table_that_create_table_is_creating() {
+    if base_conn().is_none() {
+        return skip("delete_table_refuses_a_table_that_create_table_is_creating");
+    }
+    let s = scratch().await;
+    set_delay(&s.catalog, "600").await;
+    for (table, protected) in [("t_made", false), ("t_guarded", true)] {
+        s.engine
+            .create_table(
+                ACCOUNT,
+                CreateTableInput {
+                    deletion_protection_enabled: Some(protected),
+                    ..table_input(table)
+                },
+            )
+            .await
+            .expect("create the table");
+        let err = s
+            .engine
+            .delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: table.to_owned(),
+                },
+            )
+            .await
+            .expect_err("DeleteTable of a table that CreateTable is creating");
+        assert!(
+            matches!(&err, StorageError::TableBeingCreated(name) if name == table),
+            "{table}: expected TableBeingCreated, got {err:?}"
+        );
+        assert_eq!(
+            status_of(&s.catalog, table).await.as_deref(),
+            Some("CREATING"),
+            "{table}"
+        );
+    }
 
     s.cleanup().await;
 }

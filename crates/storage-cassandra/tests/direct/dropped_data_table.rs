@@ -47,6 +47,8 @@ async fn requests_during_delete_table_never_answer_internal() {
     let live =
         TestTable::with_account_and_schema(&engine, &info.account_id, "KeptTable", None, false)
             .await;
+    // DeleteTable refuses a table that is still CREATING.
+    crate::backup_engine::activate_tables(&engine).await;
     let live_info = &live.key_info;
     let item: BTreeMap<_, _> = [
         ("id".to_owned(), AttributeValue::S("a".to_owned())),
@@ -344,6 +346,8 @@ async fn a_transaction_that_committed_a_member_does_not_answer_not_found() {
         false,
     )
     .await;
+    // DeleteTable refuses a table that is still CREATING.
+    crate::backup_engine::activate_tables(&engine).await;
     let item: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("a".to_owned()))].into();
     let maps = ExpressionMaps::default();
     let put = |key_info| TransactWriteOp::Put {
@@ -432,6 +436,8 @@ async fn a_transaction_past_its_commit_point_does_not_answer_not_found() {
         false,
     )
     .await;
+    // DeleteTable refuses a table that is still CREATING.
+    crate::backup_engine::activate_tables(&engine).await;
     let item: BTreeMap<_, _> = [("id".to_owned(), AttributeValue::S("a".to_owned()))].into();
     let maps = ExpressionMaps::default();
     let put = |key_info| TransactWriteOp::Put {
@@ -483,6 +489,8 @@ async fn a_transaction_whose_writes_all_meet_the_drop_answers_not_found() {
             false,
         )
         .await;
+        // DeleteTable refuses a table that is still CREATING.
+        crate::backup_engine::activate_tables(&engine).await;
         let mut ops = vec![TransactWriteOp::Put {
             key_info: &gone.key_info,
             item: &item,

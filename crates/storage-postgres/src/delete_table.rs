@@ -52,7 +52,9 @@ impl PostgresEngine {
                       table_size_bytes, item_count, table_arn, table_id,
                       deletion_protection_enabled, stream_label,
                       table_class, sse_specification, on_demand_throughput,
-                      warm_throughput
+                      warm_throughput,
+                      EXTRACT(EPOCH FROM status_transition_at - NOW())::FLOAT8
+                          AS transition_in_secs
                FROM tables WHERE account_id = $1 AND table_name = $2
                  AND table_status IN ('ACTIVE', 'CREATING', 'DELETING')
                FOR UPDATE",
@@ -75,6 +77,11 @@ impl PostgresEngine {
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
+        extenddb_storage::util::refuse_delete_while_creating(
+            &row.table_status,
+            row.transition_in_secs.is_some(),
+            &input.table_name,
+        )?;
 
         // Fetch indexes for the response description.
         let index_rows: Vec<IndexRow> = sqlx::query_as(

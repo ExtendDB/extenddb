@@ -24,6 +24,7 @@ enum Op {
     Create(Value),
     Update(Value),
     Import(Value),
+    Delete(Value),
 }
 
 fn throughput(read: i64, write: i64) -> Value {
@@ -359,6 +360,7 @@ async fn send(ctx: &OperationContext, op: Op) -> Option<(u16, String, String)> {
         Op::Create(request) => handle_create_table(request, ctx).await,
         Op::Update(request) => handle_update_table(request, ctx).await,
         Op::Import(request) => crate::import_export::handle_import_table(request, ctx).await,
+        Op::Delete(request) => crate::delete_table::handle_delete_table(request, ctx).await,
     };
     answer.err().map(|e| {
         (
@@ -469,12 +471,14 @@ async fn create_table_and_update_table_apply_the_account_limits() {
     );
 }
 
-/// An `UpdateTable` that the store refuses, and a `CreateTable` and an
-/// `ImportTable` of the name, sent to a `CREATING` table and to a `CREATING`
-/// restore target. A table that `CreateTable` is creating gets the `Table is
-/// being created` sentence from the first two (measured 2026-12-18) and
-/// `Table already exists` from the `ImportTable` (measured 2026-12-19), and a
-/// restore target keeps the answers it had (#2157).
+/// An `UpdateTable` that the store refuses, a `CreateTable` and an
+/// `ImportTable` of the name, and a `DeleteTable`, sent to a `CREATING` table,
+/// to a `CREATING` table with deletion protection and to a `CREATING` restore
+/// target. A table that `CreateTable` is creating gets the `Table is being
+/// created` sentence from the first two (measured 2026-12-18) and from the
+/// `DeleteTable`, before its deletion protection is checked (measured
+/// 2026-11-21), and `Table already exists` from the `ImportTable` (measured
+/// 2026-12-19). A restore target keeps the answers it had (#2157, #1316).
 #[tokio::test]
 async fn a_creating_restore_target_keeps_its_refusals() {
     use extenddb_storage::backup_catalog::{
@@ -505,6 +509,9 @@ async fn a_creating_restore_target_keeps_its_refusals() {
     let mut ctx = crate::test_context::context_on(components.engine, &account);
     let (_dir, file) = import_root(&mut ctx);
     assert_eq!(send(&ctx, on_demand("made")).await, None);
+    let mut guarded = on_demand_request("guarded");
+    guarded["DeletionProtectionEnabled"] = json!(true);
+    assert_eq!(send(&ctx, Op::Create(guarded)).await, None);
 
     // The restore target, as RestoreTableFromBackup registers it.
     let backup_id = extenddb_storage::util::new_backup_id();
@@ -546,17 +553,34 @@ async fn a_creating_restore_target_keeps_its_refusals() {
         .expect("the restore target");
 
     let in_use = |message: String| Some((400, "ResourceInUseException".to_owned(), message));
-    let being_created = in_use(
-        "Attempt to change a resource which is still in use: Table is being created: made"
-            .to_owned(),
-    );
+    let being_created = |name: &str| {
+        in_use(format!(
+            "Attempt to change a resource which is still in use: Table is being created: {name}"
+        ))
+    };
     let exists = |name: &str| in_use(format!("Table already exists: {name}"));
-    for (name, update, create) in [
-        ("made", being_created.clone(), being_created),
+    for (name, update, create, delete) in [
+        (
+            "made",
+            being_created("made"),
+            being_created("made"),
+            being_created("made"),
+        ),
+        (
+            "guarded",
+            being_created("guarded"),
+            being_created("guarded"),
+            being_created("guarded"),
+        ),
         (
             "restored",
             in_use("Table restored is not in ACTIVE state".to_owned()),
             exists("restored"),
+            in_use(
+                "Attempt to change a resource which is still in use: Table is being restored: \
+                 restored"
+                    .to_owned(),
+            ),
         ),
     ] {
         let protection = json!({ "TableName": name, "DeletionProtectionEnabled": false });
@@ -564,6 +588,8 @@ async fn a_creating_restore_target_keeps_its_refusals() {
         assert_eq!(send(&ctx, on_demand(name)).await, create, "{name}");
         let imported = send(&ctx, Op::Import(import(&file, on_demand_request(name)))).await;
         assert_eq!(imported, exists(name), "{name}");
+        let deleted = send(&ctx, Op::Delete(json!({ "TableName": name }))).await;
+        assert_eq!(deleted, delete, "{name}");
     }
 }
 
