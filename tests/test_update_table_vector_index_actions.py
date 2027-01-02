@@ -442,6 +442,18 @@ ROWS = {
     ),
     "the-index-limit-after-the-table-lookup": (TWO_INDEXES, TABLE_NOT_FOUND),
     "two-vector-creates-after-the-table-lookup": (TWO_VECTOR_INDEXES, TABLE_NOT_FOUND),
+    # Measured on 2 Jan 2027, each body twice.
+    "an-sse-specification-before-the-table-lookup": (
+        {
+            "VectorIndexUpdates": [vector_create("vec1")],
+            "SSESpecification": {"Enabled": True, "SSEType": "KMS"},
+        },
+        (
+            "ValidationException",
+            f"{INVALID}Server-Side Encryption modification must be the only operation in the "
+            "request",
+        ),
+    ),
     "a-vector-create-beside-a-stream-disable": (
         {
             "VectorIndexUpdates": [vector_create("one")],
@@ -480,6 +492,7 @@ ON_A_MISSING_TABLE = {
     "a-stream-without-a-view-type-before-the-table-lookup",
     "the-index-limit-after-the-table-lookup",
     "two-vector-creates-after-the-table-lookup",
+    "an-sse-specification-before-the-table-lookup",
 }
 # The rows sent to a table of the same shape with a NEW_IMAGE stream.
 ON_A_TABLE_WITH_A_STREAM = {

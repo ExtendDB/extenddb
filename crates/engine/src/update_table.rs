@@ -78,6 +78,9 @@ pub async fn handle_update_table(
     enum_faults.check()?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    if let Some(spec) = input.sse_specification.as_mut() {
+        check_sse_member_types(spec)?;
+    }
     input.resolve_table_throughput_mode();
 
     if input.table_name.is_empty() {
@@ -119,7 +122,8 @@ pub async fn handle_update_table(
         .is_some_and(|u| !u.is_empty());
 
     // Validate: at least one field must be specified. An UpdateTable carrying
-    // only WarmThroughput is accepted (measured 2026-10-23).
+    // only WarmThroughput is accepted (measured 2026-10-23), and so is one
+    // carrying only SSESpecification (measured 2026-11-18).
     if input.billing_mode.is_none()
         && input.provisioned_throughput.is_none()
         && input.deletion_protection_enabled.is_none()
@@ -127,6 +131,7 @@ pub async fn handle_update_table(
         && input.table_class.is_none()
         && input.on_demand_throughput.is_none()
         && input.warm_throughput.is_none()
+        && input.sse_specification.is_none()
         && !has_gsi_updates
         && !has_vector_updates
     {
@@ -170,6 +175,17 @@ pub async fn handle_update_table(
         crate::gsi_updates::validate_gsi_update_names(&input)?;
         extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
     }
+
+    // `check_sse_member_types` has read Enabled with `read_sse_enabled`. On
+    // UpdateTable too, the service reads a specification without Enabled
+    // that names SSEType or KMSMasterKeyId as one with Enabled true
+    // (measured 2026-11-18), and a null Enabled as absent (measured
+    // 2026-12-02: a null Enabled beside AES256 gets the AES256 sentence).
+    // It answers these sentences after a BillingMode of PROVISIONED without
+    // ProvisionedThroughput (measured 2026-11-18), and before the index
+    // rules and the stream rules (measured 2027-01-02 beside an undefined
+    // index key and beside StreamEnabled without a view type).
+    crate::create_table::check_sse_specification(input.sse_specification.as_ref())?;
 
     // The index rules answer before the stream rules and the table
     // WarmThroughput rule below, and after the billing mode and throughput
@@ -217,6 +233,29 @@ pub async fn handle_update_table(
     {
         return Err(DynamoDbError::ValidationException(
             "One or more parameter values were invalid: If stream is being disabled, then UpdateViewType must not be specified".to_owned(),
+        ));
+    }
+
+    // A specification travels alone, refused before the table lookup and
+    // after the index rules above (measured 2026-11-18 beside each of these,
+    // and 2027-01-02 beside an undefined index key and beside a vector index
+    // Create or Delete). A stream change beside ProvisionedThroughput answers
+    // its own sentence first (measured 2026-11-18), and beside WarmThroughput
+    // the specification gets the same sentence from the WarmThroughput rule
+    // below.
+    if input.sse_specification.is_some()
+        && !(input.stream_specification.is_some() && input.provisioned_throughput.is_some())
+        && (input.billing_mode.is_some()
+            || input.provisioned_throughput.is_some()
+            || input.deletion_protection_enabled.is_some()
+            || input.stream_specification.is_some()
+            || input.table_class.is_some()
+            || input.on_demand_throughput.is_some()
+            || has_gsi_updates
+            || has_vector_updates)
+    {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::validation::SSE_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
 
@@ -285,6 +324,12 @@ pub async fn handle_update_table(
     // A switch to PAY_PER_REQUEST stores the on-demand minimum as the warm
     // throughput of a provisioned table that is below it, so it needs the table.
     let switches_to_on_demand = matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
+    // A specification that disables encryption is refused on a table with the
+    // default encryption, after the table lookup (measured 2026-11-18).
+    let disables_sse = input
+        .sse_specification
+        .as_ref()
+        .is_some_and(|spec| spec.get("Enabled") != Some(&Value::Bool(true)));
     // The provisioned-capacity maxima are checked against what the table holds
     // now, so they need the table too. One read serves every check below.
     let raises_capacity =
@@ -315,6 +360,7 @@ pub async fn handle_update_table(
         || switches_to_on_demand
         || raises_capacity
         || !deleted_gsis.is_empty()
+        || disables_sse
     {
         let existing = ctx
             .storage
@@ -352,6 +398,12 @@ pub async fn handle_update_table(
         }
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
+        }
+        if disables_sse && existing.sse_description.is_none() {
+            return Err(DynamoDbError::ValidationException(
+                "One or more parameter values were invalid: Table is already encrypted by default"
+                    .to_owned(),
+            ));
         }
         index_limit?;
         // In this order: the WarmThroughput value rules; an index Update
@@ -784,6 +836,32 @@ fn refuse_past_the_gsi_limit(
              limit of {limit}"
         )
     }))
+}
+
+/// Refuses an `SSESpecification` that is not a JSON object, an `Enabled` that
+/// is not a boolean once [`crate::create_table::read_sse_enabled`] has read
+/// it, and an `SSEType` or `KMSMasterKeyId` that is not a string, as the
+/// service refuses them while it reads the body. Measured 2026-11-25: `"x"`
+/// gets `Unexpected field type` and an `SSEType` of 5 gets `NUMBER_VALUE
+/// cannot be converted to String`. Measured 2026-12-02: an `Enabled` of 1 or
+/// 0 gets `NUMBER_VALUE cannot be converted to Boolean`, of `[true]` no
+/// message, and of `{}` the structure message. The other texts are those of
+/// [`crate::streams_iterator_params::check_member_types`].
+fn check_sse_member_types(spec: &mut Value) -> Result<(), DynamoDbError> {
+    if !spec.is_object() {
+        return Err(DynamoDbError::SerializationException(
+            "Unexpected field type".to_owned(),
+        ));
+    }
+    crate::create_table::read_sse_enabled(Some(&mut *spec))?;
+    crate::streams_iterator_params::check_member_types(
+        spec,
+        &[
+            ("Enabled", "Boolean"),
+            ("SSEType", "String"),
+            ("KMSMasterKeyId", "String"),
+        ],
+    )
 }
 
 /// Map a backend failure from `update_table` onto the wire error.

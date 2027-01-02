@@ -248,7 +248,7 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ),
         (
             sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""})),
-            empty_key,
+            empty_key.clone(),
         ),
         (
             create(with(
@@ -644,11 +644,135 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             refused(sse_type, SSE_TYPE, SSE_SET),
         ));
     }
+    // UpdateTable lists the SSE faults ahead of the stream view type and the
+    // index faults (measured 2026-11-25).
+    rows.extend([
+        (
+            update(with(
+                stream(true, "BOGUS"),
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}}),
+            )),
+            both(sse_bogus.clone(), refused("BOGUS", VIEW, VIEW_SET)),
+        ),
+        (
+            update(json!({
+                "GlobalSecondaryIndexUpdates": [{"Create": index("gsi1", "g", "BOGUS")}],
+                "AttributeDefinitions": defs(&["g"]),
+                "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"},
+            })),
+            both(
+                sse_bogus.clone(),
+                projection("BOGUS", "globalSecondaryIndexUpdates.1.member.create"),
+            ),
+        ),
+    ]);
+    for (spec, expected) in [
+        (
+            json!({"Enabled": true, "SSEType": "AES256"}),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (json!({"Enabled": true, "SSEType": "BOGUS"}), sse_bogus),
+        (
+            kms_key("alias/no-such-key"),
+            invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        // Without Enabled, an SSEType or a KMSMasterKeyId reads as Enabled
+        // true.
+        (
+            json!({"SSEType": "AES256"}),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            json!({"KMSMasterKeyId": "alias/no-such-key"}),
+            invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        // A null Enabled counts as absent (measured 2026-12-02).
+        (
+            json!({"Enabled": null, "SSEType": "AES256"}),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        // An empty key fails the minimum length, and AES256 with a key gets
+        // its own sentence, with or without Enabled (measured 2027-01-02).
+        (
+            json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""}),
+            empty_key,
+        ),
+        (
+            json!({"Enabled": true, "SSEType": "AES256", "KMSMasterKeyId": "alias/x"}),
+            invalid("KMSMasterKeyId is only supported for KMS encryption type"),
+        ),
+        (
+            json!({"SSEType": "AES256", "KMSMasterKeyId": "alias/x"}),
+            invalid("KMSMasterKeyId is only supported for KMS encryption type"),
+        ),
+    ] {
+        rows.push((update(json!({"SSESpecification": spec})), expected));
+    }
+    // The service refuses a specification beside another change.
+    let only =
+        invalid("Server-Side Encryption modification must be the only operation in the request");
+    let units = json!({"ReadCapacityUnits": 5, "WriteCapacityUnits": 5});
+    for companion in [
+        json!({"DeletionProtectionEnabled": false}),
+        json!({"TableClass": "STANDARD_INFREQUENT_ACCESS"}),
+        stream(true, "NEW_IMAGE"),
+        json!({
+            "AttributeDefinitions": defs(&["pk"]),
+            "GlobalSecondaryIndexUpdates": [{"Create": index("gsi1", "pk", "ALL")}],
+        }),
+        json!({"ProvisionedThroughput": units}),
+        json!({"OnDemandThroughput": {"MaxReadRequestUnits": 100}}),
+        json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units}),
+        json!({"BillingMode": "PAY_PER_REQUEST"}),
+        // A vector index Create or Delete (measured 2027-01-02).
+        json!({"VectorIndexUpdates": [{"Create": vector(json!({
+            "IndexName": "vec1",
+            "VectorAttribute": {"AttributeName": "embedding"},
+        }))}]}),
+        json!({"VectorIndexUpdates": [{"Delete": {"IndexName": "vec1"}}]}),
+    ] {
+        let kms = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
+        rows.push((update(with(companion, kms)), only.clone()));
+    }
+    // The sentences come before the index rules and the stream rules, and
+    // the "only operation" sentence after the index rules (measured
+    // 2027-01-02).
+    let undefined_key = json!({
+        "AttributeDefinitions": defs(&["pk"]),
+        "GlobalSecondaryIndexUpdates": [{"Create": index("gsi1", "gk", "ALL")}],
+    });
+    let aes256_spec = json!({"SSESpecification": {"Enabled": true, "SSEType": "AES256"}});
+    let kms_spec = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
+    rows.extend([
+        (
+            update(with(undefined_key.clone(), aes256_spec.clone())),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            update(with(undefined_key, kms_spec)),
+            invalid(
+                "Some index key attributes are not defined in AttributeDefinitions. \
+                 Keys: [gk], AttributeDefinitions: [pk]",
+            ),
+        ),
+        (
+            update(with(
+                json!({"StreamSpecification": {"StreamEnabled": true}}),
+                aes256_spec.clone(),
+            )),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            update(with(stream(false, "NEW_IMAGE"), aes256_spec)),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
     // An Enabled written as a string reads as a boolean, in any ASCII case,
     // and another string is refused. The service reads these strings so on
-    // UpdateTable (measured 2026-12-02). On CreateTable it refused "on" on
-    // 2026-12-14, and read "TRUE" and "true" as true and "no" as false on
-    // 2026-12-18. The other CreateTable rows assume the UpdateTable read.
+    // UpdateTable (measured 2026-12-02, and "true", "yes" and "false" on
+    // 2026-11-25). On CreateTable it refused "on" on 2026-12-14, and read
+    // "TRUE" and "true" as true and "no" as false on 2026-12-18. The other
+    // CreateTable rows assume the UpdateTable read.
     let disabled = invalid("SSEType can not be specified if Enabled is false");
     let aes256 = invalid("SSEType AES256 is not supported");
     for (enabled, sse_type, expected) in [
@@ -668,6 +792,7 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ("maybe", "KMS", None),
     ] {
         let spec = json!({"Enabled": enabled, "SSEType": sse_type});
+        rows.push((update(json!({"SSESpecification": spec})), expected.clone()));
         rows.push((sse(spec), expected));
     }
     // Where these checks meet the table name, tag, enum, stream and capacity
@@ -1142,6 +1267,43 @@ async fn sse_enabled_string_is_stored_as_read() {
                 assert_eq!(m, "Unexpected token received from parser", "{shown}");
             }
             other => panic!("{operation} answered {other:?} to {shown}"),
+        }
+    }
+}
+
+/// UpdateTable refuses an SSESpecification member of the wrong JSON type, and
+/// an Enabled string it does not read as a boolean, with the service's text
+/// (measured 2026-11-25 for the first two rows and 2026-12-02 for the others,
+/// each body twice). The service sends no message for a list.
+#[tokio::test]
+async fn sse_member_type_texts() {
+    let ctx = context(None).await;
+    let number = "NUMBER_VALUE cannot be converted to Boolean";
+    for (spec, message) in [
+        (json!("x"), "Unexpected field type"),
+        (
+            json!({"Enabled": true, "SSEType": 5}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (json!({"Enabled": 1, "SSEType": "KMS"}), number),
+        (json!({"Enabled": 1}), number),
+        (json!({"Enabled": 1, "SSEType": "AES256"}), number),
+        (json!({"Enabled": 0, "SSEType": "KMS"}), number),
+        (json!({"Enabled": [true], "SSEType": "KMS"}), ""),
+        (
+            json!({"Enabled": {}, "SSEType": "KMS"}),
+            "Start of structure or map found where not expected",
+        ),
+        (
+            json!({"Enabled": "on", "SSEType": "KMS"}),
+            "Unexpected token received from parser",
+        ),
+    ] {
+        let (operation, body) = update(json!({"SSESpecification": spec}));
+        let shown = body.to_string();
+        match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{shown}"),
+            other => panic!("UpdateTable answered {other:?} to {shown}"),
         }
     }
 }

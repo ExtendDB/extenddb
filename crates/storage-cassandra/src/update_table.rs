@@ -242,6 +242,10 @@ impl CassandraEngine {
             add_update!("table_class_updates", updates.as_str());
         }
 
+        if let Some(spec) = &input.sse_specification {
+            add_update!("sse_specification", spec.to_string().as_str());
+        }
+
         // The on-demand ceilings, merged over the ones read here. The table
         // LWT below is conditional on the text read, and merges again when
         // another UpdateTable wrote first.

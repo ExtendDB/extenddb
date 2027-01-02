@@ -1178,6 +1178,11 @@ impl MongoEngine {
             update_doc.insert("table_class_updates", updates);
         }
 
+        if let Some(spec) = &input.sse_specification {
+            let spec = bson::to_bson(spec).map_err(|e| StorageError::Internal(e.to_string()))?;
+            update_doc.insert("sse_specification", spec);
+        }
+
         // A stream change is decided on the specification and label the table
         // document carries, and written only if they are still those values:
         // this backend has no transaction around UpdateTable, so of two

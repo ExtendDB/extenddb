@@ -202,7 +202,7 @@ pub async fn handle_create_table(
 /// together, once [`read_sse_enabled`] has read its `Enabled`. They come
 /// after the member faults. An `Enabled` that is not a boolean is not
 /// checked.
-fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
     let Some(spec) = spec else {
         return Ok(());
     };
@@ -240,7 +240,7 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
 /// the same with `"Enabled": null` enable KMS, `{"SSEType": "AES256"}` and
 /// `{"KMSMasterKeyId": "alias/no-such-key"}` get the refusals that
 /// `Enabled` true gets, and `{}` creates a table without encryption.
-fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
     let Some(spec) = spec.and_then(Value::as_object_mut) else {
         return Ok(());
     };

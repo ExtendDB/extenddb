@@ -425,6 +425,17 @@ impl SqliteEngine {
             )
             .await?;
         }
+        if let Some(spec) = &input.sse_specification {
+            let spec = spec.to_string();
+            update_col(
+                &mut tx,
+                account_id,
+                &input.table_name,
+                "sse_specification",
+                &spec,
+            )
+            .await?;
+        }
         // Merged over the ceilings read under the write lock, as the
         // description parses them.
         let stored_on_demand = stored_on_demand

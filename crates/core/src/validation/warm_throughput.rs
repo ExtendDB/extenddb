@@ -257,13 +257,15 @@ pub fn validate_warm_throughput_on_update(
 /// `ResourceNotFoundException` (S10, T5a, T5c).
 ///
 /// TableClass, DeletionProtection and SSE have the same "only operation" rule
-/// on their own, without WarmThroughput (measured); ExtendDB applies it
-/// elsewhere only to TableClass and DeletionProtection beside a stream change,
-/// in the engine's UpdateTable handler. Here the companion's own sentence is
-/// used only when WarmThroughput is present, so a request without
-/// WarmThroughput is never refused by this function. `VectorIndexUpdates` is
-/// an ExtendDB extension and is grouped with the WarmThroughput sentence,
-/// unmeasured. `AttributeDefinitions` is not an operation.
+/// on their own, without WarmThroughput (measured). ExtendDB applies it
+/// elsewhere to TableClass and DeletionProtection beside a stream change, in
+/// the engine's UpdateTable handler, and that handler checks the SSE rule
+/// beside the other measured companions before it calls this function
+/// (2026-11-18). Here the companion's own sentence is used only when
+/// WarmThroughput is present, so a request without WarmThroughput is never
+/// refused by this function. `VectorIndexUpdates` is an ExtendDB extension and
+/// is grouped with the WarmThroughput sentence, unmeasured. `AttributeDefinitions`
+/// is not an operation.
 ///
 /// # Errors
 ///
