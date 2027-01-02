@@ -52,6 +52,7 @@ mod authorize;
 mod base_join;
 mod batch;
 mod common;
+pub(crate) use common::KEY_SCHEMA_MISMATCH;
 #[cfg(test)]
 mod exists_tests;
 mod expr_bridge;
