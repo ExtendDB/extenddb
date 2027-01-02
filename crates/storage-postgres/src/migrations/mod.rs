@@ -267,6 +267,24 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::IdempotencyTokenTtl,
+        store: StoreKind::Catalog,
+        checksum: "120af723d0338950a3c486da22ae3ce8ee2433c92a46315a4bf5cca33f2ebd92",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::LoginAttemptsBySource,
+        store: StoreKind::Catalog,
+        checksum: "dc2e584c1757ece915898d8b1f2189cffa2061a2252d5204181ce3180d6de474",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
