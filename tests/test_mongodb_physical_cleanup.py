@@ -265,7 +265,11 @@ def test_concurrent_gsi_deletes_have_one_winner(
             results = list(executor.map(lambda _: delete_gsi(), range(2)))
 
         assert results.count("success") == 1, results
-        assert results.count("ResourceNotFoundException") == 1, results
+        # A Delete that overlaps the running one is refused with
+        # ResourceInUseException ("Index is being deleted"), as DynamoDB
+        # answers; one that starts after it finished finds no index.
+        loser = [result for result in results if result != "success"]
+        assert loser in (["ResourceNotFoundException"], ["ResourceInUseException"]), results
         remaining = _physical_collections_exist(mongodb_container, physical["indexId"])
         assert remaining[f"_ddb_{physical['indexId']}"] is False
     finally:
