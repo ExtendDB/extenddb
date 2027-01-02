@@ -129,21 +129,24 @@ jobs:
           rm -rf verify-npm && mkdir verify-npm && cd verify-npm
           npm init -y >/dev/null
           BIN="extenddb"; [[ "$PKG" == win32-* ]] && BIN="extenddb.exe"
-          # A fresh publish can take a short while to be visible on every
-          # registry replica, and npm tolerates an optional dependency that
-          # fails to fetch by silently omitting it, so "install succeeded" is
-          # not the condition; both packages being present at VERSION is.
-          # --prefer-online: the registry serves package documents with a
-          # five-minute max-age and npm reuses its cached copy for that long,
-          # so without it attempts 2 to 10 would re-read the document attempt
-          # 1 cached and never see the version appear.
-          for attempt in $(seq 1 10); do
+          # A fresh publish can take minutes to be visible on every registry
+          # replica, and npm tolerates an optional dependency that fails to
+          # fetch by silently omitting it, so "install succeeded" is not the
+          # condition; both packages being present at VERSION is.
+          # --prefer-online: npm would otherwise reuse its cached package
+          # document for the document's five-minute max-age.
+          # 30 attempts, 30 s apart: 14.5 minutes. In the 1.2.0 publish,
+          # darwin-arm64 was still missing on its runner after 6 minutes, the
+          # registry's version document (not cached) served it by 7.5
+          # minutes, and npm's package document is cached 5 minutes more.
+          ATTEMPTS=30
+          for attempt in $(seq 1 "$ATTEMPTS"); do
             if npm install "@extenddb/dev@${VERSION}" --prefer-online --no-audit --no-fund --loglevel=error \
                && [[ -f "node_modules/@extenddb/dev/package.json" ]] \
                && [[ -f "node_modules/@extenddb/${PKG}/${BIN}" ]]; then
               break
             fi
-            if [[ "$attempt" -eq 10 ]]; then
+            if [[ "$attempt" -eq "$ATTEMPTS" ]]; then
               echo "::error::@extenddb/dev@${VERSION} with @extenddb/${PKG} did not install from the registry after ${attempt} attempts"
               exit 1
             fi

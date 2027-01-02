@@ -1046,10 +1046,10 @@ pub(crate) mod tests {
         pub(crate) user_boundary: Mutex<HashMap<PrincipalKey, Option<String>>>,
         user_tags: Mutex<HashMap<PrincipalKey, TagPairs>>,
         pub(crate) role_policies: Mutex<HashMap<PrincipalKey, Vec<String>>>,
-        role_boundary: Mutex<HashMap<PrincipalKey, Option<String>>>,
+        pub(crate) role_boundary: Mutex<HashMap<PrincipalKey, Option<String>>>,
         role_tags: Mutex<HashMap<PrincipalKey, TagPairs>>,
         /// Session data by access key ID.
-        session_data: Mutex<HashMap<String, Option<SessionData>>>,
+        pub(crate) session_data: Mutex<HashMap<String, Option<SessionData>>>,
         pub(crate) resource_tags: Mutex<HashMap<String, TagPairs>>,
     }
 

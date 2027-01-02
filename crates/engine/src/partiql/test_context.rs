@@ -16,7 +16,7 @@ use extenddb_core::error::DynamoDbError;
 use crate::{ItemAccess, ItemAuthorization, ItemAuthorizer, OperationContext};
 
 /// Run `future` to completion on a runtime of its own.
-pub(super) fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -35,7 +35,7 @@ pub(crate) async fn context(authorizer: Option<Arc<dyn ItemAuthorizer>>) -> Oper
 
 /// Gives every access the same answer, and counts the accesses it is asked
 /// about.
-pub(super) struct Fixed {
+pub(crate) struct Fixed {
     answer: Result<(), DynamoDbError>,
     asked: AtomicUsize,
 }
@@ -49,7 +49,7 @@ impl Fixed {
     }
 
     /// Allows every access.
-    pub(super) fn allowing() -> Arc<Self> {
+    pub(crate) fn allowing() -> Arc<Self> {
         Self::new(Ok(()))
     }
 

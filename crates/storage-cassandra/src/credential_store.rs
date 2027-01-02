@@ -8,25 +8,16 @@
 //! holder (`extenddb_storage::secret_keys`), which binds each secret to the
 //! fields of its row.
 
+use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cdrs_tokio::cluster::TcpConnectionManager;
-use cdrs_tokio::cluster::session::Session;
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
-use cdrs_tokio::transport::TransportTcp;
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_auth::{CredentialStore, StoredCredential};
 use extenddb_core::error::DynamoDbError;
 use extenddb_storage::secret_keys::{SecretKeys, SecretRow, require_keys};
-
-type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
 
 pub struct CassandraCredentialStore {
     session: Arc<CassandraSession>,

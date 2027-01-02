@@ -244,6 +244,8 @@ mod tests {
         let keys = KeyNames {
             partition: name(KeyType::Hash).unwrap(),
             sort: name(KeyType::Range),
+            table: None,
+            global: false,
         };
         let value_of = |op: &Operand| match op {
             Operand::Literal(v) => Some(v.clone()),

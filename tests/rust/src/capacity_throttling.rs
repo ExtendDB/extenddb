@@ -353,14 +353,14 @@ async fn raw(target: &str, body: &str) -> (u16, Option<String>) {
     (status, error)
 }
 
-/// The number of `ProvisionedThroughputExceededException` answers among
-/// `requests`. Any other error fails the test.
+/// The number of `ThrottlingException` answers among `requests`, the class
+/// a hot key on an on-demand table gets. Any other error fails the test.
 async fn count_throttled(target: &str, requests: impl Iterator<Item = String>) -> u32 {
     let mut throttled = 0;
     for (i, body) in requests.enumerate() {
         match raw(target, &body).await {
             (200, None) => {}
-            (400, Some(t)) if t == "ProvisionedThroughputExceededException" => throttled += 1,
+            (400, Some(t)) if t == "ThrottlingException" => throttled += 1,
             other => panic!("{target} {i}: {other:?}"),
         }
     }
@@ -459,7 +459,9 @@ async fn a_key_that_does_not_match_the_schema_is_refused_on_a_busy_partition() {
     let table = format!("ThrottlePkBadKey_{}", ts());
     create_on_demand_table(&table).await;
     let busy = big_writes(&table, |_| "7".to_owned(), |i| format!("a{i}"));
-    let throttled = count_throttled("PutItem", busy.into_iter().take(5)).await;
+    // All ten writes: with five, the partition refills between them on a slow
+    // runner, and none is throttled.
+    let throttled = count_throttled("PutItem", busy.into_iter()).await;
 
     let refused = [
         (

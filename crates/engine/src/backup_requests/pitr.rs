@@ -44,11 +44,10 @@ use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 use extenddb_core::types::{
     ContinuousBackupsDescription, DescribeTableInput, PointInTimeRecoveryDescription,
 };
-use extenddb_storage::error::StorageError;
 use serde_json::{Value, json};
 
 use super::storage_err_to_dynamo;
-use crate::{OperationContext, serialize_output};
+use crate::{OperationContext, is_missing_table, serialize_output};
 
 /// The service's text for a request without the table name member it routes
 /// on: `TableName` on the two continuous-backups operations, and
@@ -166,7 +165,7 @@ fn pitr_unsupported_error() -> DynamoDbError {
 /// `PointInTimeRecoveryUnavailableException` is the exception the service
 /// models on this operation, with the message of every point-in-time recovery
 /// refusal.
-fn pitr_restore_unavailable_error() -> DynamoDbError {
+pub(crate) fn pitr_restore_unavailable_error() -> DynamoDbError {
     DynamoDbError::PointInTimeRecoveryUnavailableException(PITR_UNSUPPORTED_MESSAGE.to_owned())
 }
 
@@ -224,7 +223,7 @@ async fn require_table_exists(
         .await
     {
         Ok(_) => Ok(()),
-        Err(StorageError::TableNotFound(_)) => Err(DynamoDbError::TableNotFoundException(format!(
+        Err(e) if is_missing_table(&e) => Err(DynamoDbError::TableNotFoundException(format!(
             "Table not found: {table_name}"
         ))),
         Err(other) => Err(storage_err_to_dynamo(other)),

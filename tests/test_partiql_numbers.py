@@ -12,34 +12,20 @@ multi-attribute key refusal and the batch and transaction envelopes.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
-assertions. Every expected value was measured on the service (2026-11-02).
+assertions. Every expected value was measured on the service (2026-11-02, the
+``DIGITS_40`` rows on 2026-11-23, the ``digits-boundary`` and ``wrap-at-max``
+rows on 2026-12-14).
 Tables use the ``extenddb-measure-pqn-`` prefix and are deleted at the end.
 """
 
 from __future__ import annotations
 
-import os
 import uuid
 
 import pytest
 from botocore.exceptions import ClientError
 
 from conftest import wait_for_active
-
-# ExtendDB walks the members of a parameter map in the order the parsed request
-# holds them. That is the order the request sent, as the service walks them
-# (measured 2026-11-02), when the server is built together with the MongoDB
-# backend crate, whose JSON dependency keeps map order: any build of the whole
-# workspace, as CI's are. A build of the server package alone with another
-# backend sorts map members by name, and answers differently when a map's first
-# member in request order is not its first by name. Not strict, because which
-# order a server has depends on how it was built.
-MAP_MEMBERS_IN_NAME_ORDER = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="a server built without the MongoDB crate checks parameter map members in name order",
-    raises=AssertionError,
-    strict=False,
-)
 
 NOT_WELL_FORMED = "Statement wasn't well formed, can't be processed: "
 UNCONVERTIBLE = "The parameter cannot be converted to a numeric value"
@@ -61,6 +47,7 @@ REFUSED = (
     "keys or multi-attribute RANGE keys."
 )
 DIGITS_39 = "123456789012345678901234567890123456789"
+DIGITS_40 = DIGITS_39 + "0"
 PROJECTED_CALL = "Unexpected path component at 1:8:5"
 
 
@@ -247,8 +234,22 @@ class TestParameterNumbers:
 
     @pytest.mark.parametrize(
         ("value", "expected"),
-        [("1e126", OVERFLOW), ("1e-131", UNDERFLOW), (DIGITS_39, DIGITS)],
-        ids=["overflow", "underflow", "digits"],
+        [
+            ("1e126", OVERFLOW),
+            ("1e-131", UNDERFLOW),
+            (DIGITS_39, DIGITS),
+            (f"{DIGITS_40}E200", OVERFLOW),
+            (f"{DIGITS_40}E-200", UNDERFLOW),
+            (f"{DIGITS_39}E88", OVERFLOW),
+        ],
+        ids=[
+            "overflow",
+            "underflow",
+            "digits",
+            "digits-overflow",
+            "digits-underflow",
+            "digits-boundary",
+        ],
     )
     def test_a_number_rule_gets_the_bare_message(self, dynamodb_client, tables, value, expected):
         statement = positions(tables)["where"]
@@ -367,7 +368,6 @@ class TestParameterNesting:
             == f"{UNCONVERTIBLE}: abc"
         )
 
-    @MAP_MEMBERS_IN_NAME_ORDER
     def test_the_first_problem_in_map_member_order_is_reported(self, dynamodb_client, tables):
         deep_first = {"M": {"d": deep(40), "bad": {"N": "abc"}}}
         assert message(dynamodb_client, self.single(tables), [deep_first]) == NESTED
@@ -446,10 +446,22 @@ class TestLiteralNumbers:
             ("WHERE pk = 1e126", f"{OVERFLOW} under root"),
             ("WHERE pk = 1e-131", f"{UNDERFLOW} under root"),
             (f"WHERE pk = {DIGITS_39}", f"{DIGITS} under root"),
+            (f"WHERE pk = {DIGITS_40}E200", f"{OVERFLOW} under root"),
+            (f"WHERE pk = {DIGITS_40}E-200", f"{UNDERFLOW} under root"),
             ("WHERE pk = 1e2147483647", f"{UNDERFLOW} under root"),
+            ("WHERE pk = 1e2147483646", f"{UNDERFLOW} under root"),
             ("WHERE pk IN [1, 1e126]", f"{OVERFLOW} under root"),
         ],
-        ids=["overflow", "underflow", "digits", "wrap", "in-list"],
+        ids=[
+            "overflow",
+            "underflow",
+            "digits",
+            "digits-overflow",
+            "digits-underflow",
+            "wrap",
+            "wrap-at-max",
+            "in-list",
+        ],
     )
     def test_a_where_literal_names_root(self, dynamodb_client, tables, clause, expected):
         statement = f"SELECT * FROM \"{tables['num']}\" {clause}"

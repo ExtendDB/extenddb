@@ -69,12 +69,14 @@ impl PostgresEngine {
         // write is one the backfill sees. Vector indexes still have the window.
         let (indexes, vector_metas, stamp) =
             fetch_write_path_indexes(&key_info.table_id, &self.pool).await?;
-        // Literal operands assigned to a secondary-index key, checked on the
+        // Operands whose type the statement fixes (a placeholder, list_append,
+        // arithmetic) assigned to a secondary-index key, checked on the
         // statement ahead of the condition as the service checks them. The
         // engine ran this check against its cached key info, which does not list
         // a GSI until the UpdateTable that adds it returns; this read lists it
-        // from the moment its CREATING row commits, so a literal of the wrong
-        // type for an index still being built gets the same per-index wording.
+        // from the moment its CREATING row commits, so such an operand of the
+        // wrong type for an index still being built gets the same per-index
+        // wording.
         if !indexes.is_empty() {
             validation::validate_index_key_literal_operands(
                 actions,
@@ -216,10 +218,11 @@ impl PostgresEngine {
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
 
             // Secondary-index keys on the written item, as the transacted Update
-            // path and the SQLite backend already do. Literal operands were
-            // checked ahead of the condition, above; a value computed from the
-            // existing item is only known now and carries the service's
-            // computed-value wording. An index key left empty is a
+            // path and the SQLite backend already do. Operands whose type the
+            // statement fixes were checked ahead of the condition, above; a
+            // value written from an attribute reference or from if_not_exists
+            // is only known now and carries the service's computed-value
+            // wording. An index key left empty is a
             // ValidationException, not a malformed index row.
             if !indexes.is_empty() {
                 let idx_refs = super::transactions::index_key_refs(&indexes);

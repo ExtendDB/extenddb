@@ -78,15 +78,11 @@ pub(super) async fn engine() -> Option<(MongoEngine, Writes)> {
     ));
     let client = mongodb::Client::with_options(options).expect("client");
     let tag = uuid::Uuid::new_v4().simple().to_string();
-    let engine = MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(&format!("r{}_cat", &tag[..12])),
-        data_db: client.database(&format!("r{}_data", &tag[..12])),
-        region: "us-east-1".to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
-        backup_liveness: crate::backup_engine::BackupLiveness::default(),
-    };
+    let engine = MongoEngine::for_test(
+        &client,
+        client.database(&format!("r{}_cat", &tag[..12])),
+        client.database(&format!("r{}_data", &tag[..12])),
+    );
     Some((engine, writes))
 }
 
@@ -178,7 +174,32 @@ pub(super) async fn load_base(engine: &MongoEngine, info: &TableKeyInfo, big: bo
         .expect("load base");
 }
 
-/// One batch over the whole base collection into the index `index_id`.
+/// The catalog document of the restore index `index_id` of `info`'s table,
+/// at `status`: a restore batch writes its rows only while it is CREATING.
+pub(super) async fn catalog_index(
+    engine: &MongoEngine,
+    info: &TableKeyInfo,
+    index_id: &str,
+    status: &str,
+) {
+    engine
+        .catalog_db
+        .collection::<Document>("indexes")
+        .update_one(
+            doc! { "_id": { "table_id": &info.table_id, "index_name": index_id } },
+            doc! { "$set": {
+                "index_id": index_id,
+                "index_status": status,
+                "backfill_mode": "restore",
+            } },
+        )
+        .upsert(true)
+        .await
+        .expect("catalog index");
+}
+
+/// One batch over the whole base collection into the index `index_id`; a
+/// restore batch's index is CREATING in the catalog.
 pub(super) async fn run_batch(
     engine: &MongoEngine,
     info: &TableKeyInfo,
@@ -187,6 +208,9 @@ pub(super) async fn run_batch(
     index_id: &str,
     mode: GsiBackfillMode,
 ) {
+    if mode == GsiBackfillMode::Restore {
+        catalog_index(engine, info, index_id, "CREATING").await;
+    }
     let context = GsiBackfillContext {
         key_info: info,
         index_id,
@@ -347,6 +371,7 @@ async fn live_restore_backfill_batch_of_big_items_ends_at_the_byte_bound() {
     };
 
     let restore_index = "restore-backfill-big";
+    catalog_index(&engine, &info, restore_index, "CREATING").await;
     let context = GsiBackfillContext {
         key_info: &info,
         index_id: restore_index,

@@ -423,7 +423,16 @@ impl SqliteEngine {
             None => {}
         }
 
-        // GSI / LSI metadata.
+        // GSI / LSI metadata. A GSI that CreateTable creates has the table's
+        // status, and becomes ACTIVE with the table in
+        // `process_control_plane_transitions`: the service reports it CREATING
+        // until the table is ACTIVE. A restore target's GSIs are written
+        // ACTIVE; `activate_restore_target` activates any that is not.
+        let gsi_status = if defer_active {
+            "ACTIVE"
+        } else {
+            initial_status
+        };
         let mut gsi_ids: Vec<String> = Vec::new();
         let mut gsi_warm_records = Vec::new();
         if let Some(gsis) = &input.global_secondary_indexes {
@@ -458,13 +467,14 @@ impl SqliteEngine {
                     "INSERT INTO indexes \
                      (table_id, index_name, index_id, index_type, key_schema, projection, \
                       index_status, provisioned_throughput, warm_throughput) \
-                     VALUES (?, ?, ?, 'GSI', ?, ?, 'ACTIVE', ?, ?)",
+                     VALUES (?, ?, ?, 'GSI', ?, ?, ?, ?, ?)",
                 )
                 .bind(&table_id)
                 .bind(&gsi.index_name)
                 .bind(&index_id)
                 .bind(&ks)
                 .bind(&proj)
+                .bind(gsi_status)
                 .bind(&pt)
                 .bind(&gsi_warm_json)
                 .execute(&mut *tx)
@@ -685,7 +695,7 @@ impl SqliteEngine {
                     index_name: g.index_name.clone(),
                     key_schema: g.key_schema.clone(),
                     projection: g.projection.clone(),
-                    index_status: "ACTIVE".to_owned(),
+                    index_status: gsi_status.to_owned(),
                     provisioned_throughput: Some(ProvisionedThroughputDescription {
                         read_capacity_units: g
                             .provisioned_throughput
@@ -744,6 +754,7 @@ impl SqliteEngine {
         } else {
             TableStatus::Creating
         };
+        let vector_index_status = extenddb_storage::vector_catalog::index_status(initial_status)?;
         let sse_description = input.sse_specification.as_ref().and_then(|spec| {
             let enabled = spec
                 .get("Enabled")
@@ -761,8 +772,8 @@ impl SqliteEngine {
 
         // Echo the vector indexes we just created. Built from the request plus the
         // ids assigned above rather than re-read from the catalog, which would add
-        // a round trip to say something already known. A CreateTable's table is
-        // empty, so each index is ACTIVE with no `backfilling` member.
+        // a round trip to say something already known. Each index has the table's
+        // status, as its catalog row does, and no `backfilling` member.
         let vector_index_descs: Option<Vec<extenddb_core::types::VectorIndexDescription>> = input
             .vector_indexes
             .as_ref()
@@ -774,7 +785,7 @@ impl SqliteEngine {
                         dimensions: vi.dimensions,
                         search_schema: vi.search_schema_for_storage().map(<[_]>::to_vec),
                         distance_function: vi.distance_function,
-                        index_status: extenddb_core::types::IndexStatus::Active,
+                        index_status: vector_index_status,
                         backfilling: None,
                         index_size_bytes: 0,
                         item_count: 0,

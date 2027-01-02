@@ -227,6 +227,7 @@ fn update_input(table: &str) -> UpdateTableInput {
         vector_index_updates: None,
         warm_throughput: None,
         sse_specification: None,
+        replica_updates: None,
     }
 }
 
@@ -385,12 +386,12 @@ async fn update_table_during_the_window_is_table_being_deleted() {
     s.cleanup().await;
 }
 
-/// A CREATING table keeps the existing answer: the new sentence is for
-/// DELETING only.
+/// A CREATING table that is not a restore target is refused as being
+/// created, from the read that refuses it.
 #[tokio::test]
-async fn update_table_on_a_creating_table_keeps_table_not_active() {
+async fn update_table_on_a_creating_table_is_table_being_created() {
     if base_conn().is_none() {
-        return skip("update_table_on_a_creating_table_keeps_table_not_active");
+        return skip("update_table_on_a_creating_table_is_table_being_created");
     }
     let s = scratch().await;
     open_window(&s).await;
@@ -409,8 +410,8 @@ async fn update_table_on_a_creating_table_keeps_table_not_active() {
         .await
         .expect_err("UpdateTable on a CREATING table");
     assert!(
-        matches!(&err, StorageError::TableNotActive(name) if name == TABLE),
-        "expected TableNotActive({TABLE:?}), got {err:?}"
+        matches!(&err, StorageError::TableBeingCreated(name) if name == TABLE),
+        "expected TableBeingCreated({TABLE:?}), got {err:?}"
     );
 
     s.cleanup().await;

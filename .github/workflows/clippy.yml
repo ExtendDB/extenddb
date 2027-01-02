@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 # Supersede an in-flight run of the SAME pull request when a new push arrives,
 # so repeated pushes do not stack up on a capped pool. Non-PR runs get a group
 # unique to the run (run_id): merge-group runs reuse a ref across re-queues,
@@ -40,7 +43,9 @@ jobs:
       # `devtools/backup-kill-points.sh` runs by hand on a build with the
       # feature; no other job builds it.
       - run: cargo clippy --all-targets --features extenddb-engine/backup-test-hooks -- -D warnings
-      # The engine with its default features off (no PartiQL, no SearchVectors
-      # inequality filters): an item that only those features' code uses fails
-      # this lint unless it is gated or allowed for them.
+      # The engine with its default features off (no store-backed backup
+      # subsystem, no PartiQL, no SearchVectors inequality filters), the build
+      # a library user that turns them off gets: an item that only those
+      # features' code uses fails this lint unless it is gated or allowed for
+      # them.
       - run: cargo clippy -p extenddb-engine --no-default-features --all-targets -- -D warnings
