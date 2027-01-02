@@ -219,9 +219,9 @@ fn unreadable_values_are_found_at_any_depth() {
 
 /// A chain of values with two descriptors is read in place: 500 levels of
 /// `{"S": "x", "M": {"a": <next>, ...}}` around 20,000 members. A copy of the
-/// rest of the chain at each level takes more than 10 s and about 4 GB here.
-/// Its memory grows with its time, about 2 GB at 5 s, so a larger limit would
-/// need an input that the copy cannot hold in memory.
+/// rest of the chain at each level takes about 10 s and about 4 GiB here.
+/// Its memory grows with its time, about 2.6 GiB at 5 s, so a larger limit
+/// would need an input that the copy cannot hold in memory.
 #[test]
 fn a_deep_chain_of_two_descriptors_is_not_copied_at_each_level() {
     let mut value = serde_json::json!({"NULL": false});
