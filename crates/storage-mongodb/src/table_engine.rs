@@ -19,10 +19,11 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
-    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
-    table_class_updates, table_throughput_description,
+    StoredCapacity, TableThroughputRecord, answer_status, billing_mode_summary,
+    capacity_change_in_window, changes_capacity, class_change_in_window,
+    effective_attribute_definitions, enters_updating, index_arn, merge_attribute_definitions,
+    reported_status, sk_info, stream_arn, table_arn, table_class_updates,
+    table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -1016,15 +1017,6 @@ impl MongoEngine {
         if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
             return Err(capacity_change_in_window(&input.table_name));
         }
-        // A request that sets units writes only over the units it read, so of
-        // decreases sent at the same moment with no window (a delay of 0) each
-        // one counts.
-        let units_read = input.provisioned_throughput.is_some().then(|| {
-            table_doc
-                .get("provisioned_throughput")
-                .cloned()
-                .unwrap_or(bson::Bson::Null)
-        });
         let opens_window = enters_updating(&input, &stored);
         // Counted on the document read here. The write below of a request that
         // names a TableClass matches only the value read, so of class changes
@@ -1130,17 +1122,14 @@ impl MongoEngine {
         // Build update document
         let mut update_doc = Document::new();
 
-        let clear_provisioned_throughput =
-            matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
+        // A switch to PAY_PER_REQUEST keeps the stored units and their change
+        // times, as the other backends do; the engine reports the units as 0.
         if let Some(billing_mode) = &input.billing_mode {
             let billing_str = match billing_mode {
                 BillingMode::Provisioned => "PROVISIONED",
                 BillingMode::PayPerRequest => "PAY_PER_REQUEST",
             };
             update_doc.insert("billing_mode", billing_str);
-            if clear_provisioned_throughput {
-                update_doc.insert("provisioned_throughput", bson::Bson::Null);
-            }
         }
 
         // The end of the UPDATING window this request opens, written to
@@ -1156,17 +1145,27 @@ impl MongoEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                table_doc
-                    .get("provisioned_throughput")
-                    .and_then(|b| bson::from_bson(b.clone()).ok()),
-                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
-            );
+        let units_record = TableThroughputRecord::for_request(
+            &input,
+            table_doc
+                .get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok()),
+            table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        );
+        // A request that writes the units record, one that sets units or a
+        // switch to PAY_PER_REQUEST, writes only over the record it read, so of
+        // decreases sent at the same moment with no window (a delay of 0) each
+        // one counts.
+        let units_read = units_record.is_some().then(|| {
+            table_doc
+                .get("provisioned_throughput")
+                .cloned()
+                .unwrap_or(bson::Bson::Null)
+        });
+        if let Some(record) = &units_record {
             let pt_bson =
-                bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
+                bson::to_bson(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
         }
 
@@ -1337,27 +1336,6 @@ impl MongoEngine {
             updating_until.map(crate::backup_catalog::datetime_epoch_secs),
         )
         .await?;
-
-        if clear_provisioned_throughput {
-            let table_doc = tables_coll
-                .find_one(doc! {
-                    "_id": { "account_id": account_id, "table_name": &input.table_name },
-                })
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
-                .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-            let table_id = table_doc
-                .get_str("table_id")
-                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
-            self.catalog_db
-                .collection::<Document>("indexes")
-                .update_many(
-                    doc! { "_id.table_id": table_id, "index_type": "GSI" },
-                    doc! { "$set": { "provisioned_throughput": bson::Bson::Null } },
-                )
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-        }
 
         // Handle GSI updates
         if let Some(gsi_updates) = &input.global_secondary_index_updates {
@@ -1916,25 +1894,16 @@ impl MongoEngine {
             }
         });
 
-        let billing_str = doc.get_str("billing_mode").unwrap_or("PROVISIONED");
-        let billing_mode = match billing_str {
-            "PAY_PER_REQUEST" => BillingMode::PayPerRequest,
-            _ => BillingMode::Provisioned,
-        };
+        let throughput = doc
+            .get("provisioned_throughput")
+            .and_then(|b| bson::from_bson(b.clone()).ok());
+        let pt_desc = table_throughput_description(throughput);
 
-        let pt_desc = table_throughput_description(
-            doc.get("provisioned_throughput")
-                .and_then(|b| bson::from_bson(b.clone()).ok()),
+        let billing_summary = billing_mode_summary(
+            doc.get_str("billing_mode").ok() == Some("PAY_PER_REQUEST"),
+            throughput.as_ref(),
+            creation_dt,
         );
-
-        let billing_summary = if billing_mode == BillingMode::PayPerRequest {
-            Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: Some(creation_dt),
-            })
-        } else {
-            None
-        };
 
         // Fetch indexes
         let indexes_coll = self.catalog_db.collection::<Document>("indexes");

@@ -22,8 +22,8 @@ use super::super::ast::{PathElement, UpdateAction};
 use super::super::resolver::ExpressionMaps;
 use super::{remove_path, resolve_attr_name, resolve_path_to_value};
 
-/// Refuse a SET, REMOVE, ADD or DELETE with a proper prefix that is absent
-/// from `snapshot`, the pre-update item, but present in `item` because a SET
+/// Refuse a REMOVE, ADD or DELETE with a proper prefix that is absent from
+/// `snapshot`, the pre-update item, but present in `item` because a SET
 /// appended it. A prefix absent from both is left to the later steps.
 pub(super) fn refuse_parent_added_by_set(
     path: &[PathElement],

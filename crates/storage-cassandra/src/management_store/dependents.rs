@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 
 use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::query_values;
+use cdrs_tokio::types::IntoRustByName;
 use extenddb_storage::management_store::{OpError, OpResult};
 
 use crate::cassandra_util::{apply_lwt, execute, get_column, query_rows};
@@ -117,13 +118,7 @@ impl CassandraCatalogStore {
                     extenddb_storage::CatalogStore::secret_keys(self),
                     &format!("{account_id}/{principal_name}"),
                 );
-                execute::<OpError>(
-                    session,
-                    &format!("DELETE FROM {ks}.login_attempts WHERE principal = ?"),
-                    query_values!(sign_in.as_str()),
-                    what,
-                )
-                .await?;
+                self.delete_login_attempts(&sign_in, what).await?;
             }
             "group" => {
                 // iam_group_members is written with IF NOT EXISTS.
@@ -434,7 +429,7 @@ impl CassandraCatalogStore {
         let prefix = format!("{account_id}/");
         for principal in self
             .select_texts(
-                &format!("SELECT DISTINCT principal FROM {ks}.login_attempts"),
+                &format!("SELECT DISTINCT principal FROM {ks}.login_attempts_by_principal"),
                 query_values!(),
                 "principal",
                 what,
@@ -443,14 +438,61 @@ impl CassandraCatalogStore {
             .into_iter()
             .filter(|p| p.starts_with(&prefix))
         {
-            execute::<OpError>(
-                self.session(),
-                &format!("DELETE FROM {ks}.login_attempts WHERE principal = ?"),
-                query_values!(principal.as_str()),
-                what,
-            )
-            .await?;
+            self.delete_login_attempts(&principal, what).await?;
         }
         Ok(())
+    }
+
+    /// Delete the failed logins recorded under `principal`, a stored form
+    /// (`login_principal::stored_principal`): first the rows of the sources
+    /// in `login_attempts_by_source`, a few at a time as
+    /// [`Self::each_at_all`] runs them, then the partition of
+    /// `login_attempts_by_principal` that lists them, so a retry after a
+    /// failure finds the rows that are left.
+    async fn delete_login_attempts(&self, principal: &str, what: &str) -> OpResult<()> {
+        let ks = self.catalog_keyspace();
+        let rows = query_rows::<OpError>(
+            self.session(),
+            &format!(
+                "SELECT source_ip, attempted_at, attempt_id \
+                 FROM {ks}.login_attempts_by_principal WHERE principal = ?"
+            ),
+            query_values!(principal),
+            what,
+        )
+        .await?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // A failure recorded without a source has no row there.
+            let source: Option<String> = row.get_by_name("source_ip").map_err(|e| {
+                tracing::error!("{what} parse column 'source_ip': {e}");
+                OpError::Internal("Database error".to_owned())
+            })?;
+            let Some(source) = source else {
+                continue;
+            };
+            let attempted_at: i64 = get_column(row, "attempted_at", what)?;
+            let attempt_id: uuid::Uuid = get_column(row, "attempt_id", what)?;
+            keys.push(query_values!(
+                source.as_str(),
+                attempted_at,
+                cdrs_tokio::types::value::Bytes::new(attempt_id.as_bytes().to_vec())
+            ));
+        }
+        let delete = format!(
+            "DELETE FROM {ks}.login_attempts_by_source \
+             WHERE source_ip = ? AND attempted_at = ? AND attempt_id = ?"
+        );
+        Self::each_at_all(keys, |values| {
+            execute::<OpError>(self.session(), &delete, values, what)
+        })
+        .await?;
+        execute::<OpError>(
+            self.session(),
+            &format!("DELETE FROM {ks}.login_attempts_by_principal WHERE principal = ?"),
+            query_values!(principal),
+            what,
+        )
+        .await
     }
 }

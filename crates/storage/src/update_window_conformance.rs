@@ -27,6 +27,9 @@
 //! - A -1 is stored as absent.
 //! - A `PROVISIONED` table that holds ceilings holds none once it switches to
 //!   `PAY_PER_REQUEST`.
+//! - A switch to `PAY_PER_REQUEST` keeps the stored units and the
+//!   `LastIncreaseDateTime` of an earlier raise. SQLite, PostgreSQL and
+//!   Cassandra always kept both; the check pins MongoDB, which cleared them.
 //!
 //! Decreases (`LastDecreaseDateTime` and `NumberOfDecreasesToday`), on a table
 //! named `<prefix>n`:
@@ -40,6 +43,11 @@
 //!   is lost.
 //! - With a delay of 3600, the latest decrease is stamped and not counted
 //!   until its window ends.
+//! - With a delay of 0, on a table named `<prefix>l`, a lowering and a switch
+//!   to `PAY_PER_REQUEST` sent 0 to 5 ms after it, `4 * DECREASE_PAIRS`
+//!   times: `NumberOfDecreasesToday` grows by one exactly when the lowering
+//!   answers success, and a request that finds the record changed gets the
+//!   same `ResourceInUseException` text.
 
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
@@ -173,6 +181,59 @@ pub async fn run(
     decreases(engine, account_id, &format!("{prefix}n"), set_delay).await;
     set_delay("0").await;
     on_demand_ceilings(engine, account_id, prefix).await;
+    raise_kept_through_a_switch(engine, account_id, prefix).await;
+    lowering_with_switch(engine, account_id, prefix).await;
+}
+
+/// A switch to `PAY_PER_REQUEST` keeps the stored units and the
+/// `LastIncreaseDateTime` of an earlier raise, on a table named `<prefix>s`.
+/// The service reports the stamp through the switch (measured in us-east-1 on
+/// 2026-12-28); the engine reports the units of an on-demand table as 0.
+async fn raise_kept_through_a_switch(engine: &dyn TableEngine, account_id: &str, prefix: &str) {
+    let table = format!("{prefix}s");
+    create(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}}),
+    )
+    .await;
+    let raise =
+        json!({"ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 11}});
+    update(engine, account_id, &table, &raise)
+        .await
+        .expect("a raise");
+    let raised = describe(engine, account_id, &table)
+        .await
+        .provisioned_throughput;
+    assert!(
+        raised.last_increase_date_time.is_some(),
+        "the raise stamps the record"
+    );
+    update(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .await
+    .expect("a switch to PAY_PER_REQUEST");
+    let stored = describe(engine, account_id, &table)
+        .await
+        .provisioned_throughput;
+    let units = |pt: &extenddb_core::types::ProvisionedThroughputDescription| {
+        (
+            pt.read_capacity_units,
+            pt.write_capacity_units,
+            pt.last_increase_date_time,
+        )
+    };
+    assert_eq!(
+        units(&stored),
+        units(&raised),
+        "after the switch to PAY_PER_REQUEST"
+    );
 }
 
 /// The on-demand checks of the module doc, on tables named `<prefix>o` and
@@ -401,4 +462,65 @@ async fn describe(engine: &dyn TableEngine, account_id: &str, table: &str) -> Ta
 
 async fn status(engine: &dyn TableEngine, account_id: &str, table: &str) -> TableStatus {
     describe(engine, account_id, table).await.table_status
+}
+
+/// A lowering from 5/5 to 4/4 and a switch to `PAY_PER_REQUEST` with no
+/// window, `4 * DECREASE_PAIRS` times on one table, which each trial switches
+/// back to `PROVISIONED` at 5/5. The switch starts 0 to 5 ms after the
+/// lowering, so that in some trials it reads the record before the lowering
+/// writes it. The switch writes the record too, so its write is conditional
+/// on the record it read, and `NumberOfDecreasesToday` grows by one exactly
+/// when the lowering answers success. A midnight UTC inside a trial restarts
+/// the count and fails it; not guarded, as in the decrease pairs above.
+async fn lowering_with_switch(engine: &dyn TableEngine, account_id: &str, prefix: &str) {
+    let table = format!("{prefix}l");
+    let table = table.as_str();
+    let units = |n: i64| json!({"ReadCapacityUnits": n, "WriteCapacityUnits": n});
+    let provisioned = json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units(5)});
+    create(engine, account_id, table, &provisioned).await;
+    // The refusal of a write that finds the record changed, and the answer
+    // to a lowering that reads the table after the switch applied.
+    let iops = format!(
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: {table}"
+    );
+    let on_demand = "One or more parameter values were invalid: Neither ReadCapacityUnits nor \
+                     WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST";
+    let count = || async move {
+        describe(engine, account_id, table)
+            .await
+            .provisioned_throughput
+            .number_of_decreases_today
+    };
+    let lower = json!({"ProvisionedThroughput": units(4)});
+    let to_on_demand = json!({"BillingMode": "PAY_PER_REQUEST"});
+    for trial in 0..4 * DECREASE_PAIRS {
+        let before = count().await;
+        let delay = std::time::Duration::from_millis(u64::try_from(trial % 6).expect("small"));
+        let (lowering, switch) =
+            futures::future::join(update(engine, account_id, table, &lower), async {
+                tokio::time::sleep(delay).await;
+                update(engine, account_id, table, &to_on_demand).await
+            })
+            .await;
+        let lowered = match &lowering {
+            Ok(_) => true,
+            Err(StorageError::IndexesInUse(m)) if *m == iops => false,
+            Err(StorageError::Validation(m)) if m == on_demand => false,
+            Err(e) => panic!("trial {trial}: the lowering: {e:?}"),
+        };
+        match &switch {
+            Ok(_) => {}
+            Err(StorageError::IndexesInUse(m)) if *m == iops => {}
+            Err(e) => panic!("trial {trial}: the switch: {e:?}"),
+        }
+        update(engine, account_id, table, &provisioned)
+            .await
+            .expect("the switch back to PROVISIONED");
+        assert_eq!(
+            count().await,
+            before + i64::from(lowered),
+            "trial {trial}: {lowering:?} {switch:?}"
+        );
+    }
 }

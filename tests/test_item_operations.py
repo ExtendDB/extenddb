@@ -14,7 +14,7 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import _is_real_dynamodb, wait_for_active, scoped_table
+from conftest import wait_for_active, scoped_table
 @pytest.fixture(scope="class")
 def hash_table(dynamodb_client):
     """Create a hash-only table for the class, delete on teardown."""
@@ -352,6 +352,132 @@ class TestUpdateItem:
         assert items[-1] == {"S": "c"}
         assert len(items) == 3
 
+    # The list holds a, b, c, d, e before each update. The service appends the
+    # values of the indexes past the end of one list in index order, whatever
+    # the order of the clauses (measured in us-east-1 on 2026-12-12, each
+    # request sent twice).
+    @pytest.mark.parametrize(
+        ("expr", "expected"),
+        [
+            ("SET l[99] = :x, l[98] = :y", "abcdeYX"),
+            ("SET l[30] = :x, l[10] = :y, l[20] = :z", "abcdeYZX"),
+            ("SET l[7] = :x, l[5] = :y", "abcdeYX"),
+            ("SET l[99] = :x, l[98] = :y REMOVE l[0]", "bcdeYX"),
+            ("SET m.l[9] = :x, m.l[8] = :y", "abcdeYX"),
+            ("SET l[6] = :x, l[0] = :y, l[5] = :z", "YbcdeZX"),
+            ("SET l[98] = :x, l[99] = :y", "abcdeXY"),
+            ("SET l[9] = :x, l[0] = :y", "YbcdeX"),
+        ],
+        ids=[
+            "two-past-the-end",
+            "three-past-the-end",
+            "second-index-at-the-old-end",
+            "with-remove",
+            "list-in-a-map",
+            "with-an-index-inside-the-list",
+            "written-in-index-order",
+            "one-inside-one-past-the-end",
+        ],
+    )
+    @pytest.mark.parametrize("transact", [False, True], ids=["update-item", "transact-write"])
+    def test_update_item_set_indexes_past_the_end_append_in_index_order(
+        self, dynamodb_client, upd_table, expr, expected, transact
+    ):
+        nested = expr.startswith("SET m.")
+
+        def letters(word):
+            stored = {"L": [{"S": c} for c in word]}
+            return {"m": {"M": {"l": stored}}} if nested else {"l": stored}
+
+        key = {"pk": {"S": f"append-order-{uuid.uuid4().hex[:8]}"}}
+        dynamodb_client.put_item(TableName=upd_table, Item={**key, **letters("abcde")})
+        update = {
+            "TableName": upd_table,
+            "Key": key,
+            "UpdateExpression": expr,
+            "ExpressionAttributeValues": {
+                k: {"S": k[1].upper()} for k in (":x", ":y", ":z") if k in expr
+            },
+        }
+        if transact:
+            dynamodb_client.transact_write_items(TransactItems=[{"Update": update}])
+        else:
+            dynamodb_client.update_item(**update)
+        resp = dynamodb_client.get_item(TableName=upd_table, Key=key, ConsistentRead=True)
+        assert resp["Item"] == {**key, **letters(expected)}
+
+    # A SET through a position that only another SET of the request appends is
+    # refused, and the item is unchanged (measured in us-east-1 on 2026-12-12,
+    # and on 2027-01-01 for the missing `zz`, each request sent twice). A row
+    # with no values is a PartiQL UPDATE.
+    @pytest.mark.parametrize(
+        ("stored", "update", "values"),
+        [
+            ([{"M": {"n": {"N": "1"}}}], "SET l[3] = :m, l[1].n = :v",
+             {":m": {"M": {"n": {"N": "5"}}}, ":v": {"N": "9"}}),
+            ([{"M": {"n": {"N": "1"}}}], "SET l[3] = {'n': 5} SET l[1].n = 9", None),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :x, l[5].a = :y",
+             {":x": {"S": "X"}, ":y": {"S": "Y"}}),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :L, l[5][0] = :y",
+             {":L": {"L": [{"S": "p"}]}, ":y": {"S": "Y"}}),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :L, l[5][9] = :y",
+             {":L": {"L": [{"S": "p"}]}, ":y": {"S": "Y"}}),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :x, l[5].a = zz", {":x": {"S": "X"}}),
+        ],
+        ids=["into-a-map", "into-a-map-statement", "into-a-string", "list-index-0", "list-index-9",
+             "into-a-string-with-a-missing-value"],
+    )
+    def test_update_item_set_through_an_appended_position_is_refused(
+        self, dynamodb_client, upd_table, stored, update, values
+    ):
+        key = {"pk": {"S": f"appended-path-{uuid.uuid4().hex[:8]}"}}
+        item = {**key, "l": {"L": stored}}
+        dynamodb_client.put_item(TableName=upd_table, Item=item)
+        with pytest.raises(ClientError) as exc_info:
+            if values is None:
+                dynamodb_client.execute_statement(
+                    Statement=f"UPDATE \"{upd_table}\" {update} WHERE pk = '{key['pk']['S']}'"
+                )
+            else:
+                dynamodb_client.update_item(
+                    TableName=upd_table,
+                    Key=key,
+                    UpdateExpression=update,
+                    ExpressionAttributeValues=values,
+                )
+        error = exc_info.value.response["Error"]
+        resp = dynamodb_client.get_item(TableName=upd_table, Key=key, ConsistentRead=True)
+        assert resp["Item"] == item
+        assert (error["Code"], error["Message"]) == ("ValidationException", _INVALID_PATH)
+
+    # The refused UPDATE is charged its write unit beside a statement that
+    # succeeds (measured in us-east-1 on 2026-12-12, sent twice).
+    def test_a_batch_charges_a_set_through_an_appended_position(
+        self, dynamodb_client, upd_table
+    ):
+        key = f"appended-batch-{uuid.uuid4().hex[:8]}"
+        item = {"pk": {"S": key}, "l": {"L": [{"S": c} for c in "abcde"]}}
+        dynamodb_client.put_item(TableName=upd_table, Item=item)
+        dynamodb_client.put_item(TableName=upd_table, Item={"pk": {"S": f"{key}-other"}})
+        resp = dynamodb_client.batch_execute_statement(
+            Statements=[
+                {"Statement": f"UPDATE \"{upd_table}\" SET a = 9 WHERE pk = '{key}-other'"},
+                {"Statement": f"UPDATE \"{upd_table}\" SET l[7] = 'X' SET l[5].a = 2 "
+                              f"WHERE pk = '{key}'"},
+            ],
+            ReturnConsumedCapacity="TOTAL",
+        )
+        stored = dynamodb_client.get_item(
+            TableName=upd_table, Key={"pk": {"S": key}}, ConsistentRead=True
+        )
+        assert stored["Item"] == item
+        assert resp["Responses"] == [
+            {"TableName": upd_table},
+            {"Error": {"Code": "ValidationError", "Message": _INVALID_PATH},
+             "TableName": upd_table},
+        ]
+        assert resp["ConsumedCapacity"] == [{"TableName": upd_table, "CapacityUnits": 2.0}]
+
     def test_update_item_missing_intermediate_map_path(self, dynamodb_client, upd_table):
         """SET a.b.c = :v where a.b doesn't exist is rejected."""
         dynamodb_client.put_item(
@@ -510,15 +636,13 @@ class TestNestingDepth:
     Each `M` or `L` wrapper counts as one level; scalar leaves do not. The
     cap applies to top-level item attributes (`PutItem`, `BatchWriteItem`,
     `TransactWriteItems.Put`), to attribute values introduced through
-    `UpdateItem.AttributeUpdates`, and to EVERY `ExpressionAttributeValues`
-    entry on the single-item write paths -- including one referenced only by a
-    `ConditionExpression` and never stored. `TransactWriteItems` is the
-    exception: a condition-only value at the same depth is accepted there on
-    every sub-op shape (all measured 2026-08-24, us-east-1).
+    `UpdateItem.AttributeUpdates`, and to a value that an `UpdateExpression`
+    `SET` stores (measured 2026-08-24 and 2026-12-19, us-east-1).
 
-    A legacy `Expected` value of `PutItem`, `UpdateItem` or `DeleteItem` may
-    hold one level more: 32 wrappers are evaluated and 33 are refused, before
-    the table lookup (measured 2026-12-12, us-east-1).
+    An `ExpressionAttributeValues` entry and a legacy `Expected` value of
+    `PutItem`, `UpdateItem` or `DeleteItem` may hold one level more: 32
+    wrappers that only a condition reads are evaluated, and 33 are refused
+    before the table lookup (measured 2026-12-12 and 2026-12-19, us-east-1).
     """
 
     @pytest.fixture(scope="class")
@@ -582,41 +706,6 @@ class TestNestingDepth:
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
-    def test_update_item_set_deep_eav_rejected(self, dynamodb_client, nest_table):
-        """UpdateItem with SET path = :d where :d is 32-deep is rejected.
-
-        The deep value goes into a stored attribute, so Amazon DynamoDB rejects.
-        Regression guard: prior to the engine-side walker that resolves SET
-        action placeholders against ExpressionAttributeValues, this case slipped
-        through ExtendDB's validation while Amazon DynamoDB rejected.
-        """
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": "upd-set"}})
-        with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": "upd-set"}},
-                UpdateExpression="SET deep = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert exc_info.value.response["Error"]["Code"] == "ValidationException"
-
-    def test_update_item_set_if_not_exists_deep_eav_rejected(
-        self, dynamodb_client, nest_table
-    ):
-        """SET path = if_not_exists(path, :d) with deep :d is rejected.
-
-        Walker-coverage: the EAV reference is nested inside a function call.
-        """
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": "upd-ine"}})
-        with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": "upd-ine"}},
-                UpdateExpression="SET deep = if_not_exists(deep, :d)",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert exc_info.value.response["Error"]["Code"] == "ValidationException"
-
     def test_batch_write_item_put_one_over_limit_rejected(
         self, dynamodb_client, nest_table
     ):
@@ -657,72 +746,6 @@ class TestNestingDepth:
                 ]
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
-
-    def test_put_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """PutItem rejects a 32-level EAV even when only the condition reads it.
-
-        The limit covers every ExpressionAttributeValue on the single-item write
-        paths, not just values that get stored. Measured 2026-08-24 (us-east-1):
-        32 levels is refused here, 31 is accepted (see the 31-level case below).
-        An earlier version of this test asserted acceptance; that premise was
-        never measured.
-        """
-        unique = "cond-pk-" + uuid.uuid4().hex[:8]
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.put_item(
-                TableName=nest_table,
-                Item={"pk": {"S": unique}},
-                ConditionExpression="attribute_not_exists(pk) OR :d = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
-
-    def test_put_item_deep_eav_in_condition_accepted_at_31(
-        self, dynamodb_client, nest_table
-    ):
-        """One level below the cap, a condition-only EAV is accepted."""
-        unique = "cond-pk31-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(
-            TableName=nest_table,
-            Item={"pk": {"S": unique}},
-            ConditionExpression="attribute_not_exists(pk) OR :d = :d",
-            ExpressionAttributeValues={":d": self._deep_map(31)},
-        )
-
-    def test_delete_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """DeleteItem rejects a 32-level condition-only EAV, as PutItem does."""
-        unique = "cond-del-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": unique}})
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.delete_item(
-                TableName=nest_table,
-                Key={"pk": {"S": unique}},
-                ConditionExpression="attribute_exists(pk) OR :d = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
-
-    def test_update_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """UpdateItem rejects a 32-level condition-only EAV.
-
-        The SET target is a shallow scalar and the deep `:d` is never stored,
-        yet the request is still refused: the limit is applied to the whole
-        ExpressionAttributeValues map.
-        """
-        unique = "cond-upd-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": unique}})
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": unique}},
-                UpdateExpression="SET myattr = :s",
-                ConditionExpression=":d = :d",
-                ExpressionAttributeValues={":s": {"S": "x"}, ":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
 
     EXPECTED_NESTED = (
         "ValidationException",
@@ -1167,6 +1190,138 @@ class TestNestingDepth:
         if not missing:
             stored = client.get_item(TableName=table, Key={"pk": item["pk"]}, ConsistentRead=True)
             assert stored["Item"] == item
+
+    # One `ExpressionAttributeValues` entry `:d` on PutItem, UpdateItem and
+    # DeleteItem, with the answer or the attributes stored beside the key
+    # (None: no item). The item exists first when the condition asks for it.
+    # An entry that only the condition reads is served at 32 levels, and a
+    # `SET` that stores it is refused there with a shorter text, also as
+    # either operand of `list_append` beside `:e`, a list of one string.
+    # Beside a placeholder that the request does not define, a 32-level entry
+    # gets the text for that placeholder (#1170). From 33 levels the depth is
+    # refused first (us-east-1, 2026-12-19, each request twice).
+    STORED_NESTED = ("ValidationException", "Nesting Levels have exceeded supported limits")
+    PUT_CONDITION = {"ConditionExpression": "attribute_not_exists(pk) OR :d = :d"}
+    UPDATE_CONDITION = {**PUT_CONDITION, "UpdateExpression": "SET x = :one"}
+    DELETE_CONDITION = {"ConditionExpression": "attribute_exists(pk) OR :d = :d"}
+    SET_D = {"UpdateExpression": "SET x = :d"}
+    SET_IF_NOT_EXISTS = {"UpdateExpression": "SET x = if_not_exists(x, :d)"}
+    LIST_APPEND_D_E = {"UpdateExpression": "SET x = list_append(:d, :e)"}
+    LIST_APPEND_E_D = {"UpdateExpression": "SET x = list_append(:e, :d)"}
+    LIST_APPEND_IF_NOT_EXISTS = {"UpdateExpression": "SET x = list_append(if_not_exists(x, :e), :d)"}
+    ONE = {"x": {"N": "1"}}
+    E = {"S": "e"}
+    EAV_DEPTH_ROWS = [
+        pytest.param("put_item", PUT_CONDITION, _deep_map(31), {}, id="put-condition-31"),
+        pytest.param("put_item", PUT_CONDITION, _deep_map(32), {}, id="put-condition-32"),
+        pytest.param("put_item", PUT_CONDITION, _deep_list(32), {}, id="put-condition-lists-32"),
+        pytest.param("put_item", PUT_CONDITION, _deep_map(33), EXPECTED_NESTED, id="put-condition-33"),
+        pytest.param(
+            "put_item",
+            {"ConditionExpression": "#v = :d OR #v = :zz", "ExpressionAttributeNames": {"#v": "v"}},
+            _deep_map(32),
+            (
+                "ValidationException",
+                "1 validation error detected: Invalid ConditionExpression: An expression attribute "
+                "value used in expression is not defined; attribute value: :zz",
+            ),
+            id="put-condition-undefined-32",
+        ),
+        pytest.param("update_item", UPDATE_CONDITION, _deep_map(31), ONE, id="update-condition-31"),
+        pytest.param("update_item", UPDATE_CONDITION, _deep_map(32), ONE, id="update-condition-32"),
+        pytest.param(
+            "update_item",
+            {"UpdateExpression": "SET x = :one", "ConditionExpression": "attribute_exists(pk) AND :d = :d"},
+            _deep_map(32),
+            ONE,
+            id="update-stored-item-condition-32",
+        ),
+        pytest.param(
+            "update_item", UPDATE_CONDITION, _deep_map(33), EXPECTED_NESTED, id="update-condition-33"
+        ),
+        pytest.param("delete_item", DELETE_CONDITION, _deep_map(31), None, id="delete-condition-31"),
+        pytest.param("delete_item", DELETE_CONDITION, _deep_map(32), None, id="delete-condition-32"),
+        pytest.param(
+            "delete_item", DELETE_CONDITION, _deep_map(33), EXPECTED_NESTED, id="delete-condition-33"
+        ),
+        pytest.param("update_item", SET_D, _deep_map(31), {"x": _deep_map(31)}, id="update-set-31"),
+        pytest.param("update_item", SET_D, _deep_map(32), STORED_NESTED, id="update-set-32"),
+        pytest.param("update_item", SET_D, _deep_map(33), EXPECTED_NESTED, id="update-set-33"),
+        pytest.param("update_item", SET_D, _deep_list(32), STORED_NESTED, id="update-set-lists-32"),
+        pytest.param(
+            "update_item",
+            SET_IF_NOT_EXISTS,
+            _deep_map(31),
+            {"x": _deep_map(31)},
+            id="update-if-not-exists-31",
+        ),
+        pytest.param(
+            "update_item", SET_IF_NOT_EXISTS, _deep_map(32), STORED_NESTED, id="update-if-not-exists-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_D_E,
+            _deep_list(31),
+            {"x": {"L": [_deep_list(30), E]}},
+            id="update-list-append-d-e-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_D_E, _deep_list(32), STORED_NESTED, id="update-list-append-d-e-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_E_D,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-e-d-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_E_D, _deep_list(32), STORED_NESTED, id="update-list-append-e-d-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-if-not-exists-31",
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(32),
+            STORED_NESTED,
+            id="update-list-append-if-not-exists-32",
+        ),
+    ]
+
+    @pytest.mark.parametrize(("operation", "expressions", "value", "answer"), EAV_DEPTH_ROWS)
+    def test_expression_value_nesting(
+        self, dynamodb_client, nest_table, operation, expressions, value, answer
+    ):
+        key = {"pk": {"S": "eav-nest-" + uuid.uuid4().hex[:8]}}
+        exists = "attribute_exists(pk)" in expressions.get("ConditionExpression", "")
+        if exists:
+            dynamodb_client.put_item(TableName=nest_table, Item=key)
+        values = {":d": value}
+        if ":one" in expressions.get("UpdateExpression", ""):
+            values[":one"] = {"N": "1"}
+        if ":e" in expressions.get("UpdateExpression", ""):
+            values[":e"] = {"L": [self.E]}
+        target = {"Item": key} if operation == "put_item" else {"Key": key}
+        call = getattr(dynamodb_client, operation)
+        request = {"TableName": nest_table, **target, **expressions, "ExpressionAttributeValues": values}
+        if isinstance(answer, tuple):
+            with pytest.raises(ClientError) as ei:
+                call(**request)
+            err = ei.value.response["Error"]
+            assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert (err["Code"], err["Message"]) == answer
+            item = key if exists else None
+        else:
+            call(**request)
+            item = None if answer is None else {**key, **answer}
+        stored = dynamodb_client.get_item(TableName=nest_table, Key=key, ConsistentRead=True)
+        assert stored.get("Item") == item
 
     def test_transact_write_items_condition_check_deep_eav_accepted(
         self, dynamodb_client, nest_table
@@ -1687,11 +1842,11 @@ class TestSetMissingParentPath:
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
     # A SET path that goes on through an index past the end of a list is
-    # invalid for update, also when an earlier SET clause of the request
+    # invalid for update, also when another SET clause of the request
     # appends the element that the path goes through. The item holds
-    # k = [4, 5] and e = [], and no zz. :m is {} and :v is 1, and a PartiQL
-    # statement takes them as parameters (measured in us-east-1 on 2026-12-18,
-    # each request sent twice).
+    # k = [4, 5] and e = [], and no zz. :m is {}, :v is 1 and :L is [p], and a
+    # PartiQL statement takes :m and :v as parameters (measured in us-east-1
+    # on 2026-12-18, and on 2027-01-01 for zz, each request sent twice).
     @pytest.mark.parametrize(
         ("operation", "update"),
         [
@@ -1703,6 +1858,7 @@ class TestSetMissingParentPath:
                     "appended-past-the-end": "SET k[5] = :m, k[2].x = :v",
                     "appended-at-the-end": "SET k[3] = :m, k[2].x = :v",
                     "appended-to-an-empty-list": "SET e[5] = :m, e[0].x = :v",
+                    "appended-past-the-end-with-a-missing-value": "SET k[5] = :m, k[2].x = zz",
                 }.items()
                 for operation in (
                     "update-item",
@@ -1712,14 +1868,17 @@ class TestSetMissingParentPath:
                     "batch-execute-statement",
                 )
             ],
-            pytest.param(
-                "update-item", "SET k[2].x = :v, k[5] = :m", id="update-item-appended-after"
-            ),
-            pytest.param(
-                "update-item",
-                "SET k[5] = :m, k[2].x = zz",
-                id="update-item-appended-past-the-end-with-a-missing-value",
-            ),
+            *[
+                pytest.param("update-item", update, id=f"update-item-{name}")
+                for name, update in {
+                    "appended-after": "SET k[2].x = :v, k[5] = :m",
+                    "appended-after-with-a-missing-value": "SET k[2].x = zz, k[5] = :m",
+                    "appended-at-the-end-with-a-missing-value": "SET k[3] = :m, k[2].x = zz",
+                    "appended-list-with-a-missing-value": "SET k[5] = :L, k[2][0] = zz",
+                    "two-past-the-end-with-a-missing-value": "SET k[5] = :m, k[3].x = zz",
+                    "past-the-end-with-a-missing-value": "SET k[5].x = zz",
+                }.items()
+            ],
         ],
     )
     def test_set_through_an_index_past_the_end_rejected(
@@ -1728,14 +1887,11 @@ class TestSetMissingParentPath:
         key = {"pk": {"S": f"past-end-{uuid.uuid4().hex[:8]}"}}
         item = {**key, "k": {"L": [{"N": "4"}, {"N": "5"}]}, "e": {"L": []}}
         dynamodb_client.put_item(TableName=path_table, Item=item)
-        values = {":m": {"M": {}}, ":v": {"N": "1"}}
+        values = {":m": {"M": {}}, ":v": {"N": "1"}, ":L": {"L": [{"S": "p"}]}}
         names = [word.rstrip(",") for word in update.split() if word.startswith(":")]
-        request = {
-            "TableName": path_table,
-            "Key": key,
-            "UpdateExpression": update,
-            "ExpressionAttributeValues": {name: values[name] for name in names},
-        }
+        request = {"TableName": path_table, "Key": key, "UpdateExpression": update}
+        if names:
+            request["ExpressionAttributeValues"] = {name: values[name] for name in names}
         clauses = update.replace(":m", "?").replace(":v", "?")
         statement = {
             "Statement": f"UPDATE \"{path_table}\" {clauses} WHERE pk = '{key['pk']['S']}'",

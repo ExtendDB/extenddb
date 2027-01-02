@@ -549,10 +549,10 @@ impl RateLimitStore for CassandraCatalogStore {
         Box::pin(async move {
             let cutoff = chrono::Utc::now() - chrono::Duration::seconds(window_seconds);
             let cutoff_ms = cutoff.timestamp_millis();
+            // One partition, filtered by the source.
             let query = format!(
-                "SELECT COUNT(*) FROM {catalog_keyspace}.login_attempts \
-                 WHERE principal = ? AND attempted_at > ? AND success = false \
-                 AND source_ip = ? ALLOW FILTERING"
+                "SELECT COUNT(*) FROM {catalog_keyspace}.login_attempts_by_principal \
+                 WHERE principal = ? AND attempted_at > ? AND source_ip = ? ALLOW FILTERING"
             );
             let result = session
                 .run(
@@ -587,12 +587,12 @@ impl RateLimitStore for CassandraCatalogStore {
         Box::pin(async move {
             let cutoff = chrono::Utc::now() - chrono::Duration::seconds(window_seconds);
             let cutoff_ms = cutoff.timestamp_millis();
-            // No partition key available for source_ip; ALLOW FILTERING is
-            // acceptable because cleanup_old_attempts keeps the table bounded.
+            // One partition. A read of the whole table, as the count of
+            // login_attempts was, runs under the node's range read timeout
+            // and timed out on a loaded node (#696).
             let query = format!(
-                "SELECT COUNT(*) FROM {catalog_keyspace}.login_attempts \
-                 WHERE source_ip = ? AND attempted_at > ? AND success = false \
-                 ALLOW FILTERING"
+                "SELECT COUNT(*) FROM {catalog_keyspace}.login_attempts_by_source \
+                 WHERE source_ip = ? AND attempted_at > ?"
             );
             let result = session
                 .run(
@@ -623,71 +623,76 @@ impl RateLimitStore for CassandraCatalogStore {
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();
         Box::pin(async move {
+            // The two rows of a failure share their key: its millisecond and
+            // a random id, so failures in one millisecond stay apart (#2089),
+            // and the delete of a principal finds its rows of the source table.
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let query = format!(
-                "INSERT INTO {catalog_keyspace}.login_attempts \
-                 (principal, attempted_at, success, source_ip) VALUES (?, ?, false, ?)"
+            let attempt_id = uuid::Uuid::new_v4();
+            let id = || cdrs_tokio::types::value::Bytes::new(attempt_id.as_bytes().to_vec());
+            let mut batch = crate::cassandra_util::batch().add_query(
+                format!(
+                    "INSERT INTO {catalog_keyspace}.login_attempts_by_principal \
+                     (principal, attempted_at, attempt_id, source_ip) VALUES (?, ?, ?, ?)"
+                ),
+                cdrs_tokio::query_values!(principal.as_str(), now_ms, id(), source_ip.as_deref()),
             );
-            if let Err(e) = session
-                .run(
-                    Stmt::Write,
-                    &query,
-                    cdrs_tokio::query_values!(principal.as_str(), now_ms, source_ip.as_deref()),
-                )
-                .await
-            {
+            if let Some(source) = source_ip.as_deref() {
+                batch = batch.add_query(
+                    format!(
+                        "INSERT INTO {catalog_keyspace}.login_attempts_by_source \
+                         (source_ip, attempted_at, attempt_id, principal) VALUES (?, ?, ?, ?)"
+                    ),
+                    cdrs_tokio::query_values!(source, now_ms, id(), principal.as_str()),
+                );
+            }
+            let recorded = match batch.build() {
+                Ok(batch) => session.run_batch(batch).await.map(drop),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = recorded {
                 tracing::error!("record_failed_login: {e}");
             }
         })
     }
 
-    #[allow(clippy::result_large_err)] // response-body closure; boxing would ripple through cdrs plumbing
     fn cleanup_old_attempts(&self, max_age_seconds: i64) -> BoxFuture<'_, ()> {
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();
         Box::pin(async move {
             let cutoff = chrono::Utc::now() - chrono::Duration::seconds(max_age_seconds);
             let cutoff_ms = cutoff.timestamp_millis();
-            // Fetch principals with old records, then delete by partition key.
-            // Cassandra does not support DELETE ... WHERE non-pk < ? without
-            // ALLOW FILTERING; fetching principals first avoids a full scan on delete.
-            let select =
-                format!("SELECT DISTINCT principal FROM {catalog_keyspace}.login_attempts");
-            let principals = match session
-                .run(
-                    Stmt::Read,
-                    &select,
+            // Cassandra deletes a range of rows within one partition only, so
+            // the partition keys of each table are read first.
+            for (table, key) in [
+                ("login_attempts_by_principal", "principal"),
+                ("login_attempts_by_source", "source_ip"),
+            ] {
+                let context = format!("cleanup_old_attempts {table}");
+                let Ok(rows) = crate::cassandra_util::query_rows::<OpError>(
+                    &session,
+                    &format!("SELECT DISTINCT {key} FROM {catalog_keyspace}.{table}"),
                     cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
+                    &context,
                 )
                 .await
-                .and_then(|r| r.response_body())
-                .map(|b| b.into_rows().unwrap_or_default())
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::error!("cleanup_old_attempts fetch principals: {e}");
-                    return;
-                }
-            };
-            let delete = format!(
-                "DELETE FROM {catalog_keyspace}.login_attempts \
-                 WHERE principal = ? AND attempted_at < ?"
-            );
-            for row in principals {
-                let Ok(principal): Result<String, _> = row.get_r_by_name("principal") else {
+                else {
                     continue;
                 };
-                if let Err(e) = session
-                    .run(
-                        Stmt::Write,
+                let delete = format!(
+                    "DELETE FROM {catalog_keyspace}.{table} WHERE {key} = ? AND attempted_at < ?"
+                );
+                for row in rows {
+                    let Ok(partition): Result<String, _> = row.get_r_by_name(key) else {
+                        continue;
+                    };
+                    // execute logs the error without the partition key.
+                    let _ = crate::cassandra_util::execute::<OpError>(
+                        &session,
                         &delete,
-                        cdrs_tokio::query_values!(principal.as_str(), cutoff_ms),
+                        cdrs_tokio::query_values!(partition.as_str(), cutoff_ms),
+                        &context,
                     )
-                    .await
-                {
-                    // The principal is not logged: it is the text a client sent
-                    // as a login name, which can be a password.
-                    tracing::error!("cleanup_old_attempts delete: {e}");
+                    .await;
                 }
             }
         })

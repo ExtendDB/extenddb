@@ -853,6 +853,16 @@ pub trait StreamEngine: Send + Sync {
     /// Generate the next sequence number for a shard.
     fn next_sequence_number(&self, shard_id: &str) -> BoxFuture<'_, Result<String, StorageError>>;
 
+    /// Whether a closed shard stops growing once its close is visible, so that
+    /// an empty read of a closed shard means the shard has no more records.
+    /// MongoDB and Cassandra answer `false`: a write that read the shard as
+    /// open can still land after the close (MongoDB), and a read stops below
+    /// numbers taken but not yet stored (Cassandra). `GetRecords` keeps
+    /// `NextShardIterator` on a closed shard there.
+    fn closed_shard_stops_growing(&self) -> bool {
+        true
+    }
+
     /// Width of sequence numbers stored by this backend, in decimal digits.
     /// Client-supplied sequence numbers (e.g. from `GetShardIterator`) must be
     /// zero-padded to this width before lexicographic comparison against stored

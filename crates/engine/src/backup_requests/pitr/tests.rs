@@ -458,6 +458,53 @@ fn the_table_name_takes_the_models_constraints_before_the_lookup() {
     }
 }
 
+/// A table that `describe_table` does not find is `TableNotFoundException`
+/// `Table not found: <name>` on `DescribeContinuousBackups` and on an enable
+/// and a disable of `UpdateContinuousBackups`: with the engine's
+/// `TableNotFound`, and with a backend's own `ResourceNotFoundException`.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn a_table_the_backend_does_not_find_is_table_not_found() {
+    use std::sync::Arc;
+
+    use extenddb_storage::error::StorageError;
+
+    use super::{handle_describe_continuous_backups, handle_update_continuous_backups};
+    use crate::backup::tests::Fake;
+
+    let update = |enabled: bool| {
+        json!({
+            "TableName": "Music",
+            "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": enabled },
+        })
+    };
+    let backend_not_found = StorageError::Service(DynamoDbError::ResourceNotFoundException(
+        "Requested resource not found".to_owned(),
+    ));
+    for read_error in [None, Some(backend_not_found)] {
+        // The double has no tables, so `describe_table` answers
+        // `TableNotFound`, or `read_error` when it is set.
+        let ctx = || {
+            let fake = Arc::new(Fake::default());
+            *fake.describe_error.lock().unwrap() = read_error.clone();
+            crate::test_context::context_on(fake, "123456789012")
+        };
+        let answers = [
+            handle_describe_continuous_backups(json!({ "TableName": "Music" }), &ctx()).await,
+            handle_update_continuous_backups(update(true), &ctx()).await,
+            handle_update_continuous_backups(update(false), &ctx()).await,
+        ];
+        for got in answers {
+            match got {
+                Err(DynamoDbError::TableNotFoundException(m)) => {
+                    assert_eq!(m, "Table not found: Music", "{read_error:?}");
+                }
+                other => panic!("{read_error:?}: expected TableNotFoundException, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// `SourceTableName` on the restore: a length outside the bounds is the
 /// service's "TableName must be at least ..." text (M335 probe 58, an empty
 /// name), and a name that fails the pattern is the model's constraint text at

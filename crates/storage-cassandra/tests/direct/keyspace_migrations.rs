@@ -46,8 +46,9 @@ struct Schema {
 /// Migration 1's catalog body: the tables, index and columns of the
 /// catalog migrations V001 to V005 of 0.1.14 and earlier, apart from
 /// `continuous_backups` and `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
-/// `account_metrics`, which migration 10 creates in place of `metrics`. The
-/// runner's ledger and the serving registrations are in neither list.
+/// `account_metrics`, which migration 10 creates in place of `metrics`, and
+/// the two tables of failed logins that migration 17 creates. The runner's
+/// ledger and the serving registrations are in neither list.
 const CATALOG: Schema = Schema {
     tables: &[
         "access_keys",
@@ -69,6 +70,8 @@ const CATALOG: Schema = Schema {
         "idempotency_tokens_by_account",
         "indexes",
         "login_attempts",
+        "login_attempts_by_principal",
+        "login_attempts_by_source",
         "schema_history",
         "settings",
         "tables",

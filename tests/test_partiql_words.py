@@ -191,3 +191,35 @@ def test_exec_after_a_condition(dynamodb_client, stable):
 def test_order_by_a_reserved_word(dynamodb_client, stable):
     statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'p' ORDER BY value"
     assert _answer(dynamodb_client, statement) == KEYWORD
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [
+        ("and", OPERATOR),
+        ("as", TERM),
+        ("index", KEYWORD),
+        ("create", _wf("Unexpected token following CREATE")),
+        ("values", _wf("Expected LEFT_PAREN for row value constructor")),
+    ],
+)
+def test_a_reserved_word_as_an_insert_key_or_value(dynamodb_client, stable, word, expected):
+    item = f"INSERT INTO \"{stable}\" VALUE {{'pk': 'p', "
+    assert _answer(dynamodb_client, f"{item}{word}: 1}}") == expected
+    assert _answer(dynamodb_client, f"{item}'v': {word}}}") == expected
+    assert _answer(dynamodb_client, f"{item}'l': [{word}]}}") == expected
+    assert "Item" not in dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "p"}})
+
+
+def test_a_reserved_word_key_in_a_batch_and_a_transaction(dynamodb_client, stable):
+    statement = f"INSERT INTO \"{stable}\" VALUE {{'pk': 'p', values: 1}}"
+    reason = f"{WF}Expected LEFT_PAREN for row value constructor"
+    batch = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert batch["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": reason}
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert (e.value.response["Error"]["Code"], e.value.response["Error"]["Message"]) == (
+        "ValidationException",
+        f"Validation failed in TransactStatements[0]: {reason}",
+    )
+    assert "Item" not in dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "p"}})

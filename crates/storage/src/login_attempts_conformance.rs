@@ -64,13 +64,9 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     let principal = format!("conformance-secret-{unique}");
     let source = format!("conformance-source-{unique}");
 
-    for _ in 0..2 {
-        record(store, &principal, &source).await;
-    }
+    record(store, &principal, &source, 2).await;
     tokio::time::sleep(WAIT).await;
-    for _ in 0..3 {
-        record(store, &principal, &source).await;
-    }
+    record(store, &principal, &source, 3).await;
     assert_counts(store, &principal, &source, 5, "after five failures").await;
 
     store.cleanup_old_attempts(SERVER_AGE_SECONDS).await;
@@ -95,13 +91,13 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     Ran { principal, source }
 }
 
-/// Records one failure, then waits a few milliseconds. The Cassandra store
-/// keys a record by its principal and its time in milliseconds, so two
-/// failures of one principal in the same millisecond are one record there
-/// (#2089). The wait keeps this check about the sweep.
-async fn record(store: &dyn RateLimitStore, principal: &str, source: &str) {
-    store.record_failed_login(principal, Some(source)).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+/// Records `count` failures at once, so two of them can fall in one
+/// millisecond. The store must count each of them (#2089).
+async fn record(store: &dyn RateLimitStore, principal: &str, source: &str, count: usize) {
+    futures::future::join_all(
+        (0..count).map(|_| store.record_failed_login(principal, Some(source))),
+    )
+    .await;
 }
 
 async fn assert_counts(

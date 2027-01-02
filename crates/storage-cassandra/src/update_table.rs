@@ -135,7 +135,8 @@ impl CassandraEngine {
         // class changes sent at the same moment no more than the limit apply,
         // and none is left uncounted.
         let class_read: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
-        // The stored units text a request that sets units reads. Its write is
+        // The stored units text a request that writes the record reads: one
+        // that sets units, or a switch to PAY_PER_REQUEST. Its write is
         // conditional on it, so of decreases sent at the same moment with no
         // window (a delay of 0) each one counts.
         let units_read: Option<String> = row.get_by_name("provisioned_throughput").ok().flatten();
@@ -217,17 +218,17 @@ impl CassandraEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                units_read
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
-                stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
-            );
-            let pt_json = serde_json::to_string(&record)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let units_record = TableThroughputRecord::for_request(
+            &input,
+            units_read
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
+            updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
+        );
+        if let Some(record) = &units_record {
+            let pt_json =
+                serde_json::to_string(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());
         }
 
@@ -541,10 +542,7 @@ impl CassandraEngine {
                 pending_stream,
                 capacity_change.then_some(transition_at),
                 input.table_class.is_some().then_some(class_read.as_deref()),
-                input
-                    .provisioned_throughput
-                    .is_some()
-                    .then_some(units_read.as_deref()),
+                units_record.is_some().then_some(units_read.as_deref()),
                 &table_id,
                 &gsi_creates,
                 &gsi_deletes,

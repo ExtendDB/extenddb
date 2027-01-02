@@ -16,7 +16,9 @@ of these phases whichever item carries it:
      named in an Update, as TransactionCanceledException with a
      ValidationError reason on the first offending item and None on every
      other item; conditions are not evaluated and runtime update errors are
-     not reported when any item fails here;
+     not reported when any item fails here; an empty key value in
+     TransactGetItems is a top-level ValidationException at its item's turn
+     (EMPTY_KEY_ROWS);
   5. two operations on one item, as a top-level ValidationException.
 
 Captured from Amazon DynamoDB (issue #108); the per-item checks of phases 1
@@ -57,8 +59,9 @@ MISSING_CONDITION_VALUE = (
 UPDATE_SYNTAX_PREFIX = "Invalid UpdateExpression:"
 # A key that does not fit the schema: a Delete, Update, ConditionCheck, or Get
 # key gets the first text; a Put item keeps the single-item wording.
+MISMATCH = "The provided key element does not match the schema"
 KEY_SCHEMA_REASONS = {
-    "The provided key element does not match the schema",
+    MISMATCH,
     "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N",
 }
 
@@ -673,3 +676,133 @@ class TestItemSizePhase:
                        UPDATE_SYNTAX_PREFIX)
         _expect_prefix(lambda: dynamodb_client.transact_write_items(TransactItems=[_update(table, GOOD_KEY, "SET a = ")] + mids),
                        UPDATE_SYNTAX_PREFIX)
+
+
+# An empty string or binary key value in TransactGetItems (#3214, measured
+# 2027-01-02, each request twice with the same answer) is a top-level
+# ValidationException at its item's turn. It waits for every table lookup,
+# comes after an earlier item's key faults, and comes before two reads of one
+# item. Inside an item the service checks the attribute count of the key,
+# then each key attribute in schema order: its type, an empty value, then its
+# size. A projection path into a key attribute comes after these. The PartiQL
+# read transaction cancels for an empty key value instead. Its reason is "The
+# provided key element does not match the schema" on the service and the
+# empty-value text on ExtendDB, so the PartiQL rows compare the reason codes.
+EMPTY_PK = (
+    "One or more parameter values are not valid. The AttributeValue for a key "
+    "attribute cannot contain an empty string value. Key: pk"
+)
+EMPTY_SK = EMPTY_PK.replace("Key: pk", "Key: sk")
+EMPTY_BINARY_PK = EMPTY_PK.replace("string", "binary")
+HASH_SIZE = (
+    "One or more parameter values were invalid: Size of hashkey has exceeded "
+    "the maximum size limit of2048 bytes"
+)
+PATH_INTO_PK = (
+    "Key attributes must be scalars; list random access '[]' and map lookup '.' "
+    "are not allowed: Key: pk"
+)
+E = {"S": ""}
+LONG = {"S": "a" * 2049}
+NOT_FOUND = ("ResourceNotFoundException", "Requested resource not found")
+
+
+def _top(message: str) -> tuple:
+    return ("ValidationException", message)
+
+
+def _reasons(*messages: str | None) -> tuple:
+    """A cancellation: None for an item that did not fail, else its reason text."""
+    return ("TransactionCanceledException", list(messages))
+
+
+def _gets(*members: tuple) -> tuple:
+    """TransactGetItems of `members`, each (table, key) or (table, key, projection)."""
+    return ("transact_get_items", members)
+
+
+def _select(statement: str, *parameters: dict) -> tuple:
+    """ExecuteTransaction of one SELECT, whose table is `{hash}` or `{table}`."""
+    return ("execute_transaction", (statement, parameters))
+
+
+EMPTY_KEY_ROWS = [
+    pytest.param(_gets(("hash", {"pk": E})), _top(EMPTY_PK), id="empty-pk"),
+    pytest.param(_gets(("hash", {"pk": {"S": "a"}}), ("hash", {"pk": E})), _top(EMPTY_PK), id="second-item"),
+    pytest.param(_gets(("table", {"pk": {"S": "a"}, "sk": E})), _top(EMPTY_SK), id="empty-sk"),
+    pytest.param(_gets(("binary", {"pk": {"B": b""}, "sk": {"S": "a"}})), _top(EMPTY_BINARY_PK), id="empty-binary"),
+    pytest.param(_gets(("hash", {"pk": E}), ("hash", {"pk": {"N": "1"}})), _top(EMPTY_PK),
+                 id="before-a-later-mistyped-key"),
+    pytest.param(_gets(("hash", {"pk": {"N": "1"}}), ("hash", {"pk": E})), _reasons(MISMATCH, None),
+                 id="after-an-earlier-mistyped-key"),
+    pytest.param(_gets(("missing", {"pk": E})), NOT_FOUND, id="on-a-missing-table"),
+    pytest.param(_gets(("hash", {"pk": E}), ("missing", {"pk": {"S": "a"}})), NOT_FOUND,
+                 id="before-a-later-missing-table"),
+    pytest.param(_gets(("table", {"pk": E, "sk": {"N": "1"}})), _top(EMPTY_PK), id="before-a-mistyped-sk"),
+    pytest.param(_gets(("table", {"pk": E, "sk": {"S": "b" * 1025}})), _top(EMPTY_PK), id="before-an-oversized-sk"),
+    pytest.param(_gets(("hash", {"pk": E}, "pk.leaf")), _top(EMPTY_PK), id="before-a-path-into-the-key"),
+    pytest.param(_gets(("hash", {"pk": E}), ("hash", {"pk": E})), _top(EMPTY_PK), id="before-a-repeated-item"),
+    pytest.param(_gets(("hash", {"pk": {"S": "a"}}, "pk.leaf"), ("hash", {"pk": E})),
+                 _reasons(PATH_INTO_PK, None), id="after-an-earlier-path-into-the-key"),
+    pytest.param(_gets(("hash", {"pk": LONG}), ("hash", {"pk": E})), _reasons(HASH_SIZE, None),
+                 id="after-an-earlier-oversized-key"),
+    pytest.param(_gets(("table", {"pk": LONG, "sk": E})), _reasons(HASH_SIZE), id="after-an-oversized-pk"),
+    pytest.param(_gets(("table", {"pk": {"N": "1"}, "sk": E})), _reasons(MISMATCH), id="after-a-mistyped-pk"),
+    pytest.param(_gets(("hash", {"pk": E, "x": {"S": "1"}})), _reasons(MISMATCH), id="after-an-extra-attribute"),
+    pytest.param(_gets(("table", {"pk": E})), _reasons(MISMATCH), id="after-a-missing-sk"),
+    pytest.param(_gets(("hash", {"pk": {"B": b""}})), _reasons(MISMATCH), id="after-the-type-of-its-attribute"),
+    pytest.param(_gets(("table", {"pk": LONG, "sk": {"N": "1"}})), _reasons(HASH_SIZE),
+                 id="oversized-pk-before-a-mistyped-sk"),
+    pytest.param(_gets(("table", {"pk": E, "x": {"S": "1"}})), _top(EMPTY_PK),
+                 id="before-an-attribute-in-place-of-sk"),
+    pytest.param(_gets(("table", {"pk": LONG, "x": {"S": "1"}})), _reasons(HASH_SIZE),
+                 id="oversized-pk-before-an-attribute-in-place-of-sk"),
+    pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ''"), _reasons(MISMATCH), id="partiql-literal"),
+    pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ?", E), _reasons(MISMATCH), id="partiql-parameter"),
+    pytest.param(_select("SELECT * FROM \"{table}\" WHERE pk = ? AND sk = ?", LONG, E), _reasons(MISMATCH),
+                 id="partiql-oversized-pk"),
+]
+
+
+@pytest.fixture(scope="module")
+def key_tables(dynamodb_client, table, missing_table):
+    """The tables of EMPTY_KEY_ROWS: `hash` (pk S), `table` (pk S, sk S),
+    `binary` (pk B, sk S) and `missing`, which does not exist."""
+    binary_keys = {
+        "attribute_definitions": [
+            {"AttributeName": "pk", "AttributeType": "B"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        "key_schema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    }
+    with scoped_table(dynamodb_client) as hash_table, scoped_table(dynamodb_client, **binary_keys) as binary:
+        yield {"hash": hash_table, "table": table, "binary": binary, "missing": missing_table}
+
+
+@pytest.mark.parametrize(("sent", "expected"), EMPTY_KEY_ROWS)
+def test_empty_key_value(dynamodb_client, key_tables, sent, expected):
+    operation, body = sent
+    if operation == "transact_get_items":
+        kwargs = {"TransactItems": [
+            _get(key_tables[name], key, **({"ProjectionExpression": rest[0]} if rest else {}))
+            for name, key, *rest in body
+        ]}
+    else:
+        statement, parameters = body
+        member = {"Statement": statement.format(**key_tables)}
+        if parameters:
+            member["Parameters"] = list(parameters)
+        kwargs = {"TransactStatements": [member]}
+    code, detail = expected
+    cancelled = code == "TransactionCanceledException"
+    response = _expect(lambda: getattr(dynamodb_client, operation)(**kwargs), code, None if cancelled else detail)
+    if not cancelled:
+        return
+    got = [(r["Code"], r.get("Message")) for r in response["CancellationReasons"]]
+    want = [("None", None) if m is None else ("ValidationError", m) for m in detail]
+    if operation == "execute_transaction":
+        got, want = [c for c, _ in got], [c for c, _ in want]
+    assert got == want
