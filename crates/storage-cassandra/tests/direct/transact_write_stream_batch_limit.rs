@@ -75,7 +75,7 @@ pub(crate) async fn transacted_put(
         return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
         stream: Some(capture(StreamViewType::NewAndOldImages)),
     }];
-    engine.transact_write_items(&ops, None).await
+    engine.transact_write_items(&ops, None).await.map(|_| ())
 }
 
 /// The records of `keys` as `(sequence_number, event_name, record_data)`.

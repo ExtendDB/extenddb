@@ -220,6 +220,7 @@ column tables.table_class: text
 column tables.sse_specification: jsonb
 column tables.on_demand_throughput: jsonb
 column tables.warm_throughput: jsonb
+column tables.table_class_updates: text
 column tags.resource_arn: text NOT NULL
 column tags.tag_key: text NOT NULL
 column tags.tag_value: text NOT NULL

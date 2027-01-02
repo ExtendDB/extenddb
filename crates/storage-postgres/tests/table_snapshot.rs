@@ -338,7 +338,7 @@ async fn snapshot_is_consistent_under_concurrent_writes(shared: bool) {
                 .expect("pump");
         },
         |table| async move {
-            sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = $1")
+            sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = $1")
                 .bind(table)
                 .execute(&catalog)
                 .await
@@ -522,6 +522,51 @@ async fn legacy_collation_table_streams_unordered_and_complete(shared: bool) {
 }
 on_both_layouts!(legacy_collation_table_streams_unordered_and_complete);
 
+/// An item with U+0000 in an attribute name and U+0001 in a value is stored
+/// through the escape (`data::item_to_json`), and the stream yields it as it
+/// was written, not in its stored form.
+#[tokio::test]
+async fn an_item_with_control_characters_streams_as_written() {
+    use extenddb_core::expression::ExpressionMaps;
+    use extenddb_core::types::{AttributeValue, Item};
+    use extenddb_storage::DataEngine;
+    use futures::StreamExt;
+    if base_conn().is_none() {
+        eprintln!("SKIP an_item_with_control_characters_streams_as_written: no PostgreSQL");
+        return;
+    }
+    let s = scratch().await;
+    create_active(&s, plain_input("control")).await;
+    let item: Item = [
+        ("pk".to_owned(), AttributeValue::S("p".to_owned())),
+        (
+            "a\u{0}b".to_owned(),
+            AttributeValue::S("v\u{1}w".to_owned()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let ki = key_info(&s, "control").await;
+    s.engine
+        .put_item(
+            &ki,
+            item.clone(),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("put");
+    let snapshot = s
+        .engine
+        .open_table_snapshot(ACCOUNT, "control")
+        .await
+        .expect("open");
+    let streamed: Vec<Item> = snapshot.items.map(|r| r.expect("item")).collect().await;
+    assert_eq!(streamed, vec![item]);
+}
+
 /// The snapshot bound is half the pool, with a separate data database or one
 /// shared pool: five snapshots holding their data connections on a
 /// ten-connection pool, the sixth open refused at once with `LimitExceeded`,
@@ -577,7 +622,8 @@ async fn half_the_pool_holds_snapshots(shared: bool) {
     .collect();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        s.engine.get_item(&ki, &key),
+        s.engine
+            .get_item(&ki, &key, extenddb_storage::ReadOptions::default()),
     )
     .await
     .expect("GetItem is not starved by the open snapshots")
@@ -1073,7 +1119,7 @@ async fn snapshot_marker_and_key_order(shared: bool) {
     drop(snapshot);
 
     // A table that is not ACTIVE is refused before any data read.
-    sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = 'ordered'")
+    sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 'ordered'")
         .execute(&s.catalog)
         .await
         .expect("flip status");
@@ -1818,14 +1864,415 @@ async fn concurrent_delete_tables_do_not_exhaust_the_pool(shared: bool) {
 }
 on_both_layouts!(concurrent_delete_tables_do_not_exhaust_the_pool);
 
+/// Twenty concurrent `UpdateTable`s, each adding a global secondary index to
+/// its own table, on a pool-size-8 engine (the engine raises it to 10), all succeed
+/// within 5 s. Each holds one catalog connection while it creates the index's
+/// data table; on one shared pool that work must run on the same connection, or
+/// `pool_size` updates hold every connection, each waiting for a second, until
+/// the acquire timeout.
+async fn concurrent_gsi_adds_do_not_exhaust_the_pool(shared: bool) {
+    let s = scratch_with(shared).await;
+    let tables: Vec<String> = (0..20).map(|i| format!("gsi{i:02}")).collect();
+    for table in &tables {
+        create_active(&s, plain_input(table)).await;
+    }
+    let add_gsi = |table: &str| -> extenddb_core::types::UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": table,
+            "AttributeDefinitions": [{"AttributeName": "k", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "by_k",
+                "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }))
+        .expect("update input")
+    };
+    let started = std::time::Instant::now();
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures::future::join_all(
+            tables
+                .iter()
+                .map(|t| s.engine.update_table(ACCOUNT, add_gsi(t))),
+        ),
+    )
+    .await
+    .expect("twenty concurrent GSI adds finish within 5 s");
+    eprintln!("twenty GSI adds took {:?}", started.elapsed());
+    let failed: Vec<String> = tables
+        .iter()
+        .zip(results)
+        .filter_map(|(t, r)| r.err().map(|e| format!("{t}: {e}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of 20 GSI adds failed: {failed:?}",
+        failed.len()
+    );
+}
+on_both_layouts!(concurrent_gsi_adds_do_not_exhaust_the_pool);
+
+fn add_gsi_input(table: &str) -> extenddb_core::types::UpdateTableInput {
+    serde_json::from_value(serde_json::json!({
+        "TableName": table,
+        "AttributeDefinitions": [{"AttributeName": "k", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": "by_k",
+            "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }}]
+    }))
+    .expect("update input")
+}
+
+fn vector_create_json() -> serde_json::Value {
+    serde_json::json!({"Create": {
+        "IndexName": "vi",
+        "VectorAttribute": {"AttributeName": "emb"},
+        "Dimensions": 3,
+        "DistanceFunction": "COSINE",
+        "Projection": {"ProjectionType": "ALL"}
+    }})
+}
+
+fn add_vector_input(table: &str) -> extenddb_core::types::UpdateTableInput {
+    serde_json::from_value(serde_json::json!({
+        "TableName": table,
+        "VectorIndexUpdates": [vector_create_json()]
+    }))
+    .expect("update input")
+}
+
+/// A vector create paired with the delete of an index that does not exist, so
+/// the request fails after the create has taken its hold.
+fn refused_vector_input(table: &str) -> extenddb_core::types::UpdateTableInput {
+    serde_json::from_value(serde_json::json!({
+        "TableName": table,
+        "VectorIndexUpdates": [vector_create_json(), {"Delete": {"IndexName": "nosuch"}}]
+    }))
+    .expect("update input")
+}
+
+/// Twenty concurrent `UpdateTable`s, each creating a vector index on its own
+/// table, on a pool-size-8 engine (the engine raises it to 10), all succeed. The hold
+/// the create
+/// takes is written to the data database; on one shared pool it must join the
+/// catalog transaction, or `pool_size` creates hold every connection, each
+/// waiting for a second, until the acquire timeout.
+async fn concurrent_vector_index_creates_do_not_exhaust_the_pool(shared: bool) {
+    let Some(s) = scratch_opts(shared, true).await else {
+        eprintln!("SKIP: no pgvector on this server");
+        return;
+    };
+    let tables: Vec<String> = (0..20).map(|i| format!("vec{i:02}")).collect();
+    for table in &tables {
+        create_active(&s, plain_input(table)).await;
+    }
+    let started = std::time::Instant::now();
+    let results = futures::future::join_all(
+        tables
+            .iter()
+            .map(|t| s.engine.update_table(ACCOUNT, add_vector_input(t))),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!("twenty vector index creates took {elapsed:?}");
+    let failed: Vec<String> = tables
+        .iter()
+        .zip(results)
+        .filter_map(|(t, r)| r.err().map(|e| format!("{t}: {e}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of 20 vector index creates failed: {failed:?}",
+        failed.len()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "twenty vector index creates took {elapsed:?}"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vector_indexes")
+        .fetch_one(&s.catalog)
+        .await
+        .expect("count");
+    assert_eq!(rows, 20, "every create left its catalog row");
+}
+on_both_layouts!(concurrent_vector_index_creates_do_not_exhaust_the_pool);
+
+/// A fault injected into the data work of an `UpdateTable`.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// The database refuses `CREATE TABLE`, so a new GSI's data table fails.
+    GsiTableRefused,
+    /// The same refusal for a request that also creates a vector index, so the
+    /// failure comes after the create took its hold.
+    VectorAndGsiTableRefused,
+    /// The catalog commit of a GSI add fails (deferred trigger on `indexes`).
+    GsiCommitFails,
+    /// The catalog commit of a vector create fails (deferred trigger on
+    /// `vector_indexes`), after the create took its hold.
+    VectorCommitFails,
+    /// A vector create paired with the delete of a missing index fails after
+    /// the create took its hold, with nothing injected.
+    VectorRequestInvalid,
+}
+
+impl Fault {
+    fn needs_vector(self) -> bool {
+        self != Fault::GsiTableRefused && self != Fault::GsiCommitFails
+    }
+
+    fn request(self, table: &str) -> extenddb_core::types::UpdateTableInput {
+        match self {
+            Fault::GsiTableRefused | Fault::GsiCommitFails => add_gsi_input(table),
+            Fault::VectorCommitFails => add_vector_input(table),
+            Fault::VectorRequestInvalid => refused_vector_input(table),
+            Fault::VectorAndGsiTableRefused => {
+                let mut input = add_gsi_input(table);
+                input.vector_index_updates = add_vector_input(table).vector_index_updates;
+                input
+            }
+        }
+    }
+
+    /// Install the fault; `false` (after saying why) when the role may not.
+    async fn install(self, s: &Scratch) -> bool {
+        let data = s.data_pool().await;
+        let result = match self {
+            Fault::GsiTableRefused | Fault::VectorAndGsiTableRefused => sqlx::query(
+                "CREATE FUNCTION eddb_refuse() RETURNS event_trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'injected refusal'; END $$",
+            )
+            .execute(&data)
+            .await
+            .and(Ok(()))
+            .and(
+                sqlx::query(
+                    "CREATE EVENT TRIGGER eddb_refuse_create ON ddl_command_start \
+                         WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION eddb_refuse()",
+                )
+                .execute(&data)
+                .await
+                .map(|_| ()),
+            ),
+            Fault::GsiCommitFails | Fault::VectorCommitFails => {
+                let table = if self == Fault::GsiCommitFails {
+                    "indexes"
+                } else {
+                    "vector_indexes"
+                };
+                sqlx::query(
+                    "CREATE FUNCTION eddb_refuse_row() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'injected refusal'; END $$",
+                )
+                .execute(&s.catalog)
+                .await
+                .and(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "CREATE CONSTRAINT TRIGGER eddb_refuse_row AFTER INSERT ON {table} \
+                         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+                         EXECUTE FUNCTION eddb_refuse_row()"
+                    )))
+                    .execute(&s.catalog)
+                    .await
+                    .map(|_| ()),
+                )
+            }
+            Fault::VectorRequestInvalid => Ok(()),
+        };
+        data.close().await;
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("SKIP: this role cannot install the fault: {e}");
+                false
+            }
+        }
+    }
+
+    async fn remove(self, s: &Scratch) {
+        let data = s.data_pool().await;
+        match self {
+            Fault::GsiTableRefused | Fault::VectorAndGsiTableRefused => {
+                sqlx::query("DROP EVENT TRIGGER eddb_refuse_create")
+                    .execute(&data)
+                    .await
+                    .expect("drop the event trigger");
+            }
+            Fault::GsiCommitFails | Fault::VectorCommitFails => {
+                let table = if self == Fault::GsiCommitFails {
+                    "indexes"
+                } else {
+                    "vector_indexes"
+                };
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP TRIGGER eddb_refuse_row ON {table}"
+                )))
+                .execute(&s.catalog)
+                .await
+                .expect("drop the trigger");
+            }
+            Fault::VectorRequestInvalid => {}
+        }
+        data.close().await;
+    }
+}
+
+/// What a failed `UpdateTable` may leave behind: catalog rows, relations and
+/// holds in the data database, and sessions idle inside a transaction.
+async fn update_table_leftovers(s: &Scratch) -> (i64, i64, i64, i64, i64) {
+    let data = s.data_pool().await;
+    let gsi_rows = sqlx::query_scalar("SELECT COUNT(*) FROM indexes")
+        .fetch_one(&s.catalog)
+        .await
+        .expect("count indexes");
+    let vector_rows = sqlx::query_scalar("SELECT COUNT(*) FROM vector_indexes")
+        .fetch_one(&s.catalog)
+        .await
+        .expect("count vector indexes");
+    let relations = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() AND c.relkind = 'r'",
+    )
+    .fetch_one(&data)
+    .await
+    .expect("count relations");
+    let holds = sqlx::query_scalar("SELECT COUNT(*) FROM vector_index_holds")
+        .fetch_one(&data)
+        .await
+        .expect("count holds");
+    let idle = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = ANY($1) \
+         AND state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()",
+    )
+    .bind(s.names.to_vec())
+    .fetch_one(&data)
+    .await
+    .expect("count idle transactions");
+    data.close().await;
+    (gsi_rows, vector_rows, relations, holds, idle)
+}
+
+/// Twenty concurrent `UpdateTable`s that each fail after taking their data
+/// work: every one answers the injected error within 10 s (none waits out the
+/// pool's acquire timeout for a connection to clean up with), nothing is left
+/// behind, and, where a fault was injected, the same twenty requests succeed
+/// once it is removed. On one shared database the cleanup is the transaction's
+/// rollback; on a separate data database it is the explicit release of the
+/// holds and drop of the data tables.
+async fn run_update_table_fault(shared: bool, fault: Fault) {
+    let Some(s) = scratch_opts(shared, fault.needs_vector()).await else {
+        eprintln!("SKIP: no pgvector on this server");
+        return;
+    };
+    let tables: Vec<String> = (0..20).map(|i| format!("flt{i:02}")).collect();
+    for table in &tables {
+        create_active(&s, plain_input(table)).await;
+    }
+    if !fault.install(&s).await {
+        return;
+    }
+    let before = update_table_leftovers(&s).await;
+    let started = std::time::Instant::now();
+    let results = futures::future::join_all(
+        tables
+            .iter()
+            .map(|t| s.engine.update_table(ACCOUNT, fault.request(t))),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!("twenty failing UpdateTables took {elapsed:?}");
+    for (table, result) in tables.iter().zip(results) {
+        let err = result.expect_err("the request must fail").to_string();
+        let expected = if fault == Fault::VectorRequestInvalid {
+            err.contains("nosuch") || err.to_lowercase().contains("not found")
+        } else {
+            err.contains("injected refusal")
+        };
+        assert!(expected, "{table}: unexpected error: {err}");
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "twenty failing UpdateTables took {elapsed:?}"
+    );
+    let after = update_table_leftovers(&s).await;
+    assert_eq!(
+        after, before,
+        "(gsi rows, vector rows, relations, holds, idle transactions) after the failures"
+    );
+
+    if fault == Fault::VectorRequestInvalid {
+        return;
+    }
+    fault.remove(&s).await;
+    for table in &tables {
+        s.engine
+            .update_table(ACCOUNT, fault.request(table))
+            .await
+            .unwrap_or_else(|e| panic!("retry on {table}: {e}"));
+    }
+    let (gsi_rows, vector_rows, ..) = update_table_leftovers(&s).await;
+    let wants_gsi = fault != Fault::VectorCommitFails;
+    let wants_vector = fault != Fault::GsiTableRefused && fault != Fault::GsiCommitFails;
+    assert_eq!(
+        gsi_rows,
+        if wants_gsi { 20 } else { 0 },
+        "GSI rows after the retries"
+    );
+    assert_eq!(
+        vector_rows,
+        if wants_vector { 20 } else { 0 },
+        "vector rows after the retries"
+    );
+    if wants_gsi {
+        for table in &tables {
+            snapshot_conformance::wait_active(&s.engine, ACCOUNT, table, || async {
+                s.engine
+                    .process_control_plane_transitions()
+                    .await
+                    .expect("pump");
+            })
+            .await;
+        }
+    }
+}
+
+async fn concurrent_gsi_adds_refused_at_the_data_table_leave_nothing(shared: bool) {
+    run_update_table_fault(shared, Fault::GsiTableRefused).await;
+}
+on_both_layouts!(concurrent_gsi_adds_refused_at_the_data_table_leave_nothing);
+
+async fn concurrent_vector_and_gsi_adds_refused_at_the_data_table_give_back_their_holds(
+    shared: bool,
+) {
+    run_update_table_fault(shared, Fault::VectorAndGsiTableRefused).await;
+}
+on_both_layouts!(concurrent_vector_and_gsi_adds_refused_at_the_data_table_give_back_their_holds);
+
+async fn concurrent_gsi_adds_failing_to_commit_leave_nothing(shared: bool) {
+    run_update_table_fault(shared, Fault::GsiCommitFails).await;
+}
+on_both_layouts!(concurrent_gsi_adds_failing_to_commit_leave_nothing);
+
+async fn concurrent_vector_creates_failing_to_commit_leave_nothing(shared: bool) {
+    run_update_table_fault(shared, Fault::VectorCommitFails).await;
+}
+on_both_layouts!(concurrent_vector_creates_failing_to_commit_leave_nothing);
+
+async fn concurrent_refused_vector_requests_give_back_their_holds(shared: bool) {
+    run_update_table_fault(shared, Fault::VectorRequestInvalid).await;
+}
+on_both_layouts!(concurrent_refused_vector_requests_give_back_their_holds);
+
 /// An open held at `AfterDefinition` while nine `DeleteTable`s of the same
 /// table are issued, then resumed: the open and every delete return, none
 /// waiting out the pool's acquire timeout. On the separate layout the
 /// deletes wait on the row the open holds `FOR SHARE` with catalog
 /// connections while the open needs only a data connection, and the open
 /// then streams every item; the first delete finds the table in use and
-/// leaves it `DELETING`, and the other eight find it `DELETING` and return
-/// its description. On the shared layout the open holds no row lock and, at
+/// leaves it `DELETING`, and the other eight find it `DELETING` and are
+/// refused as the service refuses them. On the shared layout the open holds no row lock and, at
 /// this pause, no lock on the data table yet, so the first delete drops the
 /// table at once, the other eight find it gone, and the open reports
 /// `TableNotFound`.
@@ -1865,17 +2312,15 @@ async fn an_open_held_with_deletes_queued_completes(shared: bool) {
                 assert_eq!(d.table_status, extenddb_core::types::TableStatus::Deleting);
                 returned += 1;
             }
-            Err(extenddb_storage::error::StorageError::TableNotFound(_)) => {}
+            Err(extenddb_storage::error::StorageError::TableNotFound(_)) if shared => {}
+            Err(extenddb_storage::error::StorageError::TableBeingDeleted(name))
+                if !shared && name == "queued" => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
-    let (want, status) = if shared {
-        (1, None)
-    } else {
-        (9, Some("DELETING"))
-    };
+    let status = if shared { None } else { Some("DELETING") };
     assert_eq!(
-        returned, want,
+        returned, 1,
         "DeleteTables that returned the table's description"
     );
     assert_eq!(catalog_status(&s, "queued").await.as_deref(), status);
@@ -2545,7 +2990,13 @@ async fn an_open_needs_one_connection_per_pool(shared: bool) {
     assert!(items.iter().all(Result::is_ok));
     for result in results {
         match result {
-            Ok(_) | Err(extenddb_storage::error::StorageError::TableNotFound(_)) => {}
+            // A delete that finds the table DELETING is refused, as on the
+            // service.
+            Ok(_)
+            | Err(
+                extenddb_storage::error::StorageError::TableNotFound(_)
+                | extenddb_storage::error::StorageError::TableBeingDeleted(_),
+            ) => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
@@ -4078,10 +4529,11 @@ async fn create_table_is_not_held_up_by_deferred_drops(shared: bool) {
 on_both_layouts!(create_table_is_not_held_up_by_deferred_drops);
 
 /// `DeleteTable` of a table that is already `DELETING` (a retried or
-/// duplicated request while a reader holds it) returns the table's
-/// description with `TableStatus: DELETING`, as the service does, and
-/// changes nothing: the row and its scheduled removal stay as they were.
-async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) {
+/// duplicated request while a reader holds it) is refused with the service's
+/// `ResourceInUseException` message (measured 2026-10-25, 2026-10-30 and
+/// 2026-11-30), and changes nothing: the row and its scheduled removal stay
+/// as they were.
+async fn delete_table_of_a_deleting_table_is_refused(shared: bool) {
     let s = scratch_with(shared).await;
     create_active(&s, snapshot_conformance::table_input("twice")).await;
     let relations = base_and_gsi_relations(&s, "twice").await;
@@ -4103,25 +4555,12 @@ async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) 
     let before = scheduled().await;
     assert!(before.starts_with("DELETING "), "precondition: {before}");
 
-    let second = delete_within_5s(&s, "twice")
+    let err = delete_within_5s(&s, "twice")
         .await
-        .expect("DeleteTable of a DELETING table returns its description");
-    assert_eq!(
-        second.table_status,
-        extenddb_core::types::TableStatus::Deleting
-    );
-    assert_eq!(second.table_arn, first.table_arn);
-    assert_eq!(second.table_id, first.table_id);
-    assert_eq!(second.key_schema, first.key_schema);
-    assert_eq!(
-        second
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .map(|g| g.index_name.clone())
-            .collect::<Vec<_>>(),
-        ["gi"],
-        "the description lists the indexes"
+        .expect_err("DeleteTable of a DELETING table is refused");
+    assert!(
+        matches!(&err, extenddb_storage::error::StorageError::TableBeingDeleted(name) if name == "twice"),
+        "{err:?}"
     );
     assert_eq!(
         scheduled().await,
@@ -4131,7 +4570,7 @@ async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) 
     release_relation(holder).await;
     pump_until_removed(&s, "twice", &relations).await;
 }
-on_both_layouts!(delete_table_of_a_deleting_table_returns_its_description);
+on_both_layouts!(delete_table_of_a_deleting_table_is_refused);
 
 /// A drop deferred by a reader is due at once, whatever
 /// `control_plane_delay_seconds` is (below 1, so `DeleteTable` tried to drop

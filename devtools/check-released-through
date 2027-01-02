@@ -24,34 +24,53 @@ import pathlib
 import re
 import sys
 
+REGISTRY = "crates/storage/src/migrations/registry.rs"
+BOUND_RE = re.compile(r"pub const RELEASED_THROUGH: u32 = (\d+);")
+# Entries of `migration_ids!`: `Variant = <n>, "<name>",`
+ID_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9]*) = (\d+), \"", re.MULTILINE)
+
+
+class RegistryError(Exception):
+    """The registry has no bound, no ids, or a bound above the last id."""
+
+
+def read_registry(text, where=REGISTRY):
+    """The bound and the ids of a registry.rs text, as (bound, {variant: id}).
+
+    devtools/freeze-migrations reads the registry with this too, so that the
+    release gate and the freeze agree on the bound and the last migration.
+    """
+    bound = BOUND_RE.search(text)
+    if bound is None:
+        raise RegistryError(f"no `pub const RELEASED_THROUGH: u32 = <n>;` in {where}")
+    ids = {name: int(n) for name, n in ID_RE.findall(text)}
+    if not ids:
+        raise RegistryError(f"no migration ids found in {where}")
+    released, last = int(bound.group(1)), max(ids.values())
+    if released > last:
+        raise RegistryError(f"RELEASED_THROUGH is {released}, above the last migration, {last}")
+    return released, ids
+
 
 def main() -> int:
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
-    registry = root / "crates/storage/src/migrations/registry.rs"
+    registry = root / REGISTRY
     if not registry.exists():
         print(f"{registry} does not exist; this commit has no catalog migrations to release")
         return 0
-    text = registry.read_text(encoding="utf-8")
-    bound = re.search(r"pub const RELEASED_THROUGH: u32 = (\d+);", text)
-    if bound is None:
-        print(f"FAIL: no `pub const RELEASED_THROUGH: u32 = <n>;` in {registry}")
+    try:
+        released, ids = read_registry(registry.read_text(encoding="utf-8"), registry)
+    except RegistryError as e:
+        print(f"FAIL: {e}")
         return 1
-    # Entries of `migration_ids!`: `Variant = <n>, "<name>",`
-    ids = [int(n) for n in re.findall(r"^\s*[A-Z][A-Za-z0-9]* = (\d+), \"", text, re.MULTILINE)]
-    if not ids:
-        print(f"FAIL: no migration ids found in {registry}")
-        return 1
-    released, last = int(bound.group(1)), max(ids)
+    last = max(ids.values())
     if released < last:
         print(
             f"FAIL: RELEASED_THROUGH is {released} and the last migration is {last}. "
-            f"Raise RELEASED_THROUGH to {last} and paste the checksum lines each backend's "
-            "checksum test prints into its RELEASED list before tagging "
+            f"Raise RELEASED_THROUGH to {last} and add the released entries before tagging: "
+            "run devtools/freeze-migrations --release-version X.Y.Z "
             "(CONTRIBUTING.md, \"Adding a catalog migration\", step 7)."
         )
-        return 1
-    if released > last:
-        print(f"FAIL: RELEASED_THROUGH is {released}, above the last migration, {last}")
         return 1
     print(f"ok: RELEASED_THROUGH is {released}, the last migration")
     return 0

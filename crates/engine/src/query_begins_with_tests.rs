@@ -1,18 +1,18 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for [`refuse_begins_with_on_number`]: the type of the `begins_with`
-//! value decides the refusal, not the sort key's type (measured 2026-11-06).
+//! Tests for the `begins_with` value check of [`parse_key_condition_expr`]:
+//! the type of the `begins_with` value decides the refusal, not the sort key's
+//! type (measured 2026-11-06).
 
 use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{
-    ExpressionMaps, KeyCondition, parse_key_condition, tokenize_with_limit,
-};
+use extenddb_core::expression::ExpressionMaps;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeDefinition, AttributeValue, ScalarAttributeType};
 
-use super::refuse_begins_with_on_number;
+use crate::expression_helpers::parse_key_condition_expr;
 use crate::query_key_values::{KEY_CONDITION_TYPE_MISMATCH, validate_key_condition_types};
 
 const OPERAND_TYPE: &str = "Invalid KeyConditionExpression: Incorrect operand type for operator or \
@@ -23,11 +23,6 @@ const SORT_KEY_TYPES: [ScalarAttributeType; 3] = [
     ScalarAttributeType::N,
     ScalarAttributeType::B,
 ];
-
-fn parse(kce: &str) -> KeyCondition {
-    let tokens = tokenize_with_limit(kce, 1000).expect("tokenize");
-    parse_key_condition(&tokens).expect("parse")
-}
 
 fn values(pairs: Vec<(&str, AttributeValue)>) -> ExpressionMaps {
     ExpressionMaps::new(
@@ -45,10 +40,9 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
 }
 
 /// The answer to `pk = :u AND begins_with(sk, :b)` with an S partition key and
-/// a sort key of `sk_type`: the refusal, then the type check that
-/// `handle_query` runs later. `None` when both pass.
+/// a sort key of `sk_type`: the parse, then the type check that `handle_query`
+/// runs later. `None` when both pass.
 fn answer(sk_type: ScalarAttributeType, value: AttributeValue) -> Option<String> {
-    let key_condition = parse("pk = :u AND begins_with(sk, :b)");
     let maps = values(vec![("u", AttributeValue::S("x".to_owned())), ("b", value)]);
     let definitions = [
         AttributeDefinition {
@@ -60,9 +54,13 @@ fn answer(sk_type: ScalarAttributeType, value: AttributeValue) -> Option<String>
             attribute_type: sk_type,
         },
     ];
+    let limits = LimitsConfig::default();
     message(
-        refuse_begins_with_on_number(&key_condition, &maps)
-            .and_then(|()| validate_key_condition_types(&key_condition, &maps, &definitions)),
+        parse_key_condition_expr("pk = :u AND begins_with(sk, :b)", &maps, &limits)
+            .and_then(|shape| shape)
+            .and_then(|key_condition| {
+                validate_key_condition_types(&key_condition, &maps, &definitions)
+            }),
     )
 }
 
@@ -97,11 +95,4 @@ fn string_and_binary_values_pass_to_the_type_check_on_every_sort_key_type() {
             );
         }
     }
-}
-
-#[test]
-fn a_placeholder_without_a_value_passes() {
-    let key_condition = parse("pk = :u AND begins_with(sk, :zz)");
-    let maps = values(vec![("u", AttributeValue::S("x".to_owned()))]);
-    assert!(refuse_begins_with_on_number(&key_condition, &maps).is_ok());
 }

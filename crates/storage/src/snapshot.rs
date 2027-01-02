@@ -426,7 +426,7 @@ pub fn source_table_schema(
         table_name: description.table_name.clone(),
         table_id: description.table_id.clone(),
         table_arn: description.table_arn.clone(),
-        table_creation_date_time: description.creation_date_time,
+        table_creation_date_time: description.creation_date_time.unwrap_or(0.0),
         key_schema: description.key_schema.clone(),
         attribute_definitions: description.attribute_definitions.clone(),
         billing_mode,
@@ -561,7 +561,8 @@ pub trait SnapshotEngine: Send + Sync {
     ///
     /// [`StorageError::TableNotFound`] when the table does not exist in the
     /// account, [`StorageError::TableNotActive`] (or the backend's
-    /// equivalent) when it is not `ACTIVE`, [`StorageError::Unsupported`]
+    /// equivalent) when it is neither `ACTIVE` nor `UPDATING`,
+    /// [`StorageError::Unsupported`]
     /// when the backend cannot take a consistent snapshot at all (Cassandra,
     /// which answers `Unsupported` before it resolves the table and so never
     /// returns `TableNotFound` or `TableNotActive`) or in this configuration

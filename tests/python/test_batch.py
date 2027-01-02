@@ -456,6 +456,58 @@ SE = "SerializationException"
 VE = "ValidationException"
 
 
+def _beside_empty(e) -> list[tuple]:
+    """(id, odd, code) for the empty write request `e` at table 5 beside
+    another value. DynamoDB answered the first 25 with a SerializationException
+    and the last 5 with the table count clause, for `[]` and `[None]` (measured
+    2026-12-19 and 2026-12-20)."""
+    put = _puts(1)[0]
+    return [
+        ("then_null", {5: [e, None]}, SE),
+        ("after_null", {5: [None, e]}, SE),
+        ("put_then_null", {5: [e, put, None]}, SE),
+        ("put_pk_null", {5: [e, {"PutRequest": {"Item": {"pk": None}}}]}, SE),
+        ("null_table", {5: [e], 7: None}, SE),
+        ("null_table_ahead", {3: None, 5: [e]}, SE),
+        ("null_request", {5: [e], 7: [None]}, SE),
+        ("null_item", {5: [e], 7: [{"PutRequest": {"Item": None}}]}, SE),
+        ("null_attribute", {5: [e], 7: [{"PutRequest": {"Item": {"pk": None}}}]}, SE),
+        ("null_s", {5: [e], 7: [{"PutRequest": {"Item": {"pk": {"S": None}}}}]}, SE),
+        (
+            "null_attribute_named_null",
+            {5: [e], 7: [{"PutRequest": {"Item": {"pk": {"S": "a"}, "NULL": None}}}]},
+            SE,
+        ),
+        ("null_l_element", {5: [e], 7: _put_x({"L": [None]})}, SE),
+        ("null_m_value", {5: [e], 7: _put_x({"M": {"a": None}})}, SE),
+        ("null_ss_member", {5: [e], 7: _put_x({"SS": [None]})}, SE),
+        ("null_key", {5: [e], 7: [{"DeleteRequest": {"Key": None}}]}, SE),
+        ("null_key_attribute", {5: [e], 7: [{"DeleteRequest": {"Key": {"pk": None}}}]}, SE),
+        ("unknown_member", {5: [e], 7: _put_x({"X": "a"})}, SE),
+        ("two_members", {5: [e], 7: _put_x({"S": "a", "N": "1"})}, SE),
+        ("no_member", {5: [e], 7: _put_x({})}, SE),
+        ("bool_text", {5: [e], 7: _put_x({"BOOL": "true"})}, SE),
+        ("empty_put", {5: [e], 7: [{"PutRequest": {}}]}, SE),
+        ("empty_delete", {5: [e], 7: [{"DeleteRequest": {}}]}, SE),
+        ("null_m", {5: [e], 7: _put_x({"M": None})}, SE),
+        ("unknown_null_member", {5: [e], 7: _put_x({"S": "a", "X": None})}, SE),
+        ("null_null", {5: [e], 7: _put_x({"NULL": None})}, SE),
+        ("null_put_request", {5: [e], 7: [{"PutRequest": None}]}, VE),
+        ("null_delete_request", {5: [e], 7: [{"DeleteRequest": None}]}, VE),
+        (
+            "put_unknown_null",
+            {5: [e], 7: [{"PutRequest": {"Item": {"pk": {"S": "k0"}}, "X": None}}]},
+            VE,
+        ),
+        (
+            "put_and_delete",
+            {5: [e], 7: [{**put, "DeleteRequest": {"Key": {"pk": {"S": "k0"}}}}]},
+            VE,
+        ),
+        ("null_false", {5: [e], 7: _put_x({"NULL": False})}, VE),
+    ]
+
+
 # A batch over its table count, with the value of one table, or two, given in
 # `odd` and one request or key in every other table. DynamoDB answered a
 # SerializationException for a number in place of a table's value, a write
@@ -466,15 +518,33 @@ VE = "ValidationException"
 # 2026-11-25 and 2026-12-02. It answered "x" with a SerializationException
 # (2026-11-21 and 2026-12-02). In these table count clauses it quoted the whole
 # request map at 'requestItems', for BatchGetItem too (2026-11-21, 2026-11-25
-# and 2026-12-02), where ExtendDB gives BatchGetItem's clause at
-# 'RequestItems'. Against DynamoDB the test checks the text outside the quoted
-# map byte for byte and that the map names every table. DynamoDB answered a
-# SerializationException for a value of another JSON type beside a boolean
-# string, a null or an attribute value fault in another table, in either
-# order, and for an array where an object goes, and the table count clause
-# for an attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
-# 2026-12-02). The table names are random, so the order of the two values by
-# name changes from run to run.
+# and 2026-12-02). Since 2026-12-18 it sends the BatchWriteItem clause at
+# 'RequestItems' with no quoted map when no attribute value holds a fault
+# (#2535). The test checks the error type and the constraint of the clause,
+# not the quoted map. DynamoDB answered a SerializationException for a value
+# of another JSON type beside a boolean string, a null or an attribute value
+# fault in another table, in either order, and for an array in place of a
+# BatchGetItem table value or a PutRequest, and the table count clause for an
+# attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
+# 2026-12-02). It answered a SerializationException for a string with a phrase
+# of a ValidationException text, such as "may not be empty", where a boolean
+# goes, and for a number at the second element of a list (measured
+# 2026-12-19). It reads an empty array or an array of one or two nulls in
+# place of a write request as a request with no members, and answers the table
+# count clause. It answers a SerializationException for an array of three
+# nulls or an array that holds a value other than null there, for an empty
+# array or an array of nulls in place of a key, for an empty array in place of
+# an attribute value, and for a value of another type at each other member
+# that the rows from write_table_phrase on hold (measured 2026-12-19). It
+# answers a SerializationException when such a write request is beside a null
+# list element or map value, a PutRequest or DeleteRequest without its Item or
+# Key, an attribute value that does not hold one member it names with a value
+# other than null, or a string where a boolean goes. Beside a null or unknown
+# member of the request, a write request, a PutRequest or a DeleteRequest,
+# other than a null Item or Key, it answers the table count clause (the rows
+# of _beside_empty, measured 2026-12-19 and 2026-12-20).
+# The table names are random, so the order of the two values by name changes
+# from run to run.
 @pytest.mark.parametrize(
     ("operation", "tables", "odd", "code"),
     [
@@ -528,20 +598,179 @@ VE = "ValidationException"
             "BatchWriteItem", 26, {0: [{"PutRequest": {}}], 5: 1}, SE, id="write_no_item_number"
         ),
         pytest.param("BatchGetItem", 101, {5: []}, SE, id="get_array"),
-        pytest.param("BatchWriteItem", 26, {5: [[]]}, SE, id="write_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[]]}, VE, id="write_array_request"),
         pytest.param("BatchWriteItem", 26, {5: [{"PutRequest": []}]}, SE, id="write_array_put"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"S": 1})}, SE, id="write_s_number"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"S": None})}, VE, id="write_s_null"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"BOOL": "true"})}, VE, id="write_bool"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({})}, VE, id="write_empty_value"),
+        pytest.param("BatchGetItem", 101, {5: _read("may not be empty")}, SE, id="get_read_phrase"),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: _put_x({"BOOL": "parameter values were invalid"})},
+            SE,
+            id="write_bool_phrase",
+        ),
+        pytest.param(
+            "BatchGetItem", 101, {5: {"Keys": [{"pk": {"S": "k0"}}, 1]}}, SE, id="get_second_key"
+        ),
+        pytest.param("BatchWriteItem", 26, {5: [*_puts(1), 1]}, SE, id="write_second_request"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [*_puts(1), []]}, VE, id="write_second_array_request"
+        ),
+        pytest.param("BatchWriteItem", 26, {5: [[1]]}, SE, id="write_number_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[{}]]}, SE, id="write_map_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[None]]}, VE, id="write_null_array_request"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, None]]}, VE, id="write_two_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None], *_puts(1)]}, VE, id="write_null_array_request_put"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None, None, None]]},
+            SE,
+            id="write_three_null_array_request",
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, {}]]}, SE, id="write_null_map_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[{}, None]]}, SE, id="write_map_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, []]]}, SE, id="write_null_empty_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[[None]]]}, SE, id="write_nested_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [*_puts(1), [None]]}, VE, id="write_second_null_array_request"
+        ),
+        *[
+            pytest.param(
+                "BatchWriteItem", 26, {i: [[None]]}, VE, id=f"write_null_array_request_{i}"
+            )
+            for i in (0, 13, 25)
+        ],
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None] * 4]}, SE, id="write_four_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, 1]]}, SE, id="write_null_number_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, "a"]]}, SE, id="write_null_string_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, *_puts(1)]]}, SE, id="write_null_put_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, None]], 7: None}, SE, id="write_two_null_null_table"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None, None]], 7: [{"PutRequest": None}]},
+            VE,
+            id="write_two_null_null_put_request",
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None, None]], 7: [{"DeleteRequest": None}]},
+            VE,
+            id="write_two_null_null_delete_request",
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None, None]], 7: [{"PutRequest": {}}]},
+            SE,
+            id="write_two_null_empty_put",
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None], [None]]}, VE, id="write_two_null_array_requests"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None]], 7: [[None]]}, VE, id="write_null_array_two_tables"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None]], 7: _put_x({"M": {"a": {"S": "b", "X": None}}})},
+            SE,
+            id="write_null_array_nested_unknown_null",
+        ),
+        *[
+            pytest.param("BatchWriteItem", 26, odd, code, id=f"write_{name}_request_{place}")
+            for name, e in (("array", []), ("null_array", [None]))
+            for place, odd, code in _beside_empty(e)
+        ],
+        pytest.param("BatchGetItem", 101, {5: {"Keys": [[]]}}, SE, id="get_array_key"),
+        pytest.param("BatchGetItem", 101, {5: {"Keys": [[None]]}}, SE, id="get_null_array_key"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"L": [[]]})}, SE, id="write_l_array"),
+        pytest.param("BatchWriteItem", 26, {5: "may not be empty"}, SE, id="write_table_phrase"),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [{"DeleteRequest": {"Key": {"pk": {"S": 1}}}}]},
+            SE,
+            id="write_delete_key_s_number",
+        ),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"N": 1})}, SE, id="write_n_number"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"B": 1})}, SE, id="write_b_number"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"SS": ["a", 1]})}, SE, id="write_ss_second"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"NS": ["1", 1]})}, SE, id="write_ns_second"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: _put_x({"BS": ["YQ==", 1]})}, SE, id="write_bs_second"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: _put_x({"M": {"a": {"S": 1}}})}, SE, id="write_m_s_number"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: _put_x({"L": [{"S": "a"}, {"S": 1}]})},
+            SE,
+            id="write_l_second_s_number",
+        ),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"NULL": 1})}, SE, id="write_null_number"),
+        pytest.param(
+            "BatchGetItem", 101, {5: {"Keys": [{"pk": {"S": 1}}]}}, SE, id="get_key_s_number"
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "ProjectionExpression": 1}},
+            SE,
+            id="get_projection_number",
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "ExpressionAttributeNames": {"#a": 1}}},
+            SE,
+            id="get_names_value_number",
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "AttributesToGet": ["a", 1]}},
+            SE,
+            id="get_attributes_second",
+        ),
     ],
 )
-def test_batch_type_fault_over_the_table_count(
-    raw_client, is_extenddb, operation, tables, odd, code
-):
+def test_batch_type_fault_over_the_table_count(raw_client, operation, tables, odd, code):
     """A table value of another JSON type is refused before the table count. A
-    ConsistentRead string that DynamoDB reads as a boolean gets the table count
-    clause."""
+    ConsistentRead string that DynamoDB reads as a boolean, and an empty array or
+    an array of one or two nulls in place of a write request, get the table count
+    clause, apart from the values of _beside_empty that DynamoDB refuses beside
+    such an array."""
     normal = _puts(1) if operation == "BatchWriteItem" else {"Keys": [{"pk": {"S": "k0"}}]}
     # The tables do not exist, as measured.
     request_items = {unique_name(): odd.get(i, normal) for i in range(tables)}
@@ -549,18 +778,12 @@ def test_batch_type_fault_over_the_table_count(
         _raw_batch(raw_client, operation, request_items)
     error = exc.value.response["Error"]
     assert error["Code"] == code
-    if code != "ValidationException":
-        return
-    if operation == "BatchWriteItem":
-        _assert_write_refusal(error["Message"], request_items, [COUNT_25], is_extenddb)
-    elif is_extenddb:
-        assert error["Message"] == "1 validation error detected: " + CLAUSE.format(
-            "RequestItems", "less than or equal to 100"
-        )
-    else:
-        _assert_quoted(
-            error["Message"], request_items, ["Member must have length less than or equal to 100"]
-        )
+    if code == "ValidationException":
+        # The table count clause, with or without the quoted request map (#2535).
+        limit = 25 if operation == "BatchWriteItem" else 100
+        message = error["Message"]
+        assert message.startswith("1 validation error detected: Value "), message
+        assert message.endswith(f"Member must have length less than or equal to {limit}"), message
 
 
 # BatchGetItem table values by the suffix of each table name, within the table

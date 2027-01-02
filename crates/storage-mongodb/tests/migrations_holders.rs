@@ -200,16 +200,20 @@ async fn migration_2_writes_nothing_after_the_lock_deadline() {
     fixture::load(&d, &fixture::read("0.1.14")).await;
     let account = first_account(&d).await;
     add_users(&d, &account, "late", 1, &allow_get_item()).await;
-    // No renewal before the deadline, 1.2 s after the claim.
+    // No renewal before the deadline, 9 s after the claim. The claim, the
+    // open and the first write must fit in that time: with mongod at 40
+    // write IOPS they took more than the 1.2 s of a 2 s lease with a margin
+    // of 800 ms.
     let timing = Timing {
-        lease: Duration::from_secs(2),
+        lease: Duration::from_secs(10),
         renew_every: Duration::from_secs(60),
-        margin: Duration::from_millis(800),
+        margin: Duration::from_secs(1),
         ..Timing::PRODUCTION
     };
     let held = MigrationLock::acquire(&d.target, Duration::from_secs(5), timing)
         .await
         .expect("lock");
+    let acquired = Instant::now();
     let migrations = MongoMigrations::open(&d.target, Some(&held))
         .await
         .expect("open");
@@ -222,7 +226,10 @@ async fn migration_2_writes_nothing_after_the_lock_deadline() {
         .put_policy(&account, "user", "late0", "before", &policy)
         .await
         .expect("before the deadline");
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    // The deadline counts from the claim's send, before `acquire` returned.
+    let deadline = timing.lease.saturating_sub(timing.margin);
+    tokio::time::sleep((deadline + Duration::from_millis(200)).saturating_sub(acquired.elapsed()))
+        .await;
     let error = store
         .put_policy(&account, "user", "late0", "after", &policy)
         .await

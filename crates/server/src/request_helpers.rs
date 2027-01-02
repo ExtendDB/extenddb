@@ -39,8 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures and carry no top-level
-/// `TableName`, so this returns `None` for them. The authorization resource is
+/// operations embed table names in nested structures. They and the PartiQL
+/// operations take no top-level `TableName` and ignore a stray one (#1535,
+/// #1688), and this still returns it when it is a string. Callers must not
+/// treat it as the table the request acts on unless [`acts_on_table_name`]
+/// holds. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -66,6 +69,11 @@ pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
 /// metrics must not take one from the request either: a `BatchWriteItem` with
 /// an extra `TableName` would otherwise record its metrics under a table it
 /// never touched.
+///
+/// Through [`acts_on_table_name`] the list also decides the throttle: the
+/// table a request is checked against and charged to, and the table whose
+/// buckets `CreateTable`, `UpdateTable`, `DescribeTable` and `DeleteTable`
+/// register, update or remove. An edit made for the metrics changes those too.
 const TABLE_NAME_OPERATIONS: &[&str] = &[
     "CreateBackup",
     "CreateTable",
@@ -85,6 +93,12 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
     "UpdateTimeToLive",
 ];
 
+/// Whether `operation` acts on the table its top-level `TableName` names
+/// ([`TABLE_NAME_OPERATIONS`]). For any other operation the member is stray.
+pub(crate) fn acts_on_table_name(operation: &str) -> bool {
+    TABLE_NAME_OPERATIONS.contains(&operation)
+}
+
 /// The table name a request's metrics are recorded under, or `None` when the
 /// request names no valid table.
 ///
@@ -95,13 +109,14 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
 /// (`validate_table_name`); a request that fails validation can carry any
 /// string, control characters included, and every reader of the metrics would
 /// get it as a dimension value (issue #728). Otherwise the result is `None`,
-/// and the request's metrics carry no table.
+/// and the request's metrics carry no table. The request observer's
+/// `RequestRecord::table_name` is this value too.
 pub(crate) fn metric_table_name(
     operation: &str,
     input: &Value,
     limits: &extenddb_core::limits::LimitsConfig,
 ) -> Option<String> {
-    if !TABLE_NAME_OPERATIONS.contains(&operation) {
+    if !acts_on_table_name(operation) {
         return None;
     }
     let sent = input.get("TableName")?.as_str()?;
@@ -140,12 +155,21 @@ pub(crate) fn metric_table_name(
 /// `StorageError::TableNotFound` and every other fault as a distinct error, so
 /// the two are told apart here rather than collapsed to `None`. Every fault
 /// class fails closed: none authorizes the request.
+///
+/// A backend-classified `ResourceNotFoundException` (`StorageError::Service`)
+/// is the backend's own not-found answer, so it is a missing table here as
+/// well. This read comes before the IAM decision, which needs the key schema
+/// for `dynamodb:LeadingKeys`, so its answer reaches callers the IAM decision
+/// would refuse. A missing table gives those callers the refusal; passed
+/// through, the backend's not-found would tell them that the table does not
+/// exist. Every other `Service` error fails closed with its own class, for
+/// the reason the transient and connection faults do.
 fn key_info_for_authz(
     result: Result<extenddb_core::types::TableKeyInfo, StorageError>,
 ) -> Result<Option<extenddb_core::types::TableKeyInfo>, DynamoDbError> {
     match result {
         Ok(info) => Ok(Some(info)),
-        Err(StorageError::TableNotFound(_)) => Ok(None),
+        Err(e) if extenddb_engine::is_missing_table(&e) => Ok(None),
         Err(e) => Err(extenddb_engine::storage_err_to_dynamo(e)),
     }
 }
@@ -179,7 +203,22 @@ pub(crate) async fn authorize_request(
     // here, before the key info and resource tag lookups below and before the
     // developer-mode return, the cross-account refusal and the ARN shape
     // checks (see `table_name_gate`).
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id)?;
+    //
+    // A GetRecords member of the wrong JSON type is answered before all of
+    // them, the iterator's stream and account included, as the service reads
+    // the body first (#1578).
+    if operation == "GetRecords" {
+        extenddb_engine::check_get_records_member_types(input)?;
+    }
+    if operation == "ImportTable" {
+        extenddb_engine::check_import_table_name(input, &state.limits)?;
+    }
+    // TransactWriteItems lists its token, count and member-bound name faults
+    // ahead of a name outside the pattern (see `transact_write_members`).
+    if operation == "TransactWriteItems" {
+        extenddb_engine::check_transact_write_members(input, &state.limits)?;
+    }
+    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();
@@ -243,13 +282,26 @@ pub(crate) async fn authorize_request(
         && !arn.is_empty()
     {
         authz_resource::validate_tag_resource_arn_shape(arn)?;
+        // An empty tag list on a table ARN is refused before the IAM decision,
+        // and on a stream ARN by the engine after it (measured 2026-12-24).
+        if extenddb_core::arn::parse(arn).is_some_and(|r| r.sub.is_none()) {
+            crate::request_tags::refuse_empty_tag_list(operation, input)?;
+        }
     }
 
-    // A Query's request-time checks run before the IAM decision, after the
-    // cross-account refusal above; see
-    // `extenddb_engine::query_key_values::validate_query_request_body`.
-    if operation == "Query" {
-        extenddb_engine::query_key_values::validate_query_request_body(input)?;
+    // A Query's and a Scan's request-time checks run before the IAM decision,
+    // after the cross-account refusal above; see
+    // `extenddb_engine::query_key_values::validate_query_request_body` and
+    // `extenddb_engine::scan_request::validate_scan_request_body`. The service
+    // answers a malformed Scan with its ValidationException for a principal
+    // that may not Scan the table (measured 2026-11-19 with a role allowed
+    // only DescribeTable: an `N` value that is not a number, a `Limit` of 0
+    // and a `Segment` of -1 each answer ValidationException). The checks read
+    // only the request body.
+    match operation {
+        "Query" => extenddb_engine::query_key_values::validate_query_request_body(input)?,
+        "Scan" => extenddb_engine::scan_request::validate_scan_request_body(input)?,
+        _ => {}
     }
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
@@ -270,8 +322,8 @@ pub(crate) async fn authorize_request(
     //
     // A token that does not decode, or decodes to neither a current token nor
     // the pre-upgrade shape, is rejected with ValidationException "Invalid
-    // ShardIterator" before authorization. A pre-upgrade token (the four
-    // pre-stream-ARN fields with a parseable timestamp) is answered with
+    // ShardIterator" before authorization. A pre-upgrade token (one an
+    // earlier release issued, with a parseable timestamp) is answered with
     // ExpiredIteratorException before authorization, so a consumer reading
     // across the upgrade renews its iterator instead of failing on the
     // non-retryable "Invalid ShardIterator". The service answers an iterator it
@@ -286,9 +338,7 @@ pub(crate) async fn authorize_request(
                 ));
             }
             authz_resource::GetRecordsResource::Invalid => {
-                return Err(DynamoDbError::ValidationException(
-                    "Invalid ShardIterator".to_owned(),
-                ));
+                return Err(extenddb_engine::get_records_iterator_fault(input));
             }
         }
     } else {
@@ -306,7 +356,24 @@ pub(crate) async fn authorize_request(
     // still evaluated against IAM and denied in a dev-mode build while single
     // item operations passed. Any future operation-specific branch must be added
     // below this point, or it will reintroduce that defect.
+    // A new table name the service reads as a sub-resource path (a table ARN
+    // included) is denied to every caller, before the IAM decision, for
+    // ImportTable (#797). RestoreTableFromBackup is denied after its backup ARN
+    // is authorized, here in developer mode and at the end below.
+    let denied_name = |op: &str| {
+        authz_resource::sub_resource_name::deny(
+            op,
+            input,
+            &authz_resource::cross_account::principal_arn(identity),
+            &state.region,
+            account_id,
+        )
+    };
+    if operation == "ImportTable" {
+        denied_name(operation)?;
+    }
     if state.dev_mode {
+        denied_name(operation)?;
         return Ok(authorized_key_info);
     }
 
@@ -389,12 +456,15 @@ pub(crate) async fn authorize_request(
     // the set of keys that table receives; transaction operations authorize
     // once per item with that item's key. Each target carries the
     // `dynamodb:LeadingKeys` value(s) the service evaluates, extracted per the
-    // table's key schema, and the `dynamodb:Attributes` names of that table's
-    // part of the batch or of that item (see `request_attributes`). The
+    // table's key schema, the `dynamodb:Attributes` names of that table's
+    // part of the batch or of that item (see `request_attributes`), and its
+    // `dynamodb:Select`, `dynamodb:ReturnValues` and
+    // `dynamodb:ReturnConsumedCapacity` values (see `parameter_keys`). The
     // resource ARN per target is unchanged: each is still that table's ARN.
-    // (Measured against live DynamoDB 2026-10-20 and 2026-10-31.) Targets with
-    // the same (action, table, LeadingKeys, Attributes) are evaluated once,
-    // since the decision depends only on those four for a given identity.
+    // (Measured against live DynamoDB 2026-10-20, 2026-10-31 and 2026-11-01.)
+    // Targets with the same action, table and condition key values are
+    // evaluated once, since the decision depends only on those for a given
+    // identity.
     if let Some(tables) = crate::leading_keys::batch_transact_tables(operation, input) {
         // A request outside the operation's count limits is refused before any
         // key info is read or any policy is evaluated, with the engine's own
@@ -407,7 +477,7 @@ pub(crate) async fn authorize_request(
         // limits instead of by the body size. A TransactWriteItems item can name
         // up to four sub-operations here, each on its own table, before the
         // handler rejects it, so a transaction reads at most 400 tables.
-        extenddb_engine::check_request_item_counts(operation, input)?;
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
 
         // Read each distinct table's key info from storage, not the cache, and
         // hand what was read to the engine. The engine resolves these tables
@@ -458,6 +528,9 @@ pub(crate) async fn authorize_request(
                 let params = extenddb_auth::policy::context::RequestParams {
                     leading_keys: target.leading_keys,
                     attributes: target.attributes,
+                    select: target.parameters.select,
+                    return_values: target.parameters.return_values,
+                    return_consumed_capacity: target.parameters.return_consumed_capacity,
                     ..base_params(request_tags.clone(), request_tag_keys.clone())
                 };
                 authorization::check_authorization(
@@ -473,6 +546,14 @@ pub(crate) async fn authorize_request(
         return Ok(authorized_key_info);
     }
 
+    if operation == "Query" {
+        extenddb_engine::refuse_duplicate_key_condition(
+            input,
+            &crate::leading_keys::names_map(input),
+            &state.limits,
+        )?;
+    }
+
     // Derive the targets the service authorizes this operation against. The
     // resource comes from the field the operation actually carries it in
     // (ResourceArn, StreamArn, BackupArn, TableArn, IndexName, or a table ARN
@@ -484,52 +565,60 @@ pub(crate) async fn authorize_request(
 
     if targets.len() == 1 {
         // Single-resource operations carry the request params the policy engine
-        // reads for item-level condition keys.
-        let params = extenddb_auth::policy::context::RequestParams {
-            leading_keys: crate::leading_keys::single_table_leading_keys(
-                input,
-                operation,
-                key_info.as_ref(),
-                state.limits.max_expression_tokens,
-            ),
-            attributes: crate::request_attributes::single_table_attributes(
-                operation,
-                input,
-                key_info.as_ref(),
-                &state.limits,
-            ),
-            // The service sets no `dynamodb:Attributes` value on a
-            // SearchVectors, so a bare negated operator over the key matches
-            // as it does in IAM (see `request_attributes`).
-            attributes_absent_on_service: operation == "SearchVectors",
-            select: input
-                .get("Select")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_values: input
-                .get("ReturnValues")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_consumed_capacity: input
-                .get("ReturnConsumedCapacity")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            ..base_params(request_tags, request_tag_keys)
-        };
-        authorization::check_authorization(
-            state.authz_cache.as_ref(),
-            identity,
-            &targets[0],
-            is_scan,
-            params,
-        )
-        .await?;
+        // reads for item-level condition keys. `dynamodb:Select`,
+        // `dynamodb:ReturnValues` and `dynamodb:ReturnConsumedCapacity` hold
+        // the value the operation uses when the request leaves the parameter
+        // out (see `parameter_keys`). A write that returns the stored item
+        // when its condition fails is authorized a second time, with
+        // `dynamodb:ReturnValues` `ALL_OLD`, when its first authorization
+        // holds another value (see `parameter_keys::condition_failure`).
+        let first = crate::parameter_keys::single_table(operation, input);
+        let failure = crate::parameter_keys::condition_failure(&first, input);
+        for parameters in std::iter::once(first).chain(failure) {
+            let params = extenddb_auth::policy::context::RequestParams {
+                leading_keys: crate::leading_keys::single_table_leading_keys(
+                    input,
+                    operation,
+                    key_info.as_ref(),
+                    state.limits.max_expression_tokens,
+                ),
+                attributes: crate::request_attributes::single_table_attributes(
+                    operation,
+                    input,
+                    key_info.as_ref(),
+                    &state.limits,
+                ),
+                // The service sets no `dynamodb:Attributes` value on a
+                // SearchVectors, so a bare negated operator over the key matches
+                // as it does in IAM (see `request_attributes`).
+                attributes_absent_on_service: operation == "SearchVectors",
+                select: parameters.select,
+                return_values: parameters.return_values,
+                return_consumed_capacity: parameters.return_consumed_capacity,
+                ..base_params(request_tags.clone(), request_tag_keys.clone())
+            };
+            authorization::check_authorization(
+                state.authz_cache.as_ref(),
+                identity,
+                &targets[0],
+                is_scan,
+                params,
+            )
+            .await?;
+        }
     } else {
         // Multi-permission operations (restore). Each pair is authorized with
         // the request-level params; a Deny on any required resource fails the
         // request. The pairs are checked in the order `authz_targets` returns
         // them, and the first denied pair is the one the denial names.
-        for target in &targets {
+        // A restore target the service denies to every caller is not
+        // evaluated: only the backup ARN, the first target, is (#797).
+        let evaluated = if authz_resource::sub_resource_name::is_denied_name(operation, input) {
+            &targets[..1]
+        } else {
+            &targets[..]
+        };
+        for target in evaluated {
             authorization::check_authorization(
                 state.authz_cache.as_ref(),
                 identity,
@@ -541,6 +630,7 @@ pub(crate) async fn authorize_request(
         }
     }
 
+    denied_name(operation)?;
     Ok(authorized_key_info)
 }
 
@@ -567,12 +657,22 @@ mod tests {
 
     #[test]
     fn key_info_for_authz_missing_table_returns_none() {
-        let out = key_info_for_authz(Err(StorageError::TableNotFound("t".to_owned())))
-            .expect("a missing table is not a lookup failure");
-        assert!(
-            out.is_none(),
-            "a missing table must leave the leading key absent so the engine returns not-found"
-        );
+        // The backend's own not-found answer is a missing table too, so a
+        // caller the IAM decision refuses gets that refusal and does not learn
+        // from the backend that the table is missing.
+        for missing in [
+            StorageError::TableNotFound("t".to_owned()),
+            StorageError::Service(DynamoDbError::ResourceNotFoundException(
+                "Requested resource not found: Table: t not found".to_owned(),
+            )),
+        ] {
+            let out = key_info_for_authz(Err(missing.clone()))
+                .unwrap_or_else(|e| panic!("{missing:?} is not a lookup failure, got {e:?}"));
+            assert!(
+                out.is_none(),
+                "{missing:?} must leave the leading key absent so the engine returns not-found"
+            );
+        }
     }
 
     #[test]
@@ -616,6 +716,18 @@ mod tests {
         assert!(
             matches!(engine, DynamoDbError::ResourceInUseException(_)),
             "the engine maps TableNotActive to ResourceInUseException, got: {engine:?}"
+        );
+
+        // Any other backend-classified error fails closed with its own class
+        // and message.
+        let unavailable = DynamoDbError::ServiceUnavailable(
+            "The database is temporarily unavailable, retry shortly.".to_owned(),
+        );
+        let err = key_info_for_authz(Err(StorageError::Service(unavailable.clone())))
+            .expect_err("a backend-classified fault must fail closed");
+        assert_eq!(
+            extenddb_core::error::error_document(&err),
+            extenddb_core::error::error_document(&unavailable)
         );
     }
 

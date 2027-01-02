@@ -11,9 +11,7 @@ before it) to the end of the next one (or of the expression, when no token
 follows it), with each character outside the grammar counted as one token.
 U+0000 is removed from the token and the window.
 On PutItem, UpdateItem and DeleteItem the message starts with the count
-``1 validation error detected: ``. ExtendDB leaves the count out of this
-error, so on ExtendDB those rows compare the text after the count and then
-end as an expected failure.
+``1 validation error detected: ``.
 
 Every expected text was measured against Amazon DynamoDB (us-east-1), each
 request twice: the rows of ``OPERATION_ROWS`` on 2026-11-18, the two rows with
@@ -28,25 +26,13 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import _is_real_dynamodb, scoped_table
+from conftest import scoped_table
 
 PREFIX = "1 validation error detected: "
 NAMES = {"#v": "v"}
 VALUES = {":v": {"S": "x"}}
 ABSENT = {"pk": {"S": "absent"}, "sk": {"S": "absent"}}
 INDEX = "gsi"
-
-def _assert_message(msg: str, expected: str) -> None:
-    """Assert that ``msg`` is the service's text ``expected``.
-
-    On ExtendDB a message that is ``expected`` without the count ends the
-    test as an expected failure. Any other message must equal ``expected``,
-    so the token and the window are compared on every target.
-    """
-    if not _is_real_dynamodb() and PREFIX + msg == expected:
-        pytest.xfail("ExtendDB leaves out the count '1 validation error detected: '")
-    assert msg == expected
-
 
 def _message(func) -> str:
     with pytest.raises(ClientError) as exc_info:
@@ -159,7 +145,7 @@ def test_put_item_condition(dynamodb_client, table, condition, token, near):
             ExpressionAttributeValues=VALUES,
         )
     )
-    _assert_message(msg, PREFIX + syntax("ConditionExpression", token, near))
+    assert msg == PREFIX + syntax("ConditionExpression", token, near)
 
 
 def test_update_item_condition(dynamodb_client, table):
@@ -173,7 +159,7 @@ def test_update_item_condition(dynamodb_client, table):
             ExpressionAttributeValues=VALUES,
         )
     )
-    _assert_message(msg, PREFIX + syntax("ConditionExpression", "\u00e9", "= \u00e9\u00e9"))
+    assert msg == PREFIX + syntax("ConditionExpression", "\u00e9", "= \u00e9\u00e9")
 
 
 def test_query_filter(dynamodb_client, table):
@@ -233,7 +219,7 @@ def test_update_expression(dynamodb_client, table, update, token, near, values):
             **extra,
         )
     )
-    _assert_message(msg, PREFIX + syntax("UpdateExpression", token, near))
+    assert msg == PREFIX + syntax("UpdateExpression", token, near)
 
 
 @pytest.mark.parametrize(
@@ -349,4 +335,4 @@ OPERATION_ROWS = [
 
 @pytest.mark.parametrize("send, expected", OPERATION_ROWS)
 def test_operation(dynamodb_client, table, send, expected):
-    _assert_message(_message(lambda: send(dynamodb_client, table)), expected)
+    assert _message(lambda: send(dynamodb_client, table)) == expected

@@ -217,6 +217,10 @@ def vector_table(principal):
         item = {**KEY, "emb": {"L": VECTOR}, "cat": {"S": "c1"}, **SSN_ITEM}
         put = admin.post("PutItem", {"TableName": name, "Item": item})
         assert put.status_code == 200, put.text
+        # The index serves a new item a short time after the write.
+        while not _search(admin, name).json().get("SearchResults"):
+            assert time.monotonic() < deadline, f"{name}: the item is not searchable"
+            time.sleep(0.05)
         yield {"name": name, "table_arn": table["TableArn"], "admin": admin}
     finally:
         admin.post("DeleteTable", {"TableName": name})

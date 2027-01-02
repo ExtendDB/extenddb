@@ -1105,6 +1105,7 @@ mod tests {
         );
         assert!(err.contains(&spool.display().to_string()), "{err}");
         take_spool(&dir.path().join("other")).unwrap();
+        let _children = crate::child_process_lock();
         drop(lock);
         take_spool(&spool).expect("free once the holder is gone");
     }

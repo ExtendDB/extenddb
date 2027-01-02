@@ -1,0 +1,33 @@
+{
+  "before": [
+    [
+      "_id_",
+      "{ \"_id\": 1 } unique=None sparse=None ttl=None partial=None"
+    ],
+    [
+      "created_at_1",
+      "{ \"created_at\": 1 } unique=None sparse=None ttl=Some(540s) partial=None"
+    ],
+    [
+      "account_id_1_token_1",
+      "{ \"account_id\": 1, \"token\": 1 } unique=Some(true) sparse=None ttl=None partial=None"
+    ]
+  ],
+  "after": [
+    [
+      "_id_",
+      "{ \"_id\": 1 } unique=None sparse=None ttl=None partial=None"
+    ],
+    [
+      "account_id_1_token_1",
+      "{ \"account_id\": 1, \"token\": 1 } unique=Some(true) sparse=None ttl=None partial=None"
+    ],
+    [
+      "created_at_-1",
+      "{ \"created_at\": -1 } unique=None sparse=None ttl=Some(600s) partial=None"
+    ]
+  ],
+  "notes": [
+    ""
+  ]
+}

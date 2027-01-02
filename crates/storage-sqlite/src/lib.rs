@@ -159,6 +159,8 @@ macro_rules! sqlite_row_attr {
     ($($other:tt)*) => {};
 }
 
+#[cfg(feature = "test-hooks")]
+mod activation_pause;
 mod admin_store;
 mod authorization_store;
 mod backup;
@@ -171,10 +173,28 @@ pub mod config;
 mod create_table;
 mod credential_store;
 mod data;
+#[cfg(test)]
+mod delete_during_ttl_build_tests;
+
 mod delete_table;
+#[cfg(test)]
+mod deleting_window_data_tests;
+#[cfg(feature = "test-hooks")]
+mod describe_pause;
+#[cfg(test)]
+mod describe_status_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dev_bootstrap_tests;
+#[cfg(test)]
+mod index_queue_order_tests;
+// wasm32 calls only `prepare`, which sets no mode there; the module compiles
+// its other items off wasm32.
+mod file_mode;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
+#[cfg(test)]
+mod login_attempts_tests;
 mod management_store;
 mod metadata;
 pub mod migrations;
@@ -185,7 +205,16 @@ mod operations;
 mod password_hash_store;
 mod restore_engine;
 #[cfg(test)]
+mod restore_index_fit_tests;
+#[cfg(test)]
 mod restore_job_tests;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
+#[cfg(test)]
+mod scan_segment_tests;
 mod schema;
 // wasm32 calls only `database_file`; the module compiles its lock-taking
 // items off wasm32.
@@ -196,15 +225,22 @@ mod server_backend;
 // Uses `sqlx` API the shim does not provide; on wasm32 `SnapshotEngine` answers `Unsupported`.
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot_engine;
+mod sqlite_uri;
 mod sqlite_util;
 mod store;
 mod stream;
 mod stream_at_timestamp;
+#[cfg(test)]
+mod stream_cleanup_tests;
 mod stream_lifecycle;
+#[cfg(any(test, feature = "test-hooks"))]
+mod stream_shard_rows;
 #[cfg(test)]
 mod stream_tests;
 mod table_engine;
 mod table_helpers;
+#[cfg(test)]
+mod test_engine;
 mod update_table;
 mod vector_bench;
 #[cfg(all(test, feature = "search-inequality-filters"))]
@@ -225,10 +261,14 @@ mod wasm_sqlx;
 
 /// Default secondary-index propagation delay (milliseconds) when the
 /// `index_propagation_delay_ms` setting is absent, as it is on a catalog the
-/// migrations created (releases before 0.1.15 seeded the same value). The single
+/// migrations created (releases before 0.1.15 seeded 10). The single
 /// definition used by both the live read on the write path and the background
 /// refresh worker.
-pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 10;
+///
+/// 0 applies index rows in the write. The service shows a new item in an index
+/// read sent right after the write for most writes, and no positive delay comes
+/// close: the queue worker's wake alone takes longer than a client's next call.
+pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 0;
 
 /// Default control-plane delay (seconds) when the `control_plane_delay_seconds`
 /// setting is absent or unparseable: CreateTable, DeleteTable, the

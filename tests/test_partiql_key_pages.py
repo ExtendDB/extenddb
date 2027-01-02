@@ -491,6 +491,9 @@ def test_an_oversized_key_value_is_refused_after_the_other_disjuncts(
         ("(pk = 'b' AND sk = a) OR pk = 'a'", [["a/x", "a/y"], FILTER_KEY.format("sk")]),
         ("(pk = 'a' AND sk = a) OR pk = 'zz'", [[], FILTER_KEY.format("sk")]),
         (f"(pk = 'a' AND sk = a) OR pk = '{BIG_HASH}' OR pk = 'b'", [["b/x"], HASH_SIZE]),
+        # Measured 2026-12-12: an OR with a key attribute after another
+        # attribute stays whole in its disjunct's filter.
+        ("pk = 'a' AND (y = pk OR y = z) OR pk = 'b'", [["b/x"], FILTER_KEY.format("pk")]),
     ],
     ids=[
         "first",
@@ -501,6 +504,7 @@ def test_an_oversized_key_value_is_refused_after_the_other_disjuncts(
         "valid-partition-sorts-first",
         "nothing-read",
         "with-a-size-refusal",
+        "an-or-kept-whole",
     ],
 )
 def test_a_key_attribute_in_one_disjunct_filter_is_refused_after_the_others(

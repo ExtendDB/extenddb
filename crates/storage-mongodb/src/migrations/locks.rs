@@ -24,13 +24,14 @@
 //! made no progress for 30 s, so a hung holder loses the lock.
 //!
 //! A server registers with one document in `extenddb_servers` whose
-//! `expires_at` is the server's `$$NOW` plus 45 s, renewed every 15 s, and
+//! `expires_at` is the server's `$$NOW` plus 45 s, renewed every 5 s, and
 //! stops (exit 1) once it has not renewed for 30 s. `migrate --yes` takes
 //! the lock and then waits for every registration whose `expires_at` has
 //! not passed; a server registers and then reads the lock. Each takes its
 //! own first and then looks for the other, so two that start together
 //! cannot both miss each other.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -250,7 +251,8 @@ pub struct MigrationLock {
     token: String,
     lease: Arc<Lease>,
     renewal: JoinHandle<()>,
-    released: bool,
+    /// Set by the first release, so a later one and `Drop` do nothing.
+    released: AtomicBool,
 }
 
 impl MigrationLock {
@@ -285,7 +287,7 @@ impl MigrationLock {
                     token,
                     lease,
                     renewal,
-                    released: false,
+                    released: AtomicBool::new(false),
                 });
             }
             if started.elapsed() >= timeout {
@@ -344,9 +346,19 @@ impl MigrationLock {
     }
 
     /// Delete the lock document if this process still owns it.
-    pub async fn release(mut self) {
+    pub async fn release(self) {
+        self.release_held().await;
+    }
+
+    /// [`MigrationLock::release`] for a caller that holds the lock behind a
+    /// shared reference, as the commands' `HeldLock` does: the delete goes
+    /// through this lock's own client, on the caller's runtime. Only the
+    /// first call deletes, and `Drop` then does nothing.
+    pub(crate) async fn release_held(&self) {
         self.renewal.abort();
-        self.released = true;
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = tokio::time::timeout(
             REQUEST_TIMEOUT,
             self.settings
@@ -358,9 +370,9 @@ impl MigrationLock {
     /// Stop renewing and keep the document, as a process that was killed
     /// does: the lock then ends when its lease does.
     #[cfg(feature = "test-util")]
-    pub fn abandon(mut self) {
+    pub fn abandon(self) {
         self.renewal.abort();
-        self.released = true;
+        self.released.store(true, Ordering::SeqCst);
     }
 }
 
@@ -371,7 +383,7 @@ impl Drop for MigrationLock {
     /// on a thread of its own with a client of its own.
     fn drop(&mut self) {
         self.renewal.abort();
-        if self.released {
+        if *self.released.get_mut() {
             return;
         }
         let target = self.target.clone();
@@ -403,7 +415,7 @@ impl Drop for MigrationLock {
 /// Renew the lock every `renew_every` until the lease is lost: a renewal
 /// that matches no document, or no successful renewal before the holder's
 /// deadline, or a holder with no progress for `idle_limit`. A renewal with
-/// no answer is retried at once with the same token.
+/// no answer is retried after `retry_every` with the same token.
 fn spawn_renewal(
     settings: mongodb::Collection<Document>,
     token: String,
@@ -445,8 +457,9 @@ fn spawn_renewal(
                     );
                     return;
                 }
-                // No answer, or an error: try again at once until the
-                // holder's deadline passes, which `check` then reports.
+                // No answer, or an error: try again after `retry_every`
+                // until the holder's deadline passes, which `check` then
+                // reports.
                 Ok(Err(_)) | Err(_) => wait = timing.retry_every,
             }
         }
@@ -463,7 +476,7 @@ pub(super) mod tests {
     /// upgrade manual give, which the Cassandra lock module carries under
     /// its own names: a 60 s lease renewed every 15 s and acted on until
     /// 25 s before it ends, renewal stopped after 30 s without progress,
-    /// 45 s registrations renewed every 15 s, and a server that has not
+    /// 45 s registrations renewed every 5 s, and a server that has not
     /// renewed for 30 s stops. A change here is a change to both documents.
     #[test]
     fn the_production_timings_are_the_documented_ones() {
