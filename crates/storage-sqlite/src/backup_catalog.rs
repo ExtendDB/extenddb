@@ -2228,10 +2228,12 @@ mod write_lock_tests {
         while slow.puts_started.load(Ordering::Acquire) < 2 {
             if std::time::Instant::now() >= deadline || f.runtime.running_jobs() == 0 {
                 drop(held);
-                let row = f.ended_row(&arn).await;
+                let row = f.engine.read_backup_row(&arn).await.expect("read the row");
                 panic!(
-                    "the second data file was not put under the hold: {} put(s) started, row {row:?}",
-                    slow.puts_started.load(Ordering::Acquire)
+                    "the second data file was not put under the hold: {} put(s) started, \
+                     {} job(s) running, row {row:?}",
+                    slow.puts_started.load(Ordering::Acquire),
+                    f.runtime.running_jobs()
                 );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
