@@ -2052,7 +2052,7 @@ mod write_lock_tests {
         settings: JobSettings,
         delay: Duration,
     ) -> (Fixture, Arc<SlowFirstPut>) {
-        let slow = Arc::new(std::sync::Mutex::new(None::<Arc<SlowFirstPut>>));
+        let mut slow = None;
         let f = fixture(settings, |store| {
             let wrapped = Arc::new(SlowFirstPut {
                 inner: store,
@@ -2060,12 +2060,11 @@ mod write_lock_tests {
                 locked: tokio::sync::Notify::new(),
                 puts_started: AtomicUsize::new(0),
             });
-            *slow.lock().unwrap() = Some(Arc::clone(&wrapped));
+            slow = Some(Arc::clone(&wrapped));
             wrapped
         })
         .await;
-        let slow = slow.lock().unwrap().take().expect("the wrapped store");
-        (f, slow)
+        (f, slow.expect("the wrapped store"))
     }
 
     impl Fixture {
@@ -2227,7 +2226,6 @@ mod write_lock_tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while slow.puts_started.load(Ordering::Acquire) < 2 {
             if std::time::Instant::now() >= deadline || f.runtime.running_jobs() == 0 {
-                drop(held);
                 let row = f.engine.read_backup_row(&arn).await.expect("read the row");
                 panic!(
                     "the second data file was not put under the hold: {} put(s) started, \
