@@ -596,17 +596,17 @@ async fn a_registration_that_gets_no_answer_is_lost_before_its_row_expires() {
 /// One lock timeout bounds a migrator's wait for the lock and its wait for
 /// the servers together. With a server registered, migrator A takes the
 /// lock and waits for the server; migrator B, started once A's lock row is
-/// there, waits for the lock until A gives up and then for the server, and
-/// gives up at its own timeout from its start, not one timeout after it
-/// took the lock.
+/// there and at least 1 s after A, waits for the lock until A gives up and
+/// then for the server, and gives up at its own timeout from its start, not
+/// one timeout after it took the lock.
 ///
 /// B's status reads before its deadline starts, A's release and B's take
 /// of the lock each wait for schema agreement, and other tests' schema
 /// changes can make these waits last seconds (#2836). So the test stops the
-/// server 38 s after A returns. With short waits, A returns about 21 s into
-/// B's wait, 24 s before B's deadline, and the stop comes about 14 s after
+/// server 38 s after A returns. With short waits, A returns about 20 s into
+/// B's wait, 25 s before B's deadline, and the stop comes about 13 s after
 /// that deadline. A wait for the servers counted from when B took the lock
-/// would go on until about 66 s. It would find no server once the server
+/// would go on until about 65 s. It would find no server once the server
 /// stopped, and take the catalog. B's refusal gives the seconds from the
 /// start of its deadline, and the test checks that they are at most one
 /// more than B's timeout.
@@ -622,7 +622,7 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
         .await
         .expect("register");
     let target = target_of(&prefix);
-    let first = {
+    let mut first = {
         let target = target.clone();
         tokio::spawn(async move {
             CassandraCatalogMigrations
@@ -631,18 +631,27 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
                 .map(drop)
         })
     };
-    // B starts once A's lock row is there. A sleep of 1 s did not make sure
-    // that A took the lock first: A's reads before its take can last longer
-    // (#3204). TIMEOUT bounds the poll, and the test fails if A returns first.
+    let a_started = tokio::time::Instant::now();
+    // B starts once A's lock row is there, and not before 1 s after A, so
+    // that short reads by A give the times of the doc comment. A sleep of
+    // 1 s alone did not make sure that A took the lock first: A's reads
+    // before its take can last longer (#3204). TIMEOUT bounds the poll, and
+    // the test fails if A returns first.
     let catalog = format!("{prefix}_catalog");
     tokio::time::timeout(TIMEOUT, async {
         while lock_row(&session, &catalog).await != Some(true) {
-            assert!(!first.is_finished(), "A returned before its row was read");
+            if first.is_finished() {
+                panic!(
+                    "A returned before its row was read: {:?}",
+                    (&mut first).await
+                );
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .expect("A's lock row");
+    tokio::time::sleep_until(a_started + Duration::from_secs(1)).await;
     let mut second = tokio::spawn(async move {
         CassandraCatalogMigrations
             .lock(&target, Duration::from_secs(45))
