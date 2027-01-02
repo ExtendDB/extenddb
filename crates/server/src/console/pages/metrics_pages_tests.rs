@@ -89,6 +89,7 @@ fn session(identity: CallerIdentity) -> SessionData {
     SessionData {
         identity,
         csrf_token: "csrf-token".to_owned(),
+        tabs: std::sync::Arc::from(Vec::new()),
     }
 }
 
@@ -215,11 +216,20 @@ async fn admin_gets_the_metrics_page() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_text(response).await;
     assert!(body.contains("<h1>Metrics</h1>"), "{body}");
-    assert!(body.contains("/console/metrics-data"), "{body}");
-    assert!(!body.contains("accountFilter"), "{body}");
+    let script_tag = format!(
+        r#"<script src="/console/assets/metrics.js" data-ops="{}"></script>"#,
+        super::DATA_OPS.join(" ")
+    );
+    assert!(body.contains(&script_tag), "{body}");
     // The raw metrics table names each row's account.
     assert!(body.contains("<th>Metric</th><th>Account</th><th>Table</th>"));
-    assert!(body.contains("d.AccountId"));
+    // The page styles itself with classes of the stylesheet only.
+    assert_eq!(
+        crate::console::style_tests::inline_styles(&body),
+        Vec::<String>::new(),
+        "{body}"
+    );
+    assert!(body.contains(r#"class="window-link con-win-link con-win-link-on""#));
 }
 
 #[test]
@@ -234,14 +244,14 @@ fn nav_bar_links_the_admin_only_pages_for_admins_only() {
 
     // An admin's bar lists the three links after Accounts, in this order,
     // and before the spacer.
-    let admin_nav = html::nav_bar(&identity_label(&admin()));
+    let admin_nav = html::nav_bar(&identity_label(&admin()), &[]);
     let admin_row = format!("{accounts}\n{}\n{spacer}", admin_links.join("\n"));
     assert!(admin_nav.contains(&admin_row), "{admin_nav}");
 
     // An IAM user's bar has no Accounts link either: Dashboard comes right
     // before the spacer.
     let dashboard = r#"<a href="/console">Dashboard</a>"#;
-    let user_nav = html::nav_bar(&identity_label(&iam_user()));
+    let user_nav = html::nav_bar(&identity_label(&iam_user()), &[]);
     for link in admin_links {
         assert!(!user_nav.contains(link), "{user_nav}");
     }

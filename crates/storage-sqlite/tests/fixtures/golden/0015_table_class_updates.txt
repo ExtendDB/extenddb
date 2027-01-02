@@ -1,0 +1,4 @@
+-- SELECT name, type, "notnull", dflt_value FROM pragma_table_info('tables') WHERE name = 'table_class_updates'
+table_class_updates	TEXT	0	NULL
+-- SELECT table_name, table_class_updates FROM tables ORDER BY table_name
+cu_orders	NULL

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
-use super::is_valid_iam_name;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
+use super::is_valid_path_name;
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Deserialize)]
@@ -53,17 +53,28 @@ pub async fn create_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-    axum::Json(body): axum::Json<CreateRoleRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: CreateRoleRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
-    if !is_valid_iam_name(&body.role_name) {
+    if !is_valid_path_name(&body.role_name) {
         return op_err_to_response(OpError::Validation(
-            "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 
@@ -80,11 +91,22 @@ pub async fn create_role(
         return op_err_to_response(OpError::Validation(format!("Invalid trust policy: {msg}")));
     }
 
-    match state
+    let result = state
         .catalog_store
         .create_role(&account_id, &body.role_name, &body.trust_policy)
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such role" left by a request signed before a
+    // delete would otherwise hide the new role's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_role_created_at(&account_id, &body.role_name)
+        .await;
+    match result {
         Ok(()) => (StatusCode::CREATED, "IAM role created").into_response(),
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }
@@ -188,13 +210,24 @@ pub async fn tag_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<TagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: TagRequest = match super::body::json(&*state.catalog_store, &verified, request).await
+    {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     for tag in &body.tags {
         if tag.key.is_empty() {
@@ -247,13 +280,24 @@ pub async fn untag_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<UntagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: UntagRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     match state
         .catalog_store

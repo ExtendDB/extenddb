@@ -53,6 +53,15 @@ use crate::data::{data_collection_name, document_to_item, item_to_document};
 use crate::migrations::{MongoTarget, run_backup_catalog_index};
 use crate::restore_engine::INSERT_MANY_DOCUMENTS;
 
+#[path = "backup_live_tests_control_chars.rs"]
+mod control_chars;
+
+#[path = "backup_live_tests_extjson_names.rs"]
+mod extjson_names;
+
+#[path = "backup_live_tests_side_by_side.rs"]
+mod side_by_side;
+
 const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const REGION: &str = "us-east-1";
@@ -145,13 +154,8 @@ impl Fixture {
 async fn engine_on(catalog: &str, data: &str, liveness: BackupLiveness) -> MongoEngine {
     let client = mongodb::Client::with_uri_str(uri()).await.expect("client");
     MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(catalog),
-        data_db: client.database(data),
-        region: REGION.to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
         backup_liveness: liveness,
+        ..MongoEngine::for_test(&client, client.database(catalog), client.database(data))
     }
 }
 
@@ -188,6 +192,33 @@ async fn source_table_with(engine: &MongoEngine, name: &str, items: usize) -> St
 }
 
 async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items: usize) -> String {
+    let all = Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    source_table_with_gsis(engine, account, name, items, vec![gsi("g1", "gpk", all)]).await
+}
+
+/// A GSI on the hash key `attribute`.
+fn gsi(index: &str, attribute: &str, projection: Projection) -> GsiInput {
+    GsiInput {
+        index_name: index.to_owned(),
+        key_schema: vec![key(attribute, KeyType::Hash)],
+        projection,
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }
+}
+
+/// The source table of [`source_table_for`] with the GSIs `gsis` (on
+/// `gpk` or `lsk`) in place of its one.
+async fn source_table_with_gsis(
+    engine: &MongoEngine,
+    account: &str,
+    name: &str,
+    items: usize,
+    gsis: Vec<GsiInput>,
+) -> String {
     let input = CreateTableInput {
         table_name: name.to_owned(),
         key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
@@ -198,16 +229,7 @@ async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items
             attr("lsk", ScalarAttributeType::N),
         ],
         billing_mode: Some(BillingMode::PayPerRequest),
-        global_secondary_indexes: Some(vec![GsiInput {
-            index_name: "g1".to_owned(),
-            key_schema: vec![key("gpk", KeyType::Hash)],
-            projection: Projection {
-                projection_type: ProjectionType::All,
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-            warm_throughput: None,
-        }]),
+        global_secondary_indexes: Some(gsis),
         local_secondary_indexes: Some(vec![LsiInput {
             index_name: "l1".to_owned(),
             key_schema: vec![key("pk", KeyType::Hash), key("lsk", KeyType::Range)],
@@ -277,24 +299,6 @@ async fn restore_request_for(
         restore_date_time: source.backup_creation_date_time,
         input,
     }
-}
-
-/// The `tables` collection read at `majority`: the state a registration's or
-/// a DeleteBackup's transaction will see. The engine's transactions read at
-/// its `tx_read_concern` (`snapshot` here), which is majority-committed data;
-/// a read at the collection's default (`local`) sees the backfill worker's
-/// ACTIVE flip as soon as it is applied on the primary, while the majority
-/// commit point still waits for the journal and for any concurrent batch
-/// write holding an earlier oplog slot (another test's 3,000-item seed), so
-/// a test that observed ACTIVE at `local` and then issued a request could be
-/// answered `BackupInUse` by a transaction that still saw CREATING.
-fn tables_majority(engine: &MongoEngine) -> mongodb::Collection<Document> {
-    engine.catalog_db.collection_with_options(
-        "tables",
-        mongodb::options::CollectionOptions::builder()
-            .read_concern(mongodb::options::ReadConcern::majority())
-            .build(),
-    )
 }
 
 async fn table_doc(engine: &MongoEngine, name: &str) -> Option<Document> {
@@ -374,7 +378,13 @@ async fn assert_fully_restored(engine: &MongoEngine, name: &str) {
 async fn assert_fully_restored_with(engine: &MongoEngine, name: &str, items: usize) {
     let doc = wait_for_status(engine, name, "ACTIVE").await;
     let table_id = doc.get_str("table_id").expect("table_id");
-    assert_eq!(doc.get_i64("item_count"), Ok(items as i64));
+    // 0 and 0 at ACTIVE, as the service reports a restored table.
+    let counts = (doc.get_i64("item_count"), doc.get_i64("table_size_bytes"));
+    assert_eq!(
+        counts,
+        (Ok(0), Ok(0)),
+        "the restored table's counts at ACTIVE"
+    );
     assert_eq!(
         count(engine, &data_collection_name(table_id)).await,
         items as u64
@@ -3659,7 +3669,9 @@ async fn live_create_backup_captures_ttl_stream_and_table_id() {
 }
 
 async fn table_doc_for(engine: &MongoEngine, account: &str, name: &str) -> Option<Document> {
-    tables_majority(engine)
+    engine
+        .catalog_db
+        .collection::<Document>("tables")
         .find_one(doc! { "_id": { "account_id": account, "table_name": name } })
         .await
         .expect("read table")
@@ -4520,6 +4532,65 @@ async fn live_the_two_orderings_against_delete_backup_on_the_backup_index_row() 
         delete_won > 0 && restore_won > 0,
         "both orders occur: {delete_won} / {restore_won}"
     );
+    fx.finish().await;
+}
+
+/// A restore's registration and the decision of `DeleteBackup`, for an
+/// in-catalog and for a store-backed backup, run in transactions that read
+/// at `majority` and commit at `w: majority`, whatever
+/// `transaction_read_concern` says. The engine here is configured with
+/// `available`, which `mongod` refuses in a transaction (`InvalidOptions`), so
+/// each of the four transactions fails if it reads at the configured level.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_registrations_and_delete_decisions_do_not_read_at_the_configured_level() {
+    let options = crate::data_engine::catalog_transaction_options();
+    assert_eq!(
+        options.read_concern,
+        Some(mongodb::options::ReadConcern::majority())
+    );
+    assert_eq!(
+        options.write_concern,
+        Some(
+            mongodb::options::WriteConcern::builder()
+                .w(mongodb::options::Acknowledgment::Majority)
+                .build()
+        )
+    );
+    let fx = Fixture::new().await;
+    let (deleted, _) = legacy_backup(&fx.engine, "src1", 20).await;
+    let (restored, _) = legacy_backup(&fx.engine, "src2", 20).await;
+    let request = restore_request(&fx.engine, &restored, "dst1").await;
+    let row = available_backup(&fx.engine, "src3", "b").await;
+    let (engine, _copy_gate) = gated(&MongoEngine {
+        tx_read_concern: mongodb::options::ReadConcern::available(),
+        ..fx.engine.clone()
+    });
+
+    // `start_legacy_delete` and `register_restore`.
+    let desc = engine
+        .delete(ACCOUNT, &deleted)
+        .await
+        .expect("in-catalog DeleteBackup");
+    assert_eq!(desc.backup_details.backup_status, "DELETED");
+    let target = engine
+        .restore(ACCOUNT, request, JobPermit::detached())
+        .await
+        .expect("in-catalog restore");
+    assert_eq!(target.table_status, TableStatus::Creating);
+    // `claim_restore_tx` and `start_backup_delete_tx`.
+    let (_, claim) = engine
+        .claim_restore(ACCOUNT, manifest_input("dst2"), &registration(&row, None))
+        .await
+        .expect("store-backed restore");
+    assert_eq!(
+        engine
+            .start_backup_delete(&row.key())
+            .await
+            .expect("store-backed DeleteBackup"),
+        DeleteStart::InUse("dst2".to_owned())
+    );
+    drop(claim);
     fx.finish().await;
 }
 

@@ -6,7 +6,7 @@
 //! us-east-1 on 2026-11-13 and 2026-11-14, and beside a member of the wrong
 //! JSON type on 2026-11-17), and with a `TableClass` or an
 //! `SSESpecification` the service refuses (measured on 2026-11-13,
-//! 2026-11-14 and 2026-11-18).
+//! 2026-11-14, 2026-11-18, 2026-12-14, 2026-12-18 and 2026-12-19).
 
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
@@ -154,6 +154,14 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     let kms_key = |key: &str| json!({"Enabled": true, "KMSMasterKeyId": key});
     let key_2049 = "k".repeat(2049);
     let key_fault = too_long(&key_2049, "sSESpecification.kMSMasterKeyId", 2048);
+    let empty_key = Some(format!(
+        "{ONE}{}",
+        clause(
+            "",
+            "sSESpecification.kMSMasterKeyId",
+            "Member must have length greater than or equal to 1"
+        )
+    ));
     let name_256 = "t".repeat(256);
     let mut rows = vec![
         (
@@ -226,6 +234,21 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (
             sse(kms_key(&"\u{1F600}".repeat(1025))),
             invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        // An empty key fails the minimum length, which the service lists
+        // ahead of the SSEType (measured 2026-12-14).
+        (sse(kms_key("")), empty_key.clone()),
+        (
+            sse(json!({"Enabled": false, "KMSMasterKeyId": ""})),
+            empty_key.clone(),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "BOGUS", "KMSMasterKeyId": ""})),
+            both(empty_key.clone(), sse_bogus.clone()),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""})),
+            empty_key,
         ),
         (
             create(with(
@@ -398,6 +421,165 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ),
         Some(format!("10 validation errors detected: {}", ten.join("; "))),
     ));
+    // The service skips a member that the model of its structure does not
+    // have, with all that the member holds, so the refusal of the value
+    // stands. The last two rows hold members that the model has, and their
+    // wrong JSON type answers first (measured 2026-12-07).
+    let gsi_all = |members: Value| json!({"GlobalSecondaryIndexes": [with(index("gsi", "g", "all"), members)]});
+    let all = projection("all", "globalSecondaryIndexes.1.member");
+    let view_fault = refused("x", VIEW, VIEW_SET);
+    let mut lsi_all = with(
+        bad_lsi(),
+        json!({"AttributeDefinitions": defs(&["pk", "sk", "l"])}),
+    );
+    lsi_all["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] = json!("all");
+    lsi_all["LocalSecondaryIndexes"][0]["ProvisionedThroughput"] = json!([1]);
+    let projection_x =
+        json!({"Projection": {"ProjectionType": "all", "XFoo": {"KeySchema": ["x"]}}});
+    rows.extend([
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"XFoo": {"KeySchema": ["x"]}}),
+            )),
+            all.clone(),
+        ),
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"Extra": {"Projection": [1]}}),
+            )),
+            all.clone(),
+        ),
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"Tags": [{"Key": "k", "Value": "v", "Update": 1}]}),
+            )),
+            all.clone(),
+        ),
+        (create(gsi_all(json!({"Delete": 1}))), all.clone()),
+        (create(gsi_all(projection_x)), all),
+        (
+            create(lsi_all),
+            projection("all", "localSecondaryIndexes.1.member"),
+        ),
+        (
+            update(json!({
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": with(
+                    index("gsi", "g", "all"),
+                    json!({"Extra": {"ProvisionedThroughput": [1]}}),
+                )}],
+            })),
+            projection("all", "globalSecondaryIndexUpdates.1.member.create"),
+        ),
+        (
+            update(json!({"StreamSpecification": {
+                "StreamEnabled": true, "StreamViewType": "x", "Projection": 5,
+            }})),
+            view_fault.clone(),
+        ),
+        (
+            update(with(stream(true, "x"), json!({"KeySchema": ["x"]}))),
+            view_fault.clone(),
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"ReplicaUpdates": [{"Create": {
+                    "RegionName": "us-west-2", "ProvisionedThroughput": [1],
+                }}]}),
+            )),
+            view_fault.clone(),
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"AttributeDefinitions": [
+                    {"AttributeName": "g", "AttributeType": "S", "KeyType": {}},
+                ]}),
+            )),
+            view_fault,
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"TableThroughputMode": {"PROVISIONED": null}}),
+            )),
+            None,
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"ReplicaUpdates": [{"Create": [1]}]}),
+            )),
+            None,
+        ),
+    ]);
+    // The public model reads each of these members as a structure, a list of
+    // structures or an enum, written here with the wrong JSON type beside a
+    // refused value. DynamoDB is expected to answer SerializationException,
+    // as it does to the two rows above and the rows below. These rows are
+    // not measured.
+    let vector = |members: Value| {
+        let index = json!({
+            "IndexName": "v",
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "VectorAttribute": {"AttributeName": "vec"},
+            "Projection": {"ProjectionType": "ALL"},
+        });
+        with(index, members)
+    };
+    let projection_object = || json!({"Projection": {"ProjectionType": {"ALL": null}}});
+    let vector_attribute = || json!({"VectorAttribute": ["vec"]});
+    for members in [
+        json!({"GlobalTableWitnessUpdates": [{"Create": 5}]}),
+        json!({"GlobalTableWitnessUpdates": [{"Delete": [1]}]}),
+        json!({"GlobalTableWitnessUpdates": [5]}),
+        json!({"MultiRegionConsistency": {"STRONG": null}}),
+        json!({"GlobalTableSettingsReplicationMode": {"ENABLED": null}}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "ProvisionedThroughputOverride": [1],
+        }}]}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "TableClassOverride": {"STANDARD": null},
+        }}]}),
+        json!({"ReplicaUpdates": [{"Update": {
+            "RegionName": "us-west-2",
+            "GlobalSecondaryIndexes": [{"IndexName": "g", "OnDemandThroughputOverride": [1]}],
+        }}]}),
+        json!({"VectorIndexUpdates": [{"Delete": ["v"]}]}),
+        json!({"VectorIndexUpdates": [{"Create": vector(projection_object())}]}),
+        json!({"VectorIndexUpdates": [{"Create": vector(vector_attribute())}]}),
+        json!({"MultiRegionConsistency": ["STRONG"]}),
+        json!({"MultiRegionConsistency": 5}),
+        json!({"GlobalTableSettingsReplicationMode": ["ENABLED"]}),
+        json!({"GlobalTableWitnessUpdates": {"Create": {"RegionName": "us-west-2"}}}),
+        json!({"GlobalTableWitnessUpdates": "x"}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "TableClassOverride": ["STANDARD"],
+        }}]}),
+        json!({"ReplicaUpdates": [{"Update": {
+            "RegionName": "us-west-2", "GlobalSecondaryIndexes": {"IndexName": "g"},
+        }}]}),
+        json!({"SSESpecification": {"Enabled": true, "SSEType": ["KMS"]}}),
+    ] {
+        rows.push((update(with(stream(true, "x"), members)), None));
+    }
+    for members in [
+        json!({"VectorIndexes": [vector(projection_object())]}),
+        json!({"VectorIndexes": [vector(vector_attribute())]}),
+        json!({"VectorIndexes": [vector(json!({"SearchSchema": [
+            {"AttributeName": "s", "SearchSchemaElementType": {"HASH": null}},
+        ]}))]}),
+        json!({"GlobalTableSettingsReplicationMode": {"ENABLED": null}}),
+        json!({"GlobalTableSettingsReplicationMode": ["ENABLED"]}),
+        json!({"SSESpecification": {"Enabled": true, "SSEType": ["KMS"]}}),
+    ] {
+        rows.push((create(with(gsi_all(json!({})), members)), None));
+    }
     // A member of the wrong JSON type answers first. `ReplicaUpdates` holds
     // objects (measured 2026-11-25). Beside a refused value, so is a
     // structure written as a JSON array and an enum written as an object
@@ -535,8 +717,9 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     // An Enabled written as a string reads as a boolean, in any ASCII case,
     // and another string is refused. The service reads these strings so on
     // UpdateTable (measured 2026-12-02, and "true", "yes" and "false" on
-    // 2026-11-25). The CreateTable rows assume the same read; no CreateTable
-    // was sent.
+    // 2026-11-25). On CreateTable it refused "on" on 2026-12-14, and read
+    // "TRUE" and "true" as true and "no" as false on 2026-12-18. The other
+    // CreateTable rows assume the UpdateTable read.
     let disabled = invalid("SSEType can not be specified if Enabled is false");
     let aes256 = invalid("SSEType AES256 is not supported");
     for (enabled, sse_type, expected) in [
@@ -559,6 +742,409 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         rows.push((update(json!({"SSESpecification": spec})), expected.clone()));
         rows.push((sse(spec), expected));
     }
+    // Where these checks meet the table name, tag, enum, stream and capacity
+    // checks of CreateTable (measured 2026-12-14, each body twice). An
+    // Enabled string that the service does not read answers ahead of each,
+    // and a refused tag answers ahead of the table class and the member
+    // faults.
+    let tags = json!([{"Key": "k!", "Value": "v"}]);
+    let tag_fault = Some("The Tag Key provided is invalid, Key: k!".to_owned());
+    for members in [
+        json!({"TableName": "ab"}),
+        json!({"Tags": tags}),
+        json!({"BillingMode": "BOGUS"}),
+        json!({"StreamSpecification": {}}),
+        json!({"TableClass": "BOGUS"}),
+    ] {
+        let spec = json!({"SSESpecification": {"Enabled": "on", "SSEType": "KMS"}});
+        rows.push((plain(with(members, spec)), None));
+    }
+    let (operation, mut nameless) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
+    nameless
+        .as_object_mut()
+        .expect("a body")
+        .remove("TableName");
+    rows.push(((operation, nameless), None));
+    let aes256 = json!({"Enabled": true, "SSEType": "AES256"});
+    let capacity = json!({"ReadCapacityUnits": 40_001, "WriteCapacityUnits": 1});
+    rows.extend([
+        (
+            plain(json!({"TableClass": "BOGUS", "Tags": tags})),
+            tag_fault.clone(),
+        ),
+        (
+            plain(json!({
+                "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"},
+                "Tags": tags,
+            })),
+            tag_fault,
+        ),
+        // A tag key prefixed `aws:` answers first (measured 2026-12-18), and
+        // the provisioned-capacity maximum after.
+        (
+            plain(json!({
+                "SSESpecification": aes256,
+                "Tags": [{"Key": "aws:foo", "Value": "v"}],
+            })),
+            Some("Tag Key cannot be prefixed with aws:, Key: aws:foo".to_owned()),
+        ),
+        (
+            plain(json!({
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": capacity,
+                "SSESpecification": aes256,
+            })),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
+    // Measured 2026-12-18, each body twice. AES256 with a KMSMasterKeyId gets
+    // its own sentence, also beside an Enabled string read as true, and a null
+    // key is absent.
+    let alias = "alias/aws/dynamodb";
+    let aes256_key = json!({"Enabled": true, "SSEType": "AES256", "KMSMasterKeyId": alias});
+    let key_fault = invalid("KMSMasterKeyId is only supported for KMS encryption type");
+    rows.extend([
+        (sse(aes256_key.clone()), key_fault.clone()),
+        (sse(with(aes256_key, json!({"Enabled": "true"}))), key_fault),
+        (
+            sse(with(aes256.clone(), json!({"KMSMasterKeyId": null}))),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
+    // The sentences come after the throughput checks of the table and ahead
+    // of the key schema, attribute definition, index, GSI throughput and
+    // stream checks.
+    let mut lsi_all = with(
+        bad_lsi(),
+        json!({"AttributeDefinitions": defs(&["pk", "sk"])}),
+    );
+    lsi_all["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] = json!("ALL");
+    let two_hash = json!([
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "sk", "KeyType": "HASH"},
+    ]);
+    for (members, spec, reason) in [
+        (
+            json!({"AttributeDefinitions": defs(&["pk", "g"])}),
+            aes256.clone(),
+            "SSEType AES256 is not supported",
+        ),
+        (
+            json!({"KeySchema": [{"AttributeName": "x", "KeyType": "HASH"}]}),
+            json!({"Enabled": true, "KMSMasterKeyId": alias}),
+            "SSEType KMS is required if KMSMasterKeyId is specified",
+        ),
+        (
+            json!({"AttributeDefinitions": defs(&["pk", "sk"]), "KeySchema": two_hash}),
+            json!({"Enabled": false, "SSEType": "KMS"}),
+            "SSEType can not be specified if Enabled is false",
+        ),
+        (lsi_all, aes256.clone(), "SSEType AES256 is not supported"),
+        (
+            json!({"GlobalSecondaryIndexes": [index("gsi", "g", "ALL")]}),
+            json!({"Enabled": false, "KMSMasterKeyId": alias}),
+            "KMSMasterKeyId can not be specified if Enabled is false",
+        ),
+        (
+            json!({"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}),
+            aes256.clone(),
+            "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode \
+             is PAY_PER_REQUEST",
+        ),
+        (
+            json!({
+                "AttributeDefinitions": defs(&["pk", "g"]),
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+                "GlobalSecondaryIndexes": [index("gsi", "g", "ALL")],
+            }),
+            aes256.clone(),
+            "SSEType AES256 is not supported",
+        ),
+        (
+            json!({
+                "AttributeDefinitions": defs(&["pk", "g"]),
+                "GlobalSecondaryIndexes": [with(
+                    index("gsi", "g", "ALL"),
+                    json!({"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}),
+                )],
+            }),
+            aes256.clone(),
+            "SSEType AES256 is not supported",
+        ),
+        (
+            json!({"StreamSpecification": {"StreamEnabled": true}}),
+            aes256.clone(),
+            "SSEType AES256 is not supported",
+        ),
+    ] {
+        let members = with(members, json!({"SSESpecification": spec}));
+        rows.push((plain(members), invalid(reason)));
+    }
+    // A TableClass outside its set, in any case, answers ahead of a KeyType
+    // or AttributeType outside its set and of a missing StreamEnabled or
+    // KeySchema, and after a missing TableName.
+    let class = |members: Value| with(members, json!({"TableClass": "BOGUS"}));
+    let attribute_x = |name: &str| json!([{"AttributeName": name, "AttributeType": "X"}]);
+    let hashy = |name: &str| json!([{"AttributeName": name, "KeyType": "HASHY"}]);
+    // A GSI keyed on an element with no AttributeName, with `members`.
+    let no_name = |members: Value| {
+        let gsi = json!({
+            "IndexName": "ggg",
+            "KeySchema": [{"KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+        });
+        with(gsi, members)
+    };
+    let (operation, mut keyless) = plain(class(json!({})));
+    let mut nameless = keyless.clone();
+    keyless.as_object_mut().expect("a body").remove("KeySchema");
+    nameless
+        .as_object_mut()
+        .expect("a body")
+        .remove("TableName");
+    let missing_name = "The parameter 'TableName' is required but was not present in the request";
+    for (request, expected) in [
+        (
+            plain(class(json!({"AttributeDefinitions": attribute_x("pk")}))),
+            TABLE_CLASS,
+        ),
+        (
+            update(class(json!({"AttributeDefinitions": attribute_x("g")}))),
+            TABLE_CLASS,
+        ),
+        (plain(class(json!({"KeySchema": hashy("pk")}))), TABLE_CLASS),
+        (
+            update(class(json!({
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [
+                    {"Create": with(index("gsi", "g", "ALL"), json!({"KeySchema": hashy("g")}))},
+                ],
+            }))),
+            TABLE_CLASS,
+        ),
+        (
+            plain(class(json!({"StreamSpecification": {}}))),
+            TABLE_CLASS,
+        ),
+        (
+            update(class(json!({"StreamSpecification": {}}))),
+            TABLE_CLASS,
+        ),
+        ((operation, keyless), TABLE_CLASS),
+        ((operation, nameless), missing_name),
+        (create(json!({"TableClass": "standard"})), TABLE_CLASS),
+        (update(json!({"TableClass": "standard"})), TABLE_CLASS),
+        // Measured 2026-12-19: a key schema element with no AttributeName,
+        // a throughput over its bound, NonKeyAttributes, a string that the
+        // service reads as a boolean in Enabled, DeletionProtectionEnabled
+        // or StreamEnabled, and a number with a fraction in a throughput
+        // member.
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "GlobalSecondaryIndexUpdates": [{"Create": no_name(json!({}))}],
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            plain(json!({"KeySchema": [{"KeyType": "HASH"}], "TableClass": "BOGUS"})),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {
+                    "ReadCapacityUnits": 5, "WriteCapacityUnits": 1_000_000_000_001_i64,
+                },
+                "TableClass": "BOGUS",
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": with(
+                    index("ggg", "g", "INCLUDE"),
+                    json!({"Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a"]}}),
+                )}],
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": with(
+                    index("ggg", "g", "INCLUDE"),
+                    json!({"Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", null]}}),
+                )}],
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": "true"}})),
+            TABLE_CLASS,
+        ),
+        (
+            plain(json!({
+                "TableClass": "BOGUS",
+                "SSESpecification": {"Enabled": "true", "SSEType": "KMS"},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({"TableClass": "BOGUS", "DeletionProtectionEnabled": "true"})),
+            TABLE_CLASS,
+        ),
+        (
+            update(
+                json!({"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "true"}}),
+            ),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 2.5},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "OnDemandThroughput": {"MaxReadRequestUnits": 1.5},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "GlobalSecondaryIndexUpdates": [{"Update": {
+                    "IndexName": "ggg",
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1},
+                }}],
+            })),
+            TABLE_CLASS,
+        ),
+    ] {
+        rows.push((request, Some(expected.to_owned())));
+    }
+    // Nor does it hide an SSESpecification of the wrong JSON type, in either
+    // member order.
+    for spec in [
+        json!("x"),
+        json!([true]),
+        json!({"Enabled": true, "SSEType": {}}),
+    ] {
+        rows.push((plain(class(json!({"SSESpecification": spec}))), None));
+    }
+    rows.push((
+        plain(json!({"TableClass": "BOGUS", "SSESpecification": "x"})),
+        None,
+    ));
+    rows.push((update(class(json!({"SSESpecification": "x"}))), None));
+    // A member of the wrong JSON type answers first in either member order,
+    // also after a missing member or a KeyType outside its set, which stop
+    // the typed read. So does one in a member that the typed read takes as
+    // any JSON value or does not read (measured 2026-12-19).
+    let read_x = || json!({"ReadCapacityUnits": "x", "WriteCapacityUnits": 1});
+    for request in [
+        update(json!({
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexUpdates": [{"Create": no_name(json!({}))}],
+            "DeletionProtectionEnabled": {},
+        })),
+        update(json!({
+            "DeletionProtectionEnabled": {},
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexUpdates": [{"Create": no_name(json!({}))}],
+        })),
+        update(json!({"DeletionProtectionEnabled": [1], "TableClass": "BOGUS"})),
+        update(json!({"TableClass": "BOGUS", "DeletionProtectionEnabled": [1]})),
+        update(json!({"TableClass": "BOGUS", "ProvisionedThroughput": read_x()})),
+        update(json!({"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": [1]}})),
+        update(json!({
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexUpdates": [
+                {"Create": no_name(json!({"ProvisionedThroughput": read_x()}))},
+            ],
+        })),
+        update(json!({
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexUpdates": [
+                {"Create": no_name(json!({}))},
+                {"Update": {"IndexName": "ggg", "ProvisionedThroughput": read_x()}},
+            ],
+        })),
+        update(json!({
+            "TableClass": "BOGUS",
+            "AttributeDefinitions": defs(&["g"]),
+            "GlobalSecondaryIndexUpdates": [
+                {"Create": with(index("ggg", "g", "ALL"), json!({"KeySchema": hashy("g")}))},
+            ],
+            "DeletionProtectionEnabled": [1],
+        })),
+        update(json!({
+            "TableClass": "BOGUS",
+            "AttributeDefinitions": [
+                {"AttributeName": "g"},
+                {"AttributeName": 5, "AttributeType": "S"},
+            ],
+        })),
+        update(json!({
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexUpdates": [{"Create": no_name(json!({
+                "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": [5]},
+            }))}],
+        })),
+        plain(json!({
+            "KeySchema": [{"KeyType": "HASH"}],
+            "TableClass": "BOGUS",
+            "DeletionProtectionEnabled": [1],
+        })),
+        create(json!({
+            "TableClass": "BOGUS",
+            "GlobalSecondaryIndexes": [no_name(json!({"ProvisionedThroughput": read_x()}))],
+        })),
+        update(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": 1}})),
+        update(json!({"TableClass": "BOGUS", "ReplicaUpdates": [{"Create": {"RegionName": 5}}]})),
+        plain(json!({
+            "TableClass": "BOGUS",
+            "SSESpecification": {"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": 5},
+        })),
+        plain(json!({"TableClass": "BOGUS", "ResourcePolicy": 5})),
+        plain(json!({"TableClass": "BOGUS", "GlobalTableSourceArn": 5})),
+        update(json!({"TableClass": "BOGUS", "DisassociationProtectionEnabled": [1]})),
+        update(json!({
+            "TableClass": "BOGUS",
+            "ReplicaUpdates": [{"Disassociate": {"RegionName": 5}}],
+        })),
+        // A TableName that is not a string answers ahead of a BillingMode
+        // fault.
+        (
+            "UpdateTable",
+            json!({"TableName": 5, "TableClass": "BOGUS", "BillingMode": "BOGUS"}),
+        ),
+    ] {
+        rows.push((request, None));
+    }
+    // Beside a BillingMode fault too (measured 2026-11-18, and on UpdateTable
+    // 2026-12-02).
+    let billing = || json!({"BillingMode": "BOGUS", "TableClass": "BOGUS"});
+    rows.push((plain(with(billing(), json!({"Tags": "x"}))), None));
+    let defs_x = json!({"AttributeDefinitions": "x"});
+    rows.push((update(with(billing(), defs_x)), None));
     rows
 }
 
@@ -582,7 +1168,9 @@ async fn refused_enum_members() {
 
 /// The table stores an Enabled written as a string as the boolean the checks
 /// read, so CreateTable and DescribeTable report the same encryption. Another
-/// string gets the service's text.
+/// string gets the service's text, also beside a TableClass outside its set
+/// and in StreamEnabled and DeletionProtectionEnabled (measured 2026-12-14
+/// and 2026-12-19).
 #[tokio::test]
 async fn sse_enabled_string_is_stored_as_read() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -608,12 +1196,25 @@ async fn sse_enabled_string_is_stored_as_read() {
             assert_eq!(sse.and_then(Value::as_str), sse_type, "{described}");
         }
     }
-    let (operation, body) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
-    match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
-        Err(DynamoDbError::SerializationException(m)) => {
-            assert_eq!(m, "Unexpected token received from parser");
+    for (operation, body) in [
+        sse(json!({"Enabled": "on", "SSEType": "KMS"})),
+        plain(json!({
+            "TableClass": "BOGUS",
+            "SSESpecification": {"Enabled": "on", "SSEType": "KMS"},
+        })),
+        plain(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": "on"}})),
+        plain(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": ""}})),
+        update(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": "on"}})),
+        update(json!({"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "on"}})),
+        update(json!({"TableClass": "BOGUS", "DeletionProtectionEnabled": "on"})),
+    ] {
+        let shown = body.to_string();
+        match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+            Err(DynamoDbError::SerializationException(m)) => {
+                assert_eq!(m, "Unexpected token received from parser", "{shown}");
+            }
+            other => panic!("{operation} answered {other:?} to {shown}"),
         }
-        other => panic!("CreateTable answered {other:?}"),
     }
 }
 

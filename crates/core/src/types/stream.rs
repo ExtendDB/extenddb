@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::attribute_value::AttributeValue;
+use super::item::{Item, item_size_bytes};
 use super::table::StreamViewType;
 
 /// Event type for a stream record.
@@ -17,6 +18,22 @@ pub enum StreamEventName {
     Insert,
     Modify,
     Remove,
+}
+
+impl StreamEventName {
+    /// The event a write records, from the item before and after it. `None`
+    /// when the write records nothing: it deleted no item, or it left the
+    /// item as it was. Numbers arrive normalized, so `1.0` over `1` is equal.
+    #[must_use]
+    pub fn of_write(old_item: Option<&Item>, new_item: Option<&Item>) -> Option<Self> {
+        match (old_item, new_item) {
+            (None, Some(_)) => Some(Self::Insert),
+            (Some(old), Some(new)) if old == new => None,
+            (Some(_), Some(_)) => Some(Self::Modify),
+            (Some(_), None) => Some(Self::Remove),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Shard iterator type for `GetShardIterator`.
@@ -55,10 +72,29 @@ pub struct StreamRecordData {
     pub old_image: Option<BTreeMap<String, AttributeValue>>,
     #[serde(rename = "SequenceNumber")]
     pub sequence_number: String,
+    /// What a writer stores is the size of the item the write left, which
+    /// `GetRecords` cuts a page by. The answer carries
+    /// [`stream_record_size_bytes`] instead.
     #[serde(rename = "SizeBytes")]
     pub size_bytes: i64,
     #[serde(rename = "StreamViewType")]
     pub stream_view_type: StreamViewType,
+}
+
+/// The `SizeBytes` of a stream record: the size of `Keys` plus the size of
+/// each image the record carries, as `DynamoDB` Streams counts it.
+#[must_use]
+pub fn stream_record_size_bytes(
+    keys: &BTreeMap<String, AttributeValue>,
+    new_image: Option<&BTreeMap<String, AttributeValue>>,
+    old_image: Option<&BTreeMap<String, AttributeValue>>,
+) -> i64 {
+    let bytes = [Some(keys), new_image, old_image]
+        .into_iter()
+        .flatten()
+        .map(item_size_bytes)
+        .sum::<usize>();
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 /// Identity of the principal that triggered a stream record.
@@ -122,6 +158,14 @@ pub struct StreamDescription {
     pub stream_arn: String,
     #[serde(rename = "StreamLabel")]
     pub stream_label: String,
+    /// When the stream was requested, epoch seconds. The service returns it
+    /// on every stream, enabled or disabled. Backends leave it `None`; the
+    /// engine derives it from `stream_label` at the response boundary.
+    #[serde(
+        rename = "CreationRequestDateTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation_request_date_time: Option<f64>,
     #[serde(rename = "StreamStatus")]
     pub stream_status: StreamStatus,
     #[serde(rename = "StreamViewType")]
@@ -220,10 +264,14 @@ pub struct GetShardIteratorOutput {
 /// `GetRecords` request.
 #[derive(Debug, Deserialize)]
 pub struct GetRecordsInput {
+    /// `None` when the request leaves it out or sends null. No `default`, so
+    /// an array body still needs both elements.
     #[serde(rename = "ShardIterator")]
-    pub shard_iterator: String,
+    pub shard_iterator: Option<String>,
+    /// Any JSON number: the service reads it as an int32
+    /// ([`crate::types::saturated_int32`]), so `5.5` and `1e2` are served.
     #[serde(rename = "Limit", default)]
-    pub limit: Option<i64>,
+    pub limit: Option<serde_json::Number>,
 }
 
 /// `GetRecords` response.
@@ -299,5 +347,35 @@ mod tests {
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("userIdentity").is_none());
+    }
+
+    #[test]
+    fn a_write_that_leaves_the_item_as_it_was_records_nothing() {
+        let item = |v: &str| {
+            BTreeMap::from([
+                ("pk".to_owned(), AttributeValue::S("a".to_owned())),
+                ("v".to_owned(), AttributeValue::N(v.to_owned())),
+            ])
+        };
+        let (one, two) = (item("1"), item("2"));
+        let of = StreamEventName::of_write;
+        assert_eq!(of(None, Some(&one)), Some(StreamEventName::Insert));
+        assert_eq!(of(Some(&one), Some(&two)), Some(StreamEventName::Modify));
+        assert_eq!(of(Some(&one), None), Some(StreamEventName::Remove));
+        assert_eq!(of(Some(&one), Some(&item("1"))), None);
+        assert_eq!(of(None, None), None);
+    }
+
+    #[test]
+    fn size_bytes_counts_keys_and_each_image() {
+        let key = BTreeMap::from([("pk".to_owned(), AttributeValue::S("k2".to_owned()))]);
+        let mut full = key.clone();
+        full.insert("v".to_owned(), AttributeValue::S("abc".to_owned()));
+        assert_eq!(stream_record_size_bytes(&key, None, None), 4);
+        assert_eq!(stream_record_size_bytes(&key, Some(&full), None), 4 + 8);
+        assert_eq!(
+            stream_record_size_bytes(&key, Some(&full), Some(&key)),
+            4 + 8 + 4
+        );
     }
 }

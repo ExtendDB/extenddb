@@ -103,6 +103,16 @@ pub struct WarmThroughputRecord {
     /// Epoch seconds. `Status` is `UPDATING` while `now < updating_until`.
     #[serde(rename = "UpdatingUntil", default)]
     pub updating_until: f64,
+    /// A `ProvisionedThroughput` change opened the window: the previous pair
+    /// is reported with `Status: ACTIVE` until `updating_until`. A release
+    /// that does not know the field reads it as absent and reports that
+    /// window `UPDATING`.
+    #[serde(
+        rename = "CapacityChange",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub capacity_change: bool,
 }
 
 /// The defaults a table or index reports when the client never set warm
@@ -188,6 +198,7 @@ impl WarmThroughputRecord {
             previous_read_units_per_second: spec.read_units_per_second,
             previous_write_units_per_second: spec.write_units_per_second,
             updating_until,
+            capacity_change: false,
         }
     }
 
@@ -213,13 +224,20 @@ impl WarmThroughputRecord {
     /// restarts the window. The service answers `InternalFailure` with an empty
     /// message to that request on `UpdateTable` (row S9b); ExtendDB accepts it
     /// and does not imitate a service fault.
+    ///
+    /// With `units`, the request's `ProvisionedThroughput`, the record is a
+    /// capacity change's (`apply_capacity_change`).
     #[must_use]
     pub fn apply_update(
         existing: Option<Self>,
         spec: &WarmThroughput,
+        units: Option<&super::ProvisionedThroughput>,
         updating_until: f64,
         now: f64,
     ) -> Self {
+        if let Some(units) = units {
+            return Self::apply_capacity_change(existing, spec, units, updating_until, now);
+        }
         let existing = existing.unwrap_or_default();
         let (previous_read, previous_write) = if existing.is_updating_at(now) {
             (
@@ -245,6 +263,64 @@ impl WarmThroughputRecord {
             previous_read_units_per_second: previous_read,
             previous_write_units_per_second: previous_write,
             updating_until,
+            capacity_change: false,
+        }
+    }
+
+    /// The record an `UpdateTable` that sets `ProvisionedThroughput` to
+    /// `units` writes over `existing` at `now`. `before` is the pair the table
+    /// reported when the request was validated, at least its units then.
+    ///
+    /// Measured in us-east-1 on 2026-12-16: each side becomes the largest of
+    /// the stored side, `before` and the new units. Until the table is
+    /// `ACTIVE`, the service answers and describes `before` with `Status:
+    /// ACTIVE`, and checks a `WarmThroughput` request against it; this record
+    /// does the same until `updating_until`. A capacity change sent while a
+    /// `WarmThroughput` request still reads `UPDATING` is answered with that
+    /// request's previous pair `UPDATING`, so the window, its previous pair and
+    /// its status stay as they are.
+    fn apply_capacity_change(
+        existing: Option<Self>,
+        before: &WarmThroughput,
+        units: &super::ProvisionedThroughput,
+        updating_until: f64,
+        now: f64,
+    ) -> Self {
+        let existing = existing.unwrap_or_default();
+        let side = |stored: Option<i64>, before: Option<i64>, units: i64| {
+            Some(stored.into_iter().chain(before).fold(units, i64::max))
+        };
+        let read_units_per_second = side(
+            existing.read_units_per_second,
+            before.read_units_per_second,
+            units.read_capacity_units,
+        );
+        let write_units_per_second = side(
+            existing.write_units_per_second,
+            before.write_units_per_second,
+            units.write_capacity_units,
+        );
+        if existing.is_updating_at(now) && !existing.capacity_change {
+            // A previous side left unset reported the units from before.
+            return Self {
+                read_units_per_second,
+                write_units_per_second,
+                previous_read_units_per_second: existing
+                    .previous_read_units_per_second
+                    .or(before.read_units_per_second),
+                previous_write_units_per_second: existing
+                    .previous_write_units_per_second
+                    .or(before.write_units_per_second),
+                ..existing
+            };
+        }
+        Self {
+            read_units_per_second,
+            write_units_per_second,
+            previous_read_units_per_second: before.read_units_per_second,
+            previous_write_units_per_second: before.write_units_per_second,
+            updating_until,
+            capacity_change: true,
         }
     }
 
@@ -280,8 +356,9 @@ impl WarmThroughputRecord {
     }
 
     /// The description once the owning table or index is past CREATING: both
-    /// sides filled, the previous pair with `UPDATING` until the deadline,
-    /// then the new pair with `ACTIVE`.
+    /// sides filled, the previous pair until the deadline (with `UPDATING`,
+    /// or `ACTIVE` in a capacity change's window), then the new pair with
+    /// `ACTIVE`.
     #[must_use]
     pub fn describe(
         &self,
@@ -292,7 +369,7 @@ impl WarmThroughputRecord {
         WarmThroughputDescription {
             read_units_per_second: Some(read),
             write_units_per_second: Some(write),
-            status: if self.is_updating_at(now) {
+            status: if self.is_updating_at(now) && !self.capacity_change {
                 WarmThroughputStatus::Updating
             } else {
                 WarmThroughputStatus::Active

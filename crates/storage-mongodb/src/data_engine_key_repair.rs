@@ -50,6 +50,7 @@
 //! by default), and writes to the up to [`REPAIR_BATCH`] keys of that batch
 //! wait that long.
 
+use crate::data::stored::StoredDoc;
 use std::sync::Arc;
 
 use bson::{Bson, Document, doc};
@@ -57,7 +58,7 @@ use extenddb_core::types::{AttributeDefinition, KeySchemaElement};
 use extenddb_storage::error::StorageError;
 use futures::TryStreamExt;
 
-use super::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, backoff_sleep, is_transient_write_conflict};
+use super::{CONTENTION_RETRY_ATTEMPTS, CommitOutcome, backoff_sleep, is_transient_write_conflict};
 use crate::MongoEngine;
 use crate::data::data_collection_name;
 use crate::data::key_fields::{is_stored_without_key, repaired_document};
@@ -159,7 +160,7 @@ impl MongoEngine {
     ) -> Result<(), StorageError> {
         let coll = self
             .data_db
-            .collection::<Document>(&data_collection_name(table_id));
+            .collection::<StoredDoc>(&data_collection_name(table_id));
         let mut cursor = coll
             .find(doc! { "_id": { "$type": "objectId" } })
             .projection(doc! { "_id": 1 })
@@ -212,7 +213,7 @@ impl MongoEngine {
     /// cannot be written leaves the rest of the batch repaired.
     async fn repair_batch(
         &self,
-        coll: &mongodb::Collection<Document>,
+        coll: &mongodb::Collection<StoredDoc>,
         table_id: &str,
         key_schema: &[KeySchemaElement],
         attribute_definitions: &[AttributeDefinition],
@@ -259,7 +260,7 @@ impl MongoEngine {
     /// writer that holds it rather than leaving it for the next start.
     async fn repair_one(
         &self,
-        coll: &mongodb::Collection<Document>,
+        coll: &mongodb::Collection<StoredDoc>,
         table_id: &str,
         id: &Bson,
         key_schema: &[KeySchemaElement],
@@ -310,7 +311,7 @@ impl MongoEngine {
     /// document cannot be rebuilt are reported in `failed` and left in place.
     async fn replace_batch(
         &self,
-        coll: &mongodb::Collection<Document>,
+        coll: &mongodb::Collection<StoredDoc>,
         ids: &[Bson],
         key_schema: &[KeySchemaElement],
         attribute_definitions: &[AttributeDefinition],
@@ -321,7 +322,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         let tx_options = self.write_transaction_options();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
             session
                 .start_transaction()
                 .with_options(tx_options.clone())
@@ -423,7 +424,7 @@ impl std::fmt::Display for BatchError {
 /// write that landed after the scan is either rebuilt with the document or
 /// turns the delete into a write conflict.
 async fn rebuild_in_session(
-    coll: &mongodb::Collection<Document>,
+    coll: &mongodb::Collection<StoredDoc>,
     session: &mut mongodb::ClientSession,
     ids: &[Bson],
     key_schema: &[KeySchemaElement],
@@ -431,7 +432,7 @@ async fn rebuild_in_session(
 ) -> Result<BatchOutcome, BatchError> {
     let mut outcome = BatchOutcome::default();
     let mut stale: Vec<Bson> = Vec::with_capacity(ids.len());
-    let mut rebuilt: Vec<Document> = Vec::with_capacity(ids.len());
+    let mut rebuilt: Vec<StoredDoc> = Vec::with_capacity(ids.len());
     let mut cursor = coll
         .find(doc! { "_id": { "$in": ids.to_vec() } })
         .session(&mut *session)
@@ -447,7 +448,7 @@ async fn rebuild_in_session(
         match repaired_document(&bad, key_schema, attribute_definitions) {
             Ok(d) => {
                 stale.push(id);
-                rebuilt.push(d);
+                rebuilt.push(StoredDoc(d));
             }
             Err(e) => outcome.failed.push((id, e.to_string())),
         }

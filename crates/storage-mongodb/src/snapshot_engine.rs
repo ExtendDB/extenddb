@@ -89,6 +89,7 @@
 //! passed. The bound is far above the lag a w:majority write leaves (one
 //! journal commit, 100 ms at most by default).
 
+use crate::data::stored::StoredDoc;
 use extenddb_core::types::Item;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::snapshot::{drop_deleting_indexes, paging};
@@ -229,14 +230,14 @@ impl MongoEngine {
             .await?;
         // One rule for "is this table ACTIVE": the description's, as
         // DescribeTable reports it.
-        if description.table_status != extenddb_core::types::TableStatus::Active {
+        if !description.table_status.serves() {
             return Err(StorageError::TableNotActive(table_name.to_owned()));
         }
         drop_deleting_indexes(&mut description);
 
         let collection = self
             .data_db
-            .collection::<Document>(&data_collection_name(&table_id));
+            .collection::<StoredDoc>(&data_collection_name(&table_id));
         let batch = paging::fetch_batch();
         paging::open_pause(paging::OpenStage::BeforeItems).await;
         let cursor = collection
@@ -264,11 +265,11 @@ impl MongoEngine {
 /// by the test fixture from the server's command stream (module doc).
 fn session_stream(
     session: ClientSession,
-    cursor: SessionCursor<Document>,
+    cursor: SessionCursor<StoredDoc>,
 ) -> BoxStream<'static, Result<Item, StorageError>> {
     struct State {
         session: ClientSession,
-        cursor: SessionCursor<Document>,
+        cursor: SessionCursor<StoredDoc>,
         done: bool,
     }
     let state = State {
@@ -418,7 +419,7 @@ mod tests {
 
     use super::*;
 
-    const ACCOUNT: &str = "123456789012";
+    pub(super) const ACCOUNT: &str = "123456789012";
     /// `MongoDB`: natural order, number keys stored as Decimal128 (34 digits);
     /// the open holds nothing an `UpdateTable` waits on.
     const EXPECT: snapshot_conformance::Expectations = snapshot_conformance::Expectations {
@@ -431,14 +432,14 @@ mod tests {
     /// page size, so each holds `snapshot_conformance::hooks_lock` for its
     /// whole body: the knob, the round-trip counter and the open pause are
     /// process-global, and one lock covers all three.
-    async fn hooks() -> snapshot_conformance::HooksGuard {
+    pub(super) async fn hooks() -> snapshot_conformance::HooksGuard {
         snapshot_conformance::hooks_lock().await
     }
 
     /// The replica set URI, or `None` to skip. With
     /// `EXTENDDB_TEST_MONGODB_REQUIRED` set a missing URI is a failure, so CI
     /// cannot pass by skipping.
-    fn uri() -> Option<String> {
+    pub(super) fn uri() -> Option<String> {
         let uri = std::env::var("EXTENDDB_TEST_MONGODB_URI")
             .ok()
             .filter(|u| !u.trim().is_empty());
@@ -457,7 +458,7 @@ mod tests {
     /// aborted, and the databases are dropped on a thread with its own
     /// runtime and a fresh client, since `Drop` cannot await on the test
     /// runtime and the test's client belongs to it.
-    struct Fixture {
+    pub(super) struct Fixture {
         engine: Option<MongoEngine>,
         worker: tokio::task::JoinHandle<()>,
         uri: String,
@@ -500,7 +501,7 @@ mod tests {
         }
     }
 
-    async fn fixture(uri: &str) -> Fixture {
+    pub(super) async fn fixture(uri: &str) -> Fixture {
         let stem = format!("snap{}", uuid::Uuid::new_v4().simple());
         let names = [format!("{stem}_cat"), format!("{stem}_data")];
         // The shared paging counter is fed from what the server receives,
@@ -530,13 +531,8 @@ mod tests {
             .await
             .expect("setting");
         let engine = MongoEngine {
-            client: client.clone(),
-            catalog_db,
-            data_db: client.database(&names[1]),
-            region: "us-east-1".to_owned(),
-            gsi_cache: Arc::default(),
             tx_read_concern: ReadConcern::majority(),
-            backup_liveness: crate::backup_engine::BackupLiveness::default(),
+            ..MongoEngine::for_test(&client, catalog_db, client.database(&names[1]))
         };
         let worker = tokio::spawn(crate::ttl_worker::gsi_backfill_worker(
             Arc::new(engine.clone()),
@@ -611,13 +607,13 @@ mod tests {
         })
     }
 
-    async fn set_updating(engine: &MongoEngine, table: &str) {
+    async fn set_creating(engine: &MongoEngine, table: &str) {
         engine
             .catalog_db
             .collection::<Document>("tables")
             .update_one(
                 doc! { "_id": { "account_id": ACCOUNT, "table_name": table } },
-                doc! { "$set": { "table_status": "UPDATING" } },
+                doc! { "$set": { "table_status": "CREATING" } },
             )
             .await
             .expect("flip status");
@@ -655,7 +651,7 @@ mod tests {
             },
             |table| {
                 let engine = &*engine;
-                async move { set_updating(engine, &table).await }
+                async move { set_creating(engine, &table).await }
             },
         )
         .await;
@@ -737,7 +733,7 @@ mod tests {
             .build();
         let mut trailing = 0;
         for _ in 0..20 {
-            set_updating(&engine, "lagging").await;
+            set_creating(&engine, "lagging").await;
             tables
                 .update_one(id.clone(), doc! { "$set": { "table_status": "ACTIVE" } })
                 .write_concern(unjournaled.clone())
@@ -1122,3 +1118,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_engine_tests_extjson_names.rs"]
+mod extjson_names_tests;

@@ -435,3 +435,39 @@ async fn an_index_write_open_past_the_budget_stops_the_check_and_the_drop() {
     assert!(d.relation_exists(&orphan).await, "the orphan was kept");
     writer.close().await.expect("end the writer");
 }
+
+/// A budget of zero starts the first attempt with no time left, so its
+/// `lock_timeout` is the 1 ms floor. PostgreSQL reads a `lock_timeout` of 0 as
+/// no limit, so without the floor the attempt waits on the held lock until the
+/// writer ends. The check must fail at once with the index lock error.
+#[tokio::test]
+async fn a_zero_budget_still_bounds_the_wait_for_the_index_lock() {
+    let test = "a_zero_budget_still_bounds_the_wait_for_the_index_lock";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let d = Deployment::new().await;
+    // The orphan makes the check read after the index writers, which is the
+    // read that takes the index lock; without it the floor is never reached.
+    d.plant_orphan().await;
+    let writer = hold(&d.catalog_url(), "LOCK TABLE indexes IN ROW EXCLUSIVE MODE").await;
+
+    let store = PostgresCatalogStore::with_index_lock_budget(d.catalog.clone(), Duration::ZERO);
+    let check = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.check_storage_relations(&KeySource::CatalogKey),
+    )
+    .await;
+    // End the writer first, so a wait that has no bound ends before the
+    // assertion reports it.
+    writer.close().await.expect("end the writer");
+    match check.expect("the check waited on the index lock for more than 5 s") {
+        Err(DiagError::QueryFailed(msg)) => assert_eq!(
+            without_server_line(&msg),
+            "index changes in progress kept the index catalog locked for more than 0 \
+             seconds, so the check did not finish; run the command again: error returned \
+             from database: canceling statement due to lock timeout"
+        ),
+        other => panic!("{other:?}"),
+    }
+}

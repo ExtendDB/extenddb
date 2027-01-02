@@ -5,7 +5,9 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::helpers::{setup_engine, test_config, unique_test_account};
+    use crate::helpers::{
+        setup_engine, test_config, unique_dropped_test_account, unique_test_account,
+    };
     use extenddb_storage::management_store::{ManagementStore, PasswordHashStore};
 
     #[tokio::test]
@@ -31,7 +33,7 @@ mod tests {
         let engine = setup_engine().await;
         let config = test_config();
         let store = crate::helpers::create_catalog_store(&engine, &config);
-        let account = unique_test_account();
+        let (account, _dropped) = unique_dropped_test_account();
         store.create_account(&account, "acct").await.unwrap();
         // Generated, not written in the source.
         let password = uuid::Uuid::new_v4().to_string();

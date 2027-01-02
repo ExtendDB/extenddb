@@ -53,9 +53,11 @@ async fn takes_an_inequality(storage: &Arc<dyn StorageEngine>) -> bool {
     });
     extenddb_engine::check_search_vectors_request(
         &body,
+        body.to_string().as_bytes(),
         storage,
         "123456789012",
         &LimitsConfig::default(),
+        &|_| Ok(()),
     )
     .await
     .is_ok()

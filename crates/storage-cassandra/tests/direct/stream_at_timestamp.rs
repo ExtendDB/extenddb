@@ -25,7 +25,7 @@ async fn test_at_timestamp_seek_skips_a_clamped_record_older_than_t() {
         return;
     }
     let engine = setup_engine().await;
-    let (key_info, label) = setup_stream_table(&engine, "StreamClampSeek").await;
+    let (key_info, label, _dropped) = setup_stream_table(&engine, "StreamClampSeek").await;
     let view = StreamViewType::NewAndOldImages;
 
     let mut item = BTreeMap::new();
@@ -135,7 +135,7 @@ async fn test_at_timestamp_seek_skips_a_clamped_record_older_than_t() {
 /// record of the stream before it.
 #[tokio::test]
 async fn test_at_timestamp_seek_reads_only_the_shards_range() {
-    use crate::stream_disable::{activate, put, set_stream};
+    use crate::stream_disable::{activate, put, put_item, set_stream};
     use extenddb_storage::StreamEngine;
     use extenddb_storage_cassandra::cassandra_util::now_millis;
 
@@ -144,7 +144,7 @@ async fn test_at_timestamp_seek_reads_only_the_shards_range() {
     }
     let engine = setup_engine().await;
     let name = "StreamSeekRange";
-    let (key_info, old_label) = setup_stream_table(&engine, name).await;
+    let (key_info, old_label, _dropped) = setup_stream_table(&engine, name).await;
     activate(&engine).await;
     let account = key_info.account_id.as_str();
     let view = StreamViewType::NewAndOldImages;
@@ -176,7 +176,12 @@ async fn test_at_timestamp_seek_reads_only_the_shards_range() {
     .await
     .unwrap();
     let new_label = enabled.latest_stream_label.expect("the new stream's label");
-    put(&engine, account, name, "pk-range", view).await;
+    // A write that leaves the item as it was records nothing, so this one
+    // changes it.
+    let mut item = BTreeMap::new();
+    item.insert("id".to_owned(), AttributeValue::S("pk-range".to_owned()));
+    item.insert("val".to_owned(), AttributeValue::S("second".to_owned()));
+    put_item(&engine, account, name, item, view).await;
     let new_shard = stream_shard_for("pk-range", &key_info.table_id, &new_label, view);
 
     // The closed shard keeps its record and ends at it, so the new stream's

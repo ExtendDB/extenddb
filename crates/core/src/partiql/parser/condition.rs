@@ -174,11 +174,13 @@ impl Parser {
                 let mut it = args.into_iter();
                 let a = it.next().unwrap();
                 let b = it.next().unwrap();
-                return self.after_predicate(match lname.as_str() {
+                let call = match lname.as_str() {
                     "begins_with" => WhereExpr::BeginsWith(a, b),
                     "contains" => WhereExpr::Contains(a, b),
                     _ => WhereExpr::AttributeType(a, b),
-                });
+                };
+                self.refuse_repeated_first_operand(&call);
+                return self.after_predicate(call);
             }
             // In brackets a size call may stand alone as a value, so it is
             // read as an operand (measured 2026-11-06: `m[k[size(x)]]` is
@@ -201,9 +203,18 @@ impl Parser {
                 // a bare boolean function (attribute_exists / attribute_not_exists).
                 if lname == "size" {
                     let comparison = self.finish_comparison(Operand::Function(lname, args))?;
+                    self.refuse_repeated_first_operand(&comparison);
                     return self.after_predicate(comparison);
                 }
-                forms::check_presence_operands(&lname, &args)?;
+                if let Err(refusal) = forms::check_presence_operands(&lname, &args) {
+                    // A later syntax error comes first in a refused EXISTS
+                    // statement (measured 2026-11-18, see `walk`), so the
+                    // parse reads on.
+                    if !self.refuse_exists {
+                        return Err(refusal);
+                    }
+                    self.defer(&refusal.message);
+                }
                 return self.after_predicate(WhereExpr::Function(lname, args));
             }
         }
@@ -230,11 +241,11 @@ impl Parser {
         start: usize,
         refused_operators: usize,
     ) -> PResult<WhereExpr> {
-        // A refusal of the operand names its first token inside any group
-        // around it (measured 2026-11-05: `(a) IS INT4` names the `a`).
-        let left_span = self.inner_span(start);
         let left_start = start;
         if self.eat_keyword("IS") {
+            // A refusal of the operand names its first token inside any group
+            // around it (measured 2026-11-05: `(a) IS INT4` names the `a`).
+            let left_span = self.inner_span(start);
             // An IS after the test is refused for its left side (measured
             // 2026-11-02 with `a IS NULL IS NULL`). A comparison with a
             // boolean after it is not measured.
@@ -247,6 +258,7 @@ impl Parser {
         }
         if self.eat_keyword("BETWEEN") {
             let between = self.between(left)?;
+            self.refuse_repeated_first_operand(&between);
             return self.after_predicate(between);
         }
         if self.eat_keyword("LIKE") {
@@ -255,6 +267,7 @@ impl Parser {
         }
         if self.eat_keyword("IN") {
             let in_list = self.in_list(left)?;
+            self.refuse_repeated_first_operand(&in_list);
             return self.after_predicate(in_list);
         }
         if !self.at_comparison() {
@@ -306,6 +319,7 @@ impl Parser {
             return Ok(WhereExpr::Function(BARE_OPERAND.to_owned(), vec![left]));
         }
         let comparison = self.finish_comparison(left)?;
+        self.refuse_repeated_first_operand(&comparison);
         self.after_predicate(comparison)
     }
 
@@ -447,7 +461,7 @@ impl Parser {
 }
 
 /// Whether `token` is the unquoted word `word`, in any case.
-fn is_word(token: Option<&Token>, word: &str) -> bool {
+pub(super) fn is_word(token: Option<&Token>, word: &str) -> bool {
     matches!(
         token.map(|t| &t.kind),
         Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case(word)

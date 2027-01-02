@@ -21,9 +21,9 @@
 //! condition or the projection. That check answers ahead of the unused-values
 //! check and ahead of the index schema checks.
 //!
-//! The key messages of this endpoint differ from those of the other
-//! operations, which `serde_helpers` produces: an empty key has its own
-//! message, and a key that is too long reports its size in both maps.
+//! Only an empty key gets a message of its own on this endpoint. The other
+//! key messages are those of the other operations, which `serde_helpers`
+//! produces.
 //!
 //! Pure synchronous Rust: no async, no I/O.
 
@@ -64,7 +64,7 @@ fn check_keys<'a>(
                 "{field} contains invalid key: The expression attribute map contains an empty key;"
             )));
         }
-        validate_placeholder_key(key, prefix, field, true).map_err(invalid)
+        validate_placeholder_key(key, prefix, field).map_err(invalid)
     })
 }
 

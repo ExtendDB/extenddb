@@ -83,9 +83,25 @@ pub(in crate::partiql) fn access(
                 action: "PartiQLSelect",
                 table: select.from.table.clone(),
                 index: target.table_keys.as_ref().and(select.from.index.clone()),
-                partition_keys: keyed.and_then(|analysis| {
-                    distinct(analysis.reads().iter().map(|read| written(read.partition)))
-                }),
+                // An EXISTS member pins its item: it carries the partition
+                // values its WHERE gives by equality, as a write does, also
+                // when its other conditions make the WHERE a scan.
+                partition_keys: match stmt {
+                    Statement::Exists(_) => {
+                        keys.zip(select.where_clause.as_ref())
+                            .and_then(|(keys, where_clause)| {
+                                partition_equalities(where_clause, keys, &written)
+                            })
+                    }
+                    _ => match keyed {
+                        Some(analysis) => {
+                            distinct(analysis.reads().iter().map(|read| written(read.partition)))
+                        }
+                        None => analysis
+                            .and_then(WhereAnalysis::scan_partitions)
+                            .and_then(|values| distinct(values.iter().map(|value| written(value)))),
+                    },
+                },
                 attributes: names(table_keys, select_names(select)),
                 select: Some(select_value(select)),
                 full_table_scan: match surface {
@@ -146,10 +162,13 @@ fn distinct(values: impl Iterator<Item = Option<AttributeValue>>) -> Option<Vec<
     (!out.is_empty()).then_some(out)
 }
 
-/// The values a write's WHERE gives the partition key by equality among its
-/// top-level `AND` conditions, written either way round, or `None` when it
-/// gives none (measured 2026-11-03: UPDATE and DELETE of an item of
-/// partition a are allowed under `ForAllValues` `["a"]` and of b refused).
+/// The values a write's or an EXISTS member's WHERE gives the partition key
+/// by equality among its top-level `AND` conditions, written either way
+/// round, or `None` when it gives none. Measured 2026-11-03 for writes:
+/// UPDATE and DELETE of an item of partition a are allowed under
+/// `ForAllValues` `["a"]` and of b refused. For an EXISTS member whose
+/// other conditions make its WHERE a scan, DynamoDB's answer is not
+/// measured.
 fn partition_equalities(
     where_clause: &WhereExpr,
     keys: KeyNames<'_>,

@@ -9,6 +9,7 @@
 //! other values of the same class.
 
 use super::*;
+use extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES;
 use serde_json::json;
 
 /// Unterminated on every path: no `}` follows the `${`.
@@ -221,7 +222,9 @@ fn identity_statements(version: &str, statements: &Value) -> String {
 }
 
 fn write_error(json: &str) -> String {
-    PolicyDocument::from_json_for_write(json).expect_err(json).0
+    PolicyDocument::from_json_for_write(json, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
+        .expect_err(json)
+        .0
 }
 
 const STRING_OPS: &[&str] = &[
@@ -414,20 +417,23 @@ fn identity_accepts_terminated_values() {
             for op in STRING_OPS {
                 let doc = identity(version, op, "aws:ResourceTag/owner", &json!(v));
                 assert!(
-                    PolicyDocument::from_json_for_write(&doc).is_ok(),
+                    PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
+                        .is_ok(),
                     "{version} {op} {v}"
                 );
             }
             for op in ARN_OPS {
                 let doc = identity(version, op, "aws:PrincipalArn", &json!(format!("{ARN}{v}")));
                 assert!(
-                    PolicyDocument::from_json_for_write(&doc).is_ok(),
+                    PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
+                        .is_ok(),
                     "{version} {op} {v}"
                 );
             }
             let doc = identity_resource(version, "Resource", &format!("{TABLE}{v}"));
             assert!(
-                PolicyDocument::from_json_for_write(&doc).is_ok(),
+                PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
+                    .is_ok(),
                 "{version} {v}"
             );
         }
@@ -470,7 +476,7 @@ fn identity_checks_every_array_element_and_statement_but_not_keys() {
 
         let doc = identity(version, "StringEquals", "aws:ResourceTag/${x", &json!("a"));
         assert!(
-            PolicyDocument::from_json_for_write(&doc).is_ok(),
+            PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES).is_ok(),
             "{version} key"
         );
     }
@@ -479,6 +485,49 @@ fn identity_checks_every_array_element_and_statement_but_not_keys() {
         &json!([deny(&json!({"Resource": [TABLE, format!("{TABLE}a${{")]}))]),
     );
     assert!(write_error(&doc).starts_with(SYNTAX_ERROR));
+}
+
+/// Conditions with two values that hold a reference IAM refuses, each in both
+/// written orders, with the key and the value that come first in name order
+/// of operator and then key (#780). `cargo test --workspace` builds
+/// `serde_json` with `preserve_order`, which keeps the written order, so
+/// there the tests that read this table tell the two orders apart.
+pub(super) const BAD_VALUE_ORDER: [(&str, &str, &str); 4] = [
+    (
+        r#"{"ArnLike":{"aws:a":"a${","aws:b":"b${"}}"#,
+        "aws:a",
+        "a${",
+    ),
+    (
+        r#"{"ArnLike":{"aws:b":"b${","aws:a":"a${"}}"#,
+        "aws:a",
+        "a${",
+    ),
+    (
+        r#"{"ArnLike":{"aws:a":"a${"},"ArnEquals":{"aws:b":"b${"}}"#,
+        "aws:b",
+        "b${",
+    ),
+    (
+        r#"{"ArnEquals":{"aws:b":"b${"},"ArnLike":{"aws:a":"a${"}}"#,
+        "aws:b",
+        "b${",
+    ),
+];
+
+#[test]
+fn identity_reports_the_first_bad_value_in_name_order() {
+    for (condition, key, value) in BAD_VALUE_ORDER {
+        let doc = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny",
+            "Action":"dynamodb:GetItem","Resource":"*","Condition":{condition}}}]}}"#
+        );
+        assert_eq!(
+            write_error(&doc),
+            format!("{SYNTAX_ERROR} (condition on {key} holds {value:?})"),
+            "{condition}"
+        );
+    }
 }
 
 /// Under `2012-10-17` the variable check wins over the Sid, CIDR and

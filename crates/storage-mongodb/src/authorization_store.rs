@@ -11,6 +11,7 @@ use extenddb_storage::authorization_store::{AuthorizationStore, SessionData};
 use extenddb_storage::management_store::{OpError, OpResult};
 
 use crate::catalog_store::MongoCatalogStore;
+use crate::management_store::user_filter;
 
 impl AuthorizationStore for MongoCatalogStore {
     fn fetch_user_policies(
@@ -365,7 +366,7 @@ impl AuthorizationStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let doc = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("fetch_user_created_at: {e}");

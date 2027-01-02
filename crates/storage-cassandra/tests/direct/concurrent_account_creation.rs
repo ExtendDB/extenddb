@@ -19,7 +19,9 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::helpers::{create_catalog_store, setup_engine, test_config, unique_test_account};
+    use crate::helpers::{
+        create_catalog_store, setup_engine, test_config, unique_dropped_test_account,
+    };
     use extenddb_storage::management_store::ManagementStore;
     use std::sync::Arc;
 
@@ -72,8 +74,8 @@ mod tests {
         for round in 0..ROUNDS {
             let store_a = create_catalog_store(&engine, &config);
             let store_b = create_catalog_store(&engine, &config);
-            let acct_a = unique_test_account();
-            let acct_b = unique_test_account();
+            let (acct_a, _dropped_a) = unique_dropped_test_account();
+            let (acct_b, _dropped_b) = unique_dropped_test_account();
             let name_a = format!("A_{acct_a}");
             let name_b = format!("B_{acct_b}");
 

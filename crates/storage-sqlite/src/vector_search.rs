@@ -22,6 +22,7 @@
 use extenddb_core::types::{AttributeValue, DistanceFunction, Item};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::vector_lifecycle::partition_value;
+use extenddb_storage::vector_score::{TopK, score};
 use extenddb_storage::{
     BoxedFuture, VectorHit, VectorSearch, VectorSearchEngine, VectorSearchOutput,
     VectorSearchResult,
@@ -48,140 +49,6 @@ fn decode_vector(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, StorageErr
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
-}
-
-/// The Euclidean norm of a vector, in double precision.
-///
-/// Not the shared `vector_norm`, which returns an `f32` and is what the stored `nrm`
-/// column holds: squaring an `f32` component in `f32` overflows above about 1.8e19 and
-/// underflows below about 1e-22, both well inside the range of components validation
-/// accepts, so the stored norm is unusable for deciding whether a vector is zero.
-fn norm_f64(components: &[f32]) -> f64 {
-    components
-        .iter()
-        .map(|x| f64::from(*x) * f64::from(*x))
-        .sum::<f64>()
-        .sqrt()
-}
-
-/// The inner product of two vectors, in double precision.
-fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| f64::from(*x) * f64::from(*y))
-        .sum()
-}
-
-/// Score one candidate under the index's distance function.
-///
-/// Cosine and Euclidean are distances, so smaller is more similar; dot product is
-/// a similarity, so larger is. The caller must not compare scores across
-/// functions, which is why the output reports which one was used.
-///
-/// Every accumulation is `f64`, and that is a correctness requirement rather than
-/// precision hygiene. In `f32` these overflow for components validation accepts, and
-/// the result was a score that cannot be serialised at all: a Euclidean difference is
-/// doubled before squaring, so `1e19` against `-1e19` gave `inf`; a dot product of
-/// `2e19` gave `inf`; and cosine at `3.4e38` divided two overflowed values and gave
-/// `NaN`. `serde_json` renders both as `null`, so a client received `"Score": null` on
-/// a 200 response. Widened, the worst case in the whole domain is 4096 components at
-/// `f32::MAX` squared, which is 4.7e80 and finite, so no clamping is needed here: the
-/// values are simply correct. The PostgreSQL backend cannot do this, because the
-/// arithmetic happens inside pgvector, so it bounds the result in SQL instead.
-fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f64 {
-    match function {
-        DistanceFunction::Cosine => {
-            let query_norm = norm_f64(query);
-            let candidate_norm = norm_f64(candidate);
-            if query_norm == 0.0 || candidate_norm == 0.0 {
-                // Undefined angle. Reported as maximally distant rather than as
-                // an error, matching how a zero vector is treated elsewhere.
-                //
-                // Genuinely zero, not merely small: the norms above are computed in
-                // f64 for exactly this decision. With an f32 norm a vector of 1e-30
-                // components read as zero, so every row scored 1.0 and the search
-                // silently returned a ranking it had not computed.
-                return 1.0;
-            }
-            // Clamped because the quotient can exceed 1 by a float epsilon when the
-            // vectors are identical, which made an exact self-match report a
-            // NEGATIVE distance (-1.19e-07 was measured against a stored item's own
-            // vector). Cosine distance has domain [0, 2], so a consumer that
-            // clamps, or takes a square root of the score, sees a value the metric
-            // cannot produce. The service returned +1.49e-08 for the same query.
-            let similarity =
-                (dot_f64(query, candidate) / (query_norm * candidate_norm)).clamp(-1.0, 1.0);
-            1.0 - similarity
-        }
-        DistanceFunction::Euclidean => query
-            .iter()
-            .zip(candidate)
-            .map(|(x, y)| {
-                let d = f64::from(*x) - f64::from(*y);
-                d * d
-            })
-            .sum::<f64>()
-            .sqrt(),
-        DistanceFunction::DotProduct => dot_f64(query, candidate),
-    }
-}
-
-/// Keeps the best `k` seen so far, ordered by the index's distance function.
-///
-/// A full sort of the partition would dominate the scan for a large partition and
-/// is unnecessary: only `k` rows are ever returned. Insertion into a `k`-sized
-/// vector is cheap because the common case after the first `k` candidates is a
-/// single comparison against the current worst.
-struct TopK {
-    k: usize,
-    function: DistanceFunction,
-    /// The decoded components ride along with each retained hit so the returned
-    /// attribute is rebuilt only for the `k` survivors. Rebuilding during the scan
-    /// would allocate a decimal string per component per row examined, which at
-    /// 4096 dimensions over a large partition would cost far more than the scan.
-    /// Moving the already-decoded vector in is free.
-    hits: Vec<(f64, Item, Vec<f32>)>,
-}
-
-impl TopK {
-    fn new(k: usize, function: DistanceFunction) -> Self {
-        Self {
-            k,
-            function,
-            hits: Vec::with_capacity(k.saturating_add(1)),
-        }
-    }
-
-    /// True when `a` should rank ahead of `b`.
-    fn ranks_before(&self, a: f64, b: f64) -> bool {
-        self.function.ranks_before(a, b)
-    }
-
-    fn offer(&mut self, candidate_score: f64, item: Item, components: Vec<f32>) {
-        if self.hits.len() < self.k {
-            let pos = self
-                .hits
-                .iter()
-                .position(|(s, _, _)| self.ranks_before(candidate_score, *s))
-                .unwrap_or(self.hits.len());
-            self.hits.insert(pos, (candidate_score, item, components));
-            return;
-        }
-        if self.k == 0 {
-            return;
-        }
-        let worst = self.hits[self.k - 1].0;
-        if !self.ranks_before(candidate_score, worst) {
-            return;
-        }
-        let pos = self
-            .hits
-            .iter()
-            .position(|(s, _, _)| self.ranks_before(candidate_score, *s))
-            .unwrap_or(self.k - 1);
-        self.hits.insert(pos, (candidate_score, item, components));
-        self.hits.truncate(self.k);
-    }
 }
 
 impl VectorSearchEngine for SqliteEngine {
@@ -248,7 +115,7 @@ impl VectorSearchEngine for SqliteEngine {
             let vec_table = vector_table_name(&table_id, &index_id);
             // `nrm` is deliberately not selected. The stored norm is an f32 and cannot
             // be trusted for either the zero test or the cosine denominator, so the
-            // scorer recomputes both sides in f64 from the vector it already decoded.
+            // scorer recomputes both sides from the vector it already decoded.
             // The column stays because dropping it would need a data migration for
             // no benefit; see the reasoning on `create_vector_data_table`.
             let sql = format!("SELECT vec, item_data FROM {vec_table} WHERE part = ?");
@@ -291,14 +158,14 @@ impl VectorSearchEngine for SqliteEngine {
                 }
 
                 let candidate_score = score(function, &query_vector, &candidate);
-                top.offer(candidate_score, item, candidate);
+                top.offer(candidate_score, (item, candidate));
             }
 
             Ok(VectorSearchOutput {
                 hits: top
-                    .hits
+                    .into_hits()
                     .into_iter()
-                    .map(|(score, mut item, components)| {
+                    .map(|(score, (mut item, components))| {
                         // Reinstated from the stored `f32`s rather than from a
                         // second copy in the payload, so what comes back is the
                         // narrowed value that was actually indexed. The engine drops
@@ -321,10 +188,6 @@ impl VectorSearchEngine for SqliteEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn item() -> Item {
-        Item::new()
-    }
 
     #[test]
     fn cosine_of_identical_vectors_is_zero() {
@@ -360,7 +223,7 @@ mod tests {
                 s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 v.push(((s >> 33) as f32 / u32::MAX as f32) - 0.5);
             }
-            if norm_f64(&v) == 0.0 {
+            if extenddb_storage::vector_score::norm(&v) == 0.0 {
                 continue;
             }
             let d = score(DistanceFunction::Cosine, &v, &v);
@@ -379,12 +242,12 @@ mod tests {
     /// so a caller cannot understate them, and the clamp is exercised by the self-match
     /// property above instead.
     ///
-    /// These are the magnitudes at which single-precision accumulation broke, measured
-    /// before the widening: `1e19` against `-1e19` gave `inf` under Euclidean, because
-    /// the difference is doubled before squaring; `2e19` gave `inf` under dot product;
-    /// and `3.4e38` gave `NaN` under cosine, dividing two overflowed values. Each
-    /// reached a client as `"Score": null` on a 200 response, because that is how
-    /// `serde_json` renders a non-finite double.
+    /// These are the magnitudes at which single-precision accumulation overflows:
+    /// `1e19` against `-1e19` gives `inf` under Euclidean, because the difference is
+    /// doubled before squaring; `2e19` gives `inf` under dot product; and `3.4e38` gives
+    /// `NaN` under cosine, dividing two overflowed values. Unbounded, each reached a
+    /// client as `"Score": null` on a 200 response, because that is how `serde_json`
+    /// renders a non-finite double.
     ///
     /// The JSON rendering is asserted rather than only `is_finite`, because null is what
     /// the client actually saw and it is what a regression would reintroduce.
@@ -419,19 +282,6 @@ mod tests {
                 "{function:?} produced a score that serialises as null: {s}"
             );
         }
-
-        // The other end: components small enough that their f32 squares underflow must
-        // NOT read as a zero vector, or the guard fires and every row scores 1.0.
-        let tiny = [1e-30f32, 0.0, 0.0, 0.0];
-        assert!(
-            score(DistanceFunction::Cosine, &tiny, &[1.0, 0.0, 0.0, 0.0]) < 1e-9,
-            "a tiny vector parallel to the candidate is a near-zero distance, not the \
-             zero-vector answer"
-        );
-        assert!(
-            (score(DistanceFunction::Cosine, &tiny, &[0.0, 1.0, 0.0, 0.0]) - 1.0).abs() < 1e-9,
-            "and orthogonal to it is exactly 1.0, by the metric rather than by the guard"
-        );
     }
 
     #[test]
@@ -463,56 +313,6 @@ mod tests {
         let b = [-2.0f32, 0.0];
         let s = score(DistanceFunction::DotProduct, &a, &b);
         assert!((s + 2.0).abs() < 1e-6, "expected -2.0, got {s}");
-    }
-
-    /// The direction of "better" is not uniform, so top-k must consult the
-    /// distance function. A single ordering would silently return the *worst*
-    /// matches for dot product.
-    #[test]
-    fn top_k_orders_distances_ascending_and_similarities_descending() {
-        let mut cosine = TopK::new(2, DistanceFunction::Cosine);
-        for s in [0.9, 0.1, 0.5] {
-            cosine.offer(s, item(), vec![]);
-        }
-        assert_eq!(
-            cosine.hits.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
-            vec![0.1, 0.5]
-        );
-
-        let mut dot = TopK::new(2, DistanceFunction::DotProduct);
-        for s in [0.9, 0.1, 0.5] {
-            dot.offer(s, item(), vec![]);
-        }
-        assert_eq!(
-            dot.hits.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
-            vec![0.9, 0.5]
-        );
-    }
-
-    /// Each retained hit must keep its *own* vector. The components are inserted at
-    /// a computed position alongside the score, so an off-by-one there would return
-    /// a neighbour's vector against this item's attributes: wrong data, no error.
-    #[test]
-    fn a_retained_hit_keeps_its_own_vector() {
-        let mut t = TopK::new(3, DistanceFunction::Cosine);
-        // Offered worst-first so every insert lands at the front and the pairing is
-        // exercised rather than incidentally correct.
-        for (score, tag) in [(0.9f64, 9.0f32), (0.5, 5.0), (0.1, 1.0)] {
-            t.offer(score, item(), vec![tag]);
-        }
-        let paired: Vec<(f64, f32)> = t
-            .hits
-            .iter()
-            .map(|(s, _, components)| (*s, components[0]))
-            .collect();
-        assert_eq!(paired, vec![(0.1, 1.0), (0.5, 5.0), (0.9, 9.0)]);
-    }
-
-    #[test]
-    fn top_k_of_zero_returns_nothing_rather_than_panicking() {
-        let mut t = TopK::new(0, DistanceFunction::Cosine);
-        t.offer(0.5, item(), vec![]);
-        assert!(t.hits.is_empty());
     }
 
     #[test]

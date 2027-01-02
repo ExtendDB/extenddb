@@ -136,7 +136,7 @@ impl CassandraEngine {
             .await
             .map_err(|e| {
                 tracing::error!("write_ledger_entry: {e}");
-                StorageError::Internal("Database error".to_owned())
+                StorageError::Internal(format!("write_ledger_entry: {e}"))
             })?;
 
         let body = result.response_body().map_err(|e| {

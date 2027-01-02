@@ -46,12 +46,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use extenddb_storage::error::StorageError;
 
 /// How far ahead of the writer's clock a stored version may be before the
-/// write logs a warning: one second, in microseconds.
+/// write logs a warning: one second, in microseconds. A claimed delete also
+/// caps its wait for the coordinator's clock at this bound
+/// (`ClaimedRowTimes::wait_for_coordinator` in `delete_item.rs`).
 pub const AHEAD_WARNING_MICROS: i64 = 1_000_000;
 
 /// Microseconds since the Unix epoch, the domain of Cassandra write timestamps.
 pub fn now_micros() -> i64 {
-    chrono::Utc::now().timestamp_micros()
+    chrono::Utc::now().timestamp_micros() - super::write_batches::fault::host_clock_offset()
 }
 
 /// The version a write stores for a row whose current version is `previous`
@@ -86,16 +88,22 @@ fn version_exhausted() -> StorageError {
     StorageError::Internal("the item's version has reached the largest bigint".to_owned())
 }
 
+/// Whether a warning last logged at the time `last` holds may be logged again
+/// at `now`, in microseconds: at most once a minute, by one of the callers
+/// that race. A `last` that starts at `i64::MIN` lets the first call log.
+pub(crate) fn once_a_minute(last: &AtomicI64, now: i64) -> bool {
+    let seen = last.load(Ordering::Relaxed);
+    now.saturating_sub(seen) >= 60_000_000
+        && last
+            .compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Log that a row's version is ahead of this host's clock, at most once a
 /// minute.
 fn warn_version_ahead(next: i64, now: i64) {
     static LAST_WARNED: AtomicI64 = AtomicI64::new(i64::MIN);
-    let last = LAST_WARNED.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 60_000_000
-        || LAST_WARNED
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    if !once_a_minute(&LAST_WARNED, now) {
         return;
     }
     tracing::warn!(
@@ -113,6 +121,13 @@ pub const CLOCK_VERSION_FLOOR: i64 = 1_000_000_000_000_000;
 
 /// The write timestamp of the index tombstones that a delete of a row whose
 /// version was read as `previous` writes. The delete takes it before its fence.
+///
+/// An unclaimed DeleteItem of a row this scheme wrote stamps its tombstones at `previous`
+/// itself (`delete_effects::run_unclaimed_delete`), which removes the same
+/// rows, since a tombstone wins a tie, and stays below a writer that took the
+/// row after a hold expired and stored `previous + 1`. The transactional
+/// Delete and its recovery, and every delete of a row with a null or counter
+/// version, take this stamp.
 ///
 /// Every index row of a row this scheme wrote carries a stamp no greater than
 /// `previous`, so `previous + 1` removes all of them whenever the delete runs.
