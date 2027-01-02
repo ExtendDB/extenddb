@@ -72,7 +72,7 @@ fn value_refusals_get_the_prefix_unless_a_value_is_unreadable() {
         "One or more parameter values were invalid: An string set  may not be empty",
         "One or more parameter values were invalid: An number set  may not be empty",
         "One or more parameter values were invalid: Binary sets should not be empty",
-        "One or more parameter values were invalid: Input collection [a, a] contains duplicates.",
+        r#"One or more parameter values were invalid: Input collection ["a", "a"] contains duplicates."#,
     ] {
         let body = json!({"Item": {"pk": {"S": "k"}}});
         assert_eq!(answer(&body, text), prefixed(text));
@@ -87,6 +87,9 @@ fn a_null_set_member_and_other_refusals_stay_bare() {
         "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes",
         "ExpressionAttributeValues contains invalid value: Supplied AttributeValue is empty, must contain exactly one of the supported datatypes for key :a",
         "1 validation error detected: x",
+        // The members as sent: a `BS` with a member that only the second
+        // reading decodes (measured 2026-11-22 and 2027-01-02).
+        "One or more parameter values were invalid: Input collection [//Q=, YQ==, //Q=]of type BS contains duplicates.",
     ] {
         assert_eq!(answer(&body, text), text);
     }

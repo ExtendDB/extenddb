@@ -30,8 +30,8 @@ Dual-target: runs against the service and against extenddb. Where extenddb
 gives another text than the service, the row names both, the issue that
 tracks the difference, and asserts the one for the target: the ``Segment``
 and ``TotalSegments`` range texts and a ``Limit`` outside int32 (#563), the
-duplicate set text (#1360), the value named among several faulty values
-(#1013), and the Segment pairing text.
+value named among several faulty values (#1013), and the Segment pairing
+text.
 
 Run:
   EXTENDDB_TEST_ENDPOINT=https://localhost:18443 \\
@@ -521,11 +521,9 @@ ORDER_ROWS = [
     ("empty name ahead of N bob",
      {"ExpressionAttributeValues": {":n": NB}, "ExpressionAttributeNames": {"#a": ""}},
      "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a", None),
-    # extenddb lists the members in the duplicates text (#1360).
     ("duplicate NS member ahead of Select",
      {"Select": "NOPE", "FilterExpression": "a = :d", "ExpressionAttributeValues": {":d": {"NS": ["1", "1"]}}},
-     "One or more parameter values were invalid: Input collection contains duplicates.",
-     "One or more parameter values were invalid: Input collection [1, 1] contains duplicates."),
+     "One or more parameter values were invalid: Input collection contains duplicates.", None),
     ("empty NS ahead of Select",
      {"Select": "NOPE", "ExpressionAttributeValues": {":d": {"NS": []}}},
      "One or more parameter values were invalid: An number set  may not be empty", None),

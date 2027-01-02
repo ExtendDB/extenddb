@@ -516,13 +516,11 @@ fn names_sets_and_unreadable_values_are_reported_in_the_measured_order() {
                    "ExpressionAttributeValues": {":d": {"NS": ["1", "1"]}}}),
             "ExpressionAttributeNames contains invalid key: Syntax error; key: \"a\"",
         ),
-        // The service answers `One or more parameter values were invalid:
-        // Input collection contains duplicates.` for an NS (#1360).
         (
             "duplicate NS member ahead of Select",
             json!({"TableName": "t", "Select": "NOPE", "FilterExpression": "a = :d",
                    "ExpressionAttributeValues": {":d": {"NS": ["1", "1"]}}}),
-            "One or more parameter values were invalid: Input collection [1, 1] contains duplicates.",
+            "One or more parameter values were invalid: Input collection contains duplicates.",
         ),
         (
             "empty NS ahead of Select",

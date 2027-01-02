@@ -21,9 +21,12 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::{EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE};
+use extenddb_core::types::{EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, is_listed_duplicates};
 use extenddb_core::value_faults::{NULL_VALUE, fault, first_keyed_fault, holds_unreadable_value};
 use serde_json::Value;
+
+/// The start of the text of a set with duplicates.
+const DUPLICATES: &str = "One or more parameter values were invalid: Input collection";
 
 /// The starts of the value refusals that get the prefix.
 const VALUE_REFUSALS: [&str; 5] = [
@@ -31,7 +34,7 @@ const VALUE_REFUSALS: [&str; 5] = [
     "One or more parameter values were invalid: An string set  may not be empty",
     "One or more parameter values were invalid: An number set  may not be empty",
     "One or more parameter values were invalid: Binary sets should not be empty",
-    "One or more parameter values were invalid: Input collection",
+    DUPLICATES,
 ];
 
 /// The start of the empty name refusal.
@@ -132,11 +135,18 @@ impl WriteReadPrefix {
         let value_refusal = VALUE_REFUSALS.iter().any(|start| msg.starts_with(start));
         let name_refusal = msg.starts_with(EMPTY_NAME);
         if !self.later_pass {
-            return DynamoDbError::ValidationException(if value_refusal || name_refusal {
-                format!("1 validation error detected: {msg}")
-            } else {
-                msg
-            });
+            // The text of a set with duplicates that lists the members as
+            // sent, which a `BS` with a member that only the second reading
+            // decodes gets, goes out without the prefix (measured 2026-11-22
+            // and 2027-01-02).
+            let as_sent = msg.starts_with(DUPLICATES) && !is_listed_duplicates(&msg);
+            return DynamoDbError::ValidationException(
+                if (value_refusal || name_refusal) && !as_sent {
+                    format!("1 validation error detected: {msg}")
+                } else {
+                    msg
+                },
+            );
         }
         let value_fault = value_refusal
             || name_refusal

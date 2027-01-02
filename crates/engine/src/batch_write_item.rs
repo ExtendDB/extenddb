@@ -801,6 +801,8 @@ mod padding_tests;
 #[cfg(test)]
 pub(crate) mod scripted;
 #[cfg(test)]
+mod set_duplicates_tests;
+#[cfg(test)]
 mod write_batch_deferral_tests;
 #[cfg(test)]
 mod write_batch_tests;

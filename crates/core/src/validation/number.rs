@@ -26,7 +26,10 @@ pub const NOT_A_NUMBER: &str = "The parameter cannot be converted to a numeric v
 /// 2026-11-06 on a statement parameter (`{"NS": ["1", "1.0"]}`, `{"NS":
 /// ["1", "1"]}`, and inside a map and a list), and 2026-11-24 on a `Query`
 /// `ExpressionAttributeValues` entry beside a second type descriptor, as
-/// `ExpressionAttributeValues contains invalid value: ... for key :z`.
+/// `ExpressionAttributeValues contains invalid value: ... for key :z`. Other
+/// requests, `BatchWriteItem` among them, give it after `One or more
+/// parameter values were invalid: ` and with a period (measured 2026-11-22
+/// and 2027-01-02).
 pub const NUMBER_SET_DUPLICATES: &str = "Input collection contains duplicates";
 
 /// Whether two members of a number set have one value: `1` and `1.0` do.

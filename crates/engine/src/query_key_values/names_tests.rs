@@ -3,6 +3,7 @@
 //! Tests for the place of the `ExpressionAttributeNames` checks among the
 //! request-time `Query` checks.
 
+use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use serde_json::{Map, Value, json};
 
 use super::tests::{
@@ -409,8 +410,8 @@ fn empty_names_without_a_null_keep_the_plain_check() {
 #[test]
 fn a_null_name_visits_the_readable_values_in_the_order_of_the_service_map() {
     let bob = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :b");
-    let ns_dup = format!("{INVALID_VALUE}{} for key :a", super::NUMBER_SET_DUPLICATES);
-    let ns_dup_b = format!("{INVALID_VALUE}{} for key :b", super::NUMBER_SET_DUPLICATES);
+    let ns_dup = format!("{INVALID_VALUE}{NUMBER_SET_DUPLICATES} for key :a");
+    let ns_dup_b = format!("{INVALID_VALUE}{NUMBER_SET_DUPLICATES} for key :b");
     let rows = [
         (
             json!({":a": {"N": "bob"}, ":b": {"NS": ["1", "1"]}}),
