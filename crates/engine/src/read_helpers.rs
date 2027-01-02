@@ -14,10 +14,11 @@ use extenddb_core::expression::{
     Expr, ExpressionMaps, PathElement, Projection, evaluate_condition, validate_unused_attributes,
 };
 use extenddb_core::types::{
-    IndexInfo, Item, KeySchemaElement, Select, extract_key, item_size_bytes,
+    IndexInfo, Item, KeySchemaElement, Select, VectorIndexKeyInfo, extract_key, item_size_bytes,
 };
 use extenddb_storage::{BoxedFuture, ReadRow, ReadRowsResult};
 
+use crate::capacity_helpers::billed_item_bytes;
 use crate::create_table::storage_err_to_dynamo;
 use crate::index_helpers::apply_index_projection;
 
@@ -107,14 +108,18 @@ pub struct PostRead<'a> {
     pub key_at_budget: bool,
     pub index_proj: Option<&'a IndexInfo>,
     pub base_key_schema: &'a [KeySchemaElement],
+    /// The table's vector indexes on a read of the table, none on an index
+    /// read: they size the billed bytes (see [`billed_item_bytes`]).
+    pub vector_indexes: &'a [VectorIndexKeyInfo],
 }
 
 /// A page of a Query or Scan, plus the bytes that were evaluated to build it
-/// (the basis for `ConsumedCapacity`).
+/// and the bytes they are billed by (the basis for `ConsumedCapacity`).
 #[derive(Debug)]
 pub struct PageReadResult {
     pub post: PostReadResult,
     pub evaluated_bytes: usize,
+    pub billed_bytes: usize,
 }
 
 /// Applies `FilterExpression`, `ProjectionExpression`, `Select`, and the page
@@ -126,6 +131,7 @@ struct PostReadAccumulator<'a> {
     scanned_count: i64,
     filtered_count: i64,
     evaluated_bytes: usize,
+    billed_bytes: usize,
     result_items: Vec<Item>,
     last_processed_key: Option<Item>,
 }
@@ -138,6 +144,7 @@ impl<'a> PostReadAccumulator<'a> {
             scanned_count: 0,
             filtered_count: 0,
             evaluated_bytes: 0,
+            billed_bytes: 0,
             result_items: Vec::new(),
             last_processed_key: None,
         }
@@ -150,7 +157,9 @@ impl<'a> PostReadAccumulator<'a> {
     /// ends at the budget, with `Count` 0 and a `LastEvaluatedKey`, as the
     /// service does.
     fn push(&mut self, item: &Item) -> Result<(), DynamoDbError> {
-        self.evaluated_bytes += item_size_bytes(item);
+        let item_bytes = item_size_bytes(item);
+        self.evaluated_bytes += item_bytes;
+        self.billed_bytes += billed_item_bytes(item, item_bytes, self.post.vector_indexes);
         self.scanned_count += 1;
         self.last_processed_key = Some(extract_key(item, self.post.lek_key_schema));
 
@@ -219,6 +228,7 @@ impl<'a> PostReadAccumulator<'a> {
                 last_evaluated_key: if more { self.last_processed_key } else { None },
             },
             evaluated_bytes: self.evaluated_bytes,
+            billed_bytes: self.billed_bytes,
         }
     }
 }

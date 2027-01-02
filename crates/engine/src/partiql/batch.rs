@@ -536,7 +536,13 @@ async fn failed_write_units(
         .await
         .map_err(storage_err_to_dynamo)?;
     Ok(capacity_helpers::write_capacity_units(
-        stored.as_ref().map_or(0, item_size_bytes),
+        stored.as_ref().map_or(0, |item| {
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            )
+        }),
     ))
 }
 

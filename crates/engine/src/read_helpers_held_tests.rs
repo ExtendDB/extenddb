@@ -70,6 +70,7 @@ fn run(rows: &[ReadRow], limit: Option<i64>, select: Option<&Select>) -> PageRea
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -157,6 +158,7 @@ fn a_run_of_held_keys_under_a_limit_takes_few_fetches() {
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     let fetches = std::cell::Cell::new(0);
     let page = tokio::runtime::Builder::new_current_thread()

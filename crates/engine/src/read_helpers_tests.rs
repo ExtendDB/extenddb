@@ -98,6 +98,7 @@ fn run(
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     block_on(read_page(limit, start, &post, |cursor, count| {
         store.fetch(cursor, count)
@@ -175,6 +176,7 @@ fn the_item_that_crosses_the_budget_last_in_the_range_gives_a_key_to_a_scan_only
             key_at_budget: scan,
             index_proj: None,
             base_key_schema: &schema,
+            vector_indexes: &[],
         };
         let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
         assert_eq!(page.post.count, 4);
@@ -249,6 +251,7 @@ fn a_page_whose_items_all_fail_the_filter_ends_at_the_budget_with_a_key() {
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
     assert_eq!(page.post.count, 0);
@@ -337,6 +340,7 @@ fn count_select_reports_matches_without_items() {
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
     assert!(page.post.items.is_none());
@@ -360,6 +364,7 @@ where
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     block_on(read_page(None, None, &post, fetch))
 }
@@ -406,6 +411,7 @@ fn over_returning_backend_cannot_exceed_limit() {
         key_at_budget: false,
         index_proj: None,
         base_key_schema: &schema,
+        vector_indexes: &[],
     };
     let page = block_on(read_page(Some(3), None, &post, |_, _| {
         let page = items(10, 10);

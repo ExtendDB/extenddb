@@ -28,7 +28,7 @@ use extenddb_storage::ReadOptions;
 use super::SingleRequest;
 use super::expr_bridge::ExprBridge;
 use super::index_read;
-use crate::capacity_helpers::read_capacity_units;
+use crate::capacity_helpers::{billed_item_bytes, read_capacity_units};
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{
     build_expression_maps, parse_condition_checked, prefix_expression_error,
@@ -140,7 +140,9 @@ impl BaseTableJoin {
                 .await
                 .map_err(storage_err_to_dynamo)?;
             table_units += read_capacity_units(
-                base.as_ref().map_or(0, item_size_bytes),
+                base.as_ref().map_or(0, |item| {
+                    billed_item_bytes(item, item_size_bytes(item), &key_info.vector_indexes)
+                }),
                 strongly_consistent,
             );
             // An item deleted since its index row was read is served from the
