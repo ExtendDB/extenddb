@@ -723,6 +723,7 @@ impl PostgresEngine {
                     .map(serde_json::from_value::<StreamSpecification>)
                     .transpose()
                     .map_err(|e| StorageError::Internal(format!("stream specification: {e}")))?,
+                table_creation_date_time: None,
             },
             gsi_ids,
         ))

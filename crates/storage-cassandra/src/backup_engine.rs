@@ -766,6 +766,7 @@ impl CassandraEngine {
             vector_index_names: Vec::new(),
             time_to_live: Some(time_to_live),
             stream_specification: table.stream_specification.clone(),
+            table_creation_date_time: None,
         })
     }
 

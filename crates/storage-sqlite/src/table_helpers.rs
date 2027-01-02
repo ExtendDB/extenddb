@@ -326,9 +326,8 @@ impl SqliteEngine {
             now,
         );
 
-        let creation_epoch = parse_timestamp(&row.creation_date_time)
-            .map(|dt| dt.unix_timestamp() as f64)
-            .unwrap_or(0.0);
+        let creation_epoch =
+            crate::sqlite_util::table_creation_epoch_seconds(&row.creation_date_time);
 
         let billing_mode_summary = billing_mode_summary(
             row.billing_mode == "PAY_PER_REQUEST",

@@ -4462,6 +4462,7 @@ fn definition(billing: &str) -> BackupTableDefinition {
         vector_index_names: Vec::new(),
         time_to_live: None,
         stream_specification: None,
+        table_creation_date_time: None,
     }
 }
 

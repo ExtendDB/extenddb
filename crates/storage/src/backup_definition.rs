@@ -202,6 +202,21 @@ pub struct BackupTableDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub stream_specification: Option<StreamSpecification>,
+    /// The source table's creation time at `CreateBackup`, as the backend
+    /// stores it for the table (for `extenddb-storage-sqlite`, the text of
+    /// `tables.creation_date_time`). `DescribeBackup` converts it as
+    /// `DescribeTable` converts the table's own, and reports it as
+    /// `SourceTableDetails.TableCreationDateTime`, also after the table is
+    /// deleted. For `DescribeBackup` only. Written by
+    /// `extenddb-storage-sqlite`, whose backup row has no column for it;
+    /// absent in definitions written before this field and in the other
+    /// backends', which keep the time elsewhere.
+    #[serde(
+        rename = "TableCreationDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub table_creation_date_time: Option<String>,
 }
 
 impl BackupTableDefinition {
@@ -670,6 +685,7 @@ pub fn restore_input_from_manifest(
         vector_index_names: Vec::new(),
         time_to_live: None,
         stream_specification: None,
+        table_creation_date_time: None,
     };
     definition.apply_to(&mut input, overrides);
     input.vector_indexes = source.vector_indexes.clone().filter(|v| !v.is_empty());
@@ -741,6 +757,7 @@ mod tests {
             vector_index_names: Vec::new(),
             time_to_live: None,
             stream_specification: None,
+            table_creation_date_time: None,
         }
     }
 
@@ -1339,6 +1356,7 @@ mod tests {
                                             vector_index_names: Vec::new(),
                                             time_to_live: extras.then(|| ttl.clone()),
                                             stream_specification: extras.then(|| stream.clone()),
+                                            table_creation_date_time: None,
                                         });
                                         sources.push(source);
                                     }
