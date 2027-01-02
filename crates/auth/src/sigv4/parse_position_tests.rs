@@ -601,6 +601,21 @@ fn algorithm_separators_and_key_id_form() {
             true,
             Some("Unsupported AWS 'algorithm': 'AWS4-X'. "),
         ),
+        // Measured 2026-12-31 on DescribeTable and ListTables (#3136).
+        (
+            "AWS4-X,y Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-target, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'NHC1SeHZxTDQVzmKzl/+VSxLNU/5sp+ueq462e1B79Y='.",
+            ),
+        ),
+        (
+            "AWS4-X,y Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000, SignedHeaders=host;x-amz-target",
+            false,
+            Some(
+                "Invalid key=value pair (missing equal-sign) in Authorization header (hashed with SHA-256 and encoded with Base64): 'JEkl06A7BaInWuNxY/Y+NRiFYyrY1qCWnuXuuyGvNgg='.",
+            ),
+        ),
         (
             "AWS4-HMAC-SHA256\u{a0}garbage, Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/dynamodb/aws4_request, Signature=0000000000000000000000000000000000000000000000000000000000000000",
             false,
