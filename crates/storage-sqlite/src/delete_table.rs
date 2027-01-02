@@ -298,10 +298,10 @@ mod tests {
         );
     }
 
-    /// A CREATING table keeps the existing answer: the new sentence is for
-    /// DELETING only.
+    /// A CREATING table that is not a restore target is refused as being
+    /// created, from the read that refuses it.
     #[tokio::test]
-    async fn update_table_on_a_creating_table_keeps_table_not_active() {
+    async fn update_table_on_a_creating_table_is_table_being_created() {
         let engine = engine_with_deleting_table().await;
         sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 't'")
             .execute(&engine.pool)
@@ -317,8 +317,8 @@ mod tests {
             .await
             .expect_err("UpdateTable on a CREATING table");
         assert!(
-            matches!(&err, StorageError::TableNotActive(name) if name == "t"),
-            "expected TableNotActive(\"t\"), got {err:?}"
+            matches!(&err, StorageError::TableBeingCreated(name) if name == "t"),
+            "expected TableBeingCreated(\"t\"), got {err:?}"
         );
     }
 
@@ -326,9 +326,9 @@ mod tests {
     /// engine. DELETING is admitted beside ACTIVE in both directions, the way
     /// the service runs its ordinary TTL rules in the window (measured
     /// 2026-10-25), and the write leaves the status alone. A CREATING table
-    /// keeps `TableNotActive` and a missing one `TableNotFound`, ExtendDB's
-    /// current answers: the service answers `ResourceNotFoundException` for a
-    /// CREATING table (measured 2026-11-20).
+    /// keeps `TableNotActive` and a missing one `TableNotFound`; the engine
+    /// turns a CREATING refusal into the service's answer for the table's age
+    /// and kind (#1455).
     #[tokio::test]
     async fn update_ttl_by_table_status() {
         // (status of `t`, table named, the calls' `enabled` in order, the TTL

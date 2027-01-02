@@ -47,6 +47,9 @@ mod m0010_account_metrics;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0012_unique_access_key_ids;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0016_idempotency_token_ttl;
 mod postcheck;
 
 use std::time::Duration;
@@ -234,6 +237,15 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "d127641b8b509a01cb011fe72d2ebd75099d0c7ebd77d405246764397b799bde",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -357,6 +369,19 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
             "the catalog collections have no validator, so a table document carries a \
              table_class_updates field without a schema change",
         ),
+        // Breaking, as every migration is until the old-binary job exists
+        // (CONTRIBUTING.md, step 4). Convergent: the body creates its index
+        // only when it is absent and drops migration 1's TTL index, which
+        // `--reconverge` creates again before it.
+        MigrationId::IdempotencyTokenTtl => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![StoreBody::code(
+                StoreKind::Data,
+                &m0016_idempotency_token_ttl::IdempotencyTokenTtl,
+                m0016_idempotency_token_ttl::SOURCE,
+            )],
+        },
     }
 }
 

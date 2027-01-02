@@ -399,10 +399,13 @@ impl CassandraEngine {
     /// Implements a two-phase commit protocol using Lightweight Transactions (LWT):
     /// 1. PREPARE: Mark all items with transaction ID using LWT
     /// 2. COMMIT/ROLLBACK: Apply or revert changes atomically
+    ///
+    /// `committed` is set once the ledger row is COMMITTING.
     pub(crate) async fn transact_write_items_impl(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
@@ -487,6 +490,7 @@ impl CassandraEngine {
                     &prepared_items,
                     txn_id,
                     started_at,
+                    committed,
                 )
                 .await?;
                 // The (old, new) image of each member: PREPARE's read for the
@@ -1074,10 +1078,12 @@ impl CassandraEngine {
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<(), StorageError> {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        committed.store(true, std::sync::atomic::Ordering::Relaxed);
         // The recovery worker commits a transaction whose ledger row is
         // COMMITTING, so a read that fails from here on has not kept the
         // request from applying.
@@ -2327,7 +2333,8 @@ impl CassandraEngine {
 
     /// Build the stream record statement for one transacted mutation, or `None`
     /// when the table has no stream enabled or the mutation records nothing (a
-    /// delete of a key that was already absent).
+    /// delete of a key that was already absent, or a write that left the item
+    /// as it was).
     ///
     /// Calls the same `stream_util::stream_record_statement` the single-item
     /// write paths call, with the same image pair, so a transacted write records

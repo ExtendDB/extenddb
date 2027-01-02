@@ -39,7 +39,11 @@ pub use backup::{
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+mod serialization_fault;
+pub use backup_requests::{
+    check_create_backup_member_types, check_restore_table_name, refuse_point_in_time_recovery,
+};
+pub use serialization_fault::is_serialization_fault;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -53,7 +57,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
-pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
+pub use expected::{
+    EXISTS_AND_OPERATOR, LIST_WITHOUT_OPERATOR, NO_VALUE_WITH_EXISTS_NULL,
+    NO_VALUE_WITH_EXISTS_TRUE, VALUE_AND_LIST, VALUE_WITH_EXISTS_FALSE, older_form_expected_fault,
+};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,11 +85,14 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
+mod table_constraints;
 pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
 mod pre_dispatch;
+#[cfg(test)]
+mod tag_count_tests;
 #[cfg(test)]
 mod test_context;
 pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
@@ -111,6 +121,11 @@ mod search_vectors_extended;
 mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
+mod single_item;
+pub(crate) use single_item::check_single_item_table_name;
+pub use single_item::{single_item_refusal, single_item_type_fault};
+#[cfg(test)]
+mod single_item_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
@@ -124,18 +139,20 @@ mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
+mod transact_write_members;
 mod ttl;
 mod update_item;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
+mod write_read_prefix;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
 
 pub use batch_get_item::handle_batch_get_item;
 pub use batch_write_item::handle_batch_write_item;
 pub use create_table::handle_create_table;
-pub use create_table::storage_err_to_dynamo;
+pub use create_table::{is_missing_table, storage_err_to_dynamo};
 pub use delete_item::handle_delete_item;
 pub use delete_table::handle_delete_table;
 pub use describe_endpoints::handle_describe_endpoints;
@@ -151,19 +168,23 @@ pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
-    handle_search_vectors, search_vectors_lacks_required_member,
+    handle_search_vectors,
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
+    check_get_records_member_types, get_records_iterator_fault, list_streams_member_error,
+    list_streams_start_arn_in_bounds,
+};
+pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
 };
-pub use streams::{list_streams_member_error, list_streams_start_arn_in_bounds};
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
+pub use transact_write_members::check_transact_write_members;
 pub use ttl::{handle_describe_time_to_live, handle_update_time_to_live};
 pub use update_item::handle_update_item;
 pub use update_table::handle_update_table;
@@ -324,26 +345,6 @@ pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -
     DynamoDbError::InternalServerError("Internal server error".to_owned())
 }
 
-/// The null-member sentence for a `StreamSpecification` object without
-/// `StreamEnabled`, on `CreateTable` and `UpdateTable` alike (measured
-/// 2026-10-24). Checked before the body is deserialised, where the missing
-/// field would otherwise surface as a serialization error; its order against
-/// the other request checks is not measured. A `StreamSpecification` that is
-/// not an object is left to deserialisation, which refuses it as a
-/// `SerializationException`.
-pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<(), DynamoDbError> {
-    if let Some(spec) = body.get("StreamSpecification").filter(|v| v.is_object())
-        && spec
-            .get("StreamEnabled")
-            .is_none_or(serde_json::Value::is_null)
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value null at 'streamSpecification.streamEnabled' failed to satisfy constraint: Member must not be null".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// Map a serde deserialization error to the appropriate `DynamoDB` error type.
 ///
 /// Enum validation errors (produced by custom Deserialize impls) contain
@@ -375,6 +376,47 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T, serde_json::Error> {
     extenddb_core::types::read_request(|| serde_json::from_value(body))
+}
+
+/// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
+/// In a body that holds its `TableName` and its `Item` or `Key`, the service
+/// checks the number of `Expected` entries ahead of the value set of
+/// `ConditionalOperator`. So when the read stops at a `ConditionalOperator`
+/// string outside `[AND, OR]`, the number of entries decides the answer. An
+/// `Expected` that is absent, null, or holds one entry or none gets the
+/// refusal of [`extenddb_core::validation::validate_conditional_operator_usage`]
+/// with the single-item write prefix (measured in us-east-1 on 2026-12-19).
+/// When `TableName`, `Item` or `Key` is absent or null, the service lists that
+/// member beside the value set fault in one message. This read does not give
+/// that message (#2576). Any other error of the read goes to
+/// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
+pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+    items: &[&str],
+) -> Result<T, DynamoDbError> {
+    use serde::Deserialize as _;
+    let operator_fault = body
+        .get("ConditionalOperator")
+        .filter(|operator| operator.is_string())
+        .and_then(|operator| extenddb_core::types::ConditionalOperator::deserialize(operator).err())
+        .map(|e| e.to_string());
+    let entries = match body.get("Expected") {
+        None | Some(serde_json::Value::Null) => Some(0),
+        Some(serde_json::Value::Object(entries)) => Some(entries.len()),
+        Some(_) => None,
+    };
+    let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
+    read_body(body).map_err(|e| {
+        let refusal = entries
+            .filter(|_| operator_fault == Some(e.to_string()))
+            .and_then(|n| {
+                extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
+            });
+        refusal.map_or_else(
+            || prefix.apply(deserialize_error(e)),
+            expression_helpers::single_item_write_prefix,
+        )
+    })
 }
 
 /// The `SerializationException` for a deserializer's text. The text of a `B`

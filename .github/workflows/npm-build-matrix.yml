@@ -217,6 +217,16 @@ jobs:
           # among the CI hosts this launcher targets; a static binary must run
           # there unmodified. This gate is what failed silently in 0.1.9.
           file "${BIN_PATH}" | grep -Eq 'static(-pie|ally)' || { echo "::error::binary is not statically linked: $(file "${BIN_PATH}")"; exit 1; }
+          # Docker Hub can answer an error for the image, and docker run then
+          # exits with 125 (#2620). Pull it first, with the waits of
+          # devtools/pull-image; after four failed pulls, docker run makes the
+          # fifth. The script is not called here: this job checks out
+          # inputs.ref, which can be a tag cut before the script.
+          for delay in 15 30 60 120; do
+            docker pull -q amazonlinux:2 && break
+            echo "Pulling amazonlinux:2 failed; retrying in ${delay} seconds"
+            sleep "$delay"
+          done
           docker run --rm -v "$(pwd)/${BIN_PATH}:/extenddb:ro" amazonlinux:2 /extenddb --version
 
       - name: Upload the binary

@@ -71,7 +71,7 @@
 use extenddb_core::arn::{ArnFields, SubResource, fields, parse};
 use extenddb_core::error::DynamoDbError;
 pub(crate) use extenddb_core::validation::table_name_length::MAP_KEYS_ARN;
-use extenddb_core::validation::table_name_length::arn_length_clause;
+use extenddb_core::validation::table_name_length::{ARN_PATTERN_CLAUSE, arn_length_clause};
 
 pub(crate) const PATTERN: &str = "[a-zA-Z0-9_.-]+";
 
@@ -229,9 +229,7 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
         ArnFault::Vendor => "Invalid vendor code",
         ArnFault::Region => "Invalid AWS region",
         ArnFault::Length(clause) => clause,
-        ArnFault::TableSegment => {
-            "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        }
+        ArnFault::TableSegment => ARN_PATTERN_CLAUSE,
         ArnFault::Account => "Invalid subscriber ID",
     }
 }
@@ -375,8 +373,9 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
 /// for `TagResource`; `UntagResource` and `ListTagsOfResource` the same), a
 /// stream ARN with a bad table segment or U+0000 in the label is
 /// `Invalid StreamArn`. An index or backup ARN keeps the shape check's verdict.
-/// `check_tags` checks the request's tag keys and values, which the service
-/// reports before a bad table segment and after a bad stream ARN (measured
+/// `check_tags` checks the request's tag keys and values, a repeated key and
+/// the count of more than 50 keys, which the service reports before a bad
+/// table segment and after a bad stream ARN (measured
 /// 2026-11-20 for `TagResource` and `UntagResource`).
 pub(crate) fn check_tag_resource_arn(
     arn: &str,

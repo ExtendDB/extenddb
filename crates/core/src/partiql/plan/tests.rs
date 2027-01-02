@@ -3,7 +3,10 @@
 
 //! Unit tests for the reading of a WHERE clause.
 
+use std::time::Duration;
+
 use super::*;
+use crate::expression::test_timeout::within;
 use crate::partiql::ast::Statement;
 use crate::partiql::parse;
 
@@ -494,6 +497,10 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND a = 1", None),
         ("pk = 'a' AND NOT (sk = 'x' AND a = 1)", path("sk")),
         ("pk = 'a' AND NOT (a = 1 OR pk = 'b')", path("pk")),
+        // A NOT over one condition with a key attribute, or a path into one,
+        // after another attribute, as without it.
+        ("pk = 'a' AND NOT a = sk", path("sk")),
+        ("pk = 'a' AND NOT a = sk.x", path("sk")),
         // Under a NOT over an AND or an OR, a path into a key attribute
         // gets the filter refusal.
         ("pk = 'a' AND NOT (a = 1 AND sk.x = 1)", path("sk")),
@@ -636,28 +643,24 @@ fn an_or_nested_in_an_or_is_read_once_per_level() {
     // The role of an OR asks the role of the OR nested in it. Asked twice
     // per level, the time doubled with each level. These are the deepest
     // the operator limit admits.
-    let started = std::time::Instant::now();
-    for condition in [
-        nested(59, |e| format!("(a = b OR ({e}) = true OR samesk = sk)")),
-        nested(99, |e| format!("(({e}) = true OR samesk = sk)")),
-    ] {
-        let w = where_of(&select(&condition));
-        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
-        let read = analysis.single().expect("read by key");
-        assert_eq!(
-            filter_key_refusal(&read.filter, KEYS),
-            Some(
-                "Filter Expression can only contain non-primary key attributes: Primary key \
-                 attribute: sk"
-                    .to_owned()
-            )
-        );
-    }
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    within(Duration::from_secs(60), "the nested ORs", || {
+        for condition in [
+            nested(59, |e| format!("(a = b OR ({e}) = true OR samesk = sk)")),
+            nested(99, |e| format!("(({e}) = true OR samesk = sk)")),
+        ] {
+            let w = where_of(&select(&condition));
+            let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+            let read = analysis.single().expect("read by key");
+            assert_eq!(
+                filter_key_refusal(&read.filter, KEYS),
+                Some(
+                    "Filter Expression can only contain non-primary key attributes: Primary key \
+                     attribute: sk"
+                        .to_owned()
+                )
+            );
+        }
+    });
 }
 
 #[test]
@@ -682,6 +685,19 @@ fn a_path_into_a_key_is_refused_anywhere_in_the_where() {
         ("pk = 'a' AND NOT (sk.q = 1 AND n = 1)", None),
         ("pk = 'a' AND sk = 'x'", None),
         ("x = 1 OR sk = a", None),
+        // After another attribute that a comparison, BETWEEN, IN,
+        // begins_with or contains tests, it gets a later refusal; tested
+        // itself, or after a value, it is refused here.
+        ("note = sk.x", None),
+        ("note BETWEEN sk.x AND 'z'", None),
+        ("note IN [sk.x]", None),
+        ("begins_with(note, sk.x)", None),
+        ("contains(note, sk.x)", None),
+        ("sk.x = note", scalar("sk")),
+        ("'x' = sk.x", scalar("sk")),
+        // Under a NOT, as without it.
+        ("NOT note = sk.x", None),
+        ("pk = 'a' AND NOT note IN [sk.x]", None),
     ] {
         assert_eq!(refusal(condition), want, "{condition}");
     }

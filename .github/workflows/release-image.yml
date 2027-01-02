@@ -352,6 +352,8 @@ jobs:
             runner: ubuntu-24.04-arm      # native arm64, no qemu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60          # a hung Rust build must not burn the 6h default
+    env:
+      TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
     steps:
       - name: Check out the tagged commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -384,6 +386,37 @@ jobs:
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+
+      - name: Pull the base images
+        # ECR Public allows 1 unauthenticated pull per second, and BuildKit
+        # fails the build at the first "toomanyrequests: Rate exceeded" from
+        # a base image pull (#2610). This step pulls each digest-pinned FROM
+        # image into the builder, with retries. The tar output makes BuildKit
+        # fetch the layers, and /dev/null discards the files. The build step
+        # then reads the base images from the builder's cache and sends no
+        # registry request for them. The image is still the output of the
+        # one build below, and no cache comes from outside the job.
+        env:
+          DOCKERFILE: ${{ needs.gate.outputs.dockerfile }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          pull() {
+            printf 'FROM %s\n' "$1" \
+              | docker buildx build --platform "$PLATFORM" --output type=tar,dest=/dev/null -
+          }
+          # The digest-pinned image of each FROM line.
+          BASES=$(awk 'toupper($1) == "FROM" {
+                         for (i = 2; i <= NF; i++) if ($i ~ /@sha256:/) print $i
+                       }' "$DOCKERFILE" | sort -u)
+          for base in $BASES; do
+            for delay in 15 30 60 120; do
+              pull "$base" && continue 2
+              echo "Pulling ${base} failed; retrying in ${delay} seconds"
+              sleep "$delay"
+            done
+            pull "$base"
+          done
 
       - name: Build the candidate image for ${{ matrix.platform }}, not pushed
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
@@ -446,6 +479,20 @@ jobs:
             | gzip > "image-${{ matrix.arch }}.tar.gz"
           ls -lh "image-${{ matrix.arch }}.tar.gz"
 
+      - name: Pull the scanner image
+        # ECR Public allows 1 unauthenticated pull per second, and a pull
+        # from a GitHub-hosted runner can fail with "toomanyrequests: Rate
+        # exceeded" (#2602). This step retries the pull. The two scanner
+        # steps below then find the image locally and do not pull it again.
+        run: |
+          set -euo pipefail
+          for delay in 15 30 60 120; do
+            docker pull -q "$TRIVY_IMAGE" && exit 0
+            echo "Pulling the scanner image failed; retrying in ${delay} seconds"
+            sleep "$delay"
+          done
+          docker pull -q "$TRIVY_IMAGE"
+
       - name: Fail on fixable high or critical vulnerabilities
         # Scans the saved tarball, so the result describes the bytes publish
         # pushes, and the scanner gets no Docker socket. --ignore-unfixed: a
@@ -455,8 +502,6 @@ jobs:
         # That list comes from Cargo's resolution and can name crates the
         # binary does not link, so gating on it could block a release over an
         # unlinked crate. The SBOM lists it; gating on it is a separate decision.
-        env:
-          TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
         run: |
           set -euo pipefail
           docker run --rm \
@@ -478,7 +523,6 @@ jobs:
         # Crates are required only when the tagged commit's Dockerfile builds
         # with cargo-auditable; a tag cut before that has an OS-only SBOM.
         env:
-          TRIVY_IMAGE: public.ecr.aws/aquasecurity/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222
           ARCH: ${{ matrix.arch }}
           DOCKERFILE: ${{ needs.gate.outputs.dockerfile }}
         run: |

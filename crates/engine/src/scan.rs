@@ -107,7 +107,7 @@ pub async fn handle_scan(
     let (filter, filter_maps) =
         if let Some(sf) = input.scan_filter.as_ref().filter(|sf| !sf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(sf, cond_op)?;
+            let (expr, fmaps) = desugar_filter(sf, cond_op, "scanFilter")?;
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
@@ -212,7 +212,6 @@ pub async fn handle_scan(
             .as_ref()
             .is_some_and(|a| !a.is_empty()),
         input.index_name.is_some(),
-        extenddb_core::validation::IS_SCAN,
     )?;
 
     // Validate unused expression attributes
@@ -321,6 +320,14 @@ pub async fn handle_scan(
         }
         None => None,
     };
+
+    // A map or list value over the item size limit follows the table and index
+    // lookups and the Select checks, and comes ahead of the ConsistentRead
+    // check (measured 2026-12-25).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
 
     // ConsistentRead is not supported on GSI scans (tenet 1: fidelity).
     if input.consistent_read == Some(true)
@@ -459,6 +466,7 @@ pub async fn handle_scan(
         maps: &combined_maps,
         lek_key_schema: &lek_key_schema,
         select: input.select.as_ref(),
+        key_at_budget: true,
         index_proj,
         base_key_schema: &key_info.key_schema,
     };

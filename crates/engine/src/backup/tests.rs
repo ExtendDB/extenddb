@@ -43,6 +43,8 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod restore_response;
+mod table_arn_name;
 mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
@@ -151,6 +153,8 @@ pub(crate) struct Fake {
     snapshots: Mutex<HashMap<String, SnapshotFixture>>,
     /// When set, `open_table_snapshot` fails with it (once).
     snapshot_error: Mutex<Option<StorageError>>,
+    /// When set, `describe_table` fails with it (once).
+    pub(crate) describe_error: Mutex<Option<StorageError>>,
     /// Snapshots opened, by table name.
     snapshots_opened: Mutex<Vec<String>>,
     /// What `describe_ttl` answers; disabled when unset.
@@ -3753,6 +3757,9 @@ impl TableEngine for Fake {
             .lock()
             .unwrap()
             .push(input.table_name.clone());
+        if let Some(e) = self.describe_error.lock().unwrap().take() {
+            return Box::pin(async move { Err(e) });
+        }
         let found = self.tables.lock().unwrap().get(&input.table_name).cloned();
         Box::pin(async move {
             found.ok_or_else(|| {
@@ -4356,10 +4363,13 @@ fn described(request: &RestoreRequest) -> TableDescription {
         key_schema: input.key_schema.clone(),
         attribute_definitions: input.attribute_definitions.clone(),
         table_status: TableStatus::Creating,
-        billing_mode_summary: Some(BillingModeSummary {
-            billing_mode: input.billing_mode.unwrap_or(BillingMode::Provisioned),
-            last_update_to_pay_per_request_date_time: Some(1.0),
-        }),
+        // As the backends describe a new table: a summary only when on demand.
+        billing_mode_summary: (input.billing_mode == Some(BillingMode::PayPerRequest)).then_some(
+            BillingModeSummary {
+                billing_mode: BillingMode::PayPerRequest,
+                last_update_to_pay_per_request_date_time: Some(1.0),
+            },
+        ),
         provisioned_throughput: ProvisionedThroughputDescription {
             read_capacity_units: 9,
             write_capacity_units: 9,
@@ -5690,6 +5700,30 @@ async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
     ));
 }
 
+/// A backup of a table whose GSI and LSI each name one attribute as HASH and
+/// RANGE (#1073: an earlier release created such a table) restores on both
+/// paths, because `validate_recorded_table` skips the rule. CreateTable
+/// refuses the same input.
+#[tokio::test]
+async fn a_backup_whose_indexes_name_one_attribute_as_hash_and_range_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema =
+        vec![key("g", KeyType::Hash), key("g", KeyType::Range)];
+    definition.local_secondary_indexes[0].key_schema =
+        vec![key("pk", KeyType::Hash), key("pk", KeyType::Range)];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("g")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m.ends_with("Both the Hash Key and the Range Key element in the KeySchema have the same name")
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the
@@ -6602,7 +6636,7 @@ fn the_response_carries_no_vector_index_status() {
         source_table_arn: source_arn(),
         backup_creation_date_time: CREATED,
     };
-    let out = restore_response(desc, &source, true).unwrap();
+    let out = restore_response(desc, &source).unwrap();
     assert_eq!(
         out["TableDescription"]["VectorIndexes"],
         json!([{
@@ -6631,31 +6665,18 @@ async fn the_response_matches_the_service_shape() {
     let gsi = td["GlobalSecondaryIndexes"][0].as_object().unwrap();
     assert!(!gsi.contains_key("IndexStatus"), "{gsi:?}");
     assert!(gsi.contains_key("IndexName"));
-    assert!(
-        td["BillingModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
-    assert!(
-        td["TableThroughputModeSummary"]
-            .get("LastUpdateToPayPerRequestDateTime")
-            .is_none()
-    );
     assert_eq!(
-        td["TableThroughputModeSummary"]["TableThroughputMode"],
-        "PROVISIONED"
+        td["BillingModeSummary"],
+        json!({ "BillingMode": "PROVISIONED" })
     );
-    // Omitted by the service here; the backend's description carries both.
+    // Omitted by the service here; the backend's description carries them.
+    assert!(td.get("TableThroughputModeSummary").is_none(), "{td}");
     assert!(td.get("DeletionProtectionEnabled").is_none(), "{td}");
     let pt = td["ProvisionedThroughput"].as_object().unwrap();
-    assert!(!pt.contains_key("NumberOfDecreasesToday"), "{pt:?}");
+    assert_eq!(pt["NumberOfDecreasesToday"], 0, "{pt:?}");
     assert_eq!(pt["ReadCapacityUnits"], 9);
     let backend = serde_json::to_value(described(&fake.restores()[0])).unwrap();
     assert_eq!(backend["DeletionProtectionEnabled"], false);
-    assert_eq!(
-        backend["ProvisionedThroughput"]["NumberOfDecreasesToday"],
-        0
-    );
 }
 
 #[tokio::test]
@@ -6900,7 +6921,7 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
 /// limits (`CreateBackup` and `ListBackups` agree with `CreateTable`);
 /// `BackupName` keeps the model's 3 to 255.
 #[tokio::test]
-async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits() {
+async fn name_lengths_are_counted_in_characters_and_plain_table_names_take_the_limits() {
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
     // Two characters, four bytes: too short, and not in the pattern (two
     // clauses, not one).
@@ -6940,11 +6961,15 @@ async fn name_lengths_are_counted_in_characters_and_table_names_take_the_limits(
         create_backup_table_name(&json!({ "TableName": "ab" }), ACCOUNT, REGION, &raised).unwrap(),
         "ab"
     );
+    // The ARN form takes the service's bounds, as the server's ARN gate does.
     let arn_form = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{long}");
-    assert_eq!(
+    let msg = validation_message(
         create_backup_table_name(&json!({ "TableName": arn_form }), ACCOUNT, REGION, &raised)
-            .unwrap(),
-        long
+            .unwrap_err(),
+    );
+    assert!(
+        msg.ends_with("Table name of ARN must have length less than or equal to 255"),
+        "{msg}"
     );
     let fake = fake_with_summaries(vec![]);
     list_backups(
@@ -7083,6 +7108,10 @@ fn create_backup_on_a_missing_or_creating_table_is_table_not_found() {
         StorageError::TableNotFound("Table not found: Music".to_owned()),
         StorageError::TableNotFound("Music".to_owned()),
         StorageError::TableNotActive("Music".to_owned()),
+        // A backend's own not-found.
+        StorageError::Service(DynamoDbError::ResourceNotFoundException(
+            "Requested resource not found: Table: Music not found".to_owned(),
+        )),
     ] {
         let what = format!("{storage:?}");
         let err = create_backup_storage_err_to_dynamo(storage, "Music");
@@ -7341,6 +7370,39 @@ async fn describe_backup_reports_features_of_an_on_demand_table() {
         f["SSEDescription"]["KMSMasterKeyArn"],
         format!("arn:aws:kms:{REGION}:{ACCOUNT}:key/default")
     );
+}
+
+/// A table whose ceilings a switch to PROVISIONED cleared stores
+/// `OnDemandThroughput::UNSET`, and a backup of it records that. `DescribeBackup`
+/// leaves it out of `SourceTableDetails`, from a backend's recorded definition
+/// and from a catalog row's recorded source alike, as a table description
+/// leaves it out.
+#[tokio::test]
+async fn describe_backup_leaves_cleared_ceilings_out() {
+    let mut def = definition("PROVISIONED");
+    def.on_demand_throughput = Some(OnDemandThroughput::UNSET);
+    let from_definition = fake_with_backup("AVAILABLE", source(Some(def)));
+    let from_catalog_row = fake_with_row(BackupStatus::Available);
+    from_catalog_row
+        .rows
+        .lock()
+        .unwrap()
+        .get_mut(&arn(ACCOUNT))
+        .unwrap()
+        .source_table_details_json["on_demand_throughput"] =
+        serde_json::to_value(OnDemandThroughput::UNSET).unwrap();
+    for (case, fake) in [
+        ("recorded definition", from_definition),
+        ("catalog row", from_catalog_row),
+    ] {
+        let v = describe(&fake).await;
+        assert_eq!(v["SourceTableDetails"]["TableName"], "Music", "{case}");
+        assert_eq!(
+            v["SourceTableDetails"].get("OnDemandThroughput"),
+            None,
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -8906,24 +8968,31 @@ async fn restore_checks_the_target_name_after_the_backup_and_before_the_permit()
         );
     }
 
-    // A free name: the check passes and the restore reaches the backend.
-    let runtime = BackupRuntime::new(1);
-    let fake = restorable();
-    restore_table_from_backup(
-        &fake,
-        &runtime,
-        ACCOUNT,
-        REGION,
-        &LimitsConfig::default(),
-        &restore_body(json!({})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        fake.table_reads.lock().unwrap().as_slice(),
-        ["MusicRestored"]
-    );
-    assert_eq!(fake.restores().len(), 1);
+    // A free name: the check passes and the restore reaches the backend, also
+    // when the backend answers its own not-found for the name.
+    let backend_not_found = StorageError::Service(DynamoDbError::ResourceNotFoundException(
+        "Requested resource not found".to_owned(),
+    ));
+    for read_error in [None, Some(backend_not_found)] {
+        let runtime = BackupRuntime::new(1);
+        let fake = restorable();
+        *fake.describe_error.lock().unwrap() = read_error.clone();
+        restore_table_from_backup(
+            &fake,
+            &runtime,
+            ACCOUNT,
+            REGION,
+            &LimitsConfig::default(),
+            &restore_body(json!({})),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{read_error:?}: {e:?}"));
+        assert_eq!(
+            fake.table_reads.lock().unwrap().as_slice(),
+            ["MusicRestored"]
+        );
+        assert_eq!(fake.restores().len(), 1);
+    }
 }
 
 /// A request over `max_concurrent_jobs` waits for a slot up to the runtime's
@@ -12664,21 +12733,36 @@ async fn pass(gate: Option<&tokio::sync::Semaphore>) {
     }
 }
 
-/// The settings the job tests run with: small files, a short heartbeat.
+/// The settings the job tests run with: the configuration's defaults. A job
+/// stops as a lost claim, with no catalog write, when its last confirmed
+/// beat is more than two heartbeat periods old at a check (before each put,
+/// and before each file's load in a restore). With a 50 ms period, a test
+/// whose thread a loaded host holds for more than 100 ms can stop its job
+/// that way (#2707, #2822); with the default 15 s period the rule is at
+/// 30 s, the bound of [`wait_for_jobs`]. The tests of the heartbeat itself
+/// take [`beat_settings`].
 fn job_settings() -> JobSettings {
+    JobSettings::default()
+}
+
+/// [`job_settings`] with a 50 ms heartbeat, for the tests that need beats
+/// within their run: a beat's answer or count, the metric a beat records, a
+/// stopped timer.
+fn beat_settings() -> JobSettings {
     JobSettings {
-        data_file_target_bytes: 64 * 1024 * 1024,
         heartbeat_interval: Duration::from_millis(50),
-        stale_job_after: Duration::from_secs(300),
-        failed_row_retention: Duration::from_secs(7 * 24 * 3600),
+        ..job_settings()
     }
 }
 
-/// A healthy runtime on `mem` with the job settings above and a collector.
+/// A healthy runtime on `mem` with the default job settings and a collector.
 fn job_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
-    runtime_on(mem, store())
-        .with_job_settings(job_settings())
-        .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+    runtime_on(mem, store()).with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+}
+
+/// [`job_runtime`] with [`beat_settings`].
+fn beat_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
+    job_runtime(mem).with_job_settings(beat_settings())
 }
 
 /// CreateBackup of `Music` through `runtime`.
@@ -12822,7 +12906,7 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
     );
     drop(_held);
 
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let details = create_music_backup(&fake, &runtime).await.unwrap();
     assert_eq!(details.backup_status, "CREATING");
     assert_eq!(details.backup_type, "USER");
@@ -12854,7 +12938,7 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
 
     // Three heartbeat periods inside the stream, so the timer beats before
     // the job ends.
-    tokio::time::sleep(3 * job_settings().heartbeat_interval).await;
+    tokio::time::sleep(3 * beat_settings().heartbeat_interval).await;
     gate.add_permits(items.len());
     wait_for_jobs(&runtime).await;
     assert_eq!(runtime.free_slots(), 4, "the job freed its slot");
@@ -13497,7 +13581,7 @@ async fn a_lost_or_stalled_heartbeat_stops_the_job_with_no_put() {
         let fake = Arc::new(Fake::default());
         let gate = closed_gate();
         snapshot_fixture(&fake, &music_table(), songs(3), true, Some(gate));
-        let runtime = job_runtime(&mem);
+        let runtime = beat_runtime(&mem);
         let details = create_music_backup(&fake, &runtime).await.unwrap();
         // The job waits on its stream (the encoder is a blocking task, so
         // the clock runs: a paused clock would not advance behind it); the
@@ -13657,15 +13741,13 @@ async fn a_second_create_over_the_job_bound_is_limit_exceeded() {
         Some(Arc::clone(&gate)),
     );
     mem.insert(STORE_IDENTITY_KEY, &identity_file("store-1", "catalog-1"));
-    let runtime = BackupRuntime::new(1)
-        .with_store(ConfiguredStore::new(
-            store().store_kind,
-            store().store_root,
-            Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
-            None,
-            Ok(store()),
-        ))
-        .with_job_settings(job_settings());
+    let runtime = BackupRuntime::new(1).with_store(ConfiguredStore::new(
+        store().store_kind,
+        store().store_root,
+        Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
+        None,
+        Ok(store()),
+    ));
     create_music_backup(&fake, &runtime).await.unwrap();
     let err = create_music_backup(&fake, &runtime).await.unwrap_err();
     assert!(
@@ -15141,7 +15223,7 @@ fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntim
             )
             .with_manifest_names("bucket".to_owned(), "prefix/".to_owned()),
         )
-        // A 1 s heartbeat, not the 50 ms of `job_settings`: the claim window is
+        // A 1 s heartbeat, not the 50 ms of `beat_settings`: the claim window is
         // two periods, and a spooled job's first claim check comes after its
         // first beat (a resume's is the takeover's return inside the reconciler
         // cycle), the spool entry's open, its fsynced document writes and the
@@ -16022,7 +16104,7 @@ async fn a_download_exhausting_the_retry_bound_fails_the_restore() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, usize::MAX);
     restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
@@ -16359,7 +16441,7 @@ async fn a_lost_heartbeat_stops_the_restore_with_no_catalog_write_and_no_table_a
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -16409,7 +16491,7 @@ async fn a_loss_raised_inside_a_step_is_named_by_the_next_check() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let count_gate = closed_gate();
     *fake.count_gate.lock().unwrap() = Some(Arc::clone(&count_gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17018,8 +17100,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
     // The store unhealthy: the cycle's own check, which runs first, finds
     // the store down.
     mem.set_down(true);
-    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()))
-        .with_job_settings(job_settings());
+    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()));
     let report = cycle_on(&fake, &unhealthy).await;
     assert_eq!(report.restores_skipped_store_unhealthy, ["MusicRestored"]);
     assert_eq!(report.store_healthy, Some(false));
@@ -17079,8 +17160,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
             store_id: "store-2".to_owned(),
             ..store()
         },
-    )
-    .with_job_settings(job_settings());
+    );
     let report = cycle_on(&fake, &other).await;
     assert_eq!(
         report.manifest_restores_failed,
@@ -17335,7 +17415,6 @@ async fn the_reconciler_takes_nothing_over_once_the_shutdown_began() {
             ..store()
         },
     )
-    .with_job_settings(job_settings())
     .with_shutdown(shutdown.clone());
     let report = cycle_on(&fake, &other).await;
     assert!(report.manifest_restores_failed.is_empty(), "{report:?}");
@@ -17613,9 +17692,9 @@ async fn a_slow_registration_does_not_end_the_job_at_its_first_check() {
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.claim_restore_delay.lock().unwrap() = Some(4 * period);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap();
@@ -17651,9 +17730,9 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.registration_heartbeat_age.lock().unwrap() = Some(3.0 * period.as_secs_f64() + 10.0);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17688,7 +17767,7 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         true,
     );
     *fake.heartbeat_answer.lock().unwrap() = HeartbeatAnswer::Lost;
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let err = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap_err();
@@ -17779,7 +17858,7 @@ async fn the_request_stops_waiting_at_the_registration_bound_and_the_task_goes_o
 #[tokio::test]
 async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     // (the target's name, the bulk_load the job is held in, the reason the
     // next check names, the bulk_loads and counts made)
     let cells: [(&str, usize, &str, usize, usize); 3] = [
@@ -17816,7 +17895,7 @@ async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
             &[songs_from(0, 2), songs_from(2, 2)],
             true,
         );
-        let runtime = job_runtime(&mem);
+        let runtime = beat_runtime(&mem);
         let gate = Arc::new(tokio::sync::Semaphore::new(held_in.saturating_sub(1)));
         let count_gate = closed_gate();
         if held_in > 0 {
@@ -18171,7 +18250,7 @@ async fn the_download_retry_bound_is_the_jobs_not_each_files() {
 #[tokio::test(start_paused = true)]
 async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
     seed_manifest_backup(
@@ -18182,7 +18261,7 @@ async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() 
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, 1);
     restore_on(
         &fake,
@@ -18588,12 +18667,6 @@ fn same_length_replacement(original: &[u8], from: usize, n: usize, bytes: usize)
 /// check then fails the file on its sha256, since the load's second read is
 /// hashed again, the restore is FAILED naming the file and the target is
 /// removed.
-///
-/// The job runs at a 1 s heartbeat, not the 50 ms of `job_settings`: the
-/// hashing pass over both files runs before the first load's claim check,
-/// on this test's one runtime thread with the heartbeat's timer, and under
-/// a loaded host it can outlast two 50 ms periods, which ends the job as a
-/// lost claim before any load.
 #[tokio::test]
 async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let mem = Arc::new(MemStore::default());
@@ -18618,10 +18691,7 @@ async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let original = mem.objects.lock().unwrap()[&key].clone();
     let replacement = same_length_replacement(&original, 2, 2500, blob);
     assert_eq!(replacement.len(), original.len());
-    let runtime = job_runtime(&mem).with_job_settings(JobSettings {
-        heartbeat_interval: Duration::from_secs(1),
-        ..job_settings()
-    });
+    let runtime = job_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -18771,7 +18841,7 @@ async fn wait_for_items_seen(fake: &Fake, n: usize) {
 #[tokio::test]
 async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     let per_chunk = restore::load::LOAD_CHUNK_ITEMS;
     let total = 6 * per_chunk;
     let mem = Arc::new(MemStore::default());
@@ -18784,7 +18854,7 @@ async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason
         &[songs_from(0, total)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let item_gate = Arc::new(tokio::sync::Semaphore::new(per_chunk + 1));
     *fake.bulk_load_item_gate.lock().unwrap() = Some(Arc::clone(&item_gate));
     restore_on(
@@ -18882,7 +18952,6 @@ async fn an_unhealthy_or_unchecked_store_with_a_known_identity_skips_the_resume(
             Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
             None,
         ))
-        .with_job_settings(job_settings())
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()));
     *fake.catalog_id_error.lock().unwrap() = true;
     let report = cycle_on(&fake, &checking).await;
@@ -19217,8 +19286,8 @@ async fn a_resumes_first_beat_is_the_takeovers_return() {
         fake.bulk_loads.lock().unwrap().clear();
         mem.gets.lock().unwrap().clear();
         *fake.read_restore_job_delay.lock().unwrap() =
-            Some(job_settings().heartbeat_interval * periods);
-        let runtime = job_runtime(&mem);
+            Some(beat_settings().heartbeat_interval * periods);
+        let runtime = beat_runtime(&mem);
         let report = cycle_on(&fake, &runtime).await;
         assert_eq!(report.manifest_restores_resumed, ["MusicRestored"]);
         wait_for_jobs(&runtime).await;

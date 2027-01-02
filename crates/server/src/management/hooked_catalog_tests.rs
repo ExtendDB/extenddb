@@ -11,8 +11,11 @@
 //!   Cassandra is not measured.
 //! - `before_create`: a hook that runs before the create commits, as a
 //!   request that reads the catalog while the create is in flight.
+//! - `failing_hash_reads`: the password hash reads fail once a switch is
+//!   set, as a store that fails while a request's body arrives.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use extenddb_storage::CatalogStore;
@@ -36,6 +39,7 @@ pub(crate) struct HookedCatalog {
     inner: Arc<SqliteCatalogStore>,
     before_create: Option<BeforeCreate>,
     fail_after_commit: bool,
+    failing_hash_reads: Option<Arc<AtomicBool>>,
 }
 
 impl HookedCatalog {
@@ -45,6 +49,7 @@ impl HookedCatalog {
             inner,
             before_create: None,
             fail_after_commit: true,
+            failing_hash_reads: None,
         })
     }
 
@@ -57,7 +62,30 @@ impl HookedCatalog {
             inner,
             before_create: Some(hook),
             fail_after_commit: false,
+            failing_hash_reads: None,
         })
+    }
+
+    /// A store whose password hash reads fail with `OpError::Internal` while
+    /// `failing` is set.
+    pub(crate) fn failing_hash_reads(
+        inner: Arc<SqliteCatalogStore>,
+        failing: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            before_create: None,
+            fail_after_commit: false,
+            failing_hash_reads: Some(failing),
+        })
+    }
+
+    /// The error of a password hash read, when the switch is set.
+    fn hash_read_error(&self) -> Option<OpError> {
+        let failing = self.failing_hash_reads.as_ref()?;
+        failing
+            .load(Ordering::SeqCst)
+            .then(|| OpError::Internal("injected: the password hash read failed".to_owned()))
     }
 
     /// Run the hook, the real create, and then fail if told to.
@@ -218,9 +246,22 @@ impl AuthorizationStore for HookedCatalog {
 }
 
 impl PasswordHashStore for HookedCatalog {
-    forward! {
-        get_admin_password_hash(a: &str) -> OpResult<Option<String>>;
-        get_user_password_hash(a: &str, b: &str) -> OpResult<Option<String>>;
+    fn get_admin_password_hash(&self, name: &str) -> BoxFuture<'_, OpResult<Option<String>>> {
+        match self.hash_read_error() {
+            Some(error) => Box::pin(async move { Err(error) }),
+            None => self.inner.get_admin_password_hash(name),
+        }
+    }
+
+    fn get_user_password_hash(
+        &self,
+        account_id: &str,
+        user_name: &str,
+    ) -> BoxFuture<'_, OpResult<Option<String>>> {
+        match self.hash_read_error() {
+            Some(error) => Box::pin(async move { Err(error) }),
+            None => self.inner.get_user_password_hash(account_id, user_name),
+        }
     }
 }
 

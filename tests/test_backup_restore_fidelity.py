@@ -386,6 +386,7 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
         assert "NumberOfDecreasesToday" not in resp["TableDescription"]["ProvisionedThroughput"]
+        assert resp["TableDescription"]["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}
         _assert_restore_summary(
             resp["TableDescription"]["RestoreSummary"], backup_arn, source_arn, created_at
         )
@@ -717,7 +718,7 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PROVISIONED",
@@ -725,7 +726,11 @@ def test_restore_override_pay_per_request_to_provisioned(dynamodb_client):
                 "ReadCapacityUnits": 5,
                 "WriteCapacityUnits": 5,
             },
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PROVISIONED"}, resp
+        assert resp["ProvisionedThroughput"]["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -759,11 +764,15 @@ def test_restore_override_provisioned_to_pay_per_request(dynamodb_client):
         wait_for_active(client, source)
 
         backup_arn = _create_backup(client, source)
-        client.restore_table_from_backup(
+        resp = client.restore_table_from_backup(
             TargetTableName=restored,
             BackupArn=backup_arn,
             BillingModeOverride="PAY_PER_REQUEST",
-        )
+        )["TableDescription"]
+        # The response names the target's mode (measured on DynamoDB on
+        # 2026-12-24).
+        assert resp["BillingModeSummary"] == {"BillingMode": "PAY_PER_REQUEST"}, resp
+        assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"], resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
 
         table = client.describe_table(TableName=restored)["Table"]
@@ -1083,13 +1092,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: the restore runs to its end, and the target appears within 30 s
-    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
+    state: no target appears, or the target reaches ACTIVE with every item.
+    A target that stays CREATING or reaches ACTIVE with fewer items fails.
 
-    The server runs each request to its end on a task of its own, so a
-    disconnect after the request was sent does not cancel it. Before the
-    copy was detached, PostgreSQL lost a restore whose client went away
-    mid-copy and SQLite left its target CREATING until restart.
+    DynamoDB does either, measured with this client: the target was CREATING
+    within 1 s and then ACTIVE with every item in 2 of 2 runs on 9 Dec 2026,
+    and appeared in 1 of 6 runs on 20 Dec 2026. A server that runs the
+    request creates the target before it answers, after a wait of up to 30 s
+    for a backup job slot, so the test waits 60 s for the target before it
+    accepts that the server did not run the request.
+
+    Once the server starts a request, it runs it to its end on a task of its
+    own, so a disconnect does not stop it part way. Before the copy was
+    detached, PostgreSQL lost a restore whose client went away mid-copy and
+    SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1109,17 +1125,20 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        assert _table_appears(dynamodb_client, target, timeout=30), (
-            f"the restore into {target} did not appear within 30 s of the disconnect"
+        ran = _table_appears(dynamodb_client, target, timeout=60)
+        if ran:
+            _wait_for_restore(
+                dynamodb_client,
+                target,
+                large_backup["backup_arn"],
+                large_backup["source_arn"],
+                large_backup["created_at"],
+            )
+            assert _count(dynamodb_client, target) == LARGE_ITEMS
+        print(
+            "disconnected restore: "
+            + ("ran, ACTIVE with every item" if ran else "not run, no target in 60 s")
         )
-        _wait_for_restore(
-            dynamodb_client,
-            target,
-            large_backup["backup_arn"],
-            large_backup["source_arn"],
-            large_backup["created_at"],
-        )
-        assert _count(dynamodb_client, target) == LARGE_ITEMS
     finally:
         _cleanup(dynamodb_client, None, target)
 
@@ -1917,12 +1936,19 @@ def test_index_overrides_listing_the_backups_indexes_restore_them(dynamodb_clien
             GlobalSecondaryIndexOverride=gsi_override,
             LocalSecondaryIndexOverride=lsi_override,
         )["TableDescription"]
-        # The CREATING response omits these (measured on DynamoDB for an
-        # on-demand restore; the PROVISIONED case is ExtendDB's contract).
-        assert "ProvisionedThroughput" in resp, resp
-        if on_demand or not _is_real_dynamodb():
-            assert "DeletionProtectionEnabled" not in resp
-            assert "NumberOfDecreasesToday" not in resp["ProvisionedThroughput"]
+        # The CREATING response names the target's mode, and carries
+        # NumberOfDecreasesToday only on a PROVISIONED target (measured on
+        # DynamoDB on 2026-12-24 for both modes).
+        assert "DeletionProtectionEnabled" not in resp
+        mode = "PAY_PER_REQUEST" if on_demand else "PROVISIONED"
+        assert resp["BillingModeSummary"] == {"BillingMode": mode}, resp
+        for pt in [resp["ProvisionedThroughput"]] + [
+            g["ProvisionedThroughput"] for g in resp["GlobalSecondaryIndexes"]
+        ]:
+            if on_demand:
+                assert "NumberOfDecreasesToday" not in pt, resp
+            else:
+                assert pt["NumberOfDecreasesToday"] == 0, resp
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         src = client.describe_table(TableName=source)["Table"]
         got = client.describe_table(TableName=restored)["Table"]

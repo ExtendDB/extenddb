@@ -510,15 +510,13 @@ class TestNestingDepth:
     Each `M` or `L` wrapper counts as one level; scalar leaves do not. The
     cap applies to top-level item attributes (`PutItem`, `BatchWriteItem`,
     `TransactWriteItems.Put`), to attribute values introduced through
-    `UpdateItem.AttributeUpdates`, and to EVERY `ExpressionAttributeValues`
-    entry on the single-item write paths -- including one referenced only by a
-    `ConditionExpression` and never stored. `TransactWriteItems` is the
-    exception: a condition-only value at the same depth is accepted there on
-    every sub-op shape (all measured 2026-08-24, us-east-1).
+    `UpdateItem.AttributeUpdates`, and to a value that an `UpdateExpression`
+    `SET` stores (measured 2026-08-24 and 2026-12-19, us-east-1).
 
-    A legacy `Expected` value of `PutItem`, `UpdateItem` or `DeleteItem` may
-    hold one level more: 32 wrappers are evaluated and 33 are refused, before
-    the table lookup (measured 2026-12-12, us-east-1).
+    An `ExpressionAttributeValues` entry and a legacy `Expected` value of
+    `PutItem`, `UpdateItem` or `DeleteItem` may hold one level more: 32
+    wrappers that only a condition reads are evaluated, and 33 are refused
+    before the table lookup (measured 2026-12-12 and 2026-12-19, us-east-1).
     """
 
     @pytest.fixture(scope="class")
@@ -582,41 +580,6 @@ class TestNestingDepth:
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
-    def test_update_item_set_deep_eav_rejected(self, dynamodb_client, nest_table):
-        """UpdateItem with SET path = :d where :d is 32-deep is rejected.
-
-        The deep value goes into a stored attribute, so Amazon DynamoDB rejects.
-        Regression guard: prior to the engine-side walker that resolves SET
-        action placeholders against ExpressionAttributeValues, this case slipped
-        through ExtendDB's validation while Amazon DynamoDB rejected.
-        """
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": "upd-set"}})
-        with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": "upd-set"}},
-                UpdateExpression="SET deep = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert exc_info.value.response["Error"]["Code"] == "ValidationException"
-
-    def test_update_item_set_if_not_exists_deep_eav_rejected(
-        self, dynamodb_client, nest_table
-    ):
-        """SET path = if_not_exists(path, :d) with deep :d is rejected.
-
-        Walker-coverage: the EAV reference is nested inside a function call.
-        """
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": "upd-ine"}})
-        with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": "upd-ine"}},
-                UpdateExpression="SET deep = if_not_exists(deep, :d)",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert exc_info.value.response["Error"]["Code"] == "ValidationException"
-
     def test_batch_write_item_put_one_over_limit_rejected(
         self, dynamodb_client, nest_table
     ):
@@ -658,72 +621,6 @@ class TestNestingDepth:
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
-    def test_put_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """PutItem rejects a 32-level EAV even when only the condition reads it.
-
-        The limit covers every ExpressionAttributeValue on the single-item write
-        paths, not just values that get stored. Measured 2026-08-24 (us-east-1):
-        32 levels is refused here, 31 is accepted (see the 31-level case below).
-        An earlier version of this test asserted acceptance; that premise was
-        never measured.
-        """
-        unique = "cond-pk-" + uuid.uuid4().hex[:8]
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.put_item(
-                TableName=nest_table,
-                Item={"pk": {"S": unique}},
-                ConditionExpression="attribute_not_exists(pk) OR :d = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
-
-    def test_put_item_deep_eav_in_condition_accepted_at_31(
-        self, dynamodb_client, nest_table
-    ):
-        """One level below the cap, a condition-only EAV is accepted."""
-        unique = "cond-pk31-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(
-            TableName=nest_table,
-            Item={"pk": {"S": unique}},
-            ConditionExpression="attribute_not_exists(pk) OR :d = :d",
-            ExpressionAttributeValues={":d": self._deep_map(31)},
-        )
-
-    def test_delete_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """DeleteItem rejects a 32-level condition-only EAV, as PutItem does."""
-        unique = "cond-del-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": unique}})
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.delete_item(
-                TableName=nest_table,
-                Key={"pk": {"S": unique}},
-                ConditionExpression="attribute_exists(pk) OR :d = :d",
-                ExpressionAttributeValues={":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
-
-    def test_update_item_deep_eav_in_condition_rejected(self, dynamodb_client, nest_table):
-        """UpdateItem rejects a 32-level condition-only EAV.
-
-        The SET target is a shallow scalar and the deep `:d` is never stored,
-        yet the request is still refused: the limit is applied to the whole
-        ExpressionAttributeValues map.
-        """
-        unique = "cond-upd-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": unique}})
-        with pytest.raises(ClientError) as ei:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": unique}},
-                UpdateExpression="SET myattr = :s",
-                ConditionExpression=":d = :d",
-                ExpressionAttributeValues={":s": {"S": "x"}, ":d": self._deep_map(32)},
-            )
-        assert ei.value.response["Error"]["Code"] == "ValidationException"
-        assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
-
     EXPECTED_NESTED = (
         "ValidationException",
         "1 validation error detected: Nesting Levels have exceeded supported limits: "
@@ -752,18 +649,6 @@ class TestNestingDepth:
         "ValidationException",
         LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault and an unknown `ComparisonOperator`
-    # with its own text (#1077). A third member of a row's answer holds the
-    # words of the fault that this text holds too. The test checks them
-    # through `pytest.fail`, which the mark does not expect, so the mark
-    # covers the wording alone.
-    OWN_TEXT = pytest.mark.xfail(
-        not _is_real_dynamodb(),
-        reason="ExtendDB answers an Exists fault and an unknown operator with its own text (#1077)",
-        raises=AssertionError,
-        strict=True,
-    )
-
     EXPECTED_NUMBER = (
         "ValidationException",
         "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
@@ -877,7 +762,6 @@ class TestNestingDepth:
                 "Exists and ComparisonOperator cannot be used together for Attribute: a",
                 "Exists and ComparisonOperator cannot be used together",
             ),
-            marks=OWN_TEXT,
             id="exists-operator-bad-number",
         ),
         pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
@@ -947,7 +831,6 @@ class TestNestingDepth:
                 "Value cannot be used when Exists is false for Attribute: z",
                 "Value cannot be used when Exists is",
             ),
-            marks=OWN_TEXT,
             id="deep-then-exists-false-with-value",
         ),
         # An unknown operator in `a` beside a value of 32 levels in a later
@@ -957,17 +840,91 @@ class TestNestingDepth:
         pytest.param(
             {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_map(32)}},
             EXPECTED_OPERATOR,
-            marks=OWN_TEXT,
             id="unknown-operator-then-maps-32",
         ),
         pytest.param(
             {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_list(32)}},
             EXPECTED_OPERATOR,
-            marks=OWN_TEXT,
             id="unknown-operator-then-lists-32",
         ),
         # The request body holds 128 JSON levels or more.
         pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
+        # There each entry's fields and then the depth of its values come
+        # ahead of the next entry, in Java HashMap order, and the field texts
+        # lose the prefix (us-east-1, 2026-12-24 and 2026-12-31, each request
+        # twice). `a` comes before `z`, `d` before `ca`, and `q` before `b`.
+        pytest.param(
+            {"ca": {"Value": _deep_map(62)}, "d": {}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: d"),
+            id="hash-order-value-maps-62-then-empty",
+        ),
+        pytest.param({"d": {"Value": _deep_map(62)}, "ca": {}}, EXPECTED_NESTED_BARE, id="hash-order-empty-after-value-maps-62"),
+        pytest.param(
+            {"d": {"Value": _deep_map(62)}, "ca": {"Exists": True}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-exists-true-after-value-maps-62",
+        ),
+        pytest.param(
+            {"b": {"Exists": True}, "q": {"Exists": True, "Value": _deep_map(62)}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-exists-true-after-exists-value-maps-62",
+        ),
+        pytest.param(
+            {"ca": {"Exists": True}, "b": {}, "d": {"Value": _deep_map(62)}},
+            EXPECTED_NESTED_BARE,
+            id="hash-order-three-entries",
+        ),
+        # `Aa` and `BB` share a Java hash, so the request's order decides
+        # (us-east-1, 2026-12-31, each request twice).
+        pytest.param({"Aa": {"Value": _deep_map(62)}, "BB": {}}, EXPECTED_NESTED_BARE, id="same-hash-value-maps-62-then-empty"),
+        pytest.param(
+            {"BB": {}, "Aa": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: BB"),
+            id="same-hash-empty-then-value-maps-62",
+        ),
+        pytest.param(
+            {"Aa": {"Exists": True}, "BB": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is true for Attribute: Aa"),
+            id="same-hash-exists-true-then-value-maps-62",
+        ),
+        pytest.param({"BB": {"Value": _deep_map(62)}, "Aa": {"Exists": True}}, EXPECTED_NESTED_BARE, id="same-hash-value-maps-62-then-exists-true"),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(62)]}, "z": {}},
+            EXPECTED_NESTED_BARE,
+            id="list-maps-62-then-empty",
+        ),
+        pytest.param(
+            {"a": {"Value": _deep_map(62)}, "z": {"Exists": True}},
+            EXPECTED_NESTED_BARE,
+            id="value-maps-62-then-exists-true",
+        ),
+        pytest.param({"a": {"Value": _deep_map(62)}, "z": {}}, EXPECTED_NESTED_BARE, id="value-maps-62-then-empty"),
+        pytest.param(
+            {"a": {"Value": _deep_map(62)}, "z": {"Exists": False, "Value": {"S": "1"}}},
+            EXPECTED_NESTED_BARE,
+            id="value-maps-62-then-exists-false-with-value",
+        ),
+        pytest.param(
+            {"a": {"Exists": True}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is true for Attribute: a"),
+            id="exists-true-then-value-maps-62",
+        ),
+        pytest.param({"a": {}, "z": {"Value": _deep_map(62)}}, ("ValidationException", "One or more parameter values were invalid: " "Value must be provided when Exists is null for Attribute: a"), id="empty-then-value-maps-62"),
+        pytest.param(
+            {"a": {"Exists": False, "Value": {"S": "x"}}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value cannot be used when Exists is false for Attribute: a"),
+            id="exists-false-with-value-then-value-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}, "z": {"Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Exists and ComparisonOperator cannot be used together for Attribute: a"),
+            id="exists-operator-then-value-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Exists": False, "Value": _deep_map(62)}},
+            ("ValidationException", "One or more parameter values were invalid: " "Value cannot be used when Exists is false for Attribute: a"),
+            id="exists-false-with-value-maps-62",
+        ),
         pytest.param({"a": {"Value": _deep_list(62)}}, EXPECTED_NESTED_BARE, id="value-lists-62"),
         pytest.param({"a": {"Value": _deep_map(63)}}, EXPECTED_NESTED_BARE, id="value-maps-63"),
         pytest.param({"a": {"Value": _deep_map(100)}}, EXPECTED_NESTED_BARE, id="value-maps-100"),
@@ -1076,6 +1033,169 @@ class TestNestingDepth:
         err = ei.value.response["Error"]
         assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
         assert (err["Code"], err["Message"]) == answer
+
+    @pytest.mark.parametrize("missing", [False, True], ids=["table", "missing-table"])
+    @pytest.mark.parametrize(
+        ("wrappers", "answer"),
+        [(33, EXPECTED_NESTED), (62, EXPECTED_NESTED_BARE)],
+    )
+    def test_attribute_updates_nesting_comes_ahead_of_an_expected_field_fault(
+        self, dynamodb_client_no_validation, nest_table, missing, wrappers, answer
+    ):
+        # An AttributeUpdates value nested past the limit beside an Expected
+        # entry of {"Exists": true} gets the nesting text, also on a table
+        # that does not exist (us-east-1, 2026-12-24 and 2026-12-31, each
+        # request twice).
+        client = dynamodb_client_no_validation
+        table = "extenddb-test-missing-" + uuid.uuid4().hex[:12] if missing else nest_table
+        item = {"pk": {"S": "exp-au-" + uuid.uuid4().hex[:8]}, "a": {"S": "x"}}
+        if not missing:
+            client.put_item(TableName=table, Item=item)
+        with pytest.raises(ClientError) as ei:
+            client.update_item(
+                TableName=table,
+                Key={"pk": item["pk"]},
+                AttributeUpdates={"x": {"Action": "PUT", "Value": self._deep_map(wrappers)}},
+                Expected={"z": {"Exists": True}},
+            )
+        err = ei.value.response["Error"]
+        assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert (err["Code"], err["Message"]) == answer
+        if not missing:
+            stored = client.get_item(TableName=table, Key={"pk": item["pk"]}, ConsistentRead=True)
+            assert stored["Item"] == item
+
+    # One `ExpressionAttributeValues` entry `:d` on PutItem, UpdateItem and
+    # DeleteItem, with the answer or the attributes stored beside the key
+    # (None: no item). The item exists first when the condition asks for it.
+    # An entry that only the condition reads is served at 32 levels, and a
+    # `SET` that stores it is refused there with a shorter text, also as
+    # either operand of `list_append` beside `:e`, a list of one string.
+    # Beside a placeholder that the request does not define, a 32-level entry
+    # gets the text for that placeholder (#1170). From 33 levels the depth is
+    # refused first (us-east-1, 2026-12-19, each request twice).
+    STORED_NESTED = ("ValidationException", "Nesting Levels have exceeded supported limits")
+    PUT_CONDITION = {"ConditionExpression": "attribute_not_exists(pk) OR :d = :d"}
+    UPDATE_CONDITION = {**PUT_CONDITION, "UpdateExpression": "SET x = :one"}
+    DELETE_CONDITION = {"ConditionExpression": "attribute_exists(pk) OR :d = :d"}
+    SET_D = {"UpdateExpression": "SET x = :d"}
+    SET_IF_NOT_EXISTS = {"UpdateExpression": "SET x = if_not_exists(x, :d)"}
+    LIST_APPEND_D_E = {"UpdateExpression": "SET x = list_append(:d, :e)"}
+    LIST_APPEND_E_D = {"UpdateExpression": "SET x = list_append(:e, :d)"}
+    LIST_APPEND_IF_NOT_EXISTS = {"UpdateExpression": "SET x = list_append(if_not_exists(x, :e), :d)"}
+    ONE = {"x": {"N": "1"}}
+    E = {"S": "e"}
+    EAV_DEPTH_ROWS = [
+        pytest.param("put_item", PUT_CONDITION, _deep_map(31), {}, id="put-condition-31"),
+        pytest.param("put_item", PUT_CONDITION, _deep_map(32), {}, id="put-condition-32"),
+        pytest.param("put_item", PUT_CONDITION, _deep_list(32), {}, id="put-condition-lists-32"),
+        pytest.param("put_item", PUT_CONDITION, _deep_map(33), EXPECTED_NESTED, id="put-condition-33"),
+        pytest.param(
+            "put_item",
+            {"ConditionExpression": "#v = :d OR #v = :zz", "ExpressionAttributeNames": {"#v": "v"}},
+            _deep_map(32),
+            (
+                "ValidationException",
+                "1 validation error detected: Invalid ConditionExpression: An expression attribute "
+                "value used in expression is not defined; attribute value: :zz",
+            ),
+            id="put-condition-undefined-32",
+        ),
+        pytest.param("update_item", UPDATE_CONDITION, _deep_map(31), ONE, id="update-condition-31"),
+        pytest.param("update_item", UPDATE_CONDITION, _deep_map(32), ONE, id="update-condition-32"),
+        pytest.param(
+            "update_item",
+            {"UpdateExpression": "SET x = :one", "ConditionExpression": "attribute_exists(pk) AND :d = :d"},
+            _deep_map(32),
+            ONE,
+            id="update-stored-item-condition-32",
+        ),
+        pytest.param(
+            "update_item", UPDATE_CONDITION, _deep_map(33), EXPECTED_NESTED, id="update-condition-33"
+        ),
+        pytest.param("delete_item", DELETE_CONDITION, _deep_map(31), None, id="delete-condition-31"),
+        pytest.param("delete_item", DELETE_CONDITION, _deep_map(32), None, id="delete-condition-32"),
+        pytest.param(
+            "delete_item", DELETE_CONDITION, _deep_map(33), EXPECTED_NESTED, id="delete-condition-33"
+        ),
+        pytest.param("update_item", SET_D, _deep_map(31), {"x": _deep_map(31)}, id="update-set-31"),
+        pytest.param("update_item", SET_D, _deep_map(32), STORED_NESTED, id="update-set-32"),
+        pytest.param("update_item", SET_D, _deep_map(33), EXPECTED_NESTED, id="update-set-33"),
+        pytest.param("update_item", SET_D, _deep_list(32), STORED_NESTED, id="update-set-lists-32"),
+        pytest.param(
+            "update_item",
+            SET_IF_NOT_EXISTS,
+            _deep_map(31),
+            {"x": _deep_map(31)},
+            id="update-if-not-exists-31",
+        ),
+        pytest.param(
+            "update_item", SET_IF_NOT_EXISTS, _deep_map(32), STORED_NESTED, id="update-if-not-exists-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_D_E,
+            _deep_list(31),
+            {"x": {"L": [_deep_list(30), E]}},
+            id="update-list-append-d-e-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_D_E, _deep_list(32), STORED_NESTED, id="update-list-append-d-e-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_E_D,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-e-d-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_E_D, _deep_list(32), STORED_NESTED, id="update-list-append-e-d-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-if-not-exists-31",
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(32),
+            STORED_NESTED,
+            id="update-list-append-if-not-exists-32",
+        ),
+    ]
+
+    @pytest.mark.parametrize(("operation", "expressions", "value", "answer"), EAV_DEPTH_ROWS)
+    def test_expression_value_nesting(
+        self, dynamodb_client, nest_table, operation, expressions, value, answer
+    ):
+        key = {"pk": {"S": "eav-nest-" + uuid.uuid4().hex[:8]}}
+        exists = "attribute_exists(pk)" in expressions.get("ConditionExpression", "")
+        if exists:
+            dynamodb_client.put_item(TableName=nest_table, Item=key)
+        values = {":d": value}
+        if ":one" in expressions.get("UpdateExpression", ""):
+            values[":one"] = {"N": "1"}
+        if ":e" in expressions.get("UpdateExpression", ""):
+            values[":e"] = {"L": [self.E]}
+        target = {"Item": key} if operation == "put_item" else {"Key": key}
+        call = getattr(dynamodb_client, operation)
+        request = {"TableName": nest_table, **target, **expressions, "ExpressionAttributeValues": values}
+        if isinstance(answer, tuple):
+            with pytest.raises(ClientError) as ei:
+                call(**request)
+            err = ei.value.response["Error"]
+            assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert (err["Code"], err["Message"]) == answer
+            item = key if exists else None
+        else:
+            call(**request)
+            item = None if answer is None else {**key, **answer}
+        stored = dynamodb_client.get_item(TableName=nest_table, Key=key, ConsistentRead=True)
+        assert stored.get("Item") == item
 
     def test_transact_write_items_condition_check_deep_eav_accepted(
         self, dynamodb_client, nest_table

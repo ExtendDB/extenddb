@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Number checks for the keys, items and expression attribute values that the
-//! `PutItem` item check and the `UpdateItem` value checks do not cover, with
+//! `UpdateItem` value checks do not cover, with
 //! the text each operation answers.
 //!
 //! Every operation here reads a number as [`validate_and_normalize_number`]
@@ -130,11 +130,9 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
-/// value nested as deep as an item may not, whether or not an expression
-/// reads the value. The handlers run this after a condition path into a key
-/// attribute: beside such a path, a value of 32 wrappers answers the path
-/// (measured 2026-12-14).
+/// Refuse values nested as deep as an item may not, with the prefix of the
+/// single-item writes. `UpdateItem` runs this on its `AttributeUpdates`
+/// values.
 ///
 /// # Errors
 ///
@@ -212,14 +210,15 @@ pub fn condition_values(
 /// that answered the same on both sends; two other rows answered nesting on
 /// one send and the number on the other.
 ///
-/// The message carries no prefix, as `PutItem`'s item errors already ship
-/// without one.
+/// A number fault answers with the prefix, and an empty `N` with the colon,
+/// at the top level and inside an `NS`, `L` or `M` (measured 2026-12-24,
+/// each request twice).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    crate::validation::validate_item_numbers(&input.item)?;
+    item_numbers(EmptyText::WithColon, &input.item).map_err(single_write)?;
     crate::validation::validate_item_nesting_depth(&input.item)
 }
 

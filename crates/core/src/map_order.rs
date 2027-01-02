@@ -322,9 +322,10 @@ fn spread_hash(key: &str) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// The bucket of `key` in a Java `HashMap` table of `buckets` buckets.
-#[cfg(test)]
-fn bucket(key: &str, buckets: usize) -> usize {
+/// The bucket of `key` in a Java `HashMap` table of `buckets` buckets, a
+/// power of two.
+#[must_use]
+pub fn bucket(key: &str, buckets: usize) -> usize {
     spread_hash(key) as usize & (buckets - 1)
 }
 

@@ -4,7 +4,7 @@
 //! `UpdateTable` operation handler.
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{BillingMode, UpdateTableInput};
+use extenddb_core::types::{BillingMode, OnDemandThroughput, UpdateTableInput};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -29,28 +29,55 @@ pub async fn handle_update_table(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     // Per-member enum validation precedes everything else, including the table
-    // lookup, matching the measured service ordering.
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "BillingMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("billingMode"),
-            },
-            crate::EnumField {
-                json_name: "TableThroughputMode",
-                valid: &["PROVISIONED", "PAY_PER_REQUEST"],
-                clause: crate::EnumClause::Named("tableThroughputMode"),
-            },
-        ],
-    )?;
-
-    crate::require_stream_enabled_member(&body)?;
+    // lookup, matching the measured service ordering. A member of the wrong
+    // JSON type answers first, then the table name, as on CreateTable
+    // (measured 2026-12-02). Then a TableClass outside its set, ahead of the
+    // rest of the request: the BillingMode fault, a missing StreamEnabled,
+    // and a KeyType or AttributeType outside its set, which the typed read
+    // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
+    // A missing, null or empty name, or a bare name of a bad length, answers
+    // alone, after a member of the wrong JSON type and ahead of the
+    // TableClass and of the member constraint faults (measured 2026-12-24).
+    // The server gate has checked an ARN and a name outside the pattern.
+    match body.get("TableName") {
+        None | Some(Value::Null) => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body).unwrap_or_else(
+                    || {
+                        DynamoDbError::ValidationException(
+                            "1 validation error detected: Value null at 'tableName' failed to \
+                             satisfy constraint: Member must not be null"
+                                .to_owned(),
+                        )
+                    },
+                ),
+            );
+        }
+        Some(Value::String(name)) if name.is_empty() => {
+            return Err(
+                crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                    .unwrap_or_else(crate::create_table::empty_table_name),
+            );
+        }
+        Some(Value::String(name)) if !name.starts_with("arn:") => {
+            if let Err(fault) = extenddb_core::validation::validate_table_name(name, &ctx.limits) {
+                return Err(
+                    crate::nested_enums::EnumFaults::update_table_type_fault(&body)
+                        .unwrap_or(fault),
+                );
+            }
+        }
+        _ => {}
+    }
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
+        return Err(fault);
+    }
+    // Then every member constraint fault in one message (see
+    // `crate::table_constraints`).
+    enum_faults.check()?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
-    enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     if input.table_name.is_empty() {
@@ -63,9 +90,11 @@ pub async fn handle_update_table(
         input.vector_index_updates.as_ref(),
         ctx.storage.as_vector_search(),
     )?;
-    // Same per-index rules CreateTable applies, so a malformed index is rejected
-    // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(input.vector_index_updates.as_ref())?;
+    // The member constraints of the vector index changes come first. Their
+    // other rules follow the index rules below.
+    extenddb_core::validation::validate_vector_index_update_members(
+        input.vector_index_updates.as_ref(),
+    )?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
     for update in input.vector_index_updates.iter_mut().flatten() {
@@ -151,7 +180,7 @@ pub async fn handle_update_table(
     // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
-    crate::gsi_updates::validate_gsi_updates(&input)?;
+    crate::gsi_updates::validate_gsi_updates_with(&input, enum_faults.null_projections())?;
 
     // A switch to PROVISIONED beside a vector index Create or Delete gets the
     // text the stores give for a table with vector indexes, before the table
@@ -164,10 +193,20 @@ pub async fn handle_update_table(
         ));
     }
 
-    // The service answers the element, attribute definition and ProjectionType
-    // rules of the vector index changes, element by element, after the rules
-    // above and before the stream rules below (measured 2026-12-17).
-    extenddb_core::validation::validate_vector_index_actions(&input)?;
+    // The other vector index rules, with the per-index rules CreateTable
+    // applies, so a malformed index is rejected identically whichever path it
+    // arrives by. The service answers the element, attribute definition,
+    // ProjectionType and projection count rules, element by element, after the
+    // billing, throughput and index update rules above and before the stream
+    // rules below (measured 2026-12-15 and 2026-12-17).
+    // A null or missing ProjectionType of a Create answers after that
+    // element's other rules and before the next element (measured
+    // 2026-12-28).
+    extenddb_core::validation::validate_vector_index_updates_with(
+        input.vector_index_updates.as_ref(),
+        input.attribute_definitions.as_deref().unwrap_or_default(),
+        enum_faults.null_projections(),
+    )?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
@@ -202,13 +241,19 @@ pub async fn handle_update_table(
     // the order of the stream state refusals against the index, WarmThroughput
     // and DeletionProtection sentences (measured against the IOPS sentence and
     // a bare index Update only); and OnDemandThroughput beside a stream change,
-    // which stays accepted.
+    // which stays accepted here although the service refuses it (#2719).
+    // For a table that does not exist the same sentences answer ahead of the
+    // missing table, except that a BillingMode without ProvisionedThroughput
+    // is no companion (measured 2026-12-24). There DeletionProtection answers
+    // ahead of an index WarmThroughput, and beside a BillingMode an index
+    // sentence can answer first (`missing_table_index_sentence`, measured
+    // 2026-12-30).
     if input.stream_specification.is_some() && input.table_class.is_some() {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
-    let companion = stream_change_companion(&input);
+    let companion = stream_change_companion(&input, true);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
     let index_limit = extenddb_core::validation::online_index_limit(&input);
@@ -253,10 +298,18 @@ pub async fn handle_update_table(
         .flatten()
         .filter_map(|u| u.delete.as_ref().map(|d| d.index_name.clone()))
         .collect();
+    // A created GSI counts toward the table's limit of GSIs with the indexes
+    // it already has (`refuse_past_the_gsi_limit`), so it needs the table.
+    // This covers each created GSI that projects attributes too.
+    let creates_gsi = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .any(|u| u.create.is_some());
     let mut gsis_before = Vec::new();
     if companion.is_some()
         || index_limit.is_err()
-        || projects_attributes
+        || creates_gsi
         || touches_warm
         || bare_update
         || switches_to_on_demand
@@ -272,7 +325,19 @@ pub async fn handle_update_table(
                 },
             )
             .await
-            .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
+            .map_err(|e| {
+                // For a table that does not exist, the service answers the
+                // companion sentence ahead of the missing table (measured
+                // 2026-12-24, twice per row), except for a billing mode
+                // change without ProvisionedThroughput.
+                if matches!(e, extenddb_storage::error::StorageError::TableNotFound(_))
+                    && let Some(sentence) = missing_table_index_sentence(&input)
+                        .or_else(|| stream_change_companion(&input, false).map(str::to_owned))
+                {
+                    return DynamoDbError::ValidationException(sentence);
+                }
+                update_table_err_to_dynamo(e, &input.table_name)
+            })?;
         // The stream state refusals (`Table already has an enabled stream`,
         // `Table has no stream to disable`) come before the companion sentence
         // (measured for the IOPS one, 2026-10-24) and before a bare index
@@ -289,6 +354,34 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
+        // In this order: the WarmThroughput value rules; an index Update
+        // without WarmThroughput that gets the PAY_PER_REQUEST sentence; an
+        // index Update with WarmThroughput on an index the table does not
+        // have; the GSI count; the budget; and any other index Update without
+        // WarmThroughput. Measured on 2026-12-19 on a PAY_PER_REQUEST table
+        // with 20 GSIs: the table's rule and an index Update's rule before an
+        // Update that carries nothing, and a created GSI's rule before the
+        // count, the budget and such an Update. Beside a GSI Create past the
+        // count, the service answered either the text of an Update that
+        // carries nothing or the count text (2026-12-19 and 2026-12-20), and
+        // the count text for an Update with only OnDemandThroughput, with the
+        // Create within the budget and over it (2026-12-20). This order gives
+        // the text of the Update that carries nothing there, which main gave
+        // beside a Create within the budget (main answered the budget text
+        // beside a Create over it), and keeps main's order of that Update and
+        // an Update of an index the table does not have.
+        if touches_warm {
+            crate::warm_throughput::validate_warm_throughput_updates(&input, &existing)?;
+        }
+        let pay_per_request = crate::gsi_updates::pay_per_request_after(
+            &input,
+            existing.billing_mode_summary.as_ref(),
+        );
+        if bare_update {
+            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, true)?;
+        }
+        crate::warm_throughput::refuse_warm_updates_of_missing_indexes(&input, &existing)?;
+        refuse_past_the_gsi_limit(&input, &existing, ctx.limits.max_gsis_per_table)?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
                 extenddb_core::validation::index_budget::projected_after_index_updates(
@@ -297,14 +390,7 @@ pub async fn handle_update_table(
             )?;
         }
         if bare_update {
-            let pay_per_request = crate::gsi_updates::pay_per_request_after(
-                &input,
-                existing.billing_mode_summary.as_ref(),
-            );
-            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request)?;
-        }
-        if touches_warm {
-            crate::warm_throughput::validate_warm_throughput_updates(&input, &existing)?;
+            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, false)?;
         }
         if switches_to_on_demand {
             // After every validation: the client cannot send WarmThroughput
@@ -332,6 +418,7 @@ pub async fn handle_update_table(
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let vector_index_updates = input.vector_index_updates.clone();
+    let sent_on_demand = input.on_demand_throughput.clone();
     let mut desc = ctx
         .storage
         .update_table(&ctx.account_id, input)
@@ -355,6 +442,7 @@ pub async fn handle_update_table(
         .await;
 
     desc.prepare_for_response();
+    answer_sent_minus_one(&mut desc.on_demand_throughput, sent_on_demand.as_ref());
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
@@ -415,6 +503,36 @@ fn list_deleting_indexes(
     }
 }
 
+/// Put each -1 that the request sets into the `UpdateTable` answer. The
+/// backend stores such a member as absent
+/// ([`UpdateTableInput::on_demand_after`]), and `DynamoDB` reports the -1 in
+/// its answer only (measured in us-east-1 on 2026-12-15).
+fn answer_sent_minus_one(
+    answer: &mut Option<OnDemandThroughput>,
+    sent: Option<&OnDemandThroughput>,
+) {
+    let Some(sent) = sent
+        .filter(|s| s.max_read_request_units == Some(-1) || s.max_write_request_units == Some(-1))
+    else {
+        return;
+    };
+    let answer = answer.get_or_insert(OnDemandThroughput::UNSET);
+    for (sent, answer) in [
+        (
+            sent.max_read_request_units,
+            &mut answer.max_read_request_units,
+        ),
+        (
+            sent.max_write_request_units,
+            &mut answer.max_write_request_units,
+        ),
+    ] {
+        if sent == Some(-1) {
+            *answer = sent;
+        }
+    }
+}
+
 /// Enabling a stream requires a view type. The sentence is the service's
 /// ([`extenddb_storage::stream_lineage::STREAM_VIEW_TYPE_REQUIRED`]). The
 /// service reports a defective index Create and a missing
@@ -446,13 +564,20 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// present the IOPS sentence is answered (measured); the order of the
 /// `WarmThroughput` and deletion-protection sentences against the others is
 /// not measured.
-fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
+///
+/// With `table_exists` false, a `BillingMode` without `ProvisionedThroughput`
+/// is not a companion: the service answers `ResourceNotFoundException` for it
+/// (measured 2026-12-24). And `DeletionProtectionEnabled` answers ahead of an
+/// index `WarmThroughput` (measured 2026-12-30). On an existing table any
+/// `BillingMode` counts, which differs from the service for a mode the table
+/// already has and for a real mode switch (#2722).
+fn stream_change_companion(input: &UpdateTableInput, table_exists: bool) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
         WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION,
     };
     input.stream_specification.as_ref()?;
-    if input.billing_mode.is_some() || input.provisioned_throughput.is_some() {
+    if input.provisioned_throughput.is_some() || (table_exists && input.billing_mode.is_some()) {
         return Some(
             "One or more parameter values were invalid: You cannot modify stream status while updating table IOPS",
         );
@@ -473,13 +598,46 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     // An index Update's, since a Create answered above; a table-level
     // WarmThroughput beside a stream change is refused earlier, by
     // `validate_warm_throughput_is_only_operation`.
+    let protection = input.deletion_protection_enabled.is_some();
+    if !table_exists && protection {
+        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    }
     if crate::warm_throughput::touches_warm_throughput(input) {
         return Some(WARM_THROUGHPUT_MUST_BE_ONLY_OPERATION);
     }
-    if input.deletion_protection_enabled.is_some() {
-        return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
+    protection.then_some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION)
+}
+
+/// For a table that does not exist, the index sentences the service answers
+/// ahead of `stream_change_companion` when a stream change comes with a
+/// `BillingMode` (measured 2026-12-30, twice per row). Under PAY_PER_REQUEST
+/// the first index `Update` that carries `WarmThroughput` gets its
+/// only-operation sentence. Under PROVISIONED with `ProvisionedThroughput`
+/// the first index `Create` or `Update` without `ProvisionedThroughput` gets
+/// the not-specified sentence. The service answers the same without a stream
+/// change and on a table that exists, where ExtendDB does not (#2720, #3052).
+fn missing_table_index_sentence(input: &UpdateTableInput) -> Option<String> {
+    input.stream_specification.as_ref()?;
+    let mut actions = input.global_secondary_index_updates.iter().flatten();
+    match input.billing_mode {
+        Some(BillingMode::PayPerRequest) => actions
+            .filter_map(|u| u.update.as_ref())
+            .find(|a| a.warm_throughput.is_some())
+            .map(|a| crate::gsi_updates::index_warm_throughput_only_operation(&a.index_name)),
+        Some(BillingMode::Provisioned) if input.provisioned_throughput.is_some() => actions
+            .find_map(|u| match (&u.create, &u.update) {
+                (Some(c), _) if c.provisioned_throughput.is_none() => Some(&c.index_name),
+                (_, Some(a)) if a.provisioned_throughput.is_none() => Some(&a.index_name),
+                _ => None,
+            })
+            .map(|name| {
+                format!(
+                    "One or more parameter values were invalid: ProvisionedThroughput is not \
+                     specified for index: {name}"
+                )
+            }),
+        _ => None,
     }
-    None
 }
 
 /// The refusals that the service answers ahead of the provisioned-capacity
@@ -488,8 +646,12 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// UPDATING tables). The other is an index `Create` naming an index the table
 /// holds. The backend makes its own checks again when it applies the change.
 ///
-/// - A CREATING table gets `TableNotActive` and a DELETING table gets
-///   `TableBeingDeleted`, the backend's answers to those stored statuses.
+/// - A CREATING table gets `TableBeingCreated`, a CREATING restore target
+///   `TableNotActive`, and a DELETING table `TableBeingDeleted`, the
+///   backend's answers to those stored statuses. The service answers a
+///   CREATING restore target `ResourceNotFoundException` for its first
+///   seconds (3 s on one table, more than 20 s on another), then a refusal
+///   whose text depends on the change (#2157).
 /// - An UPDATING table is inside the window of an earlier change, and storage
 ///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
 ///   or `BillingMode` beside it gets the text that the service gave it while
@@ -529,6 +691,9 @@ fn refuse_ahead_of_the_maxima(
             )))
         }
         TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        TableStatus::Creating if crate::create_table::is_being_created(existing) => {
+            Some(StorageError::TableBeingCreated(table.clone()))
+        }
         TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
         TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
     };
@@ -552,6 +717,71 @@ fn refuse_ahead_of_the_maxima(
     }
 }
 
+/// Refuse a GSI `Create` that takes the table past `limit` indexes. The
+/// service counts the table's GSIs and vector indexes and each created GSI,
+/// whatever the GSI projects. It answers this text after the `WarmThroughput`
+/// rules and ahead of the budget of projected attributes (measured in
+/// us-east-1 on 2026-12-19), and ahead of an index `Update` with only
+/// `OnDemandThroughput` (measured 2026-12-20). Beside an index `Update` that
+/// carries nothing it answers either text, and this check comes after that
+/// `Update`'s refusal (measured 2026-12-19 and 2026-12-20). It answers a table
+/// that is CREATING and a name that an index of the table holds first
+/// (measured 2026-12-19). The stores answer a table that is not ACTIVE and
+/// such a name, so this leaves both to the stores. While a GSI or a vector
+/// index of the table is not ACTIVE, this check answers the one online index
+/// limit when the count would refuse, as the service does with a vector index
+/// CREATING (measured 2026-12-19). Below the count, the SQLite and PostgreSQL
+/// stores answer that limit for a GSI that is CREATING, and no store answers
+/// it for a vector index that is CREATING (#2378). A `Delete` is not
+/// subtracted: the service refuses a `Delete` beside a `Create` with the one
+/// online index limit (measured 2026-12-12), which this server does not apply
+/// to GSI actions alone (#1742, #2417).
+fn refuse_past_the_gsi_limit(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+    limit: usize,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::{IndexStatus, ONLINE_INDEX_LIMIT, TableStatus};
+    if existing.table_status != TableStatus::Active {
+        return Ok(());
+    }
+    let gsis = existing
+        .global_secondary_indexes
+        .as_deref()
+        .unwrap_or_default();
+    let vector_indexes = existing.vector_indexes.as_deref().unwrap_or_default();
+    let held = |name: &str| {
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        gsis.iter()
+            .map(|g| &g.index_name)
+            .chain(lsis.map(|l| &l.index_name))
+            .chain(vector_indexes.iter().map(|v| &v.index_name))
+            .any(|n| n == name)
+    };
+    let created = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref())
+        .filter(|c| !held(&c.index_name))
+        .count();
+    if created == 0 || gsis.len() + vector_indexes.len() + created <= limit {
+        return Ok(());
+    }
+    let building = gsis.iter().any(|g| g.index_status != "ACTIVE")
+        || vector_indexes
+            .iter()
+            .any(|v| v.index_status != IndexStatus::Active);
+    Err(DynamoDbError::LimitExceededException(if building {
+        ONLINE_INDEX_LIMIT.to_owned()
+    } else {
+        format!(
+            "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table \
+             limit of {limit}"
+        )
+    }))
+}
+
 /// Map a backend failure from `update_table` onto the wire error.
 ///
 /// A named function rather than an inline closure so every arm is reachable from
@@ -571,9 +801,11 @@ pub(crate) fn update_table_err_to_dynamo(
         StorageError::TableNotActive(name) => {
             DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
-        // The service words a DELETING table differently from the other
-        // non-ACTIVE statuses (measured 2026-10-24).
+        // The service words a DELETING table (measured 2026-10-24) and a
+        // table that CreateTable is still creating (measured 2026-12-18)
+        // differently from the other non-ACTIVE statuses.
         StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
+        StorageError::TableBeingCreated(name) => crate::create_table::table_being_created(&name),
         // The service gives a global secondary index `Create` of a name that
         // an ACTIVE index holds the text of a vector index `Create` of one,
         // whichever index family holds the name (measured 2026-12-18). A name

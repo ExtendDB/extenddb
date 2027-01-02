@@ -44,6 +44,14 @@ pub const CATALOG_MIGRATION_10: &str =
 /// The name of the index migration 12 creates on `access_keys`.
 pub const ACCESS_KEY_ID_INDEX: &str = "access_key_id_1";
 
+/// The definitions migration 1 creates in the data database.
+pub const DATA_BASELINE: &str = include_str!("../../migrations/data/0001_baseline.expected.json");
+
+/// The TTL index migration 1 creates on `idempotency_tokens`, and the one
+/// migration 16 creates in its place.
+pub const BASELINE_TOKEN_TTL_INDEX: &str = "created_at_1";
+pub const TOKEN_TTL_INDEX: &str = "created_at_-1";
+
 /// The catalog database's definitions after every migration: migration 1's,
 /// without `continuous_backups`, which migration 5 drops, and `metrics`,
 /// which migration 10 drops, with what migrations 6 and 10 add, and with the
@@ -80,6 +88,33 @@ pub fn expected_catalog() -> Definitions {
                 options: [("unique".to_owned(), serde_json::json!(true))].into(),
             },
         );
+    expected
+}
+
+/// The data database's definitions after every migration: migration 1's,
+/// with the TTL index migration 16 creates on `idempotency_tokens` in place
+/// of migration 1's.
+///
+/// # Panics
+///
+/// The committed file is not a definitions file.
+#[must_use]
+pub fn expected_data() -> Definitions {
+    let mut expected: Definitions = serde_json::from_str(DATA_BASELINE).expect("migration 1");
+    let tokens = &mut expected
+        .get_mut("idempotency_tokens")
+        .expect("idempotency_tokens")
+        .indexes;
+    tokens
+        .remove(BASELINE_TOKEN_TTL_INDEX)
+        .expect("migration 1's TTL index");
+    tokens.insert(
+        TOKEN_TTL_INDEX.to_owned(),
+        Index {
+            key: vec![("created_at".to_owned(), serde_json::json!(-1))],
+            options: [("expireAfterSeconds".to_owned(), serde_json::json!(600))].into(),
+        },
+    );
     expected
 }
 

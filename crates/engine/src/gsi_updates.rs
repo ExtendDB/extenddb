@@ -36,6 +36,7 @@
 //! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
 //! a valid name.
 
+use extenddb_core::validation::{IndexList, NullProjectionType, UNKNOWN_PROJECTION_TYPE_NULL};
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
@@ -90,15 +91,18 @@ pub(crate) fn has_bare_update(input: &UpdateTableInput) -> bool {
         })
 }
 
-/// Refuse every `Update` element that carries no `WarmThroughput`.
-/// `pay_per_request` is the billing mode the table has after the request: the
-/// request's `BillingMode` when it carries one, the stored mode otherwise.
+/// Refuse every `Update` element that carries no `WarmThroughput`, by the
+/// first one in the list. `pay_per_request` is the billing mode the table has
+/// after the request: the request's `BillingMode` when it carries one, the
+/// stored mode otherwise.
 ///
 /// Under PAY_PER_REQUEST an element carrying `ProvisionedThroughput` or
 /// nothing at all answers the measured sentence (rows T3d, T3e). Every other
 /// such element (only `OnDemandThroughput`, which that sentence names as
 /// allowed, or any element under PROVISIONED, where the service changes the
-/// index's throughput) answers ExtendDB's own "not yet supported".
+/// index's throughput) answers ExtendDB's own "not yet supported". With
+/// `measured_only`, the first element is refused only when it answers the
+/// measured sentence, and the other kind is left to a later call.
 ///
 /// # Errors
 ///
@@ -106,6 +110,7 @@ pub(crate) fn has_bare_update(input: &UpdateTableInput) -> bool {
 pub(crate) fn refuse_bare_updates(
     input: &UpdateTableInput,
     pay_per_request: bool,
+    measured_only: bool,
 ) -> Result<(), DynamoDbError> {
     if let Some(upd) = input
         .global_secondary_index_updates
@@ -114,15 +119,16 @@ pub(crate) fn refuse_bare_updates(
         .filter_map(|u| u.update.as_ref())
         .find(|a| a.warm_throughput.is_none())
     {
-        let on_demand_rule =
-            upd.provisioned_throughput.is_some() || upd.on_demand_throughput.is_none();
-        return Err(DynamoDbError::ValidationException(
-            if pay_per_request && on_demand_rule {
-                on_demand_update_members(&upd.index_name)
-            } else {
-                "UpdateGlobalSecondaryIndex is not yet supported".to_owned()
-            },
-        ));
+        let on_demand_rule = pay_per_request
+            && (upd.provisioned_throughput.is_some() || upd.on_demand_throughput.is_none());
+        if measured_only && !on_demand_rule {
+            return Ok(());
+        }
+        return Err(DynamoDbError::ValidationException(if on_demand_rule {
+            on_demand_update_members(&upd.index_name)
+        } else {
+            "UpdateGlobalSecondaryIndex is not yet supported".to_owned()
+        }));
     }
     Ok(())
 }
@@ -190,7 +196,19 @@ pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), 
 ///
 /// `ValidationException` with the measured sentence (or the existing
 /// ExtendDB sentence where the service's was not measured).
+#[cfg(test)]
 pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    validate_gsi_updates_with(input, &[])
+}
+
+/// [`validate_gsi_updates`], where `null_projections` are the Creates whose
+/// `ProjectionType` the request sent as null or left out: each answers after
+/// its own key schema rules and before the next element's (measured
+/// 2026-12-25).
+pub(crate) fn validate_gsi_updates_with(
+    input: &UpdateTableInput,
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
     let Some(updates) = &input.global_secondary_index_updates else {
         return Ok(());
     };
@@ -240,7 +258,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     }
     let mut defined =
         crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
-    for update in updates {
+    for (position, update) in updates.iter().enumerate() {
         let actions = usize::from(update.create.is_some())
             + usize::from(update.update.is_some())
             + usize::from(update.delete.is_some());
@@ -270,6 +288,15 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
         }
         if let Some(create) = &update.create {
             crate::gsi_create_keys::validate_create_key_schema(create, &mut defined)?;
+            let at = NullProjectionType {
+                list: IndexList::Global,
+                position,
+            };
+            if null_projections.contains(&at) {
+                return Err(DynamoDbError::ValidationException(
+                    UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
+                ));
+            }
         }
     }
     Ok(())
@@ -447,9 +474,15 @@ mod tests {
             validate_gsi_updates(&request).expect("the element rules pass; the mode decides");
             assert!(has_bare_update(&request));
             assert_eq!(
-                message(refuse_bare_updates(&request, pay_per_request)),
+                message(refuse_bare_updates(&request, pay_per_request, false)),
                 expected,
                 "{update} pay_per_request={pay_per_request}"
+            );
+            // With measured_only, only the measured sentence is answered.
+            assert_eq!(
+                refuse_bare_updates(&request, pay_per_request, true).is_err(),
+                expected == on_demand_sentence,
+                "{update} pay_per_request={pay_per_request} measured_only"
             );
         }
     }
@@ -481,7 +514,8 @@ mod tests {
         assert_eq!(
             message(refuse_bare_updates(
                 &switch,
-                pay_per_request_after(&switch, Some(&stored))
+                pay_per_request_after(&switch, Some(&stored)),
+                false
             )),
             "UpdateGlobalSecondaryIndex is not yet supported"
         );
@@ -490,7 +524,8 @@ mod tests {
         assert_eq!(
             message(refuse_bare_updates(
                 &stay,
-                pay_per_request_after(&stay, Some(&stored))
+                pay_per_request_after(&stay, Some(&stored)),
+                false
             )),
             "One or more parameter values were invalid: The only Updates for index: gsi when \
              TableThroughputMode is PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput"
@@ -508,12 +543,12 @@ mod tests {
         assert!(has_bare_update(&bare));
         assert!(!has_bare_update(&input(json!([warm_update("gsi")]))));
         assert_eq!(
-            message(refuse_bare_updates(&bare, true)),
+            message(refuse_bare_updates(&bare, true, false)),
             "One or more parameter values were invalid: The only Updates for index: gsi when \
              TableThroughputMode is PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput"
         );
-        assert!(message(refuse_bare_updates(&bare, false)).contains("not yet supported"));
-        refuse_bare_updates(&input(json!([warm_update("gsi")])), true).expect("warm update");
+        assert!(message(refuse_bare_updates(&bare, false, false)).contains("not yet supported"));
+        refuse_bare_updates(&input(json!([warm_update("gsi")])), true, false).expect("warm update");
     }
 
     #[test]

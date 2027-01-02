@@ -24,9 +24,9 @@ use extenddb_core::backup_format::{
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
-    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
-    StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, BillingModeSummary, GlobalSecondaryIndexInfo,
+    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
+    SseDescription, StreamSpecification, TableDescription, TableStatus,
 };
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
@@ -56,7 +56,7 @@ use crate::backup_requests::{
     backup_arn_refusal, canonical_backup_arn, check_partition, create_backup_table_name, pitr,
     required_str, storage_err_to_dynamo, table_name_bounds,
 };
-use crate::{OperationContext, serialize_output};
+use crate::{OperationContext, is_missing_table, serialize_output};
 
 /// Resolve the `BackupArn` field to the ARNs the engine tries, in order.
 ///
@@ -541,7 +541,7 @@ fn check_store_prefix_fits(
 /// backend's payload, which differs by backend.
 fn create_backup_storage_err_to_dynamo(e: StorageError, table_name: &str) -> DynamoDbError {
     match e {
-        StorageError::TableNotFound(_) | StorageError::TableNotActive(_) => {
+        e if is_missing_table(&e) || matches!(e, StorageError::TableNotActive(_)) => {
             DynamoDbError::TableNotFoundException(format!("Table not found: {table_name}"))
         }
         other => storage_err_to_dynamo(other),
@@ -1359,10 +1359,20 @@ where
 {
     // 1. The overrides, parsed and shape-checked: no storage I/O, so a
     // malformed request is refused before a missing backup can take
-    // precedence over the request's own error.
-    let overrides = parse_restore_table_overrides(body)?;
-    validate_override_shape(&overrides)?;
-    let index_overrides = overrides::IndexOverrides::parse(body)?;
+    // precedence over the request's own error. An enum value outside its set
+    // is answered in step 3, so the parse reads a valid value in its place.
+    let mut checked = body.clone();
+    let enum_faults = crate::nested_enums::EnumFaults::restore_overrides(&mut checked)?;
+    let body = &checked;
+    // With a record, the parse's faults wait behind it: the record answers
+    // first, and the service skips a null override entry the parse refuses
+    // (measured 2026-12-25: `[null, entry]` answers the entry's clause).
+    let mut overrides = parse_restore_table_overrides(body);
+    let mut index_overrides = overrides::IndexOverrides::parse(body);
+    if enum_faults.is_empty() {
+        overrides = Ok(overrides?);
+        index_overrides = Ok(index_overrides?);
+    }
 
     // 2. The ARN's account and shape before the target name, its partition,
     // service, region and id after (measured on DynamoDB on 21 Nov and
@@ -1379,7 +1389,12 @@ where
         "targetTableName",
         table_name_bounds(limits),
     )?;
+    enum_faults.check()?;
+    let (overrides, index_overrides) = (overrides?, index_overrides?);
     let backup_arn = BackupArnSpellings::new(&backup_arn?, region);
+    // A PROVISIONED override without throughput answers after the member
+    // faults and the backup ARN checks (measured 2026-12-25).
+    validate_override_shape(&overrides)?;
     index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
@@ -1447,7 +1462,6 @@ where
     // rules `validate_recorded_table` names, which earlier releases did not
     // apply, so a table CreateTable or UpdateTable accepted restores.
     extenddb_core::validation::validate_recorded_table(&input, limits)?;
-    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above
     // needs no slot, and the request holds nothing while it waits for one.
@@ -1489,7 +1503,7 @@ where
         Err(e) => return Err(restore_storage_err_to_dynamo(e)),
     };
 
-    let response = restore_response(desc, &RestoreSource::from(&source), on_demand)?;
+    let response = restore_response(desc, &RestoreSource::from(&source))?;
     Ok((target_table_name.to_owned(), response))
 }
 
@@ -1622,7 +1636,7 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
                 None => StorageError::TableAlreadyExists(target_table_name.to_owned()),
             }))
         }
-        Err(StorageError::TableNotFound(_)) => Ok(()),
+        Err(e) if is_missing_table(&e) => Ok(()),
         Err(e) => Err(storage_err_to_dynamo(e)),
     }
 }
@@ -1635,15 +1649,26 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
 /// GSI and each vector index (the vector index measured on 2026-12-12), and
-/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
-/// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
-/// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
-/// ground-truth runs of 2026-08-24).
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`
+/// and `TableThroughputModeSummary` (all measured on DynamoDB;
+/// `SourceBackupArn` and `RestoreInProgress` also by the ground-truth runs of
+/// 2026-08-24). It sends `BillingModeSummary` with the target's mode in both
+/// modes. A PROVISIONED target carries `NumberOfDecreasesToday` 0 in the
+/// `ProvisionedThroughput` of the table and of each GSI; an on-demand target
+/// carries it in neither (measured in us-east-1 on 2026-12-24, two restores
+/// each of a PROVISIONED and an on-demand backup, with and without a
+/// `BillingModeOverride`).
 fn restore_response(
     mut desc: TableDescription,
     source: &RestoreSource,
-    on_demand: bool,
 ) -> Result<Value, DynamoDbError> {
+    // The mode is the target's as the backend describes it (every backend
+    // gives an on-demand table a PAY_PER_REQUEST summary), not the request's:
+    // a retry that meets a registration in flight may carry another override.
+    let on_demand = desc
+        .billing_mode_summary
+        .as_ref()
+        .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
     desc.table_status = TableStatus::Creating;
     if on_demand {
         // Backends may retain catalog capacity fields while creating an
@@ -1659,9 +1684,15 @@ fn restore_response(
         restore_date_time: source.backup_creation_date_time,
         restore_in_progress: true,
     });
-    if let Some(summary) = desc.billing_mode_summary.as_mut() {
-        summary.last_update_to_pay_per_request_date_time = None;
-    }
+    // Backends describe a PROVISIONED table with no summary.
+    desc.billing_mode_summary = Some(BillingModeSummary {
+        billing_mode: if on_demand {
+            BillingMode::PayPerRequest
+        } else {
+            BillingMode::Provisioned
+        },
+        last_update_to_pay_per_request_date_time: None,
+    });
 
     // The readiness invariant is applied on every path that hands a
     // description to a client: a legacy restore's target has no vector
@@ -1673,21 +1704,28 @@ fn restore_response(
     desc.prepare_for_response();
 
     let mut out = serialize_output(&json!({ "TableDescription": desc }))?;
-    // Members the service omits from this response (measured on DynamoDB):
-    // the table's DeletionProtectionEnabled and its ProvisionedThroughput's
-    // NumberOfDecreasesToday. DescribeTable reports both. A GSI's
-    // NumberOfDecreasesToday is kept; what the service sends there was not
-    // measured.
+    // Members the service omits from this response.
     if let Some(td) = out
         .get_mut("TableDescription")
         .and_then(Value::as_object_mut)
     {
         td.remove("DeletionProtectionEnabled");
-        if let Some(pt) = td
-            .get_mut("ProvisionedThroughput")
-            .and_then(Value::as_object_mut)
-        {
-            pt.remove("NumberOfDecreasesToday");
+        td.remove("TableThroughputModeSummary");
+        if on_demand {
+            let strip = |pt: Option<&mut Value>| {
+                if let Some(pt) = pt.and_then(Value::as_object_mut) {
+                    pt.remove("NumberOfDecreasesToday");
+                }
+            };
+            strip(td.get_mut("ProvisionedThroughput"));
+            for gsi in td
+                .get_mut("GlobalSecondaryIndexes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                strip(gsi.get_mut("ProvisionedThroughput"));
+            }
         }
     }
     crate::describe_table::remove_index_status(
