@@ -6,22 +6,28 @@
 //! on a table keyed on `pk` (S). `PutItem` (an item at any depth),
 //! `UpdateItem` and `DeleteItem` put `1 validation error detected: ` ahead of
 //! a text that lists the members sorted, and `TransactWriteItems`, `Query`
-//! and `Scan` give that text as it is. `BatchWriteItem` lists the members as
-//! sent, and so does every operation for a `BS` with a member that only the
-//! second reading decodes. The answers come ahead of the table lookup, so
-//! the rows send each request through [`dispatch`] with no table.
+//! and `Scan` give that text as it is. Every operation lists the members as
+//! sent for a `BS` with a member that only the second reading decodes. The
+//! answers come ahead of the table lookup, so the rows send each request
+//! through [`dispatch`] with no table.
 //!
 //! The `R` rows were measured on 2026-11-25 in the same way, on a table that
 //! does not exist. A `GetItem`, `BatchGetItem` or `TransactGetItems` key, and
 //! a `Query` `ExclusiveStartKey` or `KeyConditions` value, give the sorted
 //! text as it is. A `DeleteItem` key and a `PutItem` `Expected` value give it
-//! after the prefix, and a `BatchWriteItem` `DeleteRequest` key lists the
-//! members as sent.
+//! after the prefix.
+//!
+//! `BatchWriteItem` gives the texts of `TransactWriteItems`, in an item (O5,
+//! O13, and R17 to R19 with a set in an `M`, in an `L` and a `BS`) and in a
+//! `DeleteRequest` key (R10), and lists the members of the `BS` of O18 as
+//! sent (measured on 2027-01-02 in the same way, on a table that does not
+//! exist).
 //!
 //! The rows R13 to R15 were measured on 2026-12-02 in the same way, and R16
-//! on 2026-12-03. A set in a member beside `Item` that `PutRequest` does not
-//! model is not read (R13). An `SS` lists a control character and a
-//! combining mark as Rust's `Debug` prints them (R14, R15). So it lists DEL,
+//! on 2026-12-03, and R13 again on 2027-01-02. A set in a member beside
+//! `Item` that `PutRequest` does not model is not read (R13). An `SS` lists a
+//! control character and a combining mark as Rust's `Debug` prints them
+//! (R14, R15). So it lists DEL,
 //! U+0085, U+200D, U+2028, U+202E and U+FFFF, and an apostrophe, a CJK
 //! character and an emoji as they are (R16).
 
@@ -60,7 +66,11 @@ fn update(value: &Value) -> Value {
 }
 
 fn batch(value: &Value) -> Value {
-    json!({"RequestItems": {TABLE: [{"PutRequest": {"Item": item(value)}}]}})
+    batch_item(item(value))
+}
+
+fn batch_item(item: Value) -> Value {
+    json!({"RequestItems": {TABLE: [{"PutRequest": {"Item": item}}]}})
 }
 
 fn transact(action: &str, request: &Value) -> Value {
@@ -81,14 +91,14 @@ async fn each_operation_gives_its_duplicates_text() {
     let transact_put = |value: &Value| transact("Put", &put(item(value)));
     let key = json!({"pk": ss});
     #[rustfmt::skip]
-    let rows: [(&str, &str, Value, Answer); 33] = [
+    let rows: [(&str, &str, Value, Answer); 36] = [
         ("O1", "UpdateItem", update(&ss), single_write(sorted_ss)),
         ("O2", "UpdateItem", update(&bs), single_write(sorted_bs)),
         ("O3", "UpdateItem", update(&ns), single_write(no_list)),
         ("O4", "UpdateItem", json!({"TableName": TABLE, "Key": {"pk": {"S": "k"}},
                                     "AttributeUpdates": {"s": {"Action": "PUT", "Value": ss}}}),
          single_write(sorted_ss)),
-        ("O5", "BatchWriteItem", batch(&ss), invalid("Input collection [b, a, b] contains duplicates.")),
+        ("O5", "BatchWriteItem", batch(&ss), invalid(sorted_ss)),
         ("O6", "TransactWriteItems", transact_put(&ss), invalid(sorted_ss)),
         ("O7", "Query", json!({"TableName": TABLE, "KeyConditionExpression": "pk = :k",
                                "FilterExpression": "s = :v",
@@ -106,8 +116,7 @@ async fn each_operation_gives_its_duplicates_text() {
         // `a` and `b` stand for the service's `s` and `n`: they come in this
         // order whether or not the build keeps the order of a JSON map.
         ("O12", "PutItem", put(json!({"pk": {"S": "k"}, "a": ss, "b": ns})), single_write(sorted_ss)),
-        ("O13", "BatchWriteItem", batch(&ns),
-         ("ValidationException", "Input collection contains duplicates".to_owned())),
+        ("O13", "BatchWriteItem", batch(&ns), invalid(no_list)),
         ("O14", "BatchWriteItem", batch(&bs),
          ("SerializationException",
           "Base64 encoded length is expected a multiple of 4 bytes but found: 2".to_owned())),
@@ -136,10 +145,10 @@ async fn each_operation_gives_its_duplicates_text() {
                                  "Expected": {"s": {"Value": ss}}}),
          single_write(sorted_ss)),
         ("R10", "BatchWriteItem", json!({"RequestItems": {TABLE: [{"DeleteRequest": {"Key": key}}]}}),
-         invalid("Input collection [b, a, b] contains duplicates.")),
+         invalid(sorted_ss)),
         ("R13", "BatchWriteItem",
          json!({"RequestItems": {TABLE: [{"PutRequest": {"A": {"SS": ["q", "q"]}, "Item": item(&ss)}}]}}),
-         invalid("Input collection [b, a, b] contains duplicates.")),
+         invalid(sorted_ss)),
         ("R14", "PutItem", put(item(&json!({"SS": ["\t", "\n", "\u{1}", "\0", "\t"]}))),
          single_write(r#"Input collection ["\0", "\u{1}", "\t", "\n", "\t"] contains duplicates."#)),
         ("R15", "PutItem", put(item(&json!({"SS": ["\u{301}", "a\u{301}", "\u{301}"]}))),
@@ -149,6 +158,13 @@ async fn each_operation_gives_its_duplicates_text() {
                                  "\u{1f600}", "'", "\u{4e2d}", "\u{2028}"]}))),
          single_write(concat!(r#"Input collection ["'", "\u{7f}", "\u{85}", "\u{200d}", "\u{2028}", "#,
                               r#""\u{202e}", "中", "\u{ffff}", "😀", "\u{2028}"] contains duplicates."#))),
+        ("R17", "BatchWriteItem", batch_item(json!({"pk": {"S": "k"}, "m": {"M": {"s": ss}}})),
+         invalid(sorted_ss)),
+        ("R18", "BatchWriteItem", batch_item(json!({"pk": {"S": "k"}, "l": {"L": [ss]}})),
+         invalid(sorted_ss)),
+        ("R19", "BatchWriteItem",
+         batch_item(json!({"pk": {"S": "k"}, "b": {"BS": ["Yg==", "YQ==", "Yg=="]}})),
+         invalid(sorted_bs)),
     ];
     let (ctx, _dir) = context().await;
     let mut wrong = Vec::new();

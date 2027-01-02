@@ -14,10 +14,8 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, first_duplicates_as_sent, is_listed_duplicates,
-    item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
-use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
     validate_batch_key_only, validate_index_keys, validate_item_nesting_depth, validate_item_size,
@@ -97,28 +95,7 @@ pub(crate) fn check_request(
             })
     })
     .map_err(|text| answer(crate::serialization_exception(text)))?;
-    // A set that holds a member twice lists its members as sent here, and a
-    // number set's text has no `One or more parameter values were invalid: `
-    // and no period (measured 2026-11-22). The deserializer lists them
-    // sorted, so its text is replaced with that of the first such set in the
-    // items and keys, the set it refused: a set in a member that the
-    // deserializer skips is not read (measured 2026-12-02). A number set's
-    // text names no member, so the walk skips number sets and the
-    // deserializer's text for one is replaced with that constant.
-    let as_sent = values().find_map(first_duplicates_as_sent);
-    let input: BatchWriteItemInput = request_limits::read(body)
-        .map_err(|fault| match fault {
-            DynamoDbError::ValidationException(message) if is_listed_duplicates(&message) => {
-                let number_set = message.ends_with(&format!("{NUMBER_SET_DUPLICATES}."));
-                DynamoDbError::ValidationException(if number_set {
-                    NUMBER_SET_DUPLICATES.to_owned()
-                } else {
-                    as_sent.unwrap_or(message)
-                })
-            }
-            other => other,
-        })
-        .map_err(answer)?;
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(answer)?;
     bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no

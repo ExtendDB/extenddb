@@ -561,10 +561,11 @@ pub fn is_listed_duplicates(message: &str) -> bool {
 }
 
 /// The duplicates text of a set of type `tag` with the JSON `members`, the
-/// members as sent, when one repeats: the text of `BatchWriteItem` and of a
-/// PartiQL parameter (measured 2026-11-22 and 2026-11-06). `None` when no
-/// member repeats, and for a member that is not a string or a `BS` member
-/// that [`decode_padded_base64`] refuses, which the deserializer refuses.
+/// members as sent, when one repeats: the text of a PartiQL parameter
+/// (measured 2026-11-06) and of a `Query` value beside a second type
+/// descriptor (measured 2026-11-24 and 2026-11-25). `None` when no member
+/// repeats, and for a member that is not a string or a `BS` member that
+/// [`decode_padded_base64`] refuses, which the deserializer refuses.
 #[must_use]
 pub fn duplicates_as_sent(tag: &str, members: &[serde_json::Value]) -> Option<String> {
     let texts: Vec<&str> = members
@@ -583,25 +584,6 @@ pub fn duplicates_as_sent(tag: &str, members: &[serde_json::Value]) -> Option<St
             listed(&bytes)
                 .map(|_| duplicates_text(tag, &format!("[{}]", encoded(&bytes).join(", "))))
         }
-        _ => None,
-    }
-}
-
-/// The text [`duplicates_as_sent`] gives for the first set in a wire value,
-/// at any depth, that holds a member twice, visited in the order the
-/// deserializer reads the value. Any other payload is walked. An `NS` is not
-/// compared, as [`NUMBER_SET_DUPLICATES`] names no member.
-#[must_use]
-pub fn first_duplicates_as_sent(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Object(members) => members.iter().find_map(|(tag, payload)| {
-            payload
-                .as_array()
-                .filter(|_| tag != "NS")
-                .and_then(|set| duplicates_as_sent(tag, set))
-                .or_else(|| first_duplicates_as_sent(payload))
-        }),
-        serde_json::Value::Array(items) => items.iter().find_map(first_duplicates_as_sent),
         _ => None,
     }
 }

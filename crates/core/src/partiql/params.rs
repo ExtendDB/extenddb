@@ -26,11 +26,11 @@
 //!   null member of a set, map or list, an empty set, a set that holds a
 //!   member twice, and a NULL that is not true. These are refused as the
 //!   attribute value deserializer refuses them, but a set that holds a
-//!   member twice, whose text lists the members as sent, as
-//!   `BatchWriteItem`'s does (a number set's is "Input collection contains
-//!   duplicates"), and a null member, which has a message for each kind of
-//!   value. So `[deep, {"N": "abc"}]` is a nesting error and
-//!   `[{"N": "abc"}, deep]` a conversion error (measured 2026-11-02), and
+//!   member twice, whose text lists the members as sent (a number set's is
+//!   "Input collection contains duplicates"), and a null member, which has a
+//!   message for each kind of value. So `[deep, {"N": "abc"}]` is a nesting
+//!   error and `[{"N": "abc"}, deep]` a conversion error (measured
+//!   2026-11-02), and
 //!   `[{"SS": []}, deep]` and `{"L": [{"SS": []}, deep]}` are refused for the
 //!   set, `[deep, {"SS": []}]` and `{"L": [deep, {"SS": []}]}` for the
 //!   nesting, and the same with a number past the limits (measured

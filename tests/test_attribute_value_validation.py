@@ -634,9 +634,11 @@ class TestSanityValidPayloadsStillAccepted:
 # UpdateItem and DeleteItem put "1 validation error detected: " ahead of a
 # text that lists the members sorted: the members ahead of the first one
 # equal to an earlier one sorted, then the rest as sent. TransactWriteItems,
-# Query and Scan give that text as it is. BatchWriteItem lists the members as
-# sent, and so does every operation for a BS with a member that only the
-# second reading decodes (Y=Q= is the bytes FF F4, which //Q= encodes).
+# Query and Scan give that text as it is. Every operation lists the members
+# as sent for a BS with a member that only the second reading decodes (Y=Q=
+# is the bytes FF F4, which //Q= encodes). BatchWriteItem gives the texts of
+# TransactWriteItems: O5, O13, O18 and the B rows, measured on 2027-01-02 in
+# the same way on a table that does not exist.
 
 _INVALID = "One or more parameter values were invalid: "
 _SS = {"SS": ["b", "a", "b"]}
@@ -674,8 +676,12 @@ def _update(value):
 
 
 def _batch(value):
+    return _batch_item({"s": value})
+
+
+def _batch_item(item, **put):
     return "BatchWriteItem", lambda t: {"RequestItems": {t: [
-        {"PutRequest": {"Item": {"pk": {"S": "dup"}, "s": value}}}]}}
+        {"PutRequest": {**put, "Item": {"pk": {"S": "dup"}, **item}}}]}}
 
 
 def _transact_put(value):
@@ -718,7 +724,7 @@ SET_DUPLICATE_ROWS = [
     ("O4", ("UpdateItem", lambda t: {"TableName": t, "Key": {"pk": {"S": "dup"}},
                                      "AttributeUpdates": {"s": {"Action": "PUT", "Value": _SS}}}),
      _single(_SORTED_SS)),
-    ("O5", _batch(_SS), _bare("Input collection [b, a, b] contains duplicates.")),
+    ("O5", _batch(_SS), _bare(_SORTED_SS)),
     ("O6", _transact_put(_SS), _bare(_SORTED_SS)),
     ("O7", ("Query", lambda t: {"TableName": t, "KeyConditionExpression": "pk = :k",
                                 "FilterExpression": "s = :v",
@@ -736,7 +742,7 @@ SET_DUPLICATE_ROWS = [
     # "a" and "b" stand for the service's "s" and "n": they come in this
     # order whether or not the server keeps the order of a JSON map.
     ("O12", _put_item({"a": _SS, "b": _NS}), _single(_SORTED_SS)),
-    ("O13", _batch(_NS), ("ValidationException", "Input collection contains duplicates")),
+    ("O13", _batch(_NS), _bare(_NO_LIST)),
     ("O14", _batch(_BS), ("SerializationException",
                           "Base64 encoded length is expected a multiple of 4 bytes but found: 2")),
     ("O15", ("TransactWriteItems", lambda t: {"TransactItems": [{"Update": {
@@ -745,6 +751,12 @@ SET_DUPLICATE_ROWS = [
     ("O16", _transact_put(_NS), _bare(_NO_LIST)),
     ("O17", _transact_put(_BS), _bare(_SORTED_BS)),
     ("O18", _batch({"BS": ["Y=Q=", "YQ==", "//Q="]}), _bare(_bs("[//Q=, YQ==, //Q=]"))),
+    ("B2", ("BatchWriteItem", lambda t: {"RequestItems": {t: [
+        {"DeleteRequest": {"Key": {"pk": _SS}}}]}}), _bare(_SORTED_SS)),
+    ("B3", _batch_item({"m": {"M": {"s": _SS}}}), _bare(_SORTED_SS)),
+    ("B4", _batch_item({"l": {"L": [_SS]}}), _bare(_SORTED_SS)),
+    ("B6", _batch_item({"b": {"BS": ["Yg==", "YQ==", "Yg=="]}}), _bare(_SORTED_BS)),
+    ("B7", _batch_item({"s": _SS}, A={"SS": ["q", "q"]}), _bare(_SORTED_SS)),
 ]
 
 
