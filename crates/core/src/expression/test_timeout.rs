@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A time limit for tests of work that could run for minutes when a number
-//! is not range checked before arithmetic or a comparison, or when the
-//! reading of a PartiQL WHERE is not bounded.
+//! is not range checked before arithmetic or a comparison, when the reading
+//! of a PartiQL WHERE is not bounded, or when a check is not linear in the
+//! size of its input.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
