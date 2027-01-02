@@ -575,6 +575,12 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
+    /// The write units each global secondary index of the table consumed, by
+    /// index name: only an index the old or the new item projects into, as
+    /// `capacity_helpers::index_write_units` counts them. Filled by
+    /// `PutItem`, `UpdateItem` and `DeleteItem`, the writes the server's
+    /// throttle buckets see; empty for any other operation.
+    pub index_write_units: std::collections::HashMap<String, f64>,
     /// The throttle events of each table, by its catalog name, of a batch
     /// that answered 200 with entries a backend throttled: one per throttled
     /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started

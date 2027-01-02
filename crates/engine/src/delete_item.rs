@@ -240,6 +240,8 @@ pub async fn handle_delete_item(
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)
         }
     };
+    let index_write_units =
+        capacity_helpers::index_write_units(old_item.as_ref(), None, false, &key_info).0;
 
     let output = DeleteItemOutput {
         attributes: if return_old { old_item } else { None },
@@ -256,6 +258,7 @@ pub async fn handle_delete_item(
         body,
         metrics: DispatchMetrics {
             write_capacity_units: wcu,
+            index_write_units,
             ..Default::default()
         },
     })

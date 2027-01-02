@@ -894,6 +894,86 @@ impl MongoEngine {
         session.commit_transaction().await
     }
 
+    /// An UpdateTable's `$set` of the table document (when `update_doc` has
+    /// fields) and the new units of each index in `units`, in one session
+    /// transaction. `Ok(false)` when `filter` matches no table document;
+    /// `IndexNotFound` when an index is not a GSI of table `table_id`. Either
+    /// way nothing is written. A transaction that lost a write conflict, for
+    /// example to an index Delete, is re-run.
+    async fn set_table_and_index_units(
+        &self,
+        filter: Document,
+        update_doc: &Document,
+        table_id: &str,
+        units: &[(&String, extenddb_core::types::ProvisionedThroughput)],
+    ) -> Result<bool, StorageError> {
+        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
+        let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
+        let tables = self.catalog_db.collection::<Document>("tables");
+        let indexes = self.catalog_db.collection::<Document>("indexes");
+        let mut session = self.client.start_session().await.map_err(internal)?;
+        let tx_options = self.write_transaction_options();
+        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+            session
+                .start_transaction()
+                .with_options(tx_options.clone())
+                .await
+                .map_err(internal)?;
+            let body: Result<bool, TxErr> = async {
+                if !update_doc.is_empty() {
+                    let set = tables
+                        .update_one(filter.clone(), doc! { "$set": update_doc })
+                        .session(&mut session)
+                        .await?;
+                    if set.matched_count == 0 {
+                        return Ok(false);
+                    }
+                }
+                for (index_name, pt) in units {
+                    let pt_bson =
+                        bson::to_bson(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                    let written = indexes
+                        .update_one(
+                            doc! {
+                                "_id": { "table_id": table_id, "index_name": *index_name },
+                                "index_type": "GSI",
+                            },
+                            doc! { "$set": { "provisioned_throughput": pt_bson } },
+                        )
+                        .session(&mut session)
+                        .await?;
+                    if written.matched_count == 0 {
+                        return Err(StorageError::IndexNotFound((*index_name).clone()).into());
+                    }
+                }
+                Ok(true)
+            }
+            .await;
+            match body {
+                Ok(false) => {
+                    let _ = session.abort_transaction().await;
+                    return Ok(false);
+                }
+                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
+                    CommitOutcome::Committed => return Ok(true),
+                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
+                },
+                Err(TxErr::Transient(_)) => {
+                    let _ = session.abort_transaction().await;
+                    backoff_sleep(attempt).await;
+                }
+                Err(TxErr::Fatal(e)) => {
+                    let _ = session.abort_transaction().await;
+                    return Err(e);
+                }
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "UpdateTable of table {table_id} did not commit after {TRANSIENT_RETRY_ATTEMPTS} \
+             conflicting attempts"
+        )))
+    }
+
     pub(crate) async fn describe_table_impl(
         &self,
         account_id: &str,
@@ -1217,7 +1297,23 @@ impl MongoEngine {
             update_doc.insert("status_transition_at", at);
         }
 
-        if !update_doc.is_empty() {
+        // A provisioned index's new ProvisionedThroughput, in the shape the
+        // create path writes. The engine has checked the units, that the
+        // table is PROVISIONED before and after the request, and that the
+        // index exists. The units are written in one transaction with the
+        // table document's `$set`, so an Update naming no GSI of the table
+        // (one removed since that check) is IndexNotFound and writes nothing.
+        let throughput_updates: Vec<_> = input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.update.as_ref())
+            .filter_map(|u| {
+                u.provisioned_throughput_units()
+                    .map(|pt| (&u.index_name, pt))
+            })
+            .collect();
+        if !update_doc.is_empty() || !throughput_updates.is_empty() {
             let mut filter = active_table_filter(&table_filter);
             filter.extend(stream_guard);
             if capacity_change {
@@ -1235,11 +1331,21 @@ impl MongoEngine {
                     class_read.map_or(bson::Bson::Null, bson::Bson::from),
                 );
             }
-            let result = tables_coll
-                .update_one(filter, doc! { "$set": &update_doc })
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            if result.matched_count == 0 {
+            let matched = if throughput_updates.is_empty() {
+                tables_coll
+                    .update_one(filter, doc! { "$set": &update_doc })
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?
+                    .matched_count
+                    > 0
+            } else {
+                let table_id = table_doc
+                    .get_str("table_id")
+                    .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
+                self.set_table_and_index_units(filter, &update_doc, table_id, &throughput_updates)
+                    .await?
+            };
+            if !matched {
                 // Deleted or left ACTIVE since the check above, the stream
                 // fields changed under a stream change, or another request
                 // counted a class change under a TableClass; report which. A

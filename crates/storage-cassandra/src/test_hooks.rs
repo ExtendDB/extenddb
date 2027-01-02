@@ -122,7 +122,14 @@
 //! * a lead on the timestamp `update_item_impl`, `put_item_impl` and
 //!   `delete_item_impl` pin for their claimed batch, the shape of an
 //!   application host whose clock runs ahead of the Cassandra coordinator's,
-//!   so a test can see what that batch hides.
+//!   so a test can see what that batch hides;
+//! * a pause in `update_table` between its reads and its first write, so a
+//!   test can delete an index in that gap and see the conditional write of
+//!   the index's units refuse the Update;
+//! * a pause in `update_table`'s write of its index rows, after the write
+//!   takes its timestamp and before it is sent, as a coordinator holds a
+//!   write it has timestamped, so a test can commit another request's write
+//!   of the same row in that gap and see which write the row keeps.
 
 use std::time::Duration;
 
@@ -251,6 +258,8 @@ mod armed {
         pub(super) commit_failures: HashMap<String, usize>,
         pub(super) before_ledger_read: HashMap<String, Arc<Pause>>,
         pub(super) after_ttl_claim: HashMap<String, Arc<Pause>>,
+        pub(super) before_index_units: HashMap<String, Arc<Pause>>,
+        pub(super) before_index_rows: HashMap<String, Arc<Pause>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1411,6 +1420,58 @@ pub(crate) async fn before_delete_claim(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Arm a pause in the next `update_table` of table `table_id`, after the
+/// request's reads and before its first write, the index units. The pause is
+/// taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_index_units(table_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_index_units
+            .insert(table_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for the index units of `table_id`.
+pub(crate) async fn before_index_units(table_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_index_units.remove(table_id)) {
+        pause.hold().await;
+    }
+    let _ = table_id;
+}
+
+/// Arm a pause in the next `update_table` of table `table_id` that writes
+/// index rows (a `Create` or a `Delete`), after the write takes its
+/// timestamp and before it is sent. The pause is taken once and then
+/// disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_index_rows(table_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_index_rows
+            .insert(table_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// The timestamp, in microseconds since the epoch, for the write of the
+/// index rows of `table_id`, taken before a pause a test armed, or `None`,
+/// and then the coordinator takes it when the write reaches it.
+pub(crate) async fn index_rows_timestamp(table_id: &str) -> Option<i64> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_index_rows.remove(table_id)) {
+        let taken = chrono::Utc::now().timestamp_micros();
+        pause.hold().await;
+        return Some(taken);
+    }
+    let _ = table_id;
+    None
 }
 
 /// Hold here if a test armed a pause for the rewrite of `backup_arn`.

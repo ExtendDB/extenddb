@@ -377,10 +377,30 @@ pub async fn handle_update_table(
             &input,
             existing.billing_mode_summary.as_ref(),
         );
+        let stored_on_demand = existing
+            .billing_mode_summary
+            .as_ref()
+            .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
+        let stays_provisioned = !pay_per_request && !stored_on_demand;
+        crate::gsi_updates::refuse_updates_of_local_indexes(&input, &existing)?;
         if bare_update {
-            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, true)?;
+            crate::gsi_updates::refuse_bare_updates(
+                &input,
+                pay_per_request,
+                stays_provisioned,
+                true,
+            )?;
         }
-        crate::warm_throughput::refuse_warm_updates_of_missing_indexes(&input, &existing)?;
+        // An index Update's units are held to the per-table maximum, with the
+        // per-index sentence, ahead of the lookup of the index (measured).
+        extenddb_core::validation::provisioned_limits::check_index_update_capacity(
+            &input,
+            &existing,
+            &ctx.limits,
+            &ctx.region,
+        )?;
+        crate::warm_throughput::refuse_updates_of_missing_indexes(&input, &existing)?;
+        crate::gsi_updates::refuse_unchanged_index_units(&input, &existing)?;
         refuse_past_the_gsi_limit(&input, &existing, ctx.limits.max_gsis_per_table)?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
@@ -390,7 +410,12 @@ pub async fn handle_update_table(
             )?;
         }
         if bare_update {
-            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, false)?;
+            crate::gsi_updates::refuse_bare_updates(
+                &input,
+                pay_per_request,
+                stays_provisioned,
+                false,
+            )?;
         }
         if switches_to_on_demand {
             // After every validation: the client cannot send WarmThroughput
@@ -408,6 +433,9 @@ pub async fn handle_update_table(
             {
                 input.warm_throughput = Some(warm);
             }
+        } else if extenddb_core::validation::provisioned_limits::updates_index_capacity(&input) {
+            // An index Update's new units count toward the account maximum.
+            crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
         }
         if !deleted_gsis.is_empty() {
             gsis_before = existing.global_secondary_indexes.unwrap_or_default();

@@ -834,3 +834,139 @@ fn a_deleted_gsi_is_listed_deleting_in_its_place() {
         );
     }
 }
+
+/// The rules an index `Update` carrying `ProvisionedThroughput` meets after
+/// the table read, on the SQLite store. The index of a switch from
+/// PAY_PER_REQUEST to PROVISIONED gets ExtendDB's "not yet supported": the
+/// units are stored only on a table that is PROVISIONED before the request
+/// too. An Update naming an LSI, units above the per-table or the account
+/// maximum, an index the table does not have, or the index's current units
+/// is refused with the service's answer (measured 2026-12-09 and
+/// 2027-01-01), and a change of the units is stored.
+#[tokio::test]
+async fn an_index_units_update_is_checked_against_the_table() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    let gsi = |throughput: Option<serde_json::Value>| {
+        let mut g = json!({"IndexName": "gsi",
+                           "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                           "Projection": {"ProjectionType": "ALL"}});
+        if let Some(t) = throughput {
+            g["ProvisionedThroughput"] = t;
+        }
+        g
+    };
+    let one = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let keys = json!([{"AttributeName": "pk", "KeyType": "HASH"},
+                      {"AttributeName": "sk", "KeyType": "RANGE"}]);
+    let attributes = json!([{"AttributeName": "pk", "AttributeType": "S"},
+                            {"AttributeName": "sk", "AttributeType": "S"},
+                            {"AttributeName": "g", "AttributeType": "S"},
+                            {"AttributeName": "l", "AttributeType": "S"}]);
+    let lsi = json!([{"IndexName": "lsi1",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                      {"AttributeName": "l", "KeyType": "RANGE"}],
+        "Projection": {"ProjectionType": "ALL"}}]);
+    crate::handle_create_table(
+        json!({"TableName": "odt", "BillingMode": "PAY_PER_REQUEST", "KeySchema": keys,
+               "AttributeDefinitions": attributes, "GlobalSecondaryIndexes": [gsi(None)],
+               "LocalSecondaryIndexes": lsi}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable odt");
+    crate::handle_create_table(
+        json!({"TableName": "ptt", "BillingMode": "PROVISIONED", "KeySchema": keys,
+               "AttributeDefinitions": attributes, "ProvisionedThroughput": one,
+               "GlobalSecondaryIndexes": [gsi(Some(one.clone()))],
+               "LocalSecondaryIndexes": lsi}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable ptt");
+    // A table at the per-table maximum, so that the account maximum (80,000
+    // units) is within reach of one index.
+    crate::handle_create_table(
+        json!({"TableName": "big", "BillingMode": "PROVISIONED",
+               "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+               "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+               "ProvisionedThroughput": {"ReadCapacityUnits": 40_000, "WriteCapacityUnits": 1}}),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable big");
+    let update = |table: &str, index: &str, read: i64, write: i64| {
+        json!({"TableName": table, "GlobalSecondaryIndexUpdates": [{"Update": {
+            "IndexName": index,
+            "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}}]})
+    };
+    let mut switch = update("odt", "gsi", 3, 3);
+    switch["BillingMode"] = json!("PROVISIONED");
+    switch["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 3, "WriteCapacityUnits": 3});
+    let answer = |e: DynamoDbError| (e.error_type().to_owned(), e.message().to_owned());
+    for (request, want_type, want_start) in [
+        (
+            switch,
+            "ValidationException",
+            "UpdateGlobalSecondaryIndex is not yet supported",
+        ),
+        (
+            update("ptt", "lsi1", 5, 5),
+            "ValidationException",
+            "Cannot update an index that is not a GlobalSecondaryIndex: lsi1",
+        ),
+        // Measured on a PAY_PER_REQUEST table: ahead of its sentence.
+        (
+            update("odt", "lsi1", 5, 5),
+            "ValidationException",
+            "Cannot update an index that is not a GlobalSecondaryIndex: lsi1",
+        ),
+        // Measured: the per-index maximum answers ahead of the index lookup.
+        (
+            update("ptt", "nope", 40_001, 1),
+            "LimitExceededException",
+            "The requested ReadCapacityUnits for index nope, 40001, is above the per index \
+             maximum for the account in us-east-1. Per table maximum: 40000.",
+        ),
+        (
+            update("ptt", "gsi", 40_000, 1),
+            "LimitExceededException",
+            "This request would have caused the ReadCapacityUnits limit to be exceeded for the \
+             account in us-east-1.",
+        ),
+        (
+            update("ptt", "nope", 5, 5),
+            "ResourceNotFoundException",
+            "Requested resource not found: Index nope for table ptt",
+        ),
+        (
+            update("ptt", "gsi", 1, 1),
+            "ValidationException",
+            "The provisioned throughput for the index gsi will not change.",
+        ),
+    ] {
+        let (got_type, got) = answer(
+            handle_update_table(request.clone(), &ctx)
+                .await
+                .expect_err("refused"),
+        );
+        assert_eq!(got_type, want_type, "{request}: {got}");
+        assert!(got.starts_with(want_start), "{request}: {got}");
+    }
+    // A change of the read units alone, then of the write units alone.
+    for (read, write) in [(2, 1), (2, 2)] {
+        let body = handle_update_table(update("ptt", "gsi", read, write), &ctx)
+            .await
+            .expect("a change of one unit is stored");
+        let pt = &body["TableDescription"]["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"];
+        assert_eq!(
+            (
+                pt["ReadCapacityUnits"].clone(),
+                pt["WriteCapacityUnits"].clone()
+            ),
+            (json!(read), json!(write)),
+            "{body}"
+        );
+    }
+}

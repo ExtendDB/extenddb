@@ -101,6 +101,16 @@ hangs, GC pauses of 4-11 seconds, `system.paxos` growing without bound).
 - **Long term:** All new multi-row operations on LWT-managed tables must go
   through the saga pattern. This should be enforced in code review.
 
+## Known gap: the index units of `UpdateTable`
+
+Added 2027-01-01.
+
+An `UpdateTable` that changes a global secondary index's `ProvisionedThroughput` writes two tables in two writes. It first writes the units of every index `Update` in one conditional batch on the `indexes` table. It then writes the `tables` row in its own lightweight transaction, because a conditional batch cannot span two tables. When a later step refuses the request, the request itself writes the old units back.
+
+A server that stops between the two writes leaves the index at the new units and the rest of the request unapplied. No pending-operation record exists, so no worker finishes or reverts the change. The client gets no answer, or a connection error. `DescribeTable` shows the index at the new units beside the old table, with `TableStatus` `ACTIVE`. The server's index throttle buckets take the new rate from the next `DescribeTable`. The server refuses a retry of the same request with `ValidationException` `The provisioned throughput for the index <name> will not change`. The client must send the rest of the change without that index `Update`.
+
+The fix follows this ADR. Either write the pending units with the `tables` row in its conditional write, and apply or clear them in a recovery pass. Or write the units only after the `tables` row commits, with a recovery pass for the units. The direct test `known_gap_an_update_stopped_before_its_table_write_keeps_the_index_units` asserts the current state.
+
 ## Related ADRs
 
 - ADR-0012: Transaction and Atomicity Patterns (creation-side check-then-batch)

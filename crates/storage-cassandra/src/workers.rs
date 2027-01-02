@@ -932,9 +932,6 @@ async fn recover_stale_backfills(
         // pass writes the heartbeat again: another server's scan takes the
         // index once its heartbeat is older than the stale threshold, and
         // the backfill writes its first heartbeat after its first page.
-        // The pass writes no heartbeat after the wait before the backfill:
-        // there, a plain write would create the row again of a GSI that
-        // UpdateTable deleted after the CREATE TABLE.
         schema_agreed(engine, &index_name, shutdown).await;
         crate::data::ddl::write_backfill_heartbeat(
             &engine.session,
@@ -1022,17 +1019,23 @@ async fn recover_stale_backfills(
                     "gsi_recovery: backfill for '{index_name_owned}' failed again: {e}"
                 );
             } else {
-                let flip = crate::cassandra_util::execute::<extenddb_storage::error::StorageError>(
-                    &session,
-                    &format!(
-                        "UPDATE {catalog_ks_owned}.indexes \
-                         SET index_status = 'ACTIVE' \
-                         WHERE table_id = ? AND index_name = ?"
-                    ),
-                    cdrs_tokio::query_values!(table_id_owned.as_str(), index_name_owned.as_str()),
-                    "gsi_recovery_activate",
-                )
-                .await;
+                // Conditional, as the index Delete of `update_table` is: a
+                // plain write that landed after the Delete wrote a row with
+                // only the status.
+                let flip =
+                    crate::cassandra_util::apply_lwt::<extenddb_storage::error::StorageError>(
+                        &session,
+                        &format!(
+                            "UPDATE {catalog_ks_owned}.indexes SET index_status = 'ACTIVE' \
+                             WHERE table_id = ? AND index_name = ? IF index_status = 'CREATING'"
+                        ),
+                        cdrs_tokio::query_values!(
+                            table_id_owned.as_str(),
+                            index_name_owned.as_str()
+                        ),
+                        "gsi_recovery_activate",
+                    )
+                    .await;
                 if let Err(e) = flip {
                     tracing::error!("gsi_recovery: failed to activate '{index_name_owned}': {e}");
                 }

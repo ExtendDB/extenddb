@@ -13,6 +13,15 @@ use extenddb_core::throttle::ThrottleManager;
 use extenddb_core::types::{ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
 
+mod index;
+#[cfg(test)]
+mod index_tests;
+
+pub(crate) use index::{
+    extract_index_name, extract_index_throughputs_from_response,
+    table_description_to_index_throughputs,
+};
+
 /// Convert a `TableDescription` to a `TableThroughput` for throttle registration.
 pub(crate) fn table_description_to_throughput(
     desc: &extenddb_core::types::TableDescription,
@@ -51,9 +60,12 @@ mod tests;
 
 /// Update throttle buckets after a successful table lifecycle operation.
 ///
-/// - `CreateTable` / `DescribeTable`: registers the table's throughput.
-/// - `UpdateTable`: updates the table's throughput.
-/// - `DeleteTable`: removes the table's buckets.
+/// - `CreateTable` / `DescribeTable`: registers the table's throughput and
+///   its provisioned global secondary indexes.
+/// - `UpdateTable`: updates the table's throughput and replaces the index
+///   set, so an index the update created gets buckets and one it deleted
+///   stops holding back writes.
+/// - `DeleteTable`: removes the table's buckets and its indexes'.
 ///
 /// Extracts throughput from the response body's `TableDescription` to avoid
 /// an extra database round-trip.
@@ -69,6 +81,9 @@ pub(crate) fn update_throttle_buckets(
         "CreateTable" | "UpdateTable" | "DescribeTable" => {
             if let Some(throughput) = extract_throughput_from_response(body) {
                 throttle.register_table(account_id, tn, throughput);
+            }
+            if let Some(indexes) = extract_index_throughputs_from_response(body) {
+                throttle.register_indexes(account_id, tn, indexes);
             }
         }
         "DeleteTable" => {
@@ -194,7 +209,8 @@ pub(crate) fn extract_partition_value(
 }
 
 /// The throttle error the service sends for a refusal by `cause` on a table
-/// billed as the cause says, naming `table_arn` as the throttled resource.
+/// billed as the cause says, naming `resource_arn` as the throttled resource:
+/// the table ARN, or the index ARN for an [`ThrottleCause::Index`] cause.
 ///
 /// Measured against the service (2026-10-20 and 2026-10-24, two Regions): a
 /// provisioned table's own capacity gives `ProvisionedThroughputExceededException`
@@ -209,51 +225,70 @@ pub(crate) fn extract_partition_value(
 /// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
 /// the provisioned class, the table message and
 /// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
-/// documented grammar. Documented in the API Reference (ThrottlingReason,
-/// PutItem Errors; read 2026-10-20) and not produced by the probes: an
-/// on-demand table past its default ceiling and the account aggregate carry
-/// `Table{Read|Write}AccountLimitExceeded`, on `ThrottlingException` and
-/// `RequestLimitExceeded` respectively.
+/// documented grammar. A provisioned global secondary index past its own
+/// capacity (2026-10-24 and 2026-10-25: 648 index reads, 104 `BatchWriteItem`
+/// and 5,876 `PutItem`, `UpdateItem` and single-item `TransactWriteItems`)
+/// gives the provisioned class with the index
+/// ARN as the resource: a `Query` or `Scan` naming the index carries the
+/// table message and `IndexReadProvisionedThroughputExceeded`; a base-table
+/// write carries the index message and
+/// `IndexWriteProvisionedThroughputExceeded`. Documented in the API Reference
+/// (ThrottlingReason, PutItem Errors; read 2026-10-20) and not produced by
+/// the probes: an on-demand table past its default ceiling and the account
+/// aggregate carry `Table{Read|Write}AccountLimitExceeded`, on
+/// `ThrottlingException` and `RequestLimitExceeded` respectively.
 pub(crate) fn throttle_error(
-    cause: extenddb_core::throttle::ThrottleCause,
+    cause: &extenddb_core::throttle::ThrottleCause,
     read: bool,
-    table_arn: &str,
+    resource_arn: &str,
 ) -> DynamoDbError {
     use extenddb_core::error::{
+        INDEX_WRITE_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
         PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
         THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
     };
     use extenddb_core::throttle::ThrottleCause;
     let op = if read { "Read" } else { "Write" };
-    let reason = |limit: &str| {
+    let reason = |scope: &str, limit: &str| {
         vec![ThrottlingReason {
-            reason: format!("Table{op}{limit}"),
-            resource: table_arn.to_owned(),
+            reason: format!("{scope}{op}{limit}"),
+            resource: resource_arn.to_owned(),
         }]
     };
     match cause {
         ThrottleCause::Table { on_demand: false } => {
             DynamoDbError::provisioned_throughput_exceeded(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-                reason("ProvisionedThroughputExceeded"),
+                reason("Table", "ProvisionedThroughputExceeded"),
             )
         }
+        // An index read carries the table message; an index write carries
+        // its own, with no trailing period.
+        ThrottleCause::Index { .. } if read => DynamoDbError::provisioned_throughput_exceeded(
+            PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+            reason("Index", "ProvisionedThroughputExceeded"),
+        ),
+        ThrottleCause::Index { .. } => DynamoDbError::provisioned_throughput_exceeded(
+            INDEX_WRITE_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+            reason("Index", "ProvisionedThroughputExceeded"),
+        ),
         ThrottleCause::Partition { on_demand: false } => {
             DynamoDbError::provisioned_throughput_exceeded(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-                reason("KeyRangeThroughputExceeded"),
+                reason("Table", "KeyRangeThroughputExceeded"),
             )
         }
         ThrottleCause::Partition { on_demand: true } => DynamoDbError::throttling(
             THROTTLING_EXCEPTION_MESSAGE,
-            reason("KeyRangeThroughputExceeded"),
+            reason("Table", "KeyRangeThroughputExceeded"),
         ),
-        ThrottleCause::Table { on_demand: true } => {
-            DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, reason("AccountLimitExceeded"))
-        }
+        ThrottleCause::Table { on_demand: true } => DynamoDbError::throttling(
+            THROTTLING_EXCEPTION_MESSAGE,
+            reason("Table", "AccountLimitExceeded"),
+        ),
         ThrottleCause::Account => DynamoDbError::request_limit_exceeded(
             REQUEST_LIMIT_EXCEEDED_MESSAGE,
-            reason("AccountLimitExceeded"),
+            reason("Table", "AccountLimitExceeded"),
         ),
     }
 }
@@ -373,7 +408,7 @@ mod throttle_error_tests {
             ),
         ];
         for (cause, read, class, message, reasons) in cases {
-            let err = throttle_error(cause, read, ARN);
+            let err = throttle_error(&cause, read, ARN);
             assert_eq!(
                 parts(&err),
                 (class, message.to_owned(), reasons),

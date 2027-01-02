@@ -95,7 +95,7 @@ fn throttling_reason_serializes_with_the_measured_field_names() {
 /// 86 `ProvisionedThroughputExceededException` bodies and `__type`,
 /// `message`, `throttlingReasons` in 41,605 `ThrottlingException` bodies (raw
 /// bodies, us-east-1, 2026-12-05). The order of `RequestLimitExceeded` is not
-/// measured. The two measured messages are written out here, so a change to a
+/// measured. The three measured messages are written out here, so a change to a
 /// message constant fails this test.
 #[test]
 fn throttle_error_documents_match_the_service() {
@@ -107,6 +107,13 @@ fn throttle_error_documents_match_the_service() {
                 one("TableWriteProvisionedThroughputExceeded"),
             ),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","ThrottlingReasons":[{"reason":"TableWriteProvisionedThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/T"}],"message":"The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API."}"#,
+        ),
+        (
+            DynamoDbError::provisioned_throughput_exceeded(
+                INDEX_WRITE_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("IndexWriteProvisionedThroughputExceeded"),
+            ),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","ThrottlingReasons":[{"reason":"IndexWriteProvisionedThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/T"}],"message":"The level of configured provisioned throughput for one or more global secondary indexes of the table was exceeded. Consider increasing your provisioning level for the under-provisioned global secondary indexes with the UpdateTable API"}"#,
         ),
         (
             DynamoDbError::throttling(

@@ -636,18 +636,21 @@ pub(crate) async fn backfill_gsi(
 
 /// Write the backfill heartbeat of the index `index_name` of `table_id`. A
 /// recovery scan skips a CREATING index whose heartbeat is younger than its
-/// stale threshold. A failure is logged.
+/// stale threshold. A failure is logged. The write is conditional on the
+/// index being CREATING, as the index Delete of `update_table` is
+/// conditional: a plain write that landed after the Delete wrote a row with
+/// only the heartbeat.
 pub(crate) async fn write_backfill_heartbeat(
     session: &std::sync::Arc<crate::engine::CassandraSession>,
     catalog_keyspace: &str,
     table_id: &str,
     index_name: &str,
 ) {
-    if let Err(e) = crate::cassandra_util::execute::<StorageError>(
+    if let Err(e) = crate::cassandra_util::apply_lwt::<StorageError>(
         session,
         &format!(
             "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
-             WHERE table_id = ? AND index_name = ?"
+             WHERE table_id = ? AND index_name = ? IF index_status = 'CREATING'"
         ),
         cdrs_tokio::query_values!(table_id, index_name),
         "backfill_gsi_heartbeat",

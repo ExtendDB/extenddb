@@ -26,11 +26,23 @@
 //!   at all: "The only Updates for index: <name> when TableThroughputMode is
 //!   PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput" (T3d,
 //!   T3e). The stored billing mode is known only once the table is read, so
-//!   [`refuse_bare_updates`] runs after the read. ExtendDB does not change an
-//!   index's throughput, so every other `Update` without `WarmThroughput` (one
-//!   carrying only `OnDemandThroughput`, any on a provisioned table, the
-//!   index update of a switch to PROVISIONED) is refused as not yet
-//!   supported, as before this rule existed.
+//!   [`refuse_bare_updates`] runs after the read. An `Update` carrying
+//!   `ProvisionedThroughput` and no `OnDemandThroughput` on a table that is
+//!   PROVISIONED before and after the request is applied: the backend stores
+//!   it as the index's throughput, and the server's index buckets take the
+//!   new rate from the response. Every other `Update` without
+//!   `WarmThroughput` (one carrying `OnDemandThroughput` on a provisioned
+//!   table, the index update of a switch to PROVISIONED) is refused as not
+//!   yet supported, as before this rule existed.
+//! - An `Update`'s `ProvisionedThroughput` is stored, so a unit below 1 is
+//!   refused before the table read. The unit is read as a table's units are
+//!   read (a fraction is truncated), and the answer is the table's clause at
+//!   `globalSecondaryIndexUpdates.<n>.member.update.provisionedThroughput`,
+//!   write units first (measured 2026-11-25 on a table name that does not
+//!   exist). A unit that is missing or not a number is answered as the
+//!   request's deserializer answers a malformed throughput. The service
+//!   answers these clauses with the other members' in one message; that
+//!   check is #1809.
 //!
 //! A `Create` has a valid name, (when given) a throughput of at least 1 unit
 //! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
@@ -40,7 +52,9 @@ use extenddb_core::validation::{IndexList, NullProjectionType, UNKNOWN_PROJECTIO
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{BillingMode, BillingModeSummary, UpdateTableInput};
+use extenddb_core::types::{
+    BillingMode, BillingModeSummary, TableDescription, UpdateGsiAction, UpdateTableInput,
+};
 
 /// Row V1a and V1b, whole.
 pub const ONE_ACTION_PER_ELEMENT: &str = "One or more parameter values were invalid: Only one \
@@ -75,9 +89,8 @@ pub fn index_warm_throughput_only_operation(name: &str) -> String {
 }
 
 /// Whether any `Update` element carries no `WarmThroughput`: nothing but its
-/// index name, or a throughput ExtendDB does not apply to an index. Such an
-/// element needs the table's billing mode for its sentence, so the caller
-/// reads the table first.
+/// index name, or a throughput. Such an element needs the table's billing
+/// mode for its answer, so the caller reads the table first.
 #[must_use]
 pub(crate) fn has_bare_update(input: &UpdateTableInput) -> bool {
     input
@@ -92,17 +105,20 @@ pub(crate) fn has_bare_update(input: &UpdateTableInput) -> bool {
 }
 
 /// Refuse every `Update` element that carries no `WarmThroughput`, by the
-/// first one in the list. `pay_per_request` is the billing mode the table has
-/// after the request: the request's `BillingMode` when it carries one, the
-/// stored mode otherwise.
+/// first one in the list, except one carrying `ProvisionedThroughput` and no
+/// `OnDemandThroughput` on a table that `stays_provisioned` (PROVISIONED
+/// before and after the request), which the backend stores.
+/// `pay_per_request` is the billing mode the table has after the request:
+/// the request's `BillingMode` when it carries one, the stored mode
+/// otherwise.
 ///
 /// Under PAY_PER_REQUEST an element carrying `ProvisionedThroughput` or
 /// nothing at all answers the measured sentence (rows T3d, T3e). Every other
-/// such element (only `OnDemandThroughput`, which that sentence names as
-/// allowed, or any element under PROVISIONED, where the service changes the
-/// index's throughput) answers ExtendDB's own "not yet supported". With
-/// `measured_only`, the first element is refused only when it answers the
-/// measured sentence, and the other kind is left to a later call.
+/// refused element (only `OnDemandThroughput`, which that sentence names as
+/// allowed, or any other element under PROVISIONED) answers ExtendDB's own
+/// "not yet supported". With `measured_only`, the first element is refused
+/// only when it answers the measured sentence, and the other kind is left to
+/// a later call.
 ///
 /// # Errors
 ///
@@ -110,6 +126,7 @@ pub(crate) fn has_bare_update(input: &UpdateTableInput) -> bool {
 pub(crate) fn refuse_bare_updates(
     input: &UpdateTableInput,
     pay_per_request: bool,
+    stays_provisioned: bool,
     measured_only: bool,
 ) -> Result<(), DynamoDbError> {
     if let Some(upd) = input
@@ -117,7 +134,12 @@ pub(crate) fn refuse_bare_updates(
         .iter()
         .flatten()
         .filter_map(|u| u.update.as_ref())
-        .find(|a| a.warm_throughput.is_none())
+        .find(|a| {
+            let stored = stays_provisioned
+                && a.provisioned_throughput.is_some()
+                && a.on_demand_throughput.is_none();
+            a.warm_throughput.is_none() && !stored
+        })
     {
         let on_demand_rule = pay_per_request
             && (upd.provisioned_throughput.is_some() || upd.on_demand_throughput.is_none());
@@ -129,6 +151,88 @@ pub(crate) fn refuse_bare_updates(
         } else {
             "UpdateGlobalSecondaryIndex is not yet supported".to_owned()
         }));
+    }
+    Ok(())
+}
+
+/// The `Update` elements of `input` that carry `ProvisionedThroughput`.
+fn throughput_updates(input: &UpdateTableInput) -> impl Iterator<Item = &UpdateGsiAction> {
+    input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.update.as_ref())
+        .filter(|u| u.provisioned_throughput.is_some())
+}
+
+/// Refuse an `Update` carrying `ProvisionedThroughput` that names a local
+/// secondary index of `existing`. Measured 2027-01-01 on a PAY_PER_REQUEST
+/// table, where it answers ahead of the PAY_PER_REQUEST sentence of
+/// [`refuse_bare_updates`], so `UpdateTable` checks it first. An `Update`
+/// with only `WarmThroughput` that names an LSI keeps its earlier answer,
+/// `ResourceNotFoundException`: the service's answer to it is not measured.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such index.
+pub(crate) fn refuse_updates_of_local_indexes(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    let is_lsi = |name: &str| {
+        existing
+            .local_secondary_indexes
+            .iter()
+            .flatten()
+            .any(|l| l.index_name == name)
+    };
+    match throughput_updates(input).find(|u| is_lsi(&u.index_name)) {
+        Some(upd) => Err(DynamoDbError::ValidationException(format!(
+            "Cannot update an index that is not a GlobalSecondaryIndex: {}",
+            upd.index_name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an `Update` whose `ProvisionedThroughput` holds the units the
+/// global secondary index of `existing` holds now, so a request that also
+/// changes another index applies nothing. The sentence was measured
+/// 2027-01-01 on an index at 1/1.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such index.
+pub(crate) fn refuse_unchanged_index_units(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Result<(), DynamoDbError> {
+    for upd in throughput_updates(input) {
+        let Some(units) = upd.provisioned_throughput_units() else {
+            continue;
+        };
+        let current = existing
+            .global_secondary_indexes
+            .iter()
+            .flatten()
+            .find(|g| g.index_name == upd.index_name)
+            .and_then(|g| g.provisioned_throughput.as_ref());
+        if let Some(now) = current
+            && now.read_capacity_units == units.read_capacity_units
+            && now.write_capacity_units == units.write_capacity_units
+        {
+            return Err(DynamoDbError::ValidationException(format!(
+                "The provisioned throughput for the index {name} will not change. The requested \
+                 value equals the current value. Current ReadCapacityUnits provisioned for index \
+                 {name}: {read}. Requested ReadCapacityUnits: {read}. Current WriteCapacityUnits \
+                 provisioned for index {name}: {write}. Requested WriteCapacityUnits: {write}. \
+                 Refer to the Amazon DynamoDB Developer Guide for current limits and how to \
+                 request higher limits.",
+                name = upd.index_name,
+                read = now.read_capacity_units,
+                write = now.write_capacity_units,
+            )));
+        }
     }
     Ok(())
 }
@@ -299,6 +403,28 @@ pub(crate) fn validate_gsi_updates_with(
             }
         }
     }
+    // An Update's ProvisionedThroughput is stored, so no unit below 1 may
+    // reach a backend (module doc).
+    for (position, update) in updates.iter().enumerate() {
+        if let Some(throughput) = update
+            .update
+            .as_ref()
+            .and_then(|u| u.provisioned_throughput.as_ref())
+        {
+            let units: extenddb_core::types::ProvisionedThroughput =
+                serde_json::from_value(throughput.clone()).map_err(crate::deserialize_error)?;
+            if let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+                units.read_capacity_units,
+                units.write_capacity_units,
+                &format!(
+                    "globalSecondaryIndexUpdates.{}.member.update.provisionedThroughput",
+                    position + 1
+                ),
+            ) {
+                return Err(e);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -428,11 +554,17 @@ mod tests {
         }
     }
 
+    /// The `ValidationException` text of a refusal, `None` when accepted.
+    fn refusal(result: Result<(), DynamoDbError>) -> Option<String> {
+        result.is_err().then(|| message(result))
+    }
+
     /// An Update without WarmThroughput: on an on-demand table one carrying
     /// ProvisionedThroughput or nothing answers the measured sentence (rows
-    /// T3d, T3e); one carrying only OnDemandThroughput, and every one on a
-    /// provisioned table (the index update of a switch to PROVISIONED
-    /// included), answers ExtendDB's "not yet supported".
+    /// T3d, T3e); on a provisioned table one carrying ProvisionedThroughput
+    /// alone is accepted (`None`), and one carrying only OnDemandThroughput
+    /// or nothing answers ExtendDB's "not yet supported", as does any on an
+    /// on-demand table carrying only OnDemandThroughput.
     #[test]
     fn an_update_without_warm_throughput_answers_by_the_billing_mode_after_the_request() {
         let provisioned = json!({ "ReadCapacityUnits": 3, "WriteCapacityUnits": 3 });
@@ -440,7 +572,8 @@ mod tests {
         let on_demand_sentence = "One or more parameter values were invalid: The only Updates \
              for index: gsi when TableThroughputMode is PAY_PER_REQUEST can be to \
              OnDemandThroughput, WarmThroughput";
-        let not_yet = "UpdateGlobalSecondaryIndex is not yet supported";
+        let not_yet = Some("UpdateGlobalSecondaryIndex is not yet supported");
+        let on_demand_sentence = Some(on_demand_sentence);
         for (update, pay_per_request, expected) in [
             (json!({ "IndexName": "gsi" }), true, on_demand_sentence),
             (
@@ -462,6 +595,11 @@ mod tests {
             (
                 json!({ "IndexName": "gsi", "ProvisionedThroughput": provisioned }),
                 false,
+                None,
+            ),
+            (
+                json!({ "IndexName": "gsi", "ProvisionedThroughput": provisioned, "OnDemandThroughput": on_demand }),
+                false,
                 not_yet,
             ),
             (
@@ -474,17 +612,165 @@ mod tests {
             validate_gsi_updates(&request).expect("the element rules pass; the mode decides");
             assert!(has_bare_update(&request));
             assert_eq!(
-                message(refuse_bare_updates(&request, pay_per_request, false)),
-                expected,
+                refusal(refuse_bare_updates(
+                    &request,
+                    pay_per_request,
+                    !pay_per_request,
+                    false
+                )),
+                expected.map(str::to_owned),
                 "{update} pay_per_request={pay_per_request}"
             );
             // With measured_only, only the measured sentence is answered.
             assert_eq!(
-                refuse_bare_updates(&request, pay_per_request, true).is_err(),
+                refuse_bare_updates(&request, pay_per_request, !pay_per_request, true).is_err(),
                 expected == on_demand_sentence,
                 "{update} pay_per_request={pay_per_request} measured_only"
             );
         }
+    }
+
+    /// The units of an Update's ProvisionedThroughput, read as a table's
+    /// units are read, answer the table's clause when one is below 1
+    /// (measured 2026-11-25 on a table name that does not exist, each request
+    /// twice): each row the throughput sent and the answer, or `None` for none.
+    #[test]
+    fn an_update_throughput_below_one_is_refused_before_the_table_read() {
+        let below = |n: i64, unit: &str| {
+            format!(
+                "1 validation error detected: Value '{n}' at \
+                 'globalSecondaryIndexUpdates.1.member.update.provisionedThroughput.{unit}' \
+                 failed to satisfy constraint: Member must have value greater than or equal to 1"
+            )
+        };
+        let request = |throughput: Value| {
+            input(json!([{ "Update": {
+                "IndexName": "gsi",
+                "ProvisionedThroughput": throughput,
+            }}]))
+        };
+        for (throughput, expected) in [
+            (
+                json!({ "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 }),
+                None,
+            ),
+            (
+                json!({ "ReadCapacityUnits": 1_000_000_000, "WriteCapacityUnits": 5 }),
+                None,
+            ),
+            (
+                json!({ "ReadCapacityUnits": 0, "WriteCapacityUnits": 5 }),
+                Some(below(0, "readCapacityUnits")),
+            ),
+            (
+                json!({ "ReadCapacityUnits": 5, "WriteCapacityUnits": 0 }),
+                Some(below(0, "writeCapacityUnits")),
+            ),
+            (
+                json!({ "ReadCapacityUnits": -1, "WriteCapacityUnits": 5 }),
+                Some(below(-1, "readCapacityUnits")),
+            ),
+            (
+                json!({ "ReadCapacityUnits": 0.5, "WriteCapacityUnits": 5 }),
+                Some(below(0, "readCapacityUnits")),
+            ),
+            (
+                json!({ "ReadCapacityUnits": 1.5, "WriteCapacityUnits": 5 }),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                refusal(validate_gsi_updates(&request(throughput.clone()))),
+                expected,
+                "{throughput}"
+            );
+        }
+        // A missing unit is refused too, so nothing is stored for it.
+        validate_gsi_updates(&request(json!({ "ReadCapacityUnits": 5 })))
+            .expect_err("a missing unit");
+    }
+
+    /// A provisioned table `t` with the GSI `gsi` at `read`/`write` and the
+    /// LSI `lsi1`.
+    fn table_with_indexes(read: i64, write: i64) -> TableDescription {
+        let index = |name: &str| {
+            json!({
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" },
+                "IndexSizeBytes": 0,
+                "ItemCount": 0,
+                "IndexArn": "",
+            })
+        };
+        let mut gsi = index("gsi");
+        gsi["IndexStatus"] = json!("ACTIVE");
+        gsi["ProvisionedThroughput"] = json!({
+            "ReadCapacityUnits": read,
+            "WriteCapacityUnits": write,
+            "NumberOfDecreasesToday": 0,
+        });
+        TableDescription {
+            table_name: "t".to_owned(),
+            global_secondary_indexes: Some(vec![serde_json::from_value(gsi).unwrap()]),
+            local_secondary_indexes: Some(vec![serde_json::from_value(index("lsi1")).unwrap()]),
+            ..Default::default()
+        }
+    }
+
+    fn units_update(name: &str, read: i64, write: i64) -> Value {
+        json!({ "Update": {
+            "IndexName": name,
+            "ProvisionedThroughput": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
+        }})
+    }
+
+    /// Measured 2027-01-01: an Update carrying ProvisionedThroughput that
+    /// names an LSI is refused with the LSI's name.
+    #[test]
+    fn an_update_of_a_local_index_is_refused() {
+        let existing = table_with_indexes(1, 1);
+        assert_eq!(
+            message(refuse_updates_of_local_indexes(
+                &input(json!([
+                    units_update("gsi", 2, 2),
+                    units_update("lsi1", 5, 5)
+                ])),
+                &existing
+            )),
+            "Cannot update an index that is not a GlobalSecondaryIndex: lsi1"
+        );
+        refuse_updates_of_local_indexes(&input(json!([units_update("gsi", 2, 2)])), &existing)
+            .expect("a GSI");
+    }
+
+    /// Measured 2027-01-01 on an index at 1/1: an Update to the index's
+    /// current units is refused, beside a change of another index too; a
+    /// change of one unit is accepted.
+    #[test]
+    fn an_update_to_the_current_units_is_refused() {
+        let existing = table_with_indexes(1, 1);
+        assert_eq!(
+            message(refuse_unchanged_index_units(
+                &input(json!([units_update("gsi", 1, 1)])),
+                &existing
+            )),
+            "The provisioned throughput for the index gsi will not change. The requested value \
+             equals the current value. Current ReadCapacityUnits provisioned for index gsi: 1. \
+             Requested ReadCapacityUnits: 1. Current WriteCapacityUnits provisioned for index \
+             gsi: 1. Requested WriteCapacityUnits: 1. Refer to the Amazon DynamoDB Developer \
+             Guide for current limits and how to request higher limits."
+        );
+        refuse_unchanged_index_units(
+            &input(json!([
+                units_update("other", 2, 2),
+                units_update("gsi", 1, 1)
+            ])),
+            &existing,
+        )
+        .expect_err("the unchanged index refuses the request");
+        refuse_unchanged_index_units(&input(json!([units_update("gsi", 1, 2)])), &existing)
+            .expect("a change");
     }
 
     /// The mode an Update without WarmThroughput is answered by is the one the
@@ -515,6 +801,7 @@ mod tests {
             message(refuse_bare_updates(
                 &switch,
                 pay_per_request_after(&switch, Some(&stored)),
+                false,
                 false
             )),
             "UpdateGlobalSecondaryIndex is not yet supported"
@@ -525,6 +812,7 @@ mod tests {
             message(refuse_bare_updates(
                 &stay,
                 pay_per_request_after(&stay, Some(&stored)),
+                false,
                 false
             )),
             "One or more parameter values were invalid: The only Updates for index: gsi when \
@@ -543,12 +831,15 @@ mod tests {
         assert!(has_bare_update(&bare));
         assert!(!has_bare_update(&input(json!([warm_update("gsi")]))));
         assert_eq!(
-            message(refuse_bare_updates(&bare, true, false)),
+            message(refuse_bare_updates(&bare, true, false, false)),
             "One or more parameter values were invalid: The only Updates for index: gsi when \
              TableThroughputMode is PAY_PER_REQUEST can be to OnDemandThroughput, WarmThroughput"
         );
-        assert!(message(refuse_bare_updates(&bare, false, false)).contains("not yet supported"));
-        refuse_bare_updates(&input(json!([warm_update("gsi")])), true, false).expect("warm update");
+        assert!(
+            message(refuse_bare_updates(&bare, false, true, false)).contains("not yet supported")
+        );
+        refuse_bare_updates(&input(json!([warm_update("gsi")])), true, false, false)
+            .expect("warm update");
     }
 
     #[test]
