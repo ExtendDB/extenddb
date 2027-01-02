@@ -11,8 +11,16 @@ same answer both times, and DescribeTable unchanged after each. The rows added
 on 2026-12-13 were measured the same way, the pay-per-request row on a
 PROVISIONED table of the same shape with 5 and 5 on the table and each GSI.
 The rows of a Create of GsiOne added on 2026-12-18 were measured the same
-way, the row with index throughput on the PROVISIONED table. The last row
-runs on ExtendDB only.
+way, the row with index throughput on the PROVISIONED table. The rows of a
+Create whose key attribute the table defines with another type were measured
+twice per request on 2026-12-20, on a table with a GSI on one key, and on
+2027-01-01, on a table with a GSI on a partition key and a sort key: the
+service answers the redefinition ahead of the taken name, and for a new name.
+The row of a Create on the sort key of an LSI that a GSI holds as its
+partition key was measured twice on 2027-01-02, on a PAY_PER_REQUEST table
+keyed on pk and sk with two LSIs and four GSIs: the text has the key type of
+the GSI. That row goes to a third table, keyed on pk and sk, with one LSI
+and one GSI on that attribute. The last row runs on ExtendDB only.
 """
 
 from __future__ import annotations
@@ -29,6 +37,32 @@ GSI_DEFINITIONS = [
     {"AttributeName": name, "AttributeType": "S"} for name in ("pk", "gsiPk", "gsiSk")
 ]
 FIVE_AND_FIVE = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+# The third table: keyed on pk and sk, with the LSI LsiOne on pk and lsiSk
+# and the GSI GsiOnLsiSk on lsiSk, every attribute S.
+LSI_SK_HASH = [{"AttributeName": "lsiSk", "KeyType": "HASH"}]
+KEYS_ONLY = {"ProjectionType": "KEYS_ONLY"}
+TABLE_WITH_AN_LSI = {
+    "attribute_definitions": [
+        {"AttributeName": name, "AttributeType": "S"} for name in ("pk", "sk", "lsiSk")
+    ],
+    "key_schema": [
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "sk", "KeyType": "RANGE"},
+    ],
+    "LocalSecondaryIndexes": [
+        {
+            "IndexName": "LsiOne",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "lsiSk", "KeyType": "RANGE"},
+            ],
+            "Projection": KEYS_ONLY,
+        }
+    ],
+    "GlobalSecondaryIndexes": [
+        {"IndexName": "GsiOnLsiSk", "KeySchema": LSI_SK_HASH, "Projection": KEYS_ONLY}
+    ],
+}
 
 
 def _create(name: str, **extra) -> dict:
@@ -40,6 +74,26 @@ def _create(name: str, **extra) -> dict:
             **extra,
         }
     }
+
+
+def _defined_as(name: str, attribute_type: str) -> list:
+    """GSI_DEFINITIONS with `name` defined as `attribute_type`."""
+    return [
+        dict(d, AttributeType=attribute_type) if d["AttributeName"] == name else d
+        for d in GSI_DEFINITIONS
+    ]
+
+
+def _redefined(old: str, new: str) -> str:
+    """The service's text for a key attribute defined as `old` and created as
+    `new` (name:type:key type), with its braces doubled for the format() of
+    test_the_answer_is_the_services."""
+    text = (
+        "One or more parameter values were invalid: Attributes cannot be redefined. Please "
+        "check that your attribute has the same type as previously defined. Existing schema: "
+        f"Schema:[SchemaElement: key{{{old}}}] New schema: Schema:[SchemaElement: key{{{new}}}]"
+    )
+    return text.replace("{", "{{").replace("}", "}}")
 
 
 DELETE_MISSING_INDEX = {"Delete": {"IndexName": "GsiMissing"}}
@@ -107,6 +161,47 @@ REFUSED_INDEX_ACTIONS = {
         },
         "ValidationException",
         INDEX_EXISTS,
+        None,
+    ),
+    "create-of-an-existing-index-redefining-its-partition-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiPk", "N"),
+            "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
+        },
+        "ValidationException",
+        _redefined("gsiPk:S:HASH", "gsiPk:N:HASH"),
+        None,
+    ),
+    "create-of-an-existing-index-redefining-its-sort-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiSk", "N"),
+            "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
+        },
+        "ValidationException",
+        _redefined("gsiSk:S:RANGE", "gsiSk:N:RANGE"),
+        None,
+    ),
+    "create-of-a-new-index-redefining-a-key": (
+        {
+            "AttributeDefinitions": _defined_as("gsiPk", "N"),
+            "GlobalSecondaryIndexUpdates": [
+                _create("GsiNewFour", KeySchema=[{"AttributeName": "gsiPk", "KeyType": "HASH"}])
+            ],
+        },
+        "ValidationException",
+        _redefined("gsiPk:S:HASH", "gsiPk:N:HASH"),
+        None,
+    ),
+    # Before this change, ExtendDB built this index.
+    "create-on-an-lsi-sort-key-that-a-gsi-holds-as-its-partition-key": (
+        {
+            "AttributeDefinitions": [{"AttributeName": "lsiSk", "AttributeType": "N"}],
+            "GlobalSecondaryIndexUpdates": [
+                _create("GsiNewFive", KeySchema=LSI_SK_HASH, Projection=KEYS_ONLY)
+            ],
+        },
+        "ValidationException",
+        _redefined("lsiSk:S:HASH", "lsiSk:N:HASH"),
         None,
     ),
     "billing-mode": (
@@ -205,12 +300,13 @@ REFUSED_INDEX_ACTIONS = {
     ),
 }
 ON_EXTENDDB = not _is_real_dynamodb()
-# The rows sent to the PROVISIONED table. The other rows go to the
-# PAY_PER_REQUEST table.
+# The rows sent to the PROVISIONED table and to the table with an LSI. The
+# other rows go to the PAY_PER_REQUEST table.
 ON_THE_PROVISIONED_TABLE = {
     "create-of-an-existing-index-with-throughput",
     "pay-per-request-on-the-provisioned-table",
 }
+ON_THE_TABLE_WITH_AN_LSI = {"create-on-an-lsi-sort-key-that-a-gsi-holds-as-its-partition-key"}
 # The rows that send a Delete of an index the table has.
 DELETES_AN_EXISTING_INDEX = {"deletes-of-an-existing-and-a-missing-index"}
 EXTENDDB_ONLY = pytest.mark.skipif(
@@ -257,12 +353,16 @@ def answers(dynamodb_client):
         BillingMode="PROVISIONED",
         ProvisionedThroughput=FIVE_AND_FIVE,
         GlobalSecondaryIndexes=[dict(gsi, ProvisionedThroughput=FIVE_AND_FIVE) for gsi in gsis],
-    ) as provisioned:
+    ) as provisioned, scoped_table(dynamodb_client, **TABLE_WITH_AN_LSI) as with_an_lsi:
         recorded = {}
         for row, (members, _code, _message, _otherwise) in REFUSED_INDEX_ACTIONS.items():
             if row in DELETES_AN_EXISTING_INDEX and not ON_EXTENDDB:
                 continue
-            table = provisioned if row in ON_THE_PROVISIONED_TABLE else on_demand
+            table = on_demand
+            if row in ON_THE_PROVISIONED_TABLE:
+                table = provisioned
+            elif row in ON_THE_TABLE_WITH_AN_LSI:
+                table = with_an_lsi
             before = dynamodb_client.describe_table(TableName=table)["Table"]
             try:
                 dynamodb_client.update_table(TableName=table, **members)

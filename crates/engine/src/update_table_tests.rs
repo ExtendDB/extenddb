@@ -429,6 +429,200 @@ fn a_gsi_create_past_the_limit_is_refused() {
     assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
 }
 
+/// The key schema of `keys` ("a b": a HASH, b RANGE).
+fn key_schema_of(keys: &str) -> Value {
+    keys.split(' ')
+        .zip(["HASH", "RANGE"])
+        .map(|(a, k)| serde_json::json!({"AttributeName": a, "KeyType": k}))
+        .collect()
+}
+
+/// The table of the redefinition rows: ACTIVE and `PAY_PER_REQUEST`, keyed on
+/// pk and sk, with the GSIs gsi on g and gs and by-ls on ls, and the LSIs lsi
+/// on pk and l and lsi2 on pk and ls, every attribute S.
+fn redefinition_table() -> extenddb_core::types::TableDescription {
+    use serde_json::{from_value, json};
+    let index = |name: &str, keys: &str| {
+        json!({"IndexName": name, "IndexStatus": "ACTIVE", "KeySchema": key_schema_of(keys),
+               "Projection": {"ProjectionType": "KEYS_ONLY"},
+               "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"})
+    };
+    extenddb_core::types::TableDescription {
+        table_status: extenddb_core::types::TableStatus::Active,
+        billing_mode_summary: Some(from_value(json!({"BillingMode": "PAY_PER_REQUEST"})).unwrap()),
+        key_schema: from_value(key_schema_of("pk sk")).unwrap(),
+        attribute_definitions: ["pk", "sk", "g", "gs", "l", "ls"]
+            .map(|a| from_value(json!({"AttributeName": a, "AttributeType": "S"})).unwrap())
+            .to_vec(),
+        global_secondary_indexes: from_value(json!([index("gsi", "g gs"), index("by-ls", "ls")]))
+            .unwrap(),
+        local_secondary_indexes: from_value(json!([index("lsi", "pk l"), index("lsi2", "pk ls")]))
+            .unwrap(),
+        ..Default::default()
+    }
+}
+
+/// A GSI `Create` of `name` keyed on `keys` ("a b": a HASH, b RANGE), with
+/// the definitions `defs` ("a:N b:S").
+fn redefining_gsi_create(name: &str, keys: &str, defs: &str) -> UpdateTableInput {
+    let defs: Vec<_> = defs
+        .split(' ')
+        .map(|d| d.split_once(':').unwrap())
+        .map(|(a, t)| serde_json::json!({"AttributeName": a, "AttributeType": t}))
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "TableName": "t", "AttributeDefinitions": defs,
+        "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": name,
+            "KeySchema": key_schema_of(keys), "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+    }))
+    .unwrap()
+}
+
+/// A vector index `Create` of `name` on `attribute`, with 3 dimensions.
+fn vector_create_on(name: &str, attribute: &str) -> UpdateTableInput {
+    serde_json::from_value(serde_json::json!({
+        "TableName": "t",
+        "VectorIndexUpdates": [{"Create": {"IndexName": name,
+            "VectorAttribute": {"AttributeName": attribute}, "Dimensions": 3,
+            "DistanceFunction": "COSINE", "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+    }))
+    .unwrap()
+}
+
+/// The message of `refuse_redefined_key_attributes` for `input` on
+/// `existing`, or `None` where the check passes.
+fn redefinition(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Option<String> {
+    refuse_redefined_key_attributes(input, existing)
+        .err()
+        .map(|e| match e {
+            DynamoDbError::ValidationException(m) => m,
+            other => panic!("expected ValidationException, got {other:?}"),
+        })
+}
+
+/// The service's redefinition text with the existing element `old`
+/// (name:type:key type) and the new schema `new`.
+fn redefined(old: &str, new: &str) -> String {
+    format!(
+        "One or more parameter values were invalid: Attributes cannot be redefined. Please check \
+         that your attribute has the same type as previously defined. Existing schema: \
+         Schema:[SchemaElement: key{{{old}}}] New schema: {new}"
+    )
+}
+
+/// A GSI `Create` whose key attribute the table has with another type gets
+/// the service's redefinition text, whether or not an index of the table
+/// holds its name (measured in us-east-1 on 2026-12-20, 2027-01-01 and
+/// 2027-01-02). A changed definition that the created index does not use,
+/// the same type, and a new attribute are left to the later checks.
+#[test]
+fn a_gsi_create_that_redefines_a_key_attribute_is_refused() {
+    let existing = redefinition_table();
+    let mut wrong = Vec::new();
+    // The index name, its keys, the definitions, and the existing and the
+    // new element of the text, or "" where the check passes.
+    for [name, keys, defs, want] in [
+        ["gsi", "g", "g:N", "g:S:HASH g:N:HASH"],
+        ["new", "g", "g:N", "g:S:HASH g:N:HASH"],
+        ["gsi", "g gs", "g:N gs:S", "g:S:HASH g:N:HASH"],
+        ["gsi", "g gs", "g:S gs:N", "gs:S:RANGE gs:N:RANGE"],
+        ["gsi", "g gs", "g:N gs:N", "g:S:HASH g:N:HASH"],
+        ["gsi", "pk", "pk:N", "pk:S:HASH pk:N:HASH"],
+        ["gsi", "sk", "sk:N", "sk:S:RANGE sk:N:HASH"],
+        ["gsi", "g r", "g:N r:S", "g:S:HASH g:N:HASH"],
+        ["gsi", "pk g", "pk:S g:N", "g:S:HASH g:N:RANGE"],
+        ["new", "ls", "ls:N", "ls:S:HASH ls:N:HASH"],
+        ["gsi", "pk", "pk:S g:N", ""],
+        ["gsi", "g", "g:S", ""],
+        ["new", "x", "x:N", ""],
+    ] {
+        let want = want
+            .split_once(' ')
+            .map(|(old, new)| redefined(old, &format!("Schema:[SchemaElement: key{{{new}}}]")));
+        let got = redefinition(&redefining_gsi_create(name, keys, defs), &existing);
+        if got != want {
+            wrong.push((name, keys, defs, got));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
+}
+
+/// A vector index `Create` whose vector attribute a key schema of the table
+/// holds gets the service's redefinition text, whether or not an index of
+/// the table holds its name (measured in us-east-1 on 2026-12-15 (#2300),
+/// 2026-12-20 and 2027-01-02).
+#[test]
+fn a_vector_index_create_on_a_key_attribute_is_refused() {
+    let existing = redefinition_table();
+    let mut wrong = Vec::new();
+    // The index name, the vector attribute, and the existing element of the
+    // text, or "" where the check passes.
+    for [name, attribute, old] in [
+        ["gsi", "g", "g:S:HASH"],
+        ["new", "g", "g:S:HASH"],
+        ["new", "pk", "pk:S:HASH"],
+        ["new", "l", "l:S:RANGE"],
+        ["new", "ls", "ls:S:HASH"],
+        ["new", "emb", ""],
+    ] {
+        let new = format!("VectorIndexSchema:[VectorAttribute: key{{{attribute}:L:3}}]");
+        let want = (!old.is_empty()).then(|| redefined(old, &new));
+        let got = redefinition(&vector_create_on(name, attribute), &existing);
+        if got != want {
+            wrong.push((name, attribute, got));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that differ: {wrong:#?}");
+}
+
+/// The check leaves a table that is not ACTIVE to the stores, as
+/// `refuse_past_the_gsi_limit` does. It also leaves a table with a GSI or a
+/// vector index that is not ACTIVE, where the service answers the one online
+/// index limit first while a GSI builds. And it leaves a vector index
+/// `Create` on a table that stays PROVISIONED, which the service answers
+/// with the `PAY_PER_REQUEST` rule first. A GSI `Create` on a PROVISIONED
+/// table is still refused. The service's answers were measured in us-east-1
+/// on 2027-01-02.
+#[test]
+fn the_redefinition_check_leaves_some_requests_to_the_stores() {
+    use extenddb_core::types::TableStatus;
+    let mut creating = redefinition_table();
+    creating.table_status = TableStatus::Creating;
+    let mut deleting = redefinition_table();
+    deleting.table_status = TableStatus::Deleting;
+    let mut gsi_building = redefinition_table();
+    gsi_building.global_secondary_indexes.as_mut().unwrap()[1].index_status = "CREATING".to_owned();
+    let mut vector_building = redefinition_table();
+    vector_building.vector_indexes = serde_json::from_value(serde_json::json!([{
+        "IndexName": "vx", "VectorAttribute": {"AttributeName": "emb"}, "Dimensions": 3,
+        "DistanceFunction": "COSINE", "IndexStatus": "CREATING",
+        "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"}]))
+    .unwrap();
+    let mut provisioned = redefinition_table();
+    provisioned.billing_mode_summary = None;
+    let gsi = redefining_gsi_create("new", "g", "g:N");
+    let vector = vector_create_on("new", "pk");
+    // The table, the request, and whether the check refuses it.
+    let rows = [
+        ("creating, gsi", &creating, &gsi, false),
+        ("deleting, vector", &deleting, &vector, false),
+        ("gsi building, gsi", &gsi_building, &gsi, false),
+        ("gsi building, vector", &gsi_building, &vector, false),
+        ("vector building, gsi", &vector_building, &gsi, false),
+        ("provisioned, vector", &provisioned, &vector, false),
+        ("provisioned, gsi", &provisioned, &gsi, true),
+    ];
+    let wrong: Vec<_> = rows
+        .iter()
+        .filter(|(_, table, input, refused)| redefinition(input, table).is_some() != *refused)
+        .map(|(row, ..)| row)
+        .collect();
+    assert!(wrong.is_empty(), "rows that differ: {wrong:?}");
+}
+
 /// On a `PAY_PER_REQUEST` table with 20 GSIs that project 100 attributes, an
 /// index `Update` that carries nothing answers before a GSI `Create` past the
 /// limit, one past the limit and the budget, and an index `Update` with

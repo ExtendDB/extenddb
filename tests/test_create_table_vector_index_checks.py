@@ -14,7 +14,9 @@ unused-keys-in-a-kept-tree on 18 Dec 2026, the rows of the limit of 20 GSIs
 on 19 Dec 2026, the rows of an index Update with only OnDemandThroughput on
 20 Dec 2026), twice, with the same answer both times, except the four rows
 of an index Update that carries nothing beside a Create, which got either
-of two texts. No CreateTable row creates a table. One test creates a table of 15 GSIs and 5 vector indexes,
+of two texts. The row billing-before-a-table-key has the shape of a vector
+index Create on the key of a PROVISIONED table with no index, which
+DynamoDB refused with the same text twice on 2 Jan 2027. No CreateTable row creates a table. One test creates a table of 15 GSIs and 5 vector indexes,
 which DynamoDB accepted. The UpdateTable rows go to three tables at the
 budget and three tables of 20 indexes, which keep their indexes. The budget
 counts the ``NonKeyAttributes`` of each global and local
@@ -696,6 +698,8 @@ UPDATE_ROWS = [
     # reason gets that refusal.
     ("billing-before-the-budget", "provisioned_at_the_budget",
      {"VectorIndexUpdates": [{"Create": vi("vectors-0", "emb0")}]}, VALIDATION, BILLING),
+    ("billing-before-a-table-key", "provisioned_at_the_budget",
+     {"VectorIndexUpdates": [{"Create": vi("vectors-1", "pk")}]}, VALIDATION, BILLING),
     ("sixth-vector-index-before-the-budget", "five_vectors_at_the_budget",
      {"VectorIndexUpdates": [{"Create": vi("vectors-5", "emb5")}]}, "LimitExceededException", SIXTH_VECTOR_INDEX),
     (

@@ -714,6 +714,13 @@ pub fn vector_attribute_conflicting_definition(attribute_name: &str) -> String {
     )
 }
 
+/// The start of the text of an index `Create` whose key attribute or vector
+/// attribute the table already has with another type. The existing schema
+/// follows, then ` New schema: ` and the created index's schema.
+const ATTRIBUTES_CANNOT_BE_REDEFINED: &str = "One or more parameter values were invalid: \
+     Attributes cannot be redefined. Please check that your attribute has the same type as \
+     previously defined. Existing schema: ";
+
 /// The vector attribute collides with an existing key attribute.
 ///
 /// Distinct from [`vector_attribute_conflicting_definition`]: seen on
@@ -729,10 +736,29 @@ pub fn vector_attribute_redefines_key(
     dimensions: u32,
 ) -> String {
     format!(
-        "One or more parameter values were invalid: Attributes cannot be redefined. Please check \
-         that your attribute has the same type as previously defined. Existing schema: \
+        "{ATTRIBUTES_CANNOT_BE_REDEFINED}\
          Schema:[SchemaElement: key{{{attribute_name}:{existing_type}:{existing_key_type}}}] \
          New schema: VectorIndexSchema:[VectorAttribute: key{{{attribute_name}:L:{dimensions}}}]"
+    )
+}
+
+/// A key attribute of a GSI `Create` that the table already has with
+/// another type. Each schema names the one attribute, with the key type of
+/// the schema that holds it now and the key type of the created index, also
+/// when either index has two keys (measured in us-east-1 on 2026-12-20 and
+/// 2027-01-01).
+#[must_use]
+pub fn key_attribute_redefines_key(
+    attribute_name: &str,
+    existing_type: &str,
+    existing_key_type: &str,
+    new_type: &str,
+    new_key_type: &str,
+) -> String {
+    format!(
+        "{ATTRIBUTES_CANNOT_BE_REDEFINED}\
+         Schema:[SchemaElement: key{{{attribute_name}:{existing_type}:{existing_key_type}}}] \
+         New schema: Schema:[SchemaElement: key{{{attribute_name}:{new_type}:{new_key_type}}}]"
     )
 }
 
@@ -750,8 +776,7 @@ pub fn vector_attribute_redefines_vector(
     new_dimensions: u32,
 ) -> String {
     format!(
-        "One or more parameter values were invalid: Attributes cannot be redefined. Please check \
-         that your attribute has the same type as previously defined. Existing schema: \
+        "{ATTRIBUTES_CANNOT_BE_REDEFINED}\
          VectorIndexSchema:[VectorAttribute: key{{{attribute_name}:L:{existing_dimensions}}}] \
          New schema: VectorIndexSchema:[VectorAttribute: key{{{attribute_name}:L:{new_dimensions}}}]"
     )

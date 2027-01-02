@@ -14,7 +14,9 @@ DescribeTable was the same before and after each request. The rows with an
 element with no action were measured on 2026-11-13 to 2026-11-20 and on
 2026-12-17 the same way, and they run on ExtendDB only. The rows of an index
 Create of a name that the table has were measured the same way on
-2026-12-18. The other rows hold
+2026-12-18. A vector index Create on the key of a GSI gets the attribute
+redefinition text, ahead of the name that GSI holds (measured on 2026-12-20)
+and for a new name (measured on 2026-12-15). The other rows hold
 the order of these rules. A switch to PROVISIONED beside a vector index action
 comes after the billing mode rule and the index rules. The element, attribute
 definition and projection rules come after it, element by element, and before
@@ -122,6 +124,15 @@ ONE_UPDATE_PER_INDEX = (
     f"{INVALID}Only one vector index update per index is allowed simultaneously. Index: vix",
 )
 INDEX_EXISTS = ("ValidationException", "Attempting to create an index which already exists")
+# A vector index Create on tenant, the key of by-tenant. The braces are
+# doubled for the format() of test_the_answer_is_the_services.
+TENANT_REDEFINED = (
+    "ValidationException",
+    f"{INVALID}Attributes cannot be redefined. Please check that your attribute has the same "
+    "type as previously defined. Existing schema: Schema:[SchemaElement: key{{tenant:S:HASH}}] "
+    "New schema: VectorIndexSchema:[VectorAttribute: key{{tenant:L:3}}]",
+)
+ON_TENANT = {"AttributeName": "tenant"}
 # {table} is the name the row is sent to.
 TABLE_NOT_FOUND = (
     "ResourceNotFoundException",
@@ -467,6 +478,15 @@ ROWS = {
     "a-gsi-create-of-a-vector-index-name": (
         {"AttributeDefinitions": TITLE, "GlobalSecondaryIndexUpdates": [gsi_create("idx-drop")]},
         INDEX_EXISTS,
+    ),
+    "a-vector-create-of-a-gsi-name-on-its-key": (
+        {"VectorIndexUpdates": [vector_create("by-tenant", VectorAttribute=ON_TENANT)]},
+        TENANT_REDEFINED,
+    ),
+    # Before this change, ExtendDB built this index.
+    "a-vector-create-on-a-gsi-key": (
+        {"VectorIndexUpdates": [vector_create("on-tenant", VectorAttribute=ON_TENANT)]},
+        TENANT_REDEFINED,
     ),
     # Last: before this change, ExtendDB applied this request and enabled the stream.
     "a-vector-create-beside-a-stream-enable": (
