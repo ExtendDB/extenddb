@@ -44,6 +44,9 @@ pub(crate) struct TableRow {
     /// Seconds from `NOW()` to `status_transition_at`.
     #[sqlx(default)]
     pub transition_in_secs: Option<f64>,
+    /// `status_transition_at` in epoch seconds.
+    #[sqlx(default)]
+    pub transition_epoch: Option<f64>,
 }
 
 /// Row type for index metadata queries.
@@ -160,7 +163,9 @@ impl PostgresEngine {
                       table_class, sse_specification, on_demand_throughput,
                       warm_throughput,
                       EXTRACT(EPOCH FROM status_transition_at - NOW())::FLOAT8
-                          AS transition_in_secs
+                          AS transition_in_secs,
+                      EXTRACT(EPOCH FROM status_transition_at)::FLOAT8
+                          AS transition_epoch
                FROM tables WHERE account_id = $1 AND table_name = $2",
         )
         .bind(account_id)
@@ -292,14 +297,6 @@ impl PostgresEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let provisioned_throughput = table_throughput_description(
-            row.provisioned_throughput
-                .clone()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-        );
-
         // Fix #12: Unknown table_status is an error, not a silent fallback
         let stored_status = match row.table_status.as_str() {
             "ACTIVE" => TableStatus::Active,
@@ -313,6 +310,15 @@ impl PostgresEngine {
             }
         };
         let table_status = reported_status(stored_status, row.transition_in_secs, 0.0);
+        let provisioned_throughput = table_throughput_description(
+            row.provisioned_throughput
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| StorageError::Internal(e.to_string()))?,
+            row.transition_epoch
+                .filter(|_| table_status == TableStatus::Updating),
+        );
 
         let creation_epoch = row.creation_epoch.unwrap_or(0.0);
 

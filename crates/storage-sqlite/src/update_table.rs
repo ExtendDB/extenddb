@@ -344,13 +344,11 @@ impl SqliteEngine {
 
         // The end of the UPDATING window this request opens, written to
         // `status_transition_at` below.
+        let request_at = time::OffsetDateTime::now_utc();
         let updating_until = if opens_window {
             let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
-            (delay_secs > 0.0).then(|| {
-                format_timestamp(
-                    time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
-                )
-            })
+            (delay_secs > 0.0)
+                .then(|| format_timestamp(request_at + time::Duration::seconds_f64(delay_secs)))
         } else {
             None
         };
@@ -382,13 +380,24 @@ impl SqliteEngine {
             };
             update_col(&mut tx, account_id, &input.table_name, "billing_mode", s).await?;
         }
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
+        let request_secs = (request_at - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64();
+        let throughput_record = if let Some(pt) = &input.provisioned_throughput {
+            Some(TableThroughputRecord::for_update(
                 stored_throughput,
                 stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
+                request_secs,
                 updating_until.as_deref().map(timestamp_epoch_seconds),
-            );
+            ))
+        } else if opens_window {
+            // A window a raise opened has ended: fold it before this one.
+            stored_throughput
+                .map(|r| r.folded(request_secs))
+                .filter(|f| Some(*f) != stored_throughput)
+        } else {
+            None
+        };
+        if let Some(record) = throughput_record {
             let j = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             update_col(

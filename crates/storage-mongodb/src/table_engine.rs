@@ -1145,26 +1145,39 @@ impl MongoEngine {
 
         // The end of the UPDATING window this request opens, written to
         // `status_transition_at` below.
+        let request = bson::DateTime::now();
         let updating_until = if opens_window {
             let delay_secs = self.control_plane_delay_seconds().await;
             (delay_secs > 0.0).then(|| {
                 bson::DateTime::from_millis(
-                    bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64,
+                    request.timestamp_millis() + (delay_secs * 1000.0) as i64,
                 )
             })
         } else {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                table_doc
-                    .get("provisioned_throughput")
-                    .and_then(|b| bson::from_bson(b.clone()).ok()),
+        let stored_record: Option<TableThroughputRecord> = table_doc
+            .get("provisioned_throughput")
+            .and_then(|b| bson::from_bson(b.clone()).ok());
+        let request_secs = crate::backup_catalog::datetime_epoch_secs(request);
+        let throughput_record = if let Some(pt) = &input.provisioned_throughput {
+            Some(TableThroughputRecord::for_update(
+                stored_record,
                 table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
                 pt,
+                request_secs,
                 updating_until.map(crate::backup_catalog::datetime_epoch_secs),
-            );
+            ))
+        } else if opens_window && !clear_provisioned_throughput {
+            // A window a raise opened has ended: fold it before this one.
+            stored_record
+                .map(|r| r.folded(request_secs))
+                .filter(|f| Some(*f) != stored_record)
+        } else {
+            None
+        };
+        if let Some(record) = throughput_record {
             let pt_bson =
                 bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
@@ -1925,6 +1938,10 @@ impl MongoEngine {
         let pt_desc = table_throughput_description(
             doc.get("provisioned_throughput")
                 .and_then(|b| bson::from_bson(b.clone()).ok()),
+            doc.get_datetime("status_transition_at")
+                .ok()
+                .filter(|_| table_status == TableStatus::Updating)
+                .map(|at| crate::backup_catalog::datetime_epoch_secs(*at)),
         );
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {

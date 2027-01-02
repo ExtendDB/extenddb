@@ -115,13 +115,6 @@ impl CassandraEngine {
             .map_err(|e| StorageError::Internal(format!("Parse billing_mode: {e}")))?;
 
         let pt_str: Option<String> = table_row.get_r_by_name("provisioned_throughput").ok();
-        let provisioned_throughput = table_throughput_description(
-            pt_str
-                .map(|s| serde_json::from_str(&s))
-                .transpose()
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-        );
-
         let stream_spec_str: Option<String> = table_row.get_r_by_name("stream_specification").ok();
         let stream_specification = stream_spec_str
             .as_ref()
@@ -148,6 +141,15 @@ impl CassandraEngine {
             stored_status,
             transition_at,
             chrono::Utc::now().timestamp_millis(),
+        );
+        let provisioned_throughput = table_throughput_description(
+            pt_str
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StorageError::Internal(e.to_string()))?,
+            transition_at
+                .filter(|_| table_status == TableStatus::Updating)
+                .map(crate::cassandra_util::millis_to_seconds_f64),
         );
 
         let creation_timestamp: i64 = table_row

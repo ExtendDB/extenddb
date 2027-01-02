@@ -206,26 +206,39 @@ impl CassandraEngine {
 
         // The end of the UPDATING window this request opens, in epoch
         // milliseconds, written to `status_transition_at` below.
+        let request_ms = chrono::Utc::now().timestamp_millis();
         let updating_until = if opens_window {
             let delay_secs = self.control_plane_delay_secs().await;
             (delay_secs > 0.0).then(|| {
                 #[allow(clippy::cast_possible_truncation)]
                 let delay_ms = (delay_secs * 1000.0) as i64;
-                (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms)).timestamp_millis()
+                request_ms + delay_ms
             })
         } else {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                units_read
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
+        let stored_record: Option<TableThroughputRecord> = units_read
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let request_secs = crate::cassandra_util::millis_to_seconds_f64(request_ms);
+        let throughput_record = if let Some(pt) = &input.provisioned_throughput {
+            Some(TableThroughputRecord::for_update(
+                stored_record,
                 stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
                 pt,
+                request_secs,
                 updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
-            );
+            ))
+        } else if opens_window {
+            // A window a raise opened has ended: fold it before this one.
+            stored_record
+                .map(|r| r.folded(request_secs))
+                .filter(|f| Some(*f) != stored_record)
+        } else {
+            None
+        };
+        if let Some(record) = throughput_record {
             let pt_json = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());

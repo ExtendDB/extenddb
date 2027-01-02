@@ -19,6 +19,11 @@
 //!   applied.
 //! - A `DeletionProtectionEnabled` change inside that window answers `ACTIVE`.
 //!
+//! With a delay of 1 s, a raise answers `UPDATING` with the instant of the
+//! request. Every `DescribeTable` read in a tight loop across the end of the
+//! window carries that instant while the table reads `UPDATING` and one
+//! later instant, the same every time, once it reads `ACTIVE` (#1206).
+//!
 //! With `control_plane_delay_seconds` at 0, the on-demand ceilings
 //! (`UpdateTableInput::on_demand_after`):
 //!
@@ -172,7 +177,123 @@ pub async fn run(
     );
     decreases(engine, account_id, &format!("{prefix}n"), set_delay).await;
     set_delay("0").await;
+    the_instant_follows_the_status(engine, account_id, prefix, set_delay).await;
     on_demand_ceilings(engine, account_id, prefix).await;
+}
+
+/// `LastIncreaseDateTime` and `TableStatus` of one `DescribeTable` never
+/// disagree, across the end of the window of a raise.
+async fn the_instant_follows_the_status(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    prefix: &str,
+    set_delay: SetDelay<'_>,
+) {
+    let table = format!("{prefix}e");
+    create(
+        engine,
+        account_id,
+        &table,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+    )
+    .await;
+    set_delay("1").await;
+    let raise = json!({"ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 9}});
+    let response = update(engine, account_id, &table, &raise)
+        .await
+        .expect("a raise");
+    assert_eq!(response.table_status, TableStatus::Updating, "the raise");
+    let stamp = response
+        .provisioned_throughput
+        .last_increase_date_time
+        .expect("the instant of the request");
+    // A class change accepted inside the window opens a later one; the
+    // service refuses it (#1091), and ExtendDB must not report the raise's
+    // window end while the table still reads UPDATING.
+    let inside = update(
+        engine,
+        account_id,
+        &table,
+        &json!({"TableClass": "STANDARD_INFREQUENT_ACCESS"}),
+    )
+    .await
+    .expect("a class change inside the window");
+    assert_eq!(
+        inside.table_status,
+        TableStatus::Updating,
+        "the class change"
+    );
+    assert_eq!(
+        inside.provisioned_throughput.last_increase_date_time,
+        Some(stamp),
+        "the class change"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (mut updating, mut active, mut settled) = (0, 0, None);
+    // Eight readers at once, so a read can land on either side of the edge.
+    while active < 40 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{updating} UPDATING, {active} ACTIVE after 60 s"
+        );
+        let answers = join_all((0..8).map(|_| describe(engine, account_id, &table))).await;
+        for desc in answers {
+            let at = desc.provisioned_throughput.last_increase_date_time;
+            match desc.table_status {
+                TableStatus::Updating => {
+                    assert_eq!(at, Some(stamp), "UPDATING, after {updating} UPDATING");
+                    updating += 1;
+                }
+                TableStatus::Active => {
+                    let at = at.expect("an instant once ACTIVE");
+                    assert!(at >= stamp, "ACTIVE: {at} before {stamp}");
+                    assert_eq!(
+                        *settled.get_or_insert(at),
+                        at,
+                        "ACTIVE, after {active} ACTIVE"
+                    );
+                    active += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(
+        updating > 0 && active >= 40,
+        "{updating} UPDATING, {active} ACTIVE"
+    );
+    assert!(
+        settled > Some(stamp),
+        "ACTIVE: {settled:?}, request {stamp}"
+    );
+    // A change with no ProvisionedThroughput sent after the window ended keeps
+    // the instant the table reported, while it reads UPDATING too.
+    let after = update(
+        engine,
+        account_id,
+        &table,
+        &json!({"TableClass": "STANDARD"}),
+    )
+    .await
+    .expect("a class change after the window");
+    assert_eq!(
+        after.table_status,
+        TableStatus::Updating,
+        "after the window"
+    );
+    assert_eq!(
+        after.provisioned_throughput.last_increase_date_time, settled,
+        "after the window"
+    );
+    let desc = describe(engine, account_id, &table).await;
+    if desc.table_status == TableStatus::Updating {
+        assert_eq!(
+            desc.provisioned_throughput.last_increase_date_time, settled,
+            "DescribeTable after the window"
+        );
+    }
+    set_delay("0").await;
 }
 
 /// The on-demand checks of the module doc, on tables named `<prefix>o` and
