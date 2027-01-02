@@ -1,0 +1,5 @@
+### GetShardIterator on Cassandra reads no record for a SequenceNumber wider than the records
+
+**What changed** (#2360). On Cassandra, a `GetShardIterator` with `AFTER_SEQUENCE_NUMBER` and a number of more than 23 digits, such as `10000000000000000000000000`, now gives an iterator that reads no record of the shard. Before this change, the iterator read every record of the shard when the number's leading digits sorted below those of the records. On an open shard, `AT_SEQUENCE_NUMBER` with such a number, such as `10000000000000000000000001`, gave the same answer and now reads no record. On a closed shard, `AT_SEQUENCE_NUMBER` with such a number still reads the shard's last record. PostgreSQL, SQLite and MongoDB already read no record for these numbers. Amazon DynamoDB refuses them with `ValidationException` "Invalid SequenceNumber for the shard" (measured 2026-12-28 in us-east-1).
+
+**Who is affected.** Clients and tests on Cassandra that send such a number and expect the shard's records. No catalog migration or configuration change is required.

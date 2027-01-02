@@ -100,12 +100,25 @@ pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
 }
 
 /// The AFTER position for `AFTER_SEQUENCE_NUMBER` `raw`: its stored number
-/// ([`stored_number`]), zero-padded to the backend's stored width, as for
-/// `at_sequence_to_after`, or empty before the shard's first record. Stored
-/// numbers compare as text, which matches numeric order for a number up to
-/// the width.
+/// ([`stored_number`]) as [`position_text`] writes it, or empty before the
+/// shard's first record.
 pub(crate) fn after_sequence_position(raw: &str, width: usize) -> Result<String, DynamoDbError> {
-    Ok(stored_number(raw, width)?.map_or_else(String::new, |n| format!("{n:0>width$}")))
+    Ok(stored_number(raw, width)?.map_or_else(String::new, |n| position_text(n, width)))
+}
+
+/// The stored number `n` as the text of an iterator position: zero-padded to
+/// the backend's stored width, whose numbers compare as text. Text order is
+/// numeric order only up to the width. Unchanged, a wider number would sort
+/// by its leading digits: on Cassandra, whose 23-digit numbers start with
+/// the clock's leading digits (`17` in 2026), 10^25 would sort below every
+/// record. A wider number is above every stored number, and the largest
+/// number of `width` digits keeps it there.
+pub(crate) fn position_text(n: u128, width: usize) -> String {
+    let largest = u32::try_from(width)
+        .ok()
+        .and_then(|w| 10u128.checked_pow(w))
+        .map_or(u128::MAX, |p| p - 1);
+    format!("{:0>width$}", n.min(largest))
 }
 
 #[cfg(test)]
@@ -171,17 +184,26 @@ mod tests {
 
     /// The AFTER position is the number padded to the width of the backend:
     /// 21 digits on PostgreSQL, SQLite and MongoDB, 23 on Cassandra. A number
-    /// wider than the width keeps its digits.
+    /// wider than the width is the largest number of the width, so it sorts
+    /// above every stored number as text.
     #[test]
     fn after_position_pads_to_the_backend_width() {
         let max = "340282366920938463463374607431768211455";
+        let nines = "99999999999999999999999";
         let cases: &[(&str, usize, &str)] = &[
             ("000000000000000000005", 21, "000000000000000000005"),
             ("+000000000000000000005", 21, "000000000000000000005"),
             ("0000000000000000000000005", 21, "000000000000000000005"),
             ("000000000000000000005", 23, "00000000000000000000005"),
             ("+0000000000000000000000005", 23, "00000000000000000000005"),
-            (max, 23, max),
+            ("17984958819790000001650", 23, "17984958819790000001650"),
+            ("99999999999999999999999", 23, nines),
+            ("100000000000000000000000", 23, nines),
+            ("100000000000000000000001", 23, nines),
+            ("10000000000000000000000000", 23, nines),
+            ("0010000000000000000000000000", 23, nines),
+            (max, 23, nines),
+            (max, 21, &nines[2..]),
         ];
         for (raw, width, expected) in cases {
             assert_eq!(
@@ -192,11 +214,37 @@ mod tests {
         }
     }
 
+    /// A width whose largest number does not fit a u128 leaves every u128
+    /// as it is, padded to the width.
+    #[test]
+    fn position_of_a_width_past_u128_keeps_the_number() {
+        let max = u128::MAX.to_string();
+        assert_eq!(super::position_text(u128::MAX, 39), max);
+        assert_eq!(super::position_text(u128::MAX, 40), format!("0{max}"));
+        assert_eq!(super::position_text(5, 40), format!("{:0>40}", 5));
+    }
+
+    /// The AT position of a number wider than the width is the largest
+    /// number of the width, as for AFTER.
+    #[test]
+    fn at_position_of_a_wider_number_is_the_largest_of_the_width() {
+        let cases: &[(&str, usize, &str)] = &[
+            ("100000000000000000000000", 23, "99999999999999999999999"),
+            ("100000000000000000000001", 23, "99999999999999999999999"),
+            ("10000000000000000000000001", 23, "99999999999999999999999"),
+            ("1000000000000000000001", 21, "999999999999999999999"),
+        ];
+        for (raw, width, expected) in cases {
+            let at = crate::streams_iterator_params::at_sequence_to_after(raw, *width, None);
+            assert_eq!(&at.unwrap(), expected, "{raw} width={width}");
+        }
+    }
+
     /// `o` (out): the number a client sees for a stored one. `i` (in): the
     /// AFTER position of a number a client sends, empty before the shard's
     /// first record. 21 digits is `PostgreSQL`, `SQLite` and `MongoDB`, 23 is
-    /// Cassandra. 10^22 maps to 9 * 10^21, which sorts above every stored
-    /// 21-digit number, whose first two digits are `00`.
+    /// Cassandra. 10^22 is 9 * 10^21 stored, wider than 21 digits, so it maps
+    /// to the largest 21-digit number.
     #[test]
     fn numbers_map_between_the_stored_and_the_reported_form() {
         type Map = fn(&str, usize) -> String;
@@ -216,7 +264,7 @@ mod tests {
             (i, "999999999999999999999", 21, ""),
             (i, "1000000000000000000000", 21, "000000000000000000000"),
             (i, "1000000000000000000001", 21, "000000000000000000001"),
-            (i, "10000000000000000000000", 21, "9000000000000000000000"),
+            (i, "10000000000000000000000", 21, "999999999999999999999"),
             (i, "100010000000000000000", 23, "00100010000000000000000"),
             (i, "17974365036100000006274", 23, "17974365036100000006274"),
         ];
