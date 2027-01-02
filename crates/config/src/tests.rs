@@ -52,7 +52,7 @@ fn config_from(file: &str, vars: &[(&str, &str)]) -> config::Config {
     }
     config::Config::builder()
         .add_source(config::File::from_str(file, config::FileFormat::Toml))
-        .add_source(environment(Some(env)))
+        .add_source(environment(env))
         .build()
         .expect("sources build")
 }
@@ -121,4 +121,380 @@ fn storage_section_values_from_the_environment_arrive_as_strings() {
         storage["cassandra"]["contact_points"],
         toml::Value::String("a:9042,b:9042".to_owned())
     );
+}
+
+/// `collect_vars` over an environment of `(name, value)` byte pairs in
+/// order: the settings it reads, or the name (as the error prints it) of
+/// the variable it refuses.
+#[cfg(unix)]
+#[test]
+fn collect_vars_keeps_extenddb_variables_and_refuses_them_when_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    type Vars = &'static [(&'static [u8], &'static [u8])];
+    type Settings = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Vars, Result<Settings, &str>); 13] = [
+        ("other value not UTF-8", &[(b"LANG_X", b"\xff")], Ok(&[])),
+        ("other name not UTF-8", &[(b"LANG_\xff", b"1")], Ok(&[])),
+        ("other variable", &[(b"LANG_X", b"C.UTF-8")], Ok(&[])),
+        (
+            "one underscore",
+            &[(b"EXTENDDB_SERVER__PORT", b"\xff")],
+            Ok(&[]),
+        ),
+        ("prefix inside", &[(b"XEXTENDDB__SERVER", b"\xff")], Ok(&[])),
+        (
+            "setting",
+            &[(b"EXTENDDB__SERVER__PORT", b"9000")],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "setting in lowercase",
+            &[(b"extenddb__server__port", b"9000")],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "setting value not UTF-8",
+            &[(b"EXTENDDB__SERVER__REGION", b"us-\xff")],
+            Err(r#""EXTENDDB__SERVER__REGION""#),
+        ),
+        (
+            "setting name not UTF-8",
+            &[(b"EXTENDDB__SERVER__\xff", b"1")],
+            Err(r#""EXTENDDB__SERVER__\xFF""#),
+        ),
+        (
+            "other variable not UTF-8, then a setting",
+            &[
+                (b"LANG_\xff", b"\xff"),
+                (b"EXTENDDB__SERVER__PORT", b"9000"),
+            ],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "two settings",
+            &[
+                (b"EXTENDDB__SERVER__PORT", b"1"),
+                (b"EXTENDDB__SERVER__REGION", b"eu-west-1"),
+            ],
+            Ok(&[("server.port", "1"), ("server.region", "eu-west-1")]),
+        ),
+        (
+            "one setting in two letter cases",
+            &[
+                (b"EXTENDDB__SERVER__PORT", b"1"),
+                (b"extenddb__server__port", b"2"),
+            ],
+            Ok(&[("server.port", "2")]),
+        ),
+        (
+            "one setting with `.` and with `__`",
+            &[
+                (b"EXTENDDB__SERVER.PORT", b"1"),
+                (b"EXTENDDB__SERVER__PORT", b"2"),
+            ],
+            Ok(&[("server.port", "2")]),
+        ),
+    ];
+    for (row, vars, expected) in cases {
+        let vars = vars.iter().map(|(name, value)| {
+            (
+                OsString::from_vec(name.to_vec()),
+                OsString::from_vec(value.to_vec()),
+            )
+        });
+        let settings: Result<config::Map<String, config::ValueKind>, String> = collect_vars(vars)
+            .map(|settings| {
+                settings
+                    .into_iter()
+                    .map(|(key, value)| (key, value.kind))
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
+        let expected = expected
+            .map(|settings| {
+                settings
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).into()))
+                    .collect()
+            })
+            .map_err(|name| {
+                format!(
+                    "environment variable {name} is not valid UTF-8; every EXTENDDB__ \
+                     variable is a setting, and a setting must be UTF-8 text. Unset it, or \
+                     give it a UTF-8 name and value."
+                )
+            });
+        assert_eq!(settings, expected, "{row}");
+    }
+}
+
+/// `server.foreground` as `load` reads it: the file's `[server]` table, then
+/// `EXTENDDB__SERVER__FOREGROUND` over it.
+fn foreground_from(file: &str, var: Option<&str>) -> Result<bool, String> {
+    let vars: Vec<_> = var
+        .map(|v| ("EXTENDDB__SERVER__FOREGROUND", v))
+        .into_iter()
+        .collect();
+    config_from(file, &vars)
+        .get::<ServerConfig>("server")
+        .map(|server| server.foreground)
+        .map_err(|e| e.to_string())
+}
+
+/// Issue #138: foreground mode is off unless the file or the environment
+/// turns it on, and the environment wins over the file.
+#[test]
+fn server_foreground_is_read_from_the_file_and_the_environment() {
+    assert!(!ServerConfig::default().foreground);
+    assert_eq!(foreground_from("[server]\n", None), Ok(false), "default");
+    assert_eq!(
+        foreground_from("[server]\nforeground = true\n", None),
+        Ok(true),
+        "file"
+    );
+    assert_eq!(
+        foreground_from("[server]\nforeground = false\n", None),
+        Ok(false),
+        "file off"
+    );
+    for value in ["1", "true", "TRUE", "yes", "On"] {
+        assert_eq!(
+            foreground_from("[server]\n", Some(value)),
+            Ok(true),
+            "environment {value:?}"
+        );
+    }
+    for value in ["0", "false", "no", "OFF"] {
+        assert_eq!(
+            foreground_from("[server]\nforeground = true\n", Some(value)),
+            Ok(false),
+            "environment {value:?} over the file"
+        );
+    }
+    assert_eq!(
+        foreground_from("[server]\nforeground = false\n", Some("1")),
+        Ok(true),
+        "environment over the file"
+    );
+}
+
+/// A value that is not a boolean is refused.
+#[test]
+fn server_foreground_refuses_a_value_that_is_not_a_boolean() {
+    for (file, var) in [
+        ("[server]\n", Some("maybe")),
+        ("[server]\n", Some("")),
+        ("[server]\n", Some("2")),
+        ("[server]\nforeground = \"maybe\"\n", None),
+    ] {
+        let err = foreground_from(file, var).expect_err("not a boolean");
+        assert!(
+            err.contains("expected a boolean"),
+            "{file:?} {var:?}: {err}"
+        );
+    }
+}
+
+/// A stand-in for the Cassandra section's deserializer: a required key and
+/// one table, `tls`, both refusing unknown keys as the real ones do.
+fn cassandra_section(table: &toml::Table) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Tls {
+        ca_path: Option<String>,
+        server_name: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Section {
+        contact_points: Vec<String>,
+        tls: Option<Tls>,
+    }
+    extenddb_storage::config::parse_table::<Section>(table, "cassandra").map(drop)
+}
+
+/// A stand-in for a backend section with no table, as PostgreSQL's, SQLite's
+/// and MongoDB's: a required key and an optional scalar.
+fn flat_section(table: &toml::Table) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Section {
+        connection_string: String,
+        path: Option<String>,
+    }
+    extenddb_storage::config::parse_table::<Section>(table, "postgres").map(drop)
+}
+
+/// The `[storage]` table of a TOML file body.
+fn storage_table(file: &str) -> toml::Table {
+    let root: toml::Table = file.parse().expect("the file is TOML");
+    root["storage"].as_table().expect("[storage] table").clone()
+}
+
+/// Issue #1638: `[storage.tls]`, the Cassandra TLS section written one level
+/// too high, is refused with the key and the section it was meant to be,
+/// rather than dropped so that the sessions connect in plaintext.
+#[test]
+fn a_table_under_storage_that_names_no_backend_is_refused() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"cassandra\"\n\
+         [storage.cassandra]\ncontact_points = [\"127.0.0.1:9042\"]\n\
+         [storage.tls]\nca_path = \"/etc/ca.pem\"\nserver_name = \"node1\"\n",
+    );
+    assert_eq!(
+        check_storage_keys(&storage, "cassandra", cassandra_section),
+        Err(
+            "unknown key `tls` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections; \
+             did you mean [storage.cassandra.tls]?"
+                .to_owned()
+        )
+    );
+}
+
+/// An unknown key that is not a table, such as a top-level key placed after
+/// the `[storage]` header, is refused without the section hint.
+#[test]
+fn a_scalar_under_storage_other_than_backend_is_refused() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"sqlite\"\ndocs_dir = \"/docs\"\n\
+         [storage.sqlite]\npath = \":memory:\"\n",
+    );
+    assert_eq!(
+        check_storage_keys(&storage, "sqlite", flat_section),
+        Err(
+            "unknown key `docs_dir` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections"
+                .to_owned()
+        )
+    );
+}
+
+/// `backend` and the sections of all four backends stay accepted, so one
+/// file can carry every backend's section; so does a file without `backend`.
+#[test]
+fn storage_accepts_backend_and_every_backend_section() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"postgres\"\n\
+         [storage.postgres]\nconnection_string = \"postgresql://localhost/c\"\n\
+         [storage.sqlite]\npath = \":memory:\"\n\
+         [storage.mongodb]\nconnection_string = \"mongodb://localhost\"\n\
+         [storage.cassandra]\ncontact_points = [\"127.0.0.1:9042\"]\n\
+         [storage.cassandra.tls]\nca_path = \"/etc/ca.pem\"\n",
+    );
+    assert_eq!(
+        check_storage_keys(&storage, "postgres", flat_section),
+        Ok(())
+    );
+    let storage = storage_table("[storage.sqlite]\npath = \":memory:\"\n");
+    assert_eq!(check_storage_keys(&storage, "sqlite", flat_section), Ok(()));
+}
+
+/// An environment variable that names a table outside the backend sections
+/// reaches `[storage]` as that table and is refused like the file form.
+#[test]
+fn a_storage_table_from_the_environment_that_names_no_backend_is_refused() {
+    let cfg = config_from(
+        "[storage.cassandra]\ncontact_points = \"127.0.0.1:9042\"\n",
+        &[("EXTENDDB__STORAGE__TLS__CA_PATH", "/etc/ca.pem")],
+    );
+    let storage: toml::Table = cfg.get("storage").expect("storage table");
+    let err =
+        check_storage_keys(&storage, "cassandra", cassandra_section).expect_err("`tls` is refused");
+    assert!(
+        err.contains("unknown key `tls`") && err.contains("[storage.cassandra.tls]"),
+        "{err}"
+    );
+    let cfg = config_from(
+        "[storage.cassandra]\ncontact_points = \"127.0.0.1:9042\"\n",
+        &[("EXTENDDB__STORAGE__CASSANDRA__TLS__CA_PATH", "/etc/ca.pem")],
+    );
+    let storage: toml::Table = cfg.get("storage").expect("storage table");
+    assert_eq!(
+        check_storage_keys(&storage, "cassandra", cassandra_section),
+        Ok(())
+    );
+}
+
+/// The installed backend's own section is accepted when its name is not one
+/// of the four in-tree backends, as for a backend built out of tree.
+#[test]
+fn storage_accepts_the_installed_backend_section_by_its_own_name() {
+    let storage = storage_table(
+        "[storage]\nbackend = \"foodb\"\n[storage.foodb]\nendpoint = \"x\"\n\
+         [storage.postgres]\nconnection_string = \"postgresql://localhost/c\"\n",
+    );
+    assert_eq!(check_storage_keys(&storage, "foodb", flat_section), Ok(()));
+    // The name is accepted only as the installed backend's.
+    assert_eq!(
+        check_storage_keys(&storage, "postgres", flat_section),
+        Err(
+            "unknown key `foodb` in [storage]; it accepts `backend` and the \
+             [storage.postgres|sqlite|mongodb|cassandra] sections"
+                .to_owned()
+        )
+    );
+}
+
+/// A misspelled backend section is pointed at the installed backend's
+/// section, not nested under it.
+#[test]
+fn a_misspelled_backend_section_is_pointed_at_the_installed_one() {
+    for (key, backend) in [
+        ("postgresql", "postgres"),
+        ("mongo", "mongodb"),
+        ("sqlite3", "sqlite"),
+        ("cass", "cassandra"),
+        ("Postgresql", "postgres"),
+    ] {
+        let storage = storage_table(&format!("[storage.{key}]\nx = 1\n"));
+        assert_eq!(
+            check_storage_keys(&storage, backend, flat_section),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections; \
+                 did you mean [storage.{backend}]?"
+            )),
+            "{key}"
+        );
+    }
+}
+
+/// The nested hint names only a section the installed backend has: a backend
+/// without a `tls` table gives `[storage.tls]` no hint, nor a table that names
+/// a scalar key of the backend or a key it does not have at all.
+#[test]
+fn the_nested_hint_names_only_a_section_the_backend_has() {
+    for key in ["tls", "pg", "casandra", "path"] {
+        let storage = storage_table(&format!(
+            "[storage]\nbackend = \"postgres\"\n[storage.{key}]\nca_path = \"/etc/ca.pem\"\n"
+        ));
+        assert_eq!(
+            check_storage_keys(&storage, "postgres", flat_section),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections"
+            )),
+            "{key}"
+        );
+    }
+    // Cassandra has `tls` but not `pg` or `casandra`.
+    for (key, hint) in [
+        ("tls", "; did you mean [storage.cassandra.tls]?"),
+        ("pg", ""),
+        ("casandra", ""),
+    ] {
+        let storage = storage_table(&format!("[storage.{key}]\nca_path = \"/etc/ca.pem\"\n"));
+        assert_eq!(
+            check_storage_keys(&storage, "cassandra", cassandra_section),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections{hint}"
+            )),
+            "{key}"
+        );
+    }
 }

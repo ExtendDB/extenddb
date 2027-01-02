@@ -15,7 +15,6 @@ use super::{AttributeValue, Item};
 
 /// Input for `TransactGetItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactGetItemsInput {
     /// Ordered array of up to 100 `TransactGetItem` objects.
     #[serde(rename = "TransactItems")]
@@ -79,7 +78,6 @@ pub struct ItemResponse {
 
 /// Input for `TransactWriteItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactWriteItemsInput {
     /// Ordered array of up to 100 write operations.
     #[serde(rename = "TransactItems")]
@@ -259,17 +257,20 @@ pub struct TransactWriteItemsOutput {
 }
 
 /// Per-item cancellation reason in a `TransactionCanceledException`.
+///
+/// The fields are declared in the order `DynamoDB` writes the members of a
+/// reason (`Code`, `Item`, `Message`), and serialize in that order.
 #[derive(Debug, Clone, Serialize)]
 pub struct CancellationReason {
     /// Status code: `"None"`, `"ConditionalCheckFailed"`, `"ValidationError"`, etc.
     #[serde(rename = "Code")]
     pub code: String,
-    /// Human-readable message, omitted for items with no error.
-    #[serde(rename = "Message", skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
     /// The existing item when `ReturnValuesOnConditionCheckFailure` is `ALL_OLD`.
     #[serde(rename = "Item", skip_serializing_if = "Option::is_none")]
     pub item: Option<Item>,
+    /// Human-readable message, omitted for items with no error.
+    #[serde(rename = "Message", skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl CancellationReason {
@@ -400,6 +401,39 @@ const INDEX_KEY_EMPTY_ABORT_CODE: &str = "ExtendDbIndexKeyEmptyAbort";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_top_level_table_name_of_any_type_is_ignored() {
+        for value in [
+            serde_json::json!("t"),
+            serde_json::json!("a*"),
+            serde_json::json!(""),
+            serde_json::json!(5),
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!({"a": 1}),
+            serde_json::json!(["a"]),
+        ] {
+            let body = serde_json::json!({ "TransactItems": [], "TableName": value });
+            assert!(
+                serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_ok(),
+                "TransactGetItems refused {value}"
+            );
+            assert!(
+                serde_json::from_value::<TransactWriteItemsInput>(body).is_ok(),
+                "TransactWriteItems refused {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_unknown_top_level_member_is_ignored() {
+        // DynamoDB ignores every unknown top-level member of these two
+        // operations (measured 2026-12-05 in us-east-1).
+        let body = serde_json::json!({ "TransactItems": [], "Nope": 1, "tableName": "t" });
+        assert!(serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_ok());
+        assert!(serde_json::from_value::<TransactWriteItemsInput>(body).is_ok());
+    }
 
     #[test]
     fn item_response_missing_serializes_as_empty_object() {

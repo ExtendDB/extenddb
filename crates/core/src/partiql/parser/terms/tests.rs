@@ -238,6 +238,197 @@ fn the_forms_that_take_an_expression_report_the_next_token() {
     );
 }
 
+/// The words measured as an INSERT key and value on 2026-12-29, by the text
+/// both get.
+const LITERAL_WORDS: [(&str, &[&str]); 9] = [
+    (
+        "Unexpected operator",
+        &[
+            "and",
+            "between",
+            "except",
+            "in",
+            "intersect",
+            "is",
+            "like",
+            "or",
+            "union",
+        ],
+    ),
+    (
+        "Unexpected term",
+        &[
+            "as", "asc", "at", "by", "case", "desc", "first", "for", "from", "last", "not",
+            "pivot", "select",
+        ],
+    ),
+    ("Unexpected token following CREATE", &["create"]),
+    ("Unexpected token following DROP", &["drop"]),
+    ("Expected FROM after DELETE", &["delete"]),
+    (
+        "Expected LEFT_PAREN",
+        &["date_add", "date_diff", "extract", "substring", "trim"],
+    ),
+    (
+        "Expected identifier for simple path",
+        &["remove", "set", "update"],
+    ),
+    ("Expected LEFT_PAREN for row value constructor", &["values"]),
+    (
+        "Unexpected keyword",
+        &[
+            "absolute",
+            "action",
+            "add",
+            "assertion",
+            "count",
+            "index",
+            "insert",
+            "into",
+            "order",
+            "size",
+            "table",
+            "value",
+            "where",
+            "zone",
+        ],
+    ),
+];
+
+#[test]
+fn a_reserved_word_as_an_insert_key_or_value() {
+    let item =
+        |member: &str| format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'sk': 's', {member}}}");
+    let mut cases: Vec<(String, String)> = LITERAL_WORDS
+        .iter()
+        .flat_map(|(text, words)| words.iter().map(move |w| ((*w).to_owned(), wf(text))))
+        .collect();
+    for w in [
+        "can_cast",
+        "can_lossless_cast",
+        "cast",
+        "coalesce",
+        "nullif",
+    ] {
+        cases.push((
+            w.to_owned(),
+            wf(&format!("Missing left parenthesis after {w}")),
+        ));
+    }
+    cases.push((
+        "date".to_owned(),
+        wf("Expected date string followed by the keyword DATE, found SYMBOL"),
+    ));
+    cases.push((
+        "time".to_owned(),
+        wf("Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL"),
+    ));
+    for (word, expected) in cases {
+        let word = if word.len() % 2 == 0 {
+            word.to_uppercase()
+        } else {
+            word
+        };
+        assert_eq!(answer(&item(&format!("{word}: 1"))), expected, "key {word}");
+        assert_eq!(
+            answer(&item(&format!("'v': {word}"))),
+            expected,
+            "value {word}"
+        );
+    }
+}
+
+#[test]
+fn a_reserved_word_in_a_nested_literal() {
+    for (word, expected) in [
+        ("index", wf("Unexpected keyword")),
+        ("and", wf("Unexpected operator")),
+        (
+            "values",
+            wf("Expected LEFT_PAREN for row value constructor"),
+        ),
+        ("not", wf("Unexpected term")),
+        ("INDEX", wf("Unexpected keyword")),
+        ("AND", wf("Unexpected operator")),
+        (
+            "Values",
+            wf("Expected LEFT_PAREN for row value constructor"),
+        ),
+    ] {
+        for statement in [
+            format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'm': {{{word}: 1}}}}"),
+            format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'm': {{'a': {word}}}}}"),
+            format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'l': [{word}]}}"),
+            format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'b': <<{word}>>}}"),
+            format!("INSERT INTO \"tbl\" VALUE {{{word}: 1, 'pk': 'p'}}"),
+            format!("INSERT INTO \"tbl\" VALUE {{'pk': 'a', 'pk': 'b', {word}: 1}}"),
+            format!("UPDATE \"tbl\" SET v = {{{word}: 1}} WHERE pk = 'p'"),
+            format!("UPDATE \"tbl\" SET v = {{'a': {word}}} WHERE pk = 'p'"),
+            format!("SELECT * FROM \"tbl\" WHERE pk = 'p' AND v = {{{word}: 1}}"),
+        ] {
+            assert_eq!(answer(&statement), expected, "{statement}");
+        }
+    }
+    // A keyword before a path step or an index is still the keyword.
+    for statement in [
+        "INSERT INTO \"tbl\" VALUE {'pk': 'p', 'v': count.a}",
+        "INSERT INTO \"tbl\" VALUE {'pk': 'p', 'v': index[0]}",
+    ] {
+        assert_eq!(answer(statement), wf("Unexpected keyword"), "{statement}");
+    }
+}
+
+/// `not not` with no operand after it reads the first NOT as a term word, as
+/// the service does (measured 2026-12-29: "Unexpected term" for both).
+#[test]
+fn not_not_without_an_operand_is_a_term_error() {
+    for member in ["'v': not not}", "'v': [not not]"] {
+        let statement = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'sk': 's', {member}}}");
+        assert_eq!(answer(&statement), wf("Unexpected term"), "{member}");
+    }
+}
+
+/// The forms the literal rule leaves with the answer they had before: EXEC,
+/// NOT before an operand (including `true`, `false`, `null`, `missing`, `not`
+/// and `exec`), a call, and the four literal words.
+#[test]
+fn the_words_the_literal_rule_leaves_alone() {
+    let item =
+        |member: &str| format!("INSERT INTO \"tbl\" VALUE {{'pk': 'p', 'sk': 's', {member}}}");
+    let value = wf("Expected a literal value");
+    for form in [
+        "exec",
+        "EXEC",
+        "not 1",
+        "NOT x",
+        "not true",
+        "not false",
+        "not null",
+        "not missing",
+        "not not 1",
+        "not exec",
+        "missing",
+    ] {
+        assert_eq!(
+            answer(&item(&format!("'v': {form}"))),
+            value,
+            "value {form}"
+        );
+    }
+    assert_eq!(
+        answer(&item("'v': count(1)")),
+        "Unsupported data type: count under key root at 1:53:5",
+        "value count(1)"
+    );
+    for form in ["exec", "not 1", "not true", "true", "null", "missing"] {
+        let got = answer(&item(&format!("{form}: 1")));
+        assert!(
+            got.contains("Tuple keys must be of type String. Actual type: Id under root"),
+            "key {form}: {got}"
+        );
+    }
+}
+
 #[test]
 fn ion_type_names() {
     use super::ion_type_name;

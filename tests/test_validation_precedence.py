@@ -16,14 +16,10 @@ The pre-existence subset (confirmed by capturing Amazon DynamoDB directly):
 * legacy ``Expected`` structural validation (e.g. ComparisonOperator alone);
 * BatchGetItem request-structure validation (duplicate keys).
 
-Scope note: a few cases that the conformance suite groups with this ordering
-bug are actually *separate, missing-validation* bugs, not ordering bugs, so
-they are out of scope here and are tracked separately:
+Scope note: a case that the conformance suite groups with this ordering bug is
+actually a *separate, missing-validation* bug, not an ordering bug, so it is out
+of scope here and is tracked separately:
 
-* empty ConditionExpression / empty FilterExpression: ExtendDB accepts an empty
-  string as "no expression" even against an existing table (Amazon DynamoDB
-  rejects it). Root cause is the shared optional-expression parser, not
-  ordering.
 * legacy ``Expected`` with ``Exists: true`` and no ``Value``: ExtendDB accepts
   it against an existing table (Amazon DynamoDB requires a Value).
 

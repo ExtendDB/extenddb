@@ -76,7 +76,11 @@ pub struct QueryInput {
     pub scan_index_forward: bool,
     #[serde(rename = "Limit")]
     pub limit: Option<i64>,
-    #[serde(rename = "ExclusiveStartKey")]
+    #[serde(
+        rename = "ExclusiveStartKey",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_exclusive_start_key"
+    )]
     pub exclusive_start_key: Option<Item>,
     #[serde(rename = "Select")]
     pub select: Option<Select>,
@@ -144,7 +148,11 @@ pub struct ScanInput {
     pub expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     #[serde(rename = "Limit")]
     pub limit: Option<i64>,
-    #[serde(rename = "ExclusiveStartKey")]
+    #[serde(
+        rename = "ExclusiveStartKey",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_exclusive_start_key"
+    )]
     pub exclusive_start_key: Option<Item>,
     #[serde(rename = "Select")]
     pub select: Option<Select>,
@@ -176,7 +184,8 @@ pub struct ScanInput {
 /// digits can read as the next integer in magnitude here:
 /// `0.99999999999999999` reads as 1 here and as 0 in the service, and
 /// `-100.999999999999999` as -101 here and -100 there (measured 2026-11-20,
-/// us-east-1, #1203).
+/// us-east-1, #1203). The server writes a decimal `Query` or `Scan` int32
+/// member as its truncated digits before this reads it.
 ///
 /// Measured on `Scan` 2026-10-25 (us-east-1): `Limit: 1.5` and `Limit: 1.0`
 /// return one item, `Limit: 1e2`, `Limit: 2147483648` and

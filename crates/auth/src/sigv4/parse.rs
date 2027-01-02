@@ -35,8 +35,9 @@ pub struct ParsedAuthorization {
 /// Parse a `SigV4` `Authorization` header value.
 ///
 /// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
-/// header. With `by_position`, the first part is read as `Credential`, the
-/// second as `SignedHeaders` and the rest of the value, commas included, as
+/// header. With `by_position`, a value that starts with `AWS4-` and a key ID
+/// that [`names_key_for_position`] finds, the first part is read as `Credential`, the second as
+/// `SignedHeaders` and the rest of the value, commas included, as
 /// `Signature`, as DynamoDB reads the header of an item operation whose body
 /// is a valid request.
 ///
@@ -56,8 +57,10 @@ pub fn parse_authorization(
 
 /// [`parse_authorization`], running `check_date` where the service checks the
 /// request date: after the missing parameters, before the `Bearer` answer,
-/// the algorithm and the credential (measured 2026-11-21). Returns the parsed
-/// header and the value `check_date` returns.
+/// the algorithm and the credential (measured 2026-11-21). A read by position
+/// checks the algorithm before the parts, so before the date (measured
+/// 2027-01-02 on GetItem). Returns the parsed header and the value
+/// `check_date` returns.
 pub fn parse_authorization_with_date_check<T>(
     header: &[u8],
     has_date: bool,
@@ -97,8 +100,11 @@ pub fn parse_authorization_with_date_check<T>(
         )));
     }
 
-    // A tab after the algorithm ends it as a space does.
-    let (algorithm, rest) = header.split_once([' ', '\t']).unwrap_or((header, ""));
+    // Measured 2026-12-31: a tab or the byte A0 or 85 after the algorithm
+    // ends it as a space does, on every operation.
+    let (algorithm, rest) = header
+        .split_once([' ', '\t', '\u{a0}', '\u{85}'])
+        .unwrap_or((header, ""));
 
     let mut credential = None;
     let mut signed_headers = None;
@@ -111,20 +117,22 @@ pub fn parse_authorization_with_date_check<T>(
         ))
     };
 
-    if by_position {
-        // Measured 2026-12-02, 2026-12-03 and 2026-12-07 on the item
-        // operations: DynamoDB skips the commas before the first part unless a
-        // space follows them. It refuses a part with no key wherever it sits,
-        // and a part with no '=' only when a parameter is missing and the part
-        // is the last of the three or starts with a parameter name, except
-        // `Credential` after the credential. The third part is the rest of the
+    if by_position && aws4 && names_key_for_position(header) {
+        // Measured 2026-12-29 on GetItem and PutItem: DynamoDB refuses another
+        // algorithm before it reads the parts. It reads a `Bearer` value by key.
+        // The algorithm it checks here ends at a comma, so it lets
+        // `AWS4-HMAC-SHA256,` through and names `AWS4-X,` as `AWS4-X`.
+        let named = algorithm.split(',').next().unwrap_or(algorithm);
+        if named != "AWS4-HMAC-SHA256" {
+            return Err(unsupported_algorithm(named));
+        }
+        // Measured 2026-12-02 to 2026-12-08 and 2026-12-29 on the item
+        // operations: DynamoDB reads the parts by position from the start of
+        // the value. It refuses a part with no key wherever it sits, and a part
+        // with no '=' only when a parameter is missing and the part is the last
+        // non-empty one of the three, the first one and starts with `C`, or the
+        // second one and starts with `S`. The third part is the rest of the
         // value, so a part after the signature is part of the signature.
-        let skipped = rest.trim_start_matches([' ', '\t']).trim_start_matches(',');
-        let rest = if skipped.starts_with(' ') {
-            rest
-        } else {
-            skipped
-        };
         let (first, after) = next_part(rest);
         let (second, after) = next_part(after);
         let slots = [first, second, after.trim_start_matches([' ', '\t'])];
@@ -136,17 +144,21 @@ pub fn parse_authorization_with_date_check<T>(
         signature = slots[2].strip_prefix("Signature=");
         let complete = credential.is_some() && signed_headers.is_some() && signature.is_some();
         let last = slots.iter().rfind(|slot| !slot.is_empty());
-        let names =
-            &["Credential", "SignedHeaders", "Signature"][usize::from(credential.is_some())..];
-        let named =
-            |slot: &&str| !slot.contains('=') && names.iter().any(|name| slot.starts_with(name));
-        if !complete && (last.is_some_and(|slot| !slot.contains('=')) || slots.iter().any(named)) {
+        let bare = |slot: &str, initial: char| slot.starts_with(initial) && !slot.contains('=');
+        if !complete
+            && (last.is_some_and(|slot| !slot.contains('='))
+                || bare(slots[0], 'C')
+                || bare(slots[1], 'S'))
+        {
             return Err(invalid_pair("missing equal-sign"));
         }
     } else {
-        // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
-        // tabs.
-        for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
+        // Measured 2026-11-21 and 2026-12-29: DynamoDB splits the pairs at
+        // commas, spaces, tabs and the bytes A0 and 85, on every operation.
+        for part in rest
+            .split([',', ' ', '\t', '\u{a0}', '\u{85}'])
+            .filter(|part| !part.is_empty())
+        {
             match part.split_once('=') {
                 Some(("Credential", val)) => credential = Some(val),
                 Some(("SignedHeaders", val)) => signed_headers = Some(val),
@@ -205,9 +217,7 @@ pub fn parse_authorization_with_date_check<T>(
     }
     // Measured 2026-11-21: then another algorithm is refused.
     if algorithm != "AWS4-HMAC-SHA256" {
-        return Err(incomplete(&format!(
-            "Unsupported AWS 'algorithm': '{algorithm}'. "
-        )));
+        return Err(unsupported_algorithm(algorithm));
     }
 
     // Credential = access_key/date/region/service/aws4_request
@@ -230,6 +240,63 @@ pub fn parse_authorization_with_date_check<T>(
     .map(|parsed| (parsed, checked))
 }
 
+/// Whether the request is one of the ten operations whose `Authorization`
+/// header parts are read by position: `PutItem`, `GetItem`, `DeleteItem`,
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `BatchWriteItem`,
+/// `TransactGetItems` and `TransactWriteItems`, named by an `X-Amz-Target` of
+/// `DynamoDB_20120810`. `BatchWriteItem` measured 2026-12-31, each request
+/// twice: it answers as `PutItem` does.
+pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+        .is_some_and(|operation| {
+            matches!(
+                operation,
+                "PutItem"
+                    | "GetItem"
+                    | "DeleteItem"
+                    | "UpdateItem"
+                    | "Query"
+                    | "Scan"
+                    | "BatchGetItem"
+                    | "BatchWriteItem"
+                    | "TransactGetItems"
+                    | "TransactWriteItems"
+            )
+        })
+}
+
+/// Whether an item operation reads the parts of `header` by position.
+///
+/// Measured 2026-12-29 on PutItem and GetItem, each request twice: DynamoDB
+/// reads them by position when the first `Credential=` that follows a space
+/// is followed by a key ID and a `/`. The key ID is 20 characters: `AKIA`,
+/// `ASIA` or `APKA`, then a letter `A` to `Z` or a digit `2` to `7`, then any
+/// 15 characters. Otherwise it reads them by key, as the other operations do.
+/// So a `Credential=` after a comma, a tab or another character is not
+/// looked at, and neither is a later one.
+pub(crate) fn names_key_for_position(header: &str) -> bool {
+    header.find(" Credential=").is_some_and(|at| {
+        let key: Vec<char> = header[at + " Credential=".len()..]
+            .chars()
+            .take(21)
+            .collect();
+        key.len() == 21
+            && matches!(
+                key[..4],
+                ['A', 'K', 'I', 'A'] | ['A', 'S', 'I', 'A'] | ['A', 'P', 'K', 'A']
+            )
+            && matches!(key[4], 'A'..='Z' | '2'..='7')
+            && key[20] == '/'
+    })
+}
+
+fn unsupported_algorithm(algorithm: &str) -> DynamoDbError {
+    incomplete(&format!("Unsupported AWS 'algorithm': '{algorithm}'. "))
+}
+
 fn incomplete(msg: &str) -> DynamoDbError {
     DynamoDbError::IncompleteSignature(msg.to_owned())
 }
@@ -249,6 +316,10 @@ fn next_part(value: &str) -> (&str, &str) {
     let rest = rest.trim_start_matches([' ', '\t']);
     (part, rest.strip_prefix(',').unwrap_or(rest))
 }
+
+#[cfg(test)]
+#[path = "parse_position_tests.rs"]
+mod position_tests;
 
 #[cfg(test)]
 mod tests {
@@ -485,8 +556,14 @@ mod tests {
     /// DynamoDB's answers on the item operations, measured on 2026-12-02 (scope
     /// date 20261202), 2026-12-03 (scope date 20261203) and 2026-12-07 (scope
     /// dates 20261202 and 20261207), where DynamoDB reads the parts by
-    /// position. `true` marks a request with an `X-Amz-Date` header. `None`
-    /// marks a value the parse accepts: DynamoDB went on to the key lookup.
+    /// position. The rows whose leading parts are empty or hold only
+    /// whitespace were measured on 2026-12-07 and 2026-12-08. The two rows with
+    /// a tab and a space before the credential, the rows with the byte A0 or
+    /// 85 and the four rows after them were measured on 2026-12-19. The rows
+    /// that name no key ID take the read by key, which gives the same answer.
+    /// Each header is written one character per byte, as DynamoDB reads it.
+    /// `true` marks a request with an `X-Amz-Date` header. `None` marks a
+    /// value the parse accepts: DynamoDB went on to the key lookup.
     #[test]
     fn item_operation_authorization_header() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
@@ -614,10 +691,52 @@ mod tests {
             (format!(",{cred}, {sh}, {sig}"), true, None),
             (format!(",,{cred}, {sh}, {sig}"), true, None),
             (format!(" ,{cred}, {sh}, {sig}"), true, None),
+            (format!(", ,{cred}, {sh}, {sig}"), true, None),
+            (format!(",  ,{cred}, {sh}, {sig}"), true, None),
+            (format!(", , ,{cred}, {sh}, {sig}"), true, None),
+            (format!(" , ,{cred}, {sh}, {sig}"), true, None),
+            (format!(",\t,{cred}, {sh}, {sig}"), true, None),
+            (format!(", ,,{cred}, {sh}, {sig}"), true, None),
+            (format!(", \t{cred}, {sh}, {sig}"), true, None),
+            (format!(", , \t{cred}, {sh}, {sig}"), true, None),
+            (format!(",\u{a0},{cred}, {sh}, {sig}"), true, None),
+            (format!(",\u{85},{cred}, {sh}, {sig}"), true, None),
+            (format!("\u{a0},{cred}, {sh}, {sig}"), true, None),
+            (format!("\u{85},{cred}, {sh}, {sig}"), true, None),
+            (
+                ", , ,".to_owned(),
+                true,
+                hashed(&[c, s, h], "GjVqH3bKOO+qBr1EykvQrSvhCDaZVGulBxkRH+z/cPU="),
+            ),
+            (
+                ", ,,".to_owned(),
+                true,
+                hashed(&[c, s, h], "7oaQSJn5VLAQgWC8G3fFIu3adAbMoTYv7iXewBORScc="),
+            ),
+            (
+                " , , , ,".to_owned(),
+                true,
+                hashed(&[c, s, h], "1GICyoHlCXpK+xO2b62/j5XpY5im9ffbwNKhs4Ee6Mo="),
+            ),
+            (
+                format!(", ,Credential, {sh}, {sig}"),
+                true,
+                pair(eq, "atSi21bVdkT4TO5DpmOjkJ1EdoGaJW/rd5SCsbKAEGI="),
+            ),
             (
                 format!(", {cred7}, {sh}, {sig}"),
                 true,
                 hashed(&[c, s, h], "9XXaBEhISWze2q3Bkv297KZCSFHWbBToM5EY4kqhRuc="),
+            ),
+            (
+                format!(",\t {cred}, {sh}, {sig}"),
+                true,
+                hashed(&[c, s, h], "KxZOyVi0TwBJkTN6RM7XoZikszkPAQZsltiBE9HU+D4="),
+            ),
+            (
+                format!(", ,\t {cred}, {sh}, {sig}"),
+                true,
+                hashed(&[c, s, h], "huXzmakJTNKuANrP1+CRcflsqoa8H3ZpwxODbxsZ56I="),
             ),
             (
                 format!("Credential, {sh}, {sig}"),
@@ -652,7 +771,8 @@ mod tests {
         ];
         for (pairs, has_date, want) in rows {
             let header = format!("AWS4-HMAC-SHA256 {pairs}");
-            let got = parse_authorization(header.as_bytes(), has_date, true)
+            let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
+            let got = parse_authorization(&bytes, has_date, true)
                 .err()
                 .map(|e| e.message().to_owned());
             assert_eq!(got, want, "{header} {has_date}");
@@ -663,7 +783,8 @@ mod tests {
     /// the signature, which then does not match.
     #[test]
     fn the_signature_of_an_item_operation_is_the_rest_of_the_value() {
-        let header = "AWS4-HMAC-SHA256 Credential=AKID/20261202/us-east-1/dynamodb/aws4_request, \
+        let header = "AWS4-HMAC-SHA256 \
+            Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request, \
             SignedHeaders=host, Signature=abc, garbage";
         assert_eq!(
             parse_authorization(header.as_bytes(), true, true)

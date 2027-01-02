@@ -5,12 +5,14 @@
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
 //! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
-//! cache of a local credential store) and the locked key store (`secmem`).
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
 pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
@@ -119,6 +121,7 @@ pub trait CredentialStore: Send + Sync {
 /// cache's region, which is this server's region.
 pub struct BuiltinAuthProvider {
     credentials: CachedCredentialStore,
+    ignore_clock_skew: bool,
 }
 
 impl BuiltinAuthProvider {
@@ -127,7 +130,18 @@ impl BuiltinAuthProvider {
     /// the service rejects a scope for a region other than the endpoint's.
     #[must_use]
     pub fn new(credentials: CachedCredentialStore) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            ignore_clock_skew: false,
+        }
+    }
+
+    /// Skip the ±15 minute check of the request date; the signature is still verified.
+    /// A captured request can then be replayed at any time: dev-mode only.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
+        self
     }
 }
 
@@ -146,28 +160,12 @@ impl AuthProvider for BuiltinAuthProvider {
 
         // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
         // DynamoDB reads the parts by position on these operations when the
-        // body is a valid request for the operation, and by key otherwise and
-        // on the other operations. The body is not checked here, so these
-        // operations read the parts by position whatever the body holds (see
+        // body is a valid request for the operation and the header names a key
+        // ID (see `parse_authorization`), and by key otherwise and on the other
+        // operations. The body is not checked here, so these operations read
+        // the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
-        let by_position = headers
-            .get("x-amz-target")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
-            .is_some_and(|operation| {
-                matches!(
-                    operation,
-                    "PutItem"
-                        | "GetItem"
-                        | "DeleteItem"
-                        | "UpdateItem"
-                        | "Query"
-                        | "Scan"
-                        | "BatchGetItem"
-                        | "TransactGetItems"
-                        | "TransactWriteItems"
-                )
-            });
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
         let has_date = sigv4::verify::request_date(headers).is_some();
 
         // The service checks the request timestamp, then the credential
@@ -181,13 +179,14 @@ impl AuthProvider for BuiltinAuthProvider {
         //
         // The parse runs the timestamp check (within 15 minutes) after the
         // missing parameters and before the algorithm and the credential,
-        // as the service does (measured 2026-11-21). The request date it
-        // returns is what the scope date is compared against.
+        // as the service does (measured 2026-11-21). A read by position
+        // checks the algorithm before the parts (measured 2027-01-02). The
+        // request date it returns is what the scope date is compared against.
         let (parsed, timestamp) = sigv4::parse::parse_authorization_with_date_check(
             auth_header,
             has_date,
             by_position,
-            || sigv4::verify::validate_timestamp(headers),
+            || sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew),
         )?;
 
         // The credential scope must name this server's region, the dynamodb

@@ -1,0 +1,51 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Composite action: the check by a second person in the approval job of each
+# publishing workflow (packaging/README.md, "Approvals"). The job runs in the
+# release-approval environment, which has required reviewers and
+# prevent_self_review. prevent_self_review excludes only the run's actor. A
+# run that a workflow dispatched with GITHUB_TOKEN has a bot as its actor,
+# and a rerun has another person as its triggering actor. So this step reads
+# the run's approvals and fails:
+#
+#   * when the actor or the triggering actor is a bot: only the automatic
+#     release path may start a run without a person, and that path skips
+#     this step;
+#   * on a rerun (run attempt above 1): dispatch a new run instead;
+#   * unless someone other than the actor and the triggering actor approved
+#     the run in release-approval.
+#
+# The caller's job needs `contents: read` and a checkout of this action,
+# and `actions: read` for the run's approvals.
+
+name: second-person-approval
+description: Fail unless someone other than the run's actor and triggering actor approved it in release-approval
+
+runs:
+  using: composite
+  steps:
+    - name: A second person approved this run
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTOR: ${{ github.actor }}
+        TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        case "$ACTOR $TRIGGERING_ACTOR" in
+          *"[bot]"*) echo "::error::a person must dispatch this run; a run that a workflow dispatched needs no approval only on the automatic release path"; exit 1 ;;
+        esac
+        [[ "$RUN_ATTEMPT" == 1 ]] \
+          || { echo "::error::a rerun of a run that needs an approval is refused; dispatch a new run"; exit 1; }
+        APPROVERS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" \
+          --jq '[.[] | select(.state == "approved") | select(any(.environments[]; .name == "release-approval")) | .user.login] | unique | .[]')
+        for a in $APPROVERS; do
+          if [[ "$a" != "$ACTOR" && "$a" != "$TRIGGERING_ACTOR" ]]; then
+            echo "approved by ${a}; started by ${ACTOR}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+        done
+        echo "::error::no approval in release-approval by someone other than ${ACTOR} and ${TRIGGERING_ACTOR}"
+        exit 1

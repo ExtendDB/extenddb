@@ -451,8 +451,8 @@ class Deployment:
                        # `replication_factor = 1` as `init` writes it for a single
                        # node: the default is 3, and the data keyspace the first
                        # CreateTable creates under RF 3 on one node answers every
-                       # lightweight transaction and quorum read with "No nodes
-                       # available in query plan" (the catalog keyspace, created by
+                       # lightweight transaction and quorum read with Cassandra's
+                       # "Cannot achieve consistency level" (the catalog keyspace, created by
                        # `init` under RF 1, keeps working, so the server starts and
                        # the table reports ACTIVE before the first write fails).
                        '[storage]\nbackend = "cassandra"\n\n[storage.cassandra]\n'
@@ -681,8 +681,9 @@ def _create_table_and_backup(dep: Deployment, items: int, big_file: bool, vector
     _wait_table_active(ddb, name)
     if dep.backend == "cassandra":
         # Cassandra's DDL settles on the coordinator a moment after the table
-        # reports ACTIVE; a load that starts in that gap meets "No nodes
-        # available in query plan" or an InternalServerError from the LWT.
+        # reports ACTIVE; a load that starts in that gap meets an error of
+        # the node (cdrs-tokio 9.0.2 answered "No nodes available in query
+        # plan" in its place) or an InternalServerError from the LWT.
         # `_batch_write_ready` retries through it; this settle wait shortens it.
         time.sleep(3)
     # big_file forces more than 10,000 items into one data file for the

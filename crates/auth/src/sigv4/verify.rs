@@ -161,11 +161,18 @@ pub fn verify_signature(
 /// Returns the request date (see `request_date`), which the caller passes to
 /// `check_scope`.
 ///
+/// `ignore_clock_skew` skips the ±15 minute comparison, not the format check.
+///
+/// # Errors
+///
 /// Returns `IncompleteSignature` if the request has no date or a date that
 /// is not in the basic format, and `UnrecognizedClientException` if the date
 /// is more than 15 minutes from now.
 /// Returns `InternalServerError` if the system clock is misconfigured.
-pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
+pub fn validate_timestamp(
+    headers: &HeaderMap,
+    ignore_clock_skew: bool,
+) -> Result<String, DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
     // Parse the request date: YYYYMMDDTHHMMSSZ
@@ -181,6 +188,10 @@ pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> 
             "Date must be in ISO-8601 'basic format'. Got '{timestamp}'. See http://en.wikipedia.org/wiki/ISO_8601"
         ))
     })?;
+
+    if ignore_clock_skew {
+        return Ok(timestamp);
+    }
 
     let skew = (now - request_epoch).abs();
     if skew > MAX_CLOCK_SKEW_SECS {
@@ -279,6 +290,14 @@ mod tests {
     }
 
     #[test]
+    fn validate_timestamp_rejects_an_unreadable_date_with_skew_ignored() {
+        assert!(matches!(
+            validate_timestamp(&make_headers("20210101T000000z"), true),
+            Err(DynamoDbError::IncompleteSignature(_))
+        ));
+    }
+
+    #[test]
     fn constant_time_eq_works() {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
@@ -341,7 +360,7 @@ mod tests {
             for (name, bytes) in pairs {
                 headers.insert(*name, http::HeaderValue::from_bytes(bytes).unwrap());
             }
-            let err = validate_timestamp(&headers).unwrap_err();
+            let err = validate_timestamp(&headers, false).unwrap_err();
             assert!(
                 matches!(err, DynamoDbError::IncompleteSignature(_)),
                 "{err:?}"
@@ -378,7 +397,7 @@ mod tests {
         for (minutes, refused) in [(-16, true), (16, true), (-14, false), (14, false)] {
             let mut headers = HeaderMap::new();
             headers.insert("date", basic(minutes).parse().unwrap());
-            let got = validate_timestamp(&headers);
+            let got = validate_timestamp(&headers, false);
             if refused {
                 let err = got.unwrap_err();
                 assert!(
@@ -400,7 +419,8 @@ mod tests {
     /// Measured 2026-11-21: the service echoes a date it cannot read.
     #[test]
     fn a_date_in_another_form_is_refused_with_its_value() {
-        let err = validate_timestamp(&make_headers("Sat, 21 Nov 2026 01:36:16 GMT")).unwrap_err();
+        let err =
+            validate_timestamp(&make_headers("Sat, 21 Nov 2026 01:36:16 GMT"), false).unwrap_err();
         assert!(
             matches!(err, DynamoDbError::IncompleteSignature(_)),
             "{err:?}"
@@ -508,7 +528,7 @@ mod tests {
             now.second(),
         );
         let headers = make_headers(&value);
-        assert_eq!(validate_timestamp(&headers).unwrap(), value);
+        assert_eq!(validate_timestamp(&headers, false).unwrap(), value);
     }
 
     /// CB-6: Reject SignedHeaders missing "host".

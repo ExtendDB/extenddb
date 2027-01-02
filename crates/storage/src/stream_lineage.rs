@@ -22,7 +22,7 @@
 //! refusal messages are written once.
 
 use extenddb_core::types::{
-    KeySchemaElement, SequenceNumberRange, Shard, StreamDescription, StreamSpecification,
+    Item, KeySchemaElement, SequenceNumberRange, Shard, StreamDescription, StreamSpecification,
     StreamStatus, StreamViewType,
 };
 
@@ -33,6 +33,13 @@ use crate::util::{
 
 /// Fixed shards per stream (hash-based partition-key assignment).
 pub const SHARDS_PER_STREAM: u32 = 4;
+
+/// The service's refusal of an `UpdateTable` that enables a stream without a
+/// `StreamViewType` (measured 2026-10-24 on a never-streamed table and on a
+/// table whose stream is enabled). The engine answers it before storage is
+/// called; [`stream_change`] answers it for a caller that reaches storage
+/// without that check.
+pub const STREAM_VIEW_TYPE_REQUIRED: &str = "One or more parameter values were invalid: If stream is being enabled then UpdateViewType is required";
 
 /// A `CreateTable` request with a disabled `StreamSpecification` dropped.
 ///
@@ -85,21 +92,13 @@ pub fn stream_change(
         (false, false) => Err(StorageError::Validation(format!(
             "Table has no stream to disable: TableName: {table_name}"
         ))),
-        // Unreachable through the engine, which refuses an enable without a
-        // view type before storage with this same sentence. The service's
-        // sentence for that case, measured 2026-10-24, is "One or more
-        // parameter values were invalid: If stream is being enabled then
-        // UpdateViewType is required", and it precedes the already-enabled
-        // check; the engine's sentence pre-dates this change and is not
-        // changed here.
+        // Unreachable through the engine, whose `validate_stream_specification`
+        // refuses an enable without a view type before storage with this same
+        // sentence, and before the already-enabled check.
         (true, false) => requested
             .stream_view_type
             .map(StreamChange::Enable)
-            .ok_or_else(|| {
-                StorageError::Validation(
-                    "StreamViewType must be specified when StreamEnabled is true".to_owned(),
-                )
-            }),
+            .ok_or_else(|| StorageError::Validation(STREAM_VIEW_TYPE_REQUIRED.to_owned())),
         (false, true) => Ok(StreamChange::Disable),
     }
 }
@@ -289,6 +288,51 @@ pub fn parse_shard_id(table_id: &str, shard_id: &str) -> Option<(ShardStream, u3
         ));
     }
     Some((ShardStream::Legacy, suffix.parse().ok()?))
+}
+
+/// The view type a record written into shard `shard_id` carries: the view
+/// type its stream was created with, which a labelled shard id names, and
+/// `fallback` (the capture's) for a legacy id, which names none. The table id
+/// comes from the shard id itself, so a shard of another table than the one
+/// the capture belongs to (a table deleted and created again under cached key
+/// info) still names its own stream's view type.
+///
+/// A write takes its capture from the table's cached key info, which a server
+/// that did not run the `UpdateTable` keeps until its soft TTL expires, so the
+/// capture can belong to an earlier stream than the shard the write records
+/// into.
+#[must_use]
+pub fn shard_view_type(shard_id: &str, fallback: StreamViewType) -> StreamViewType {
+    let table_id = shard_id
+        .strip_prefix("shardId-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or("", |(table_id, _)| table_id);
+    match parse_shard_id(table_id, shard_id) {
+        Some((ShardStream::Labelled { view_type, .. }, _)) => view_type,
+        _ => fallback,
+    }
+}
+
+/// The images a record of `view_type` keeps, out of the old and new items.
+#[must_use]
+pub fn images_for(
+    view_type: StreamViewType,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+) -> (Option<Item>, Option<Item>) {
+    let new_image = matches!(
+        view_type,
+        StreamViewType::NewImage | StreamViewType::NewAndOldImages
+    )
+    .then(|| new_item.cloned())
+    .flatten();
+    let old_image = matches!(
+        view_type,
+        StreamViewType::OldImage | StreamViewType::NewAndOldImages
+    )
+    .then(|| old_item.cloned())
+    .flatten();
+    (old_image, new_image)
 }
 
 /// One shard row as a backend stores it.
@@ -500,6 +544,7 @@ pub fn describe_stream(
         (remaining.len() > limit).then(|| remaining[limit - 1].shard_id.clone());
     remaining.truncate(limit);
     Ok(StreamDescription {
+        creation_request_date_time: None,
         stream_status: stream_status(table, &label),
         stream_view_type: stream.view_type,
         stream_arn,
@@ -521,7 +566,8 @@ pub fn describe_stream(
     })
 }
 
-/// Check that `shard_id` is a shard of the stream `label` of `table`.
+/// Check that `shard_id` is a shard of the stream `label` of `table`, and
+/// return its `EndingSequenceNumber` (`None` while the shard is open).
 ///
 /// # Errors
 ///
@@ -534,7 +580,7 @@ pub fn validate_shard(
     label: &str,
     shards: &[ShardRow],
     shard_id: &str,
-) -> Result<(), StorageError> {
+) -> Result<Option<String>, StorageError> {
     let stream = table
         .and_then(|t| {
             table_streams(t, shards)
@@ -542,11 +588,12 @@ pub fn validate_shard(
                 .find(|s| s.label == label)
         })
         .ok_or_else(stream_does_not_exist)?;
-    if stream.shards.iter().any(|r| r.shard_id == shard_id) {
-        Ok(())
-    } else {
-        Err(shard_does_not_exist())
-    }
+    stream
+        .shards
+        .into_iter()
+        .find(|r| r.shard_id == shard_id)
+        .map(|r| r.ending_sequence_number)
+        .ok_or_else(shard_does_not_exist)
 }
 
 /// The sentence for an `ExclusiveStartStreamArn` that names a stream of a

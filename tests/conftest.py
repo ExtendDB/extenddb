@@ -25,13 +25,17 @@ import boto3
 import pytest
 import urllib3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, SSLError
+from botocore.exceptions import BotoCoreError, ClientError, SSLError
+
+# tests/python imports its helpers from helpers.py and cannot import this
+# conftest, so this suite imports the one copy of the helper from there.
+from python.helpers import forge_shard_iterator  # noqa: F401
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-# The message of every refused point-in-time recovery request: a restore and
-# an enable are refused before authorization, because point-in-time recovery
-# is not in this release.
+# The message of every refused point-in-time recovery request, because
+# point-in-time recovery is not in this release: a restore is refused before
+# authorization, and an enable once its table is found.
 PITR_REFUSAL = "Point-in-time recovery is not supported by this storage backend"
 RESTORE_REFUSED = ("PointInTimeRecoveryUnavailableException", PITR_REFUSAL)
 ENABLE_REFUSED = ("ContinuousBackupsUnavailableException", PITR_REFUSAL)
@@ -132,6 +136,40 @@ def wait_for_active(client, table_name: str, timeout: float = 120.0) -> None:
             return
         time.sleep(interval)
     raise TimeoutError(f"Table {table_name} did not become ACTIVE within {timeout}s")
+
+
+REPEATED_NAME = "The KeySchema contains multiple key attributes with the same name"
+
+
+def refused(call) -> str:
+    """Run ``call``, which must be refused with HTTP 400 and a
+    ValidationException; return the message."""
+    with pytest.raises(ClientError) as ei:
+        call()
+    answer = ei.value.response
+    status = answer["ResponseMetadata"]["HTTPStatusCode"]
+    assert (status, answer["Error"]["Code"]) == (400, "ValidationException"), answer["Error"]
+    return answer["Error"]["Message"]
+
+
+def refused_create(client, table_name: str, **kwargs) -> str:
+    """CreateTable that must be refused with a ValidationException; returns
+    the message.
+
+    A table created by mistake is deleted afterwards, so a regression does not
+    leave it behind (the test then fails on the missing error). A table is
+    CREATING right after CreateTable and DeleteTable refuses a CREATING table,
+    so this waits for ACTIVE first. A table that is not ACTIVE within 120 s
+    stays: the wait gives up and the test still fails on the missing error.
+    """
+    try:
+        return refused(lambda: client.create_table(TableName=table_name, **kwargs))
+    finally:
+        try:
+            wait_for_active(client, table_name)
+            client.delete_table(TableName=table_name)
+        except (ClientError, TimeoutError):
+            pass
 
 
 def wait_for_gsi_items(paginate, expected: int, timeout: float = 15.0):
@@ -253,8 +291,10 @@ def scoped_table(
         def my_table(dynamodb_client):
             with scoped_table(dynamodb_client) as name:
                 yield name
+
+    A `TableName` in `extra_kwargs` replaces the generated name.
     """
-    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    name = extra_kwargs.pop("TableName", f"extenddb-test-{uuid.uuid4().hex[:12]}")
     create_kwargs: dict = {
         "TableName": name,
         "AttributeDefinitions": attribute_definitions or [

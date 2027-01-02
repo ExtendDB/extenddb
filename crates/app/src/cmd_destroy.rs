@@ -124,10 +124,14 @@ pub async fn run(args: DestroyArgs) -> anyhow::Result<()> {
     let bootstrap = extenddb_storage::bootstrapper::create_bootstrapper(&args.config, &cli_args)
         .await
         .map_err(|e| {
-            anyhow::anyhow!(
-                "Cannot connect as admin: {}",
-                crate::cmd_migrate::storage_err(e)
-            )
+            let e = crate::cmd_migrate::storage_err(e);
+            // A connection string the bootstrapper refuses is not a failed
+            // connection: nothing connected.
+            if e.to_string().starts_with("Invalid connection string") {
+                e
+            } else {
+                anyhow::anyhow!("Cannot connect as admin: {e}")
+            }
         })?;
 
     bootstrap

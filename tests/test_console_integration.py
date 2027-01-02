@@ -23,10 +23,12 @@ REQ-TEST-001
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
 import uuid
+from urllib.parse import quote
 
 import boto3
 import pytest
@@ -257,7 +259,7 @@ class TestConsoleUsers:
 
     def test_create_and_view_user(self):
         user = f"u-{uuid.uuid4().hex[:8]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/users/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -271,7 +273,7 @@ class TestConsoleUsers:
 
     def test_create_access_key_via_console(self):
         user = f"ak-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -292,7 +294,7 @@ class TestConsoleUsers:
 
     def test_delete_user(self):
         user = f"del-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -324,7 +326,7 @@ class TestConsoleGroups:
 
     def test_create_and_view_group(self):
         group = f"g-{uuid.uuid4().hex[:8]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/groups/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-group", {
             "group_name": group,
         })
         assert resp.status_code == 303
@@ -338,10 +340,10 @@ class TestConsoleGroups:
     def test_add_and_remove_group_member(self):
         group = f"gm-{uuid.uuid4().hex[:8]}"
         user = f"mu-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/groups/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-group", {
             "group_name": group,
         })
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -374,7 +376,7 @@ class TestConsoleGroups:
 
     def test_delete_group(self):
         group = f"dg-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/groups/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-group", {
             "group_name": group,
         })
         resp = self.console.post(
@@ -388,7 +390,7 @@ class TestConsoleGroups:
     def test_create_group_rejects_invalid_name(self):
         # The management API refuses this name with HTTP 400 (is_valid_iam_name).
         group = f"bad group!*{uuid.uuid4().hex[:6]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/groups/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-group", {
             "group_name": group,
         })
         # The form is re-rendered with an error instead of redirecting.
@@ -426,7 +428,7 @@ class TestConsoleRoles:
 
     def test_create_and_view_role(self):
         role = f"r-{uuid.uuid4().hex[:8]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": self._trust_policy(),
         })
@@ -438,9 +440,50 @@ class TestConsoleRoles:
 
         self.console.post(f"/accounts/{self.account_id}/roles/{role}/delete")
 
+    def test_create_role_with_the_form_default_trust_policy(self):
+        resp = self.console.get(f"/accounts/{self.account_id}/new-role")
+        assert resp.status_code == 200
+        m = re.search(
+            r'<textarea id="trust_policy"[^>]*>(.*?)</textarea>', resp.text, re.S
+        )
+        assert m, "the New Role form has a trust policy box"
+        default_policy = html.unescape(m.group(1))
+        assert json.loads(default_policy)["Statement"][0]["Principal"] == {
+            "AWS": f"arn:aws:iam::{self.account_id}:root"
+        }
+
+        role = f"df-{uuid.uuid4().hex[:8]}"
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
+            "role_name": role,
+            "trust_policy": default_policy,
+        })
+        assert resp.status_code == 303, resp.text
+
+        resp = self.console.get(f"/accounts/{self.account_id}/roles/{role}")
+        assert resp.status_code == 200
+        assert role in resp.text
+
+        self.console.post(f"/accounts/{self.account_id}/roles/{role}/delete")
+
+    def test_new_role_form_escapes_the_account_id_in_the_default(self):
+        # The form takes any account ID from the path. Its default principal
+        # stays inside the trust policy box and decodes to the ARN of that ID.
+        for account_id in ['x"</textarea><script>alert(1)</script>', "a&amp;b"]:
+            resp = self.console.get(f"/accounts/{quote(account_id, safe='')}/new-role")
+            assert resp.status_code == 200
+            assert "<script>alert(1)</script>" not in resp.text
+            m = re.search(
+                r'<textarea id="trust_policy"[^>]*>(.*?)</textarea>', resp.text, re.S
+            )
+            assert m, "the New Role form has a trust policy box"
+            policy = json.loads(html.unescape(m.group(1)))
+            assert policy["Statement"][0]["Principal"] == {
+                "AWS": f"arn:aws:iam::{account_id}:root"
+            }, account_id
+
     def test_delete_role(self):
         role = f"dr-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": self._trust_policy(),
         })
@@ -464,7 +507,7 @@ class TestConsoleRoles:
         role = f"bad-{uuid.uuid4().hex[:8]}"
         stmt = json.loads(json.dumps(statement).replace(
             "ACCOUNT_ROOT", f"arn:aws:iam::{self.account_id}:root"))
-        resp = self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": json.dumps({"Version": "2012-10-17", "Statement": [stmt]}),
         })
@@ -477,7 +520,7 @@ class TestConsoleRoles:
     def test_create_role_rejects_invalid_name(self):
         # The management API refuses this name with HTTP 400 (is_valid_iam_name).
         role = f"bad role!*{uuid.uuid4().hex[:6]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": self._trust_policy(),
         })
@@ -492,7 +535,7 @@ class TestConsoleRoles:
         # The length bounds of is_valid_iam_name, at the console call site.
         role_link = f"/console/accounts/{self.account_id}/roles/"
         before = self.console.get(f"/accounts/{self.account_id}").text.count(role_link)
-        resp = self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": self._trust_policy(),
         })
@@ -532,7 +575,7 @@ class TestConsolePolicies:
         # A malformed CIDR and a non-alphanumeric Sid are each refused by the
         # service at PutUserPolicy and by the management API.
         user = f"pv-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -562,16 +605,16 @@ class TestConsolePolicies:
         # user, group and role policies.
         principal = f"pn-{uuid.uuid4().hex[:8]}"
         if principal_type == "user":
-            self.console.post(f"/accounts/{self.account_id}/users/new", {
+            self.console.post(f"/accounts/{self.account_id}/new-user", {
                 "user_name": principal,
                 "password": "TestPass123!",
             })
         elif principal_type == "group":
-            self.console.post(f"/accounts/{self.account_id}/groups/new", {
+            self.console.post(f"/accounts/{self.account_id}/new-group", {
                 "group_name": principal,
             })
         else:
-            self.console.post(f"/accounts/{self.account_id}/roles/new", {
+            self.console.post(f"/accounts/{self.account_id}/new-role", {
                 "role_name": principal,
                 "trust_policy": json.dumps({
                     "Version": "2012-10-17",
@@ -602,7 +645,7 @@ class TestConsolePolicies:
     def test_user_policy_crud(self):
         user = f"pu-{uuid.uuid4().hex[:8]}"
         policy = f"pol-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -633,7 +676,7 @@ class TestConsolePolicies:
     def test_group_policy_crud(self):
         group = f"pg-{uuid.uuid4().hex[:8]}"
         policy = f"gpol-{uuid.uuid4().hex[:8]}"
-        self.console.post(f"/accounts/{self.account_id}/groups/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-group", {
             "group_name": group,
         })
 
@@ -664,7 +707,7 @@ class TestConsolePolicies:
                 "Action": "sts:AssumeRole",
             }],
         })
-        self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": trust,
         })
@@ -709,7 +752,7 @@ class TestConsolePolicyDataPlane:
         policy = "full-access"
 
         # Create user via console.
-        self.console.post(f"/accounts/{self.account_id}/users/new", {
+        self.console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": "TestPass123!",
         })
@@ -778,7 +821,7 @@ class TestConsoleIamUserScoping:
         user = f"scoped-{uuid.uuid4().hex[:8]}"
         password = "ScopePass123!"
 
-        self.admin_console.post(f"/accounts/{self.account_id}/users/new", {
+        self.admin_console.post(f"/accounts/{self.account_id}/new-user", {
             "user_name": user,
             "password": password,
         })

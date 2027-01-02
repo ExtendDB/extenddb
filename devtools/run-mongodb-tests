@@ -180,6 +180,7 @@ trap cleanup EXIT
 
 echo "=== Starting MongoDB 7 replica set on host port $MONGO_PORT ==="
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+devtools/pull-image mongo:7
 # Published on the loopback interface only: the replica set has no
 # authentication, and everything that connects to it (the printed URI, the
 # server config below, the CI job) uses 127.0.0.1. `--bind_ip_all` applies
@@ -449,6 +450,18 @@ if $RUST_LIVE; then
         echo "  ✓ MongoDB backup engine live Rust tests passed"
     else
         echo "  ✗ MongoDB backup engine live Rust tests failed"
+        RC=1
+    fi
+
+    # The view type a write records when its key info is older than its stream.
+    echo ""
+    echo "=== MongoDB stream lifecycle live Rust tests (storage-mongodb, --ignored) ==="
+    if EXTENDDB_TEST_MONGODB_REQUIRED=1 \
+        cargo test -p extenddb-storage-mongodb --lib -- \
+        --ignored --test-threads=1 stream_lifecycle::live_tests::live_stream_a_; then
+        echo "  ✓ MongoDB stream lifecycle live Rust tests passed"
+    else
+        echo "  ✗ MongoDB stream lifecycle live Rust tests failed"
         RC=1
     fi
 

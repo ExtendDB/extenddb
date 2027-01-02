@@ -377,14 +377,9 @@ async fn an_account_run_under_a_lapsed_lease_writes_nothing() {
     let (prefix, _drops) = new_prefix("lapsed");
     let catalog = format!("{prefix}_catalog");
     keyspace(&session, &catalog).await;
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
-        session.clone(),
-        &prefix,
-        "test",
-        TIMEOUT,
-    )
-    .await
-    .expect("migrate the catalog");
+    crate::helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
+        .await
+        .expect("migrate the catalog");
     let account = format!("{prefix}_account_111111111111");
     keyspace(&session, &account).await;
 
