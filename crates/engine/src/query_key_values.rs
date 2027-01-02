@@ -316,7 +316,10 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+    if has_null_name(body)
+        || has_null_attribute_name(body)
+        || values.is_some_and(|values| values.values().any(unreadable))
+    {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
@@ -357,8 +360,45 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
 
-/// The expression and non-expression parameter mix check.
+/// Refuse an empty `AttributesToGet` name. A JSON null element counts as an
+/// empty name, as the service reads it (measured 2026-12-28, us-east-1). The
+/// service refuses it after the parameter mix and ahead of the table lookup.
+/// A name that is not a string is a shape fault, which the caller reports
+/// instead (see [`shape_fault_first`]).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` for an empty name.
+pub(crate) fn validate_attributes_to_get_names(body: &Value) -> Result<(), DynamoDbError> {
+    let names = body.get("AttributesToGet").and_then(Value::as_array);
+    crate::read_helpers::validate_attributes_to_get_names(
+        names
+            .into_iter()
+            .flatten()
+            .map(|name| name.as_str().unwrap_or("")),
+    )
+}
+
+/// Whether `AttributesToGet` holds a JSON null. The service reads such a body
+/// on the path of a null name: the enum and `Limit` faults come first, with
+/// the value in the `Limit` text, then the empty name (measured 2026-12-28,
+/// us-east-1: `[null]` beside `Select: "NOPE"` answers the `Select` text, and
+/// `[""]` beside it answers `Empty attribute name`).
+pub(crate) fn has_null_attribute_name(body: &Value) -> bool {
+    body.get("AttributesToGet")
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.iter().any(Value::is_null))
+}
+
+/// The expression and non-expression parameter mix check, then the
+/// `AttributesToGet` names.
 fn validate_no_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    validate_parameter_mix_alone(body)?;
+    validate_attributes_to_get_names(body)
+}
+
+/// The parameter mix check of [`validate_no_parameter_mix`] alone.
+fn validate_parameter_mix_alone(body: &Value) -> Result<(), DynamoDbError> {
     let kce_present = present(body, "KeyConditionExpression");
     // KeyConditions combines with FilterExpression and ProjectionExpression, so
     // it joins the mix check only when KeyConditionExpression is also present.

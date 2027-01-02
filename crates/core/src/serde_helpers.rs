@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use serde::de::{self, Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::deferred_refusal::{ITEM, PLACEHOLDER, START_KEY, TRANSACT_ITEM, refuse};
 use crate::error::INVALID_START_KEY;
 use crate::types::{
     AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE, decode_padded_base64,
@@ -118,6 +119,15 @@ where
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
     }
+    let has_null = raw.values().any(Value::is_null);
+    if kind == MapKind::Values && has_null {
+        // Beside a null, a `B` text without its padding is refused as a
+        // shape fault, whatever the order of the entries (measured
+        // 2026-12-31, us-east-1).
+        for value in raw.values().filter(|value| !value.is_null()) {
+            check_types(value, decode_padded_base64).map_err(de::Error::custom)?;
+        }
+    }
     let members = crate::map_order::hash_map_order(raw);
     if kind == MapKind::Names {
         for (key, value) in &members {
@@ -135,9 +145,41 @@ where
     let mut out = HashMap::with_capacity(members.len());
     for (key, value) in members {
         if kind == MapKind::Values {
-            check_value(&key, &value).map_err(de::Error::custom)?;
+            // The refusal of an entry is noted at the rank of a placeholder,
+            // so that the answer between it and a key or item does not depend
+            // on the order of the request's members (see
+            // [`crate::deferred_refusal`]). A bad number counts as a refused
+            // entry only beside a null, as in a key or an item; with no null
+            // it is refused later, as before.
+            let refused = match check_value(&key, &value) {
+                Err(text) => Some(text),
+                Ok(()) if value.is_null() => Some(format!(
+                    "{field_name} contains invalid value: {NULL_MEMBER} for key {key}"
+                )),
+                Ok(()) => None,
+            }
+            .or_else(|| {
+                let number = has_null
+                    .then(|| AttributeValue::deserialize(&value).ok())
+                    .flatten()
+                    .and_then(|read| number_fault(&read))?;
+                Some(format!(
+                    "{field_name} contains invalid value: {number} for key {key}"
+                ))
+            });
+            if let Some(text) = refused {
+                refuse(PLACEHOLDER, text).map_err(de::Error::custom)?;
+                return Ok(None);
+            }
         }
-        let converted = convert(value).map_err(de::Error::custom)?;
+        let converted = match convert(value) {
+            Ok(converted) => converted,
+            Err(e) if kind == MapKind::Values => {
+                refuse(PLACEHOLDER, e.to_string()).map_err(de::Error::custom)?;
+                return Ok(None);
+            }
+            Err(e) => return Err(de::Error::custom(e)),
+        };
         out.insert(key, converted);
     }
     Ok(Some(out))
@@ -432,12 +474,245 @@ where
     let Some(raw) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
         return Ok(None);
     };
+    if raw.values().any(Value::is_null) {
+        // A value of the wrong JSON type comes first. Then DynamoDB names the
+        // first member in the order of a Java `HashMap` that is null or that
+        // it refuses, a bad number included (measured 2026-12-28 and
+        // 2026-12-31, us-east-1: `{"a": null, "p": null}` names `p`,
+        // `{"pk": {}, "zz": null}` names `pk`, `{"sk": {"N": "x"}, "zz":
+        // null}` the number).
+        check_shapes(&raw).map_err(de::Error::custom)?;
+        for (name, value) in crate::map_order::hash_map_order(&raw) {
+            let text = if value.is_null() {
+                format!("{INVALID_START_KEY}: {}", null_member(name))
+            } else {
+                match start_key_value(value.clone()) {
+                    Err(text) => text,
+                    Ok(read) => match number_fault(&read) {
+                        Some(text) => text,
+                        None => continue,
+                    },
+                }
+            };
+            refuse(START_KEY, text).map_err(de::Error::custom)?;
+            return Ok(None);
+        }
+    }
     let mut out = Item::new();
     for (name, value) in raw {
         let av = start_key_value(value).map_err(de::Error::custom)?;
         out.insert(name, av);
     }
     Ok(Some(out))
+}
+
+/// The text DynamoDB gives a JSON null in a key or item map, for an attribute
+/// value that is null. Followed by `: <name> is null` for a member of such a map.
+pub const NULL_MEMBER: &str = "The supplied Item contains a null AttributeValue";
+
+/// Read the members of a key or item map. A member of the wrong JSON type
+/// anywhere is a shape fault and comes first. Then DynamoDB refuses the first
+/// member in the order of a Java `HashMap` that is null, or that the attribute
+/// value model refuses, whichever comes first (measured 2026-12-28, us-east-1,
+/// each request twice: a null `a` beside `{}` in `b` names `a`, `{}` in `a`
+/// beside a null `b` names `{}`, and a null beside `{"S": 1}` answers the
+/// shape fault). `null_text` words the refusal of a null member by its name.
+fn read_member_map(
+    raw: Map<String, Value>,
+    rank: u8,
+    null_text: impl Fn(&str) -> String,
+) -> Result<Item, String> {
+    // A map with no null member is read once, in the request's order, as
+    // before: the `B` readings of `read_request` depend on that order.
+    if !raw.values().any(Value::is_null) {
+        return raw
+            .into_iter()
+            .map(|(name, value)| {
+                AttributeValue::deserialize(value)
+                    .map(|read| (name, read))
+                    .map_err(|e| e.to_string())
+            })
+            .collect();
+    }
+    check_shapes(&raw)?;
+    let mut item = Item::new();
+    for (name, value) in crate::map_order::hash_map_order(raw) {
+        let text = if value.is_null() {
+            null_text(&name)
+        } else {
+            match AttributeValue::deserialize(value) {
+                Err(e) => e.to_string(),
+                Ok(read) => match number_fault(&read) {
+                    Some(text) => text,
+                    None => {
+                        item.insert(name, read);
+                        continue;
+                    }
+                },
+            }
+        };
+        refuse(rank, text)?;
+        break;
+    }
+    Ok(item)
+}
+
+/// The shape faults of the members of a map that holds a null: a value of the
+/// wrong JSON type or a `B` text that does not decode with its padding. Each is
+/// answered ahead of the null (measured 2026-12-28, us-east-1: a null beside
+/// `{"S": 1}`, `{"B": "!!!"}` or `{"B": "YQ"}` answers `SerializationException`).
+fn check_shapes(raw: &Map<String, Value>) -> Result<(), String> {
+    raw.values()
+        .filter(|value| !value.is_null())
+        .try_for_each(|value| check_types(value, decode_padded_base64))
+}
+
+/// Deserialize a key or an item (`Key`, `Item`): a member that is a JSON null
+/// is refused as DynamoDB refuses it, with [`NULL_MEMBER`] and the member name.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a map, or a
+/// member is null or not a valid attribute value.
+pub fn deserialize_item<'de, D>(deserializer: D) -> Result<Item, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Map::<String, Value>::deserialize(deserializer)?;
+    read_member_map(raw, ITEM, null_member).map_err(de::Error::custom)
+}
+
+/// [`deserialize_item`] for the `Key` or `Item` of a transaction member. When
+/// it and an entry of `ExpressionAttributeValues` are both refused, the
+/// entry is named, where a single-item request names the item.
+///
+/// # Errors
+///
+/// As [`deserialize_item`].
+pub fn deserialize_transact_item<'de, D>(deserializer: D) -> Result<Item, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Map::<String, Value>::deserialize(deserializer)?;
+    read_member_map(raw, TRANSACT_ITEM, null_member).map_err(de::Error::custom)
+}
+
+/// Deserialize the `Keys` of a `BatchGetItem` table, each as [`deserialize_item`].
+///
+/// # Errors
+///
+/// Returns the deserializer error type when a key is malformed.
+pub fn deserialize_items<'de, D>(deserializer: D) -> Result<Vec<Item>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<Map<String, Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| read_member_map(raw, ITEM, null_member).map_err(de::Error::custom))
+        .collect()
+}
+
+/// The service's text for the first number in `value` that it cannot store,
+/// in a `N`, an `NS` or inside an `L` or `M`. A walk that names the first
+/// refused member of a map counts such a number as a refusal (measured
+/// 2026-12-31, us-east-1).
+fn number_fault(value: &AttributeValue) -> Option<String> {
+    let bad = |n: &String| {
+        crate::validation::number::normalize_number(n)
+            .err()
+            .map(|fault| fault.message(n))
+    };
+    match value {
+        AttributeValue::N(n) => bad(n),
+        AttributeValue::NS(set) => set.iter().find_map(bad),
+        AttributeValue::L(list) => list.iter().find_map(number_fault),
+        AttributeValue::M(map) => map.values().find_map(number_fault),
+        _ => None,
+    }
+}
+
+/// Whether `message` is the text of a number the service cannot store.
+#[must_use]
+pub fn is_number_refusal(message: &str) -> bool {
+    use crate::validation::number::{NOT_A_NUMBER, NumberFault};
+    message.starts_with(NOT_A_NUMBER)
+        || [
+            NumberFault::Overflow,
+            NumberFault::Underflow,
+            NumberFault::TooManyDigits,
+        ]
+        .iter()
+        .any(|fault| message == fault.text())
+}
+
+/// The refusal text of a null member of a map, with the member name.
+fn null_member(name: &str) -> String {
+    format!("{NULL_MEMBER}: {name} is null")
+}
+
+/// Whether `message` is the refusal of a null member of a key, an item or a
+/// start key, which a handler answers as a `ValidationException`.
+#[must_use]
+pub fn is_null_member_refusal(message: &str) -> bool {
+    let message = message
+        .strip_prefix(INVALID_START_KEY)
+        .map_or(message, |rest| rest.trim_start_matches(": "));
+    message.starts_with(NULL_MEMBER)
+}
+
+/// Deserialize `AttributesToGet`. A JSON null element is read as an empty
+/// name, which the handlers refuse with `Empty attribute name`, as DynamoDB
+/// does for a null or an empty element (measured 2026-12-28, us-east-1).
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a list of
+/// strings and nulls.
+pub fn deserialize_attributes_to_get<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let names = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(names.map(|names| names.into_iter().map(Option::unwrap_or_default).collect()))
+}
+
+/// [`deserialize_attributes_to_get`] for `BatchGetItem`, where an empty or
+/// null name is named ahead of a null key of the same request (measured
+/// 2026-12-31, us-east-1: a `Key` null beside `AttributesToGet` `[""]` or
+/// `[null]` answers `Empty attribute name`).
+///
+/// # Errors
+///
+/// As [`deserialize_attributes_to_get`].
+pub fn deserialize_batch_attributes_to_get<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let names = deserialize_attributes_to_get(deserializer)?;
+    if names.iter().flatten().any(String::is_empty) {
+        crate::deferred_refusal::note_companion(START_KEY, EMPTY_NAME);
+    }
+    Ok(names)
+}
+
+/// The text of an empty or null `AttributesToGet` name.
+pub const EMPTY_NAME: &str = "Empty attribute name";
+
+/// Deserialize `ScanIndexForward`. DynamoDB reads a JSON null as a missing
+/// member, which scans forward (measured 2026-12-28, us-east-1).
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a boolean or null.
+pub fn deserialize_scan_index_forward<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
 }
 
 /// Whether the JSON number token `text`, as written, is a decimal: it has a
@@ -907,3 +1182,7 @@ mod tests {
         assert_eq!(check_parameter_types(&parameters), Err(length_2.to_owned()));
     }
 }
+
+#[cfg(test)]
+#[path = "serde_helpers_null_tests.rs"]
+mod null_tests;

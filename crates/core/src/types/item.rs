@@ -115,7 +115,10 @@ impl<'de> Deserialize<'de> for ConditionalOperator {
 pub struct PutItemInput {
     #[serde(rename = "TableName")]
     pub table_name: String,
-    #[serde(rename = "Item")]
+    #[serde(
+        rename = "Item",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub item: Item,
     #[serde(rename = "ReturnValues", default)]
     pub return_values: ReturnValues,
@@ -171,7 +174,10 @@ pub struct PutItemOutput {
 pub struct GetItemInput {
     #[serde(rename = "TableName")]
     pub table_name: String,
-    #[serde(rename = "Key")]
+    #[serde(
+        rename = "Key",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub key: Item,
     // TODO(fidelity): Route ConsistentRead to read replica when replica support is added.
     // Single-node mode is strictly consistent, so ignoring this field is correct for now.
@@ -186,7 +192,11 @@ pub struct GetItemInput {
     )]
     pub expression_attribute_names: Option<HashMap<String, String>>,
     /// Legacy `AttributesToGet` — desugared to `ProjectionExpression`.
-    #[serde(rename = "AttributesToGet")]
+    #[serde(
+        rename = "AttributesToGet",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_attributes_to_get"
+    )]
     pub attributes_to_get: Option<Vec<String>>,
     /// Controls whether consumed capacity information is returned.
     #[serde(rename = "ReturnConsumedCapacity", default)]
@@ -210,7 +220,10 @@ pub struct GetItemOutput {
 pub struct DeleteItemInput {
     #[serde(rename = "TableName")]
     pub table_name: String,
-    #[serde(rename = "Key")]
+    #[serde(
+        rename = "Key",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub key: Item,
     #[serde(rename = "ReturnValues", default)]
     pub return_values: ReturnValues,
@@ -267,7 +280,10 @@ pub struct DeleteItemOutput {
 pub struct UpdateItemInput {
     #[serde(rename = "TableName")]
     pub table_name: String,
-    #[serde(rename = "Key")]
+    #[serde(
+        rename = "Key",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub key: Item,
     #[serde(rename = "UpdateExpression")]
     pub update_expression: Option<String>,

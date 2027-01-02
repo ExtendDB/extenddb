@@ -90,10 +90,15 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
+    if crate::query_key_values::has_null_attribute_name(body)
+        || values.is_some_and(|values| values.values().any(unreadable))
     {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix, true);
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&serde_json::Map::new()),
+            validate_table_arn_and_parameter_mix,
+            true,
+        );
     }
 
     validate_ranges(body)?;
@@ -153,8 +158,15 @@ fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbErro
     validate_parameter_mix(body)
 }
 
-/// The expression and non-expression parameter mix check.
+/// The expression and non-expression parameter mix check, then the
+/// `AttributesToGet` names.
 fn validate_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    validate_parameter_mix_alone(body)?;
+    crate::query_key_values::validate_attributes_to_get_names(body)
+}
+
+/// The parameter mix check of [`validate_parameter_mix`] alone.
+fn validate_parameter_mix_alone(body: &Value) -> Result<(), DynamoDbError> {
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
             ("AttributesToGet", non_empty(body, "AttributesToGet")),

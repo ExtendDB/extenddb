@@ -13,6 +13,7 @@ pub mod backup_format;
 /// choice. Internal to the workspace; no API-stability promise.
 #[doc(hidden)]
 pub mod crypto;
+pub mod deferred_refusal;
 pub mod error;
 pub mod expression;
 pub mod limits;

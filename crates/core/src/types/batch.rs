@@ -15,7 +15,10 @@ use super::capacity::{
 /// Per-table key set and options for `BatchGetItem`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct KeysAndAttributes {
-    #[serde(rename = "Keys")]
+    #[serde(
+        rename = "Keys",
+        deserialize_with = "crate::serde_helpers::deserialize_items"
+    )]
     pub keys: Vec<Item>,
     #[serde(rename = "ConsistentRead")]
     pub consistent_read: Option<bool>,
@@ -29,7 +32,11 @@ pub struct KeysAndAttributes {
     pub expression_attribute_names: Option<HashMap<String, String>>,
     /// Legacy projection API. Superseded by `ProjectionExpression`.
     /// Cannot be used together with `ProjectionExpression`.
-    #[serde(rename = "AttributesToGet")]
+    #[serde(
+        rename = "AttributesToGet",
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_batch_attributes_to_get"
+    )]
     pub attributes_to_get: Option<Vec<String>>,
 }
 
@@ -91,14 +98,20 @@ pub struct WriteRequest {
 /// A put operation within a `WriteRequest`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PutRequest {
-    #[serde(rename = "Item")]
+    #[serde(
+        rename = "Item",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub item: Item,
 }
 
 /// A delete operation within a `WriteRequest`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeleteRequest {
-    #[serde(rename = "Key")]
+    #[serde(
+        rename = "Key",
+        deserialize_with = "crate::serde_helpers::deserialize_item"
+    )]
     pub key: Item,
 }
 

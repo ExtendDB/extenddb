@@ -234,6 +234,12 @@ pub(crate) fn check_request(
         input.request_items.keys(),
         limits,
     )?;
+    // An empty name comes after the table name length (measured 2026-12-28).
+    for ka in input.request_items.values() {
+        crate::read_helpers::validate_attributes_to_get_names(
+            ka.attributes_to_get.iter().flatten().map(String::as_str),
+        )?;
+    }
 
     total?;
     Ok((input, table_projections))

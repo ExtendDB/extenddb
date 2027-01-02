@@ -47,6 +47,15 @@ pub async fn handle_get_item(
     // check, so a missing table returns ValidationException, not
     // ResourceNotFoundException. Key validation stays after existence.
 
+    // An empty name comes ahead of the names usage check below, and after the
+    // parameter mix, which a ProjectionExpression beside it triggers
+    // (measured 2026-12-31, us-east-1).
+    if input.projection_expression.is_none() {
+        crate::read_helpers::validate_attributes_to_get_names(
+            input.attributes_to_get.iter().flatten().map(String::as_str),
+        )?;
+    }
+
     // Reject ExpressionAttributeNames supplied with no ProjectionExpression
     // (legacy AttributesToGet does not count as an expression).
     extenddb_core::expression::validate_expression_param_usage(
@@ -73,6 +82,12 @@ pub async fn handle_get_item(
                 .to_owned(),
         ));
     }
+
+    // An empty name comes after the table name length and the parameter mix,
+    // and ahead of the unused names check (measured 2026-12-28 and 2026-12-31).
+    crate::read_helpers::validate_attributes_to_get_names(
+        input.attributes_to_get.iter().flatten().map(String::as_str),
+    )?;
 
     // M2: Use name placeholders to avoid reserved-word collisions when
     // desugaring legacy AttributesToGet into a ProjectionExpression.

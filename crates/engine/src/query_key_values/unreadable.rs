@@ -220,7 +220,7 @@ pub(crate) fn unreadable_value_checks(
     // `Segment` and `TotalSegments` belong to `Scan` only; `Query` ignores them.
     let segments =
         |field, api_name, low, high| scan.then(|| range(field, api_name, low, high)).flatten();
-    let violations: Vec<String> = [
+    let mut violations: Vec<String> = [
         enum_violation(body, "Select", "select", SELECT),
         segments("TotalSegments", "totalSegments", 1, 1_000_000),
         enum_violation(
@@ -241,6 +241,9 @@ pub(crate) fn unreadable_value_checks(
     .into_iter()
     .flatten()
     .collect();
+    if crate::query_key_values::has_null_attribute_name(body) {
+        violations.extend(comparison_operator_violations(body));
+    }
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(
@@ -252,6 +255,16 @@ pub(crate) fn unreadable_value_checks(
 
     validate_parameter_mix(body)?;
     validate_name_keys(body)?;
+
+    // A null start key member is named ahead of every entry of
+    // `ExpressionAttributeValues`, in either member order (measured
+    // 2026-12-31, us-east-1).
+    if let Some(fault) = start_key_fault(body)
+        && matches!(&fault, DynamoDbError::ValidationException(text)
+            if extenddb_core::serde_helpers::is_null_member_refusal(text))
+    {
+        return Err(fault);
+    }
 
     // The values the service cannot read first, in the order it walks the map
     // (see [`hash_map_order`]). Beside a null name, the values it can read
@@ -376,6 +389,31 @@ fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
         Err(fault) => Err(fault),
         Ok(_) => Ok(()),
     }
+}
+
+/// The clauses for a `ComparisonOperator` of a `ScanFilter` or `QueryFilter`
+/// entry that is not one of the operators, in the form the service gives a
+/// body with a null `AttributesToGet` name (measured 2026-12-31, us-east-1,
+/// each body twice; an empty name in the list gets the usual text instead).
+fn comparison_operator_violations(body: &Value) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (field, api_name) in [("ScanFilter", "scanFilter"), ("QueryFilter", "queryFilter")] {
+        let Some(filter) = body.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        for (attribute, condition) in hash_map_order(filter) {
+            if let Some(operator) = condition.get("ComparisonOperator").and_then(Value::as_str)
+                && !crate::older_form::COMPARISON_OPERATORS.contains(&operator)
+            {
+                violations.push(format!(
+                    "Value '{operator}' at '{api_name}.{attribute}.member.comparisonOperator' \
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::COMPARISON_OPERATORS)
+                ));
+            }
+        }
+    }
+    violations
 }
 
 /// The enum violation clause for `field` when the body holds a string that is
