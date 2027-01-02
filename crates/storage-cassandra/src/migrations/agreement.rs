@@ -37,7 +37,7 @@ use crate::cassandra_util::{CassandraSession, on_session};
 pub const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the versions are read again while they differ.
-const POLL: Duration = Duration::from_millis(200);
+pub(crate) const POLL: Duration = Duration::from_millis(200);
 
 /// One node the driver does not report down: its schema version, or no
 /// answer within the request timeout.

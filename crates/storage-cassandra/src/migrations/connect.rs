@@ -245,6 +245,25 @@ pub(crate) fn retryable(error: &MigrationError) -> bool {
         .is_none_or(|code| TRANSIENT_CODES.contains(&code))
 }
 
+/// Whether `error` says that the node does not serve the table of a
+/// statement: "table ... does not exist" or "keyspace ... does not exist"
+/// (Invalid), "Unknown CF" (Server), or a ReadFailure from a replica that has
+/// not applied the table yet (`INCOMPATIBLE_SCHEMA`) or not opened it yet
+/// (`UNKNOWN`). A Cassandra 4.1 node gives these answers for a table that
+/// another session's `CREATE TABLE` is still creating, because it lists the
+/// table in `system_schema.tables` before it serves it (#3201). The Invalid
+/// and Server answers also come for a dropped table or keyspace, and the
+/// caller reads `system_schema.tables` again to tell the cases apart.
+/// `UNKNOWN` also comes for other replica faults. The caller reads again on
+/// those too and returns the answer after 30 s.
+pub(crate) fn not_served_yet(error: &MigrationError) -> bool {
+    let text = error.to_string();
+    crate::workers::names_a_missing_table(&text)
+        || text.contains("Unknown CF")
+        || text.contains("INCOMPATIBLE_SCHEMA")
+        || text.contains("UNKNOWN from /")
+}
+
 /// The rows of a read sent with [`send`].
 ///
 /// # Errors
@@ -644,7 +663,7 @@ mod tests {
 
     use super::{
         Deployment, ReplicationChange, TRANSIENT_CODES, change_to, is_account_keyspace,
-        is_deployment_keyspace, replicates_as, replication_literal, retryable,
+        is_deployment_keyspace, not_served_yet, replicates_as, replication_literal, retryable,
     };
 
     /// A keyspace in the config's datacenter only is a raise or a lower. A
@@ -729,6 +748,39 @@ mod tests {
             "0x2100", "0x2200", "0x2300", "0x2400", "0x2500",
         ] {
             assert!(!retryable(&coded(code)), "{code}");
+        }
+    }
+
+    /// The answers of a Cassandra 4.1 node to a `SELECT` on a table that
+    /// another session is creating (#3201), and to one on a table of another
+    /// shape, which stays an error.
+    #[test]
+    fn a_table_that_is_listed_and_not_served_yet_is_told_from_other_answers() {
+        for (message, expected) in [
+            ("table extenddb_migrations does not exist", true),
+            (
+                "java.lang.IllegalArgumentException: Unknown CF \
+                 1363c850-0630-11f2-936f-6bc8c10be0a9",
+                true,
+            ),
+            (
+                "Operation failed - received 0 responses and 1 failures: \
+                 INCOMPATIBLE_SCHEMA from /240.11.8.3:7000",
+                true,
+            ),
+            (
+                "Operation failed - received 0 responses and 1 failures: \
+                 UNKNOWN from /240.11.10.3:7000",
+                true,
+            ),
+            (
+                "Undefined column name checksum in table acme_catalog.extenddb_migrations",
+                false,
+            ),
+            ("no answer within 10 s", false),
+        ] {
+            let error = MigrationError::store("read the ledger of acme_catalog", message);
+            assert_eq!(not_served_yet(&error), expected, "{error}");
         }
     }
 

@@ -1108,11 +1108,14 @@ async fn release_index(engine: &CassandraEngine, table_id: &str, index_name: &st
 /// Returns true if the error indicates the index table no longer exists.
 pub(crate) fn is_table_not_found(err: &extenddb_storage::error::StorageError) -> bool {
     match err {
-        extenddb_storage::error::StorageError::Internal(msg) => {
-            msg.contains("unconfigured table") || msg.contains("does not exist")
-        }
+        extenddb_storage::error::StorageError::Internal(msg) => names_a_missing_table(msg),
         _ => false,
     }
+}
+
+/// Whether a Cassandra error message says that a table does not exist.
+pub(crate) fn names_a_missing_table(msg: &str) -> bool {
+    msg.contains("unconfigured table") || msg.contains("does not exist")
 }
 
 #[cfg(test)]
