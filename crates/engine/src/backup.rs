@@ -1473,7 +1473,7 @@ where
     };
     refuse_while_maintenance_held(storage, runtime).await?;
     let permit = runtime.take_permit().await?;
-    let desc = match storage.restore(account_id, request, permit).await {
+    let mut desc = match storage.restore(account_id, request, permit).await {
         Ok(desc) => desc,
         // A `backup migrate-legacy` replacement that committed between the
         // source read and the backend's registration (which re-checks the
@@ -1503,6 +1503,7 @@ where
         Err(e) => return Err(restore_storage_err_to_dynamo(e)),
     };
 
+    index_overrides.answer_on_demand(&mut desc);
     let response = restore_response(desc, &RestoreSource::from(&source))?;
     Ok((target_table_name.to_owned(), response))
 }

@@ -4401,6 +4401,7 @@ fn described(request: &RestoreRequest) -> TableDescription {
             restore_date_time: 42.0,
             restore_in_progress: false,
         }),
+        on_demand_throughput: input.on_demand_throughput.clone(),
         ..Default::default()
     }
 }
@@ -6138,8 +6139,10 @@ fn on_demand(read: Option<i64>, write: Option<i64>) -> OnDemandThroughput {
 
 /// Measured on DynamoDB: the service applies `OnDemandThroughputOverride` on an
 /// on-demand restore, changed or with one member, including on a PROVISIONED
-/// backup restored as on-demand; a GSI entry's `OnDemandThroughput` is
-/// accepted (and, ExtendDB's choice, not recorded).
+/// backup restored as on-demand, merged member by member with the backup's
+/// (the 7 and 8 rows, measured on 13 and 14 Nov 2026 and on 2 Jan 2027); a
+/// GSI entry's `OnDemandThroughput` is accepted (and, `ExtendDB`'s choice,
+/// not recorded).
 #[tokio::test]
 async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     let with = |recorded: Option<OnDemandThroughput>| {
@@ -6151,7 +6154,7 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
         Option<OnDemandThroughput>,
         Value,
         Option<OnDemandThroughput>,
-    ); 6] = [
+    ); 7] = [
         (
             Some(on_demand(Some(50), Some(60))),
             json!({ "MaxReadRequestUnits": 50, "MaxWriteRequestUnits": 60 }),
@@ -6170,16 +6173,24 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
         (
             Some(on_demand(Some(50), Some(60))),
             json!({ "MaxWriteRequestUnits": -1 }),
-            Some(on_demand(None, Some(-1))),
+            Some(on_demand(Some(50), Some(-1))),
         ),
         (
             None,
             json!({ "MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1 }),
             Some(on_demand(Some(-1), Some(-1))),
         ),
-        // An empty override records no maxima, as CreateTable without the
-        // member does.
-        (Some(on_demand(Some(50), Some(60))), json!({}), None),
+        (
+            Some(on_demand(Some(7), Some(8))),
+            json!({ "MaxReadRequestUnits": 10 }),
+            Some(on_demand(Some(10), Some(8))),
+        ),
+        // An empty override keeps the backup's maxima.
+        (
+            Some(on_demand(Some(7), Some(8))),
+            json!({}),
+            Some(on_demand(Some(7), Some(8))),
+        ),
     ];
     for (recorded, given, expected) in applied {
         let input = restored_input(

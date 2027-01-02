@@ -14,9 +14,15 @@
 //! Each entry must name an index of the backup and give its `KeySchema` (in
 //! order) and `Projection` (`NonKeyAttributes` compared as a set): the
 //! service refuses an unknown or changed index definition, and ExtendDB
-//! cannot restore an index the backup did not record. `OnDemandThroughputOverride`
-//! is the restored table's on-demand throughput, on any on-demand restore,
-//! including a PROVISIONED backup restored as on-demand.
+//! cannot restore an index the backup did not record. On any on-demand
+//! restore, `OnDemandThroughputOverride` is merged member by member with the
+//! backup's on-demand throughput: a member it names replaces the backup's, and
+//! a member it leaves out keeps the backup's, so `{}` keeps both (measured on
+//! `DynamoDB` for an on-demand backup with a maximum, on 13 and 14 Nov 2026 and
+//! on 2 Jan 2027). `ExtendDB` keeps no maximum for a PROVISIONED table, so a
+//! PROVISIONED backup restored as on-demand gets the members the override
+//! names. The restore answer lists only the members it names, or the merged
+//! pair when it names none (`answer_on_demand`).
 //!
 //! Refused with `ValidationException`, with the service's texts (measured on
 //! DynamoDB on 13, 14 and 17 Nov 2026). The table's throughput is checked
@@ -53,17 +59,14 @@
 //! cannot apply it. A GSI entry's `WarmThroughput` is refused with the
 //! service's own sentence (measured 2026-10-23, row S6d). A restored table and
 //! its indexes report the on-demand warm throughput defaults, as the service's
-//! restore does (row S6c); the backup records no warm throughput (row S6b). An
-//! `OnDemandThroughputOverride` replaces the backup's on-demand
-//! throughput as a whole: a member it leaves out means no maximum, as on
-//! `CreateTable`.
+//! restore does (row S6c); the backup records no warm throughput (row S6b).
 
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     BillingMode, CreateTableInput, GsiInput, KeySchemaElement, LsiInput, OnDemandThroughput,
-    Projection,
+    Projection, TableDescription,
 };
 use extenddb_storage::RestoreTableOverrides;
 use serde_json::Value;
@@ -402,11 +405,42 @@ impl IndexOverrides {
                 .retain(|a| used.contains(&a.attribute_name));
         }
         if let Some((given, _)) = &self.on_demand {
-            input.on_demand_throughput = Some(given.clone()).filter(|o| {
-                o.max_read_request_units.is_some() || o.max_write_request_units.is_some()
-            });
+            let backup = input
+                .on_demand_throughput
+                .take()
+                .filter(|_| !provisioned)
+                .unwrap_or(OnDemandThroughput::UNSET);
+            let merged = OnDemandThroughput {
+                max_read_request_units: given
+                    .max_read_request_units
+                    .or(backup.max_read_request_units),
+                max_write_request_units: given
+                    .max_write_request_units
+                    .or(backup.max_write_request_units),
+            };
+            input.on_demand_throughput = (merged != OnDemandThroughput::UNSET).then_some(merged);
         }
         Ok(())
+    }
+
+    /// The table's `OnDemandThroughput` in the restore answer, `desc` being
+    /// the target as the backend describes it: when the override names a
+    /// member, only the members it names are listed; with `{}` or no
+    /// override, the target's maximum is (measured on `DynamoDB` for an
+    /// on-demand backup with a maximum, on 13 and 14 Nov 2026 and on 2 Jan
+    /// 2027).
+    pub(super) fn answer_on_demand(&self, desc: &mut TableDescription) {
+        if let Some((named, _)) = &self.on_demand
+            && *named != OnDemandThroughput::UNSET
+            && let Some(target) = desc.on_demand_throughput.as_mut()
+        {
+            if named.max_read_request_units.is_none() {
+                target.max_read_request_units = None;
+            }
+            if named.max_write_request_units.is_none() {
+                target.max_write_request_units = None;
+            }
+        }
     }
 }
 
