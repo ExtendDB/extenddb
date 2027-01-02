@@ -1219,6 +1219,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// Gives every sub-cache a 50 ms soft TTL and a 200 ms TTL, so a test can
+    /// wait for an entry to expire. With it, a read more than 50 ms after the
+    /// entry was loaded starts a refresh, and a read after 200 ms loads the
+    /// entry again: both add a store call. A test that counts store calls
+    /// across two reads of one key uses `AuthzCacheConfig::default()`, whose
+    /// soft TTL is 30 s (#3242).
     pub(crate) fn fast_authz_cfg() -> AuthzCacheConfig {
         let base = SwrCacheConfig {
             ttl: Duration::from_millis(200),
@@ -1266,7 +1272,7 @@ pub(crate) mod tests {
             ("a".to_owned(), "u".to_owned()),
             vec![allow_policy("dynamodb:GetItem")],
         );
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
 
         let p1 = cache.fetch_user_policies("a", "u").await.unwrap();
         let p2 = cache.fetch_user_policies("a", "u").await.unwrap();
@@ -1473,7 +1479,7 @@ pub(crate) mod tests {
             ("a".to_owned(), "u".to_owned()),
             vec![("Team".to_owned(), "Eng".to_owned())],
         );
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
 
         let t1 = cache.fetch_user_tags("a", "u").await.unwrap();
         let t2 = cache.fetch_user_tags("a", "u").await.unwrap();
@@ -1494,7 +1500,7 @@ pub(crate) mod tests {
                 created_at: None,
             }),
         );
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
 
         let s1 = cache
             .fetch_session_data("a", "r", "ASIAKEY1")
@@ -1585,7 +1591,7 @@ pub(crate) mod tests {
                 }),
             );
         }
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
 
         // Prime all three sessions.
         cache
@@ -1650,7 +1656,7 @@ pub(crate) mod tests {
             ("a2".to_owned(), "u".to_owned()),
             vec![allow_policy("dynamodb:Query")],
         );
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
 
         // Prime caches.
         cache.fetch_user_policies("a1", "u").await.unwrap();
@@ -1696,7 +1702,7 @@ pub(crate) mod tests {
                 }),
             );
         }
-        let cache = CachedAuthzStore::new(inner.clone(), fast_authz_cfg());
+        let cache = CachedAuthzStore::new(inner.clone(), AuthzCacheConfig::default());
         let sessions = [
             ("a1", "r", "ASIAKEY1"),
             ("a1", "other-role", "ASIAKEY2"),
