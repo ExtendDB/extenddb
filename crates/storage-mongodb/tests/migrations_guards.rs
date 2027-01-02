@@ -12,11 +12,9 @@ use std::time::Duration;
 use bson::{Document, doc};
 use extenddb_storage::migrations::{CatalogStatus, MigrationBackend, MigrationId, Runner};
 use extenddb_storage_mongodb::migrations::{
-    Definitions, LOCK_ID, MigrationLock, MongoMigrations, Timing, describe_store, lock,
+    LOCK_ID, MigrationLock, MongoMigrations, Timing, describe_store, lock,
 };
 use migrations_support::{Deployment, fixture, server};
-
-const DATA_EXPECTED: &str = include_str!("../migrations/data/0001_baseline.expected.json");
 
 async fn index_names(db: &mongodb::Database, collection: &str) -> Vec<String> {
     let mut names = db
@@ -67,7 +65,7 @@ async fn assert_fresh_definitions(d: &Deployment) {
     let expected_catalog = migrations_support::expected_catalog();
     assert!(!catalog.contains_key("continuous_backups"));
     assert!(!catalog.contains_key("metrics"));
-    let expected_data: Definitions = serde_json::from_str(DATA_EXPECTED).expect("json");
+    let expected_data = migrations_support::expected_data();
     for (name, want) in &expected_catalog {
         assert_eq!(catalog.get(name), Some(want), "{name}");
     }
@@ -286,7 +284,7 @@ async fn an_upgrade_stopped_at_any_request_finishes_on_the_next_run() {
 /// could land after a short lease ended. This test does not check that the
 /// abandoned holder stops renewing: under `Timing::PRODUCTION` its first
 /// renewal comes after 15 s.
-/// `the_holder_keeps_the_lock_for_three_leases_and_a_killed_one_is_replaced_within_a_lease`
+/// `the_holder_renews_for_three_leases_and_a_killed_one_is_replaced_when_its_lease_ends`
 /// in `migrations_locks.rs` checks it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lock_left_by_a_killed_holder_is_taken_once_it_expires() {

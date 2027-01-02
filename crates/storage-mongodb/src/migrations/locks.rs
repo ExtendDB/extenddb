@@ -24,7 +24,7 @@
 //! made no progress for 30 s, so a hung holder loses the lock.
 //!
 //! A server registers with one document in `extenddb_servers` whose
-//! `expires_at` is the server's `$$NOW` plus 45 s, renewed every 15 s, and
+//! `expires_at` is the server's `$$NOW` plus 45 s, renewed every 5 s, and
 //! stops (exit 1) once it has not renewed for 30 s. `migrate --yes` takes
 //! the lock and then waits for every registration whose `expires_at` has
 //! not passed; a server registers and then reads the lock. Each takes its
@@ -415,7 +415,7 @@ impl Drop for MigrationLock {
 /// Renew the lock every `renew_every` until the lease is lost: a renewal
 /// that matches no document, or no successful renewal before the holder's
 /// deadline, or a holder with no progress for `idle_limit`. A renewal with
-/// no answer is retried at once with the same token.
+/// no answer is retried after `retry_every` with the same token.
 fn spawn_renewal(
     settings: mongodb::Collection<Document>,
     token: String,
@@ -457,8 +457,9 @@ fn spawn_renewal(
                     );
                     return;
                 }
-                // No answer, or an error: try again at once until the
-                // holder's deadline passes, which `check` then reports.
+                // No answer, or an error: try again after `retry_every`
+                // until the holder's deadline passes, which `check` then
+                // reports.
                 Ok(Err(_)) | Err(_) => wait = timing.retry_every,
             }
         }
@@ -475,7 +476,7 @@ pub(super) mod tests {
     /// upgrade manual give, which the Cassandra lock module carries under
     /// its own names: a 60 s lease renewed every 15 s and acted on until
     /// 25 s before it ends, renewal stopped after 30 s without progress,
-    /// 45 s registrations renewed every 15 s, and a server that has not
+    /// 45 s registrations renewed every 5 s, and a server that has not
     /// renewed for 30 s stops. A change here is a change to both documents.
     #[test]
     fn the_production_timings_are_the_documented_ones() {

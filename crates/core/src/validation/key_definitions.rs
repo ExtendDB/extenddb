@@ -169,15 +169,20 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .collect()
 }
 
-/// Rules 1 and 4 of `key_definitions.rs`, then the projection, of each
-/// index that the service checks before an index whose HASH and RANGE
-/// elements name one attribute.
+/// Rules 1 and 4 of `key_definitions.rs`, then a null `ProjectionType`, then
+/// the projection, of each index of `list` given in order from its first,
+/// such as each index that the service checks before an index whose HASH and
+/// RANGE elements name one attribute. A `recorded` table skips rule 1.
 pub(super) fn validate_earlier_indexes<'a>(
     input: &CreateTableInput,
+    list: super::IndexList,
+    null_projections: &[super::NullProjectionType],
+    recorded: bool,
     earlier: impl Iterator<Item = (&'a Vec<KeySchemaElement>, &'a crate::types::Projection)>,
 ) -> Result<(), DynamoDbError> {
-    for (key_schema, projection) in earlier {
-        validate_index_key_definitions(key_schema, &input.attribute_definitions, false)?;
+    for (position, (key_schema, projection)) in earlier.enumerate() {
+        validate_index_key_definitions(key_schema, &input.attribute_definitions, recorded)?;
+        super::null_fault(null_projections, list, position)?;
         super::check_projection(projection)?;
     }
     Ok(())

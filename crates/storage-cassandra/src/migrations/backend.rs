@@ -53,6 +53,9 @@ pub struct CassandraStores {
     lease: Option<LeaseHandle>,
     /// The test hook's request budget: `None` outside the tests.
     stop_after: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// The run creates the catalog (`init`), so [`Self::run_file`] sends no
+    /// `TRUNCATE`.
+    creating: bool,
 }
 
 /// The error a write meets once the test hook's budget is spent.
@@ -78,6 +81,7 @@ impl CassandraStores {
             keyspace_prefix: keyspace_prefix.to_owned(),
             lease,
             stop_after: None,
+            creating: false,
         }
     }
 
@@ -123,7 +127,11 @@ impl CassandraStores {
     /// qualified by the keyspace, checking the lease before each one,
     /// recording progress when each completes, and waiting for schema
     /// agreement after each DDL statement: a file body's run, and a code
-    /// body's that executes a file.
+    /// body's that executes a file. A run that creates the catalog (`init`)
+    /// sends no `TRUNCATE`, which Cassandra runs only while every node of
+    /// the cluster is up: `init` runs on a keyspace that no server has
+    /// written to (`foreign_contents` refuses one that holds rows), and a
+    /// body truncates only rows a server wrote.
     ///
     /// # Errors
     ///
@@ -136,6 +144,9 @@ impl CassandraStores {
         text: &str,
     ) -> Result<(), MigrationError> {
         for statement in statements(keyspace, name, text)? {
+            if self.creating && statement.truncate {
+                continue;
+            }
             self.check()?;
             send_within(
                 &self.session,

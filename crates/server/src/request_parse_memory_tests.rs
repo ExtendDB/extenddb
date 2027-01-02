@@ -301,6 +301,48 @@ fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
     assert_copies_within("16 raw values, retry of the body", &body, RETRY_FACTOR);
 }
 
+/// The most the check holds, as a multiple of the body, for a body whose
+/// retry rewrites both a leading zero and every capacity figure in it. The
+/// copy of `rewrite_numbers` and the copy of the capacity rewrite, at most
+/// about 1.8 times the body, are alive together, and each grows by doubling.
+const CAPACITY_RETRY_FACTOR: usize = 6;
+
+/// The most the check holds, as a multiple of the body, for one object of
+/// the shortest distinct names. Measured: 3.00 times the body. Whole names
+/// in the repeat set instead of hashes held 4.93 times.
+const WIDE_OBJECT_FACTOR: usize = 4;
+
+#[test]
+fn the_retry_of_capacity_figures_holds_a_bounded_copy() {
+    // The shortest figure the rewrite writes longer, `1e309`, after the
+    // shortest key, in 2 MiB of members, and a `01` that needs the first
+    // rewrite too.
+    let mut body = b"[".to_vec();
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(b"{\"ReadCapacityUnits\":1e309},");
+    }
+    body.extend_from_slice(b"01]");
+    assert_copies_within("capacity figures, retry", &body, CAPACITY_RETRY_FACTOR);
+}
+
+#[test]
+fn the_retry_of_capacity_figures_in_one_wide_object_holds_a_bounded_copy() {
+    // The names of an open object are kept as hashes to find a repeat: the
+    // shortest distinct names, one after another in one object.
+    let mut body = b"{\"ReadCapacityUnits\":1e309".to_vec();
+    let mut n = 0u32;
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(format!(",\"{n:x}\":0").as_bytes());
+        n += 1;
+    }
+    body.extend_from_slice(b",\"z\":01}");
+    assert_copies_within(
+        "capacity figure in a wide object, retry",
+        &body,
+        WIDE_OBJECT_FACTOR,
+    );
+}
+
 /// An authentication provider that knows no caller.
 pub(crate) struct NoCaller;
 

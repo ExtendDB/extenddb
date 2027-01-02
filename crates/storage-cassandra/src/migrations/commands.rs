@@ -177,7 +177,8 @@ impl CatalogMigrations for CassandraCatalogMigrations {
     ) -> Result<RunReport, MigrationError> {
         let held = held(lock)?;
         let migrations = CassandraMigrations::locked(&held.lock, &held.keyspace_prefix)
-            .granting(held.app_role.clone());
+            .granting(held.app_role.clone())
+            .creating(kind == RunKind::Create);
         let runner = Runner::new(&migrations, release);
         match kind {
             RunKind::Create | RunKind::Migrate => runner.migrate().await,

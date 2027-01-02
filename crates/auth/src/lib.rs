@@ -160,9 +160,10 @@ impl AuthProvider for BuiltinAuthProvider {
 
         // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
         // DynamoDB reads the parts by position on these operations when the
-        // body is a valid request for the operation, and by key otherwise and
-        // on the other operations. The body is not checked here, so these
-        // operations read the parts by position whatever the body holds (see
+        // body is a valid request for the operation and the header names a key
+        // ID (see `parse_authorization`), and by key otherwise and on the other
+        // operations. The body is not checked here, so these operations read
+        // the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
         let by_position = sigv4::parse::reads_parts_by_position(headers);
         let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");

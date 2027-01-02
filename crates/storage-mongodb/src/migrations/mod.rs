@@ -47,6 +47,9 @@ mod m0010_account_metrics;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0012_unique_access_key_ids;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0016_idempotency_token_ttl;
 mod postcheck;
 
 use std::time::Duration;
@@ -365,6 +368,23 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
         MigrationId::TableClassUpdates => Migration::NotApplicable(
             "the catalog collections have no validator, so a table document carries a \
              table_class_updates field without a schema change",
+        ),
+        // Breaking, as every migration is until the old-binary job exists
+        // (CONTRIBUTING.md, step 4). Convergent: the body creates its index
+        // only when it is absent and drops migration 1's TTL index, which
+        // `--reconverge` creates again before it.
+        MigrationId::IdempotencyTokenTtl => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![StoreBody::code(
+                StoreKind::Data,
+                &m0016_idempotency_token_ttl::IdempotencyTokenTtl,
+                m0016_idempotency_token_ttl::SOURCE,
+            )],
+        },
+        MigrationId::LoginAttemptsBySource => Migration::NotApplicable(
+            "the tables it creates belong to the Cassandra backend, and the MongoDB store \
+             writes each failed login as a document of failed_logins under an _id of its own",
         ),
     }
 }

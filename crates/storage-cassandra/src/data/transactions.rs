@@ -2333,7 +2333,8 @@ impl CassandraEngine {
 
     /// Build the stream record statement for one transacted mutation, or `None`
     /// when the table has no stream enabled or the mutation records nothing (a
-    /// delete of a key that was already absent).
+    /// delete of a key that was already absent, or a write that left the item
+    /// as it was).
     ///
     /// Calls the same `stream_util::stream_record_statement` the single-item
     /// write paths call, with the same image pair, so a transacted write records

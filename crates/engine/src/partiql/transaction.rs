@@ -158,9 +158,6 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
         parse_for_request(&req.statement, &req.parameters).map_err(|e| positional(&e.message))?;
     super::check_statement(&stmt, &req.parameters, &req.statement)
         .map_err(|message| positional(&message))?;
-    if let Statement::Select(select) = &stmt {
-        super::select::check_projection(select).map_err(|message| positional(&message))?;
-    }
     super::check_parameter_count(&stmt, req.parameters.len())
         .map_err(|message| positional(&message))?;
     Ok((req, stmt))
