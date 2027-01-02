@@ -299,6 +299,15 @@ def main() -> None:
 # on the paused Cassandra server. The matrix script is imported for
 # `copy_prefix` and `prefix_of`.
 #
+# `sigterm` is not a pause point of its own: the server is paused at
+# `restore_after_file_commit` (`SIGTERM_PAUSE`) and sent SIGTERM once the
+# job reports the pause, so the shutdown always meets a restore with its
+# remaining load or its count left to run (a backup of one data file has
+# only the count left). The shutdown releases the pause, the job stops with
+# the record RUNNING (`stopped by the server's shutdown`, no FAILED, ACTIVE,
+# DONE or complete (DONE) line), and the restarted server, started without
+# the pause, takes the record over and resumes it to the exact counts.
+#
 # `--second-reach` kills at the point's second reach instead of its first:
 # the first pause is released (the release file written, then removed once
 # the job logs its release), and the server is SIGKILLed when the job
@@ -601,6 +610,11 @@ RESTORE_POINTS = {
     "sigterm": ["postgres", "sqlite", "mongodb", "cassandra"],
 }
 
+# The point the `sigterm` cell pauses the restore at before it sends SIGTERM:
+# an engine point, which the shutdown releases (`kill_point` in job.rs), on
+# every backend.
+SIGTERM_PAUSE = "restore_after_file_commit"
+
 
 def _wait_table_active(ddb, name: str, timeout: float = 120) -> None:
     """Poll DescribeTable until the table and every GSI are ACTIVE, the way
@@ -891,7 +905,11 @@ def _run_restore_point(backend: str, point: str, binary: str, items: int, work: 
             _say(f"source (sqlite) backup {arn} of {items} items taken and the source stopped")
         dep.init()
         if point == "sigterm":
-            dep.start("serve.log")
+            # Paused after the first file's commit, so the SIGTERM lands
+            # while the job has its remaining load or its count left to run.
+            # Unpaused, a MongoDB restore of 12,000 items can finish before
+            # a fixed sleep ends.
+            dep.start("serve.log", pause=SIGTERM_PAUSE)
         elif point == "pg_terminate_backend":
             # Not a pause point of its own: the claim session is terminated
             # while the job is paused after its first file's commit.
@@ -921,14 +939,27 @@ def _run_restore_point(backend: str, point: str, binary: str, items: int, work: 
             _say(f"{backend}/{point}: the target's table id {vector_relation[0]}, vector index id {vector_relation[1]}")
 
         if point == "sigterm":
-            time.sleep(0.5)
+            # The job waits at the pause until the shutdown releases it; the
+            # load loop's next shutdown check then stops it with the record
+            # RUNNING, and the restarted server's reconciler resumes it.
+            if not _wait_reached(dep, SIGTERM_PAUSE, timeout=300):
+                raise SystemExit(f"the kill point {SIGTERM_PAUSE} was not reached; see {dep.log_path}")
             status = ddb.describe_table(TableName=target)["Table"]["TableStatus"]
-            if status != "CREATING":
-                raise SystemExit(f"the restore finished ({status}) before SIGTERM; raise --items")
-            dep.sigterm()
+            assert status == "CREATING", f"the target is {status} while the restore is paused"
+            code = dep.sigterm()
             log = open(dep.log_path, errors="replace").read()
-            assert "stopped by the server's shutdown" in log, log[-2000:]
-            assert ": FAILED (" not in log, log[-2000:]
+            assert code == 0, f"the server exited {code} at SIGTERM: {log[-2000:]}"
+            # A restore that ends logs `: ACTIVE, ` (or `: DONE, ` when the
+            # backend's index backfill flips the table later, MongoDB, or
+            # `: complete (DONE), ` when the DONE write's answer was lost and
+            # the record was read again).
+            tail = log[-2000:]
+            assert f"job at kill point {SIGTERM_PAUSE} released by the shutdown" in log, \
+                f"the shutdown did not release the paused job: {tail}"
+            assert all(line not in log for line in (": ACTIVE, ", ": DONE, ", ": complete (DONE), ")), \
+                f"the restore finished before the shutdown stopped it: {tail}"
+            assert "stopped by the server's shutdown" in log, f"the job did not stop for the shutdown: {tail}"
+            assert ": FAILED (" not in log, f"the job failed at the shutdown: {tail}"
             dep.start("serve-restart.log")
             dep.provision()
             ddb = _ddb(dep)
@@ -937,6 +968,9 @@ def _run_restore_point(backend: str, point: str, binary: str, items: int, work: 
                 assert time.monotonic() < deadline, "the restore did not resume"
                 time.sleep(0.5)
             _assert_exact(ddb, target, items, point)
+            took = _log_has(dep, "taken over by this instance and resumed", timeout=5)
+            assert took, "the restarted server reached ACTIVE without a resume of the stopped restore"
+            _say(f"{backend}/{point}: {took.strip()[-160:]}")
             _say(f"{backend}/{point}: RUNNING across restart, resumed ACTIVE with {items} items (base and GSI exact)")
             return 0
 
