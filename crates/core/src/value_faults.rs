@@ -23,7 +23,9 @@ use serde_json::Value;
 
 use crate::map_order::hash_map_order;
 use crate::serde_helpers::{KNOWN_DESCRIPTORS, typed_members};
-use crate::types::{AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE};
+use crate::types::{
+    AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, duplicates_as_sent,
+};
 
 /// The service's text for a JSON null where a value belongs.
 pub const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
@@ -105,8 +107,18 @@ pub fn fault(value: &Value) -> Option<String> {
 }
 
 /// The fault of one type descriptor and its payload. The payload is read in
-/// place, so a deep value is not copied at each level.
+/// place, so a deep value is not copied at each level. A set that holds a
+/// member twice gets the text of [`duplicates_as_sent`]: in this pass the
+/// service lists the members of an `SS` or a `BS` as sent, and gives an `NS`
+/// `Input collection contains duplicates` (measured 2027-01-02 in `PutItem`,
+/// `UpdateItem`, `DeleteItem` and `TransactWriteItems`).
 fn payload_fault(tag: &str, payload: &Value) -> Option<String> {
+    if let Some(text) = payload
+        .as_array()
+        .and_then(|members| duplicates_as_sent(tag, members))
+    {
+        return Some(text);
+    }
     match (tag, payload) {
         ("M", Value::Object(entries)) => {
             hash_map_order(entries)

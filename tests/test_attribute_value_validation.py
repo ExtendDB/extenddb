@@ -638,7 +638,12 @@ class TestSanityValidPayloadsStillAccepted:
 # as sent for a BS with a member that only the second reading decodes (Y=Q=
 # is the bytes FF F4, which //Q= encodes). BatchWriteItem gives the texts of
 # TransactWriteItems: O5, O13, O18 and the B rows, measured on 2027-01-02 in
-# the same way on a table that does not exist.
+# the same way on a table that does not exist. The L rows were measured on
+# 2027-01-02 in the same way: a JSON null Expected entry, or a value with a
+# member beside its type descriptor, makes the service read the request in
+# its later pass. There it lists the members of an SS or a BS as sent, gives
+# an NS "Input collection contains duplicates", puts no prefix ahead of the
+# text, and names an ExpressionAttributeValues fault with its key.
 
 _INVALID = "One or more parameter values were invalid: "
 _SS = {"SS": ["b", "a", "b"]}
@@ -647,6 +652,8 @@ _BS = {"BS": ["Yg==", "YQ==", "Yg"]}
 _SORTED_SS = 'Input collection ["a", "b", "b"] contains duplicates.'
 _SORTED_BS = 'Input collection ["YQ==","Yg==","Yg=="]of type BS contains duplicates.'
 _NO_LIST = "Input collection contains duplicates."
+_AS_SENT_SS = "Input collection [b, a, b] contains duplicates."
+_AS_SENT_NS = "Input collection contains duplicates"
 
 
 def _bare(text):
@@ -687,6 +694,22 @@ def _batch_item(item, **put):
 def _transact_put(value):
     return "TransactWriteItems", lambda t: {"TransactItems": [
         {"Put": {"TableName": t, "Item": {"pk": {"S": "dup"}, "s": value}}}]}
+
+
+def _later(operation, body):
+    return operation, lambda t: {"TableName": t, **body, "Expected": {"e": None}}
+
+
+def _beside(value):
+    return "UpdateItem", lambda t: {"TableName": t, "Key": {"pk": {"S": "dup"}},
+                                    "UpdateExpression": "SET s = :v",
+                                    "ExpressionAttributeValues": {
+                                        ":v": value, ":x": {"S": "x", "foo": "1"}}}
+
+
+def _keyed(text):
+    return ("ValidationException",
+            f"ExpressionAttributeValues contains invalid value: {text} for key :v")
 
 
 SET_DUPLICATE_ROWS = [
@@ -757,6 +780,15 @@ SET_DUPLICATE_ROWS = [
     ("B4", _batch_item({"l": {"L": [_SS]}}), _bare(_SORTED_SS)),
     ("B6", _batch_item({"b": {"BS": ["Yg==", "YQ==", "Yg=="]}}), _bare(_SORTED_BS)),
     ("B7", _batch_item({"s": _SS}, A={"SS": ["q", "q"]}), _bare(_SORTED_SS)),
+    ("LP1", _later("PutItem", {"Item": {"pk": {"S": "dup"}, "s": _SS}}), _bare(_AS_SENT_SS)),
+    ("LP2", _later("PutItem", {"Item": {"pk": {"S": "dup"},
+                                        "s": {"BS": ["Yg==", "YQ==", "Yg=="]}}}),
+     _bare(_bs("[Yg==, YQ==, Yg==]"))),
+    ("LP3", _later("PutItem", {"Item": {"pk": {"S": "dup"}, "s": _NS}}),
+     ("ValidationException", _AS_SENT_NS)),
+    ("LP5", _later("DeleteItem", {"Key": {"pk": _SS}}), _bare(_AS_SENT_SS)),
+    ("LK1", _beside(_SS), _keyed(_INVALID + _AS_SENT_SS)),
+    ("LK2", _beside(_NS), _keyed(_AS_SENT_NS)),
 ]
 
 

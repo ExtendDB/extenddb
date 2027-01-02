@@ -30,6 +30,13 @@
 //! (R14, R15). So it lists DEL,
 //! U+0085, U+200D, U+2028, U+202E and U+FFFF, and an apostrophe, a CJK
 //! character and an emoji as they are (R16).
+//!
+//! The `L` rows were measured on 2027-01-02 in the same way. A JSON null
+//! `Expected` entry, or a value with a member beside its type descriptor in
+//! `ExpressionAttributeValues`, makes the service read the request in its
+//! later pass. There it lists the members of an `SS` or a `BS` as sent, gives
+//! an `NS` `Input collection contains duplicates`, puts no prefix ahead of
+//! the text, and names a fault of `ExpressionAttributeValues` with its key.
 
 use serde_json::{Value, json};
 
@@ -90,8 +97,27 @@ async fn each_operation_gives_its_duplicates_text() {
     let put = |item: Value| json!({"TableName": TABLE, "Item": item});
     let transact_put = |value: &Value| transact("Put", &put(item(value)));
     let key = json!({"pk": ss});
+    let as_sent_ss = "Input collection [b, a, b] contains duplicates.";
+    let bare_ns = (
+        "ValidationException",
+        "Input collection contains duplicates".to_owned(),
+    );
+    // `Expected` with a JSON null entry, and `:x` with a member beside its
+    // type descriptor, start the later pass.
+    let later = |mut body: Value| {
+        body["Expected"] = json!({"e": null});
+        body
+    };
+    let beside = |value: &Value| {
+        json!({"TableName": TABLE, "Key": {"pk": {"S": "k"}}, "UpdateExpression": "SET s = :v",
+               "ExpressionAttributeValues": {":v": value, ":x": {"S": "x", "foo": "1"}}})
+    };
+    let keyed = |text: &str| {
+        let text = format!("ExpressionAttributeValues contains invalid value: {text} for key :v");
+        ("ValidationException", text)
+    };
     #[rustfmt::skip]
-    let rows: [(&str, &str, Value, Answer); 36] = [
+    let rows: [(&str, &str, Value, Answer); 43] = [
         ("O1", "UpdateItem", update(&ss), single_write(sorted_ss)),
         ("O2", "UpdateItem", update(&bs), single_write(sorted_bs)),
         ("O3", "UpdateItem", update(&ns), single_write(no_list)),
@@ -165,6 +191,14 @@ async fn each_operation_gives_its_duplicates_text() {
         ("R19", "BatchWriteItem",
          batch_item(json!({"pk": {"S": "k"}, "b": {"BS": ["Yg==", "YQ==", "Yg=="]}})),
          invalid(sorted_bs)),
+        ("LP1", "PutItem", later(put(item(&ss))), invalid(as_sent_ss)),
+        ("LP2", "PutItem", later(put(item(&json!({"BS": ["Yg==", "YQ==", "Yg=="]})))),
+         invalid("Input collection [Yg==, YQ==, Yg==]of type BS contains duplicates.")),
+        ("LP3", "PutItem", later(put(item(&ns))), bare_ns.clone()),
+        ("LP5", "DeleteItem", later(json!({"TableName": TABLE, "Key": key})), invalid(as_sent_ss)),
+        ("LK1", "UpdateItem", beside(&ss), keyed(&invalid(as_sent_ss).1)),
+        ("LK2", "UpdateItem", beside(&ns), keyed(&bare_ns.1)),
+        ("LK4", "TransactWriteItems", transact("Update", &beside(&ss)), keyed(&invalid(as_sent_ss).1)),
     ];
     let (ctx, _dir) = context().await;
     let mut wrong = Vec::new();
