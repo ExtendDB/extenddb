@@ -591,6 +591,17 @@ async fn a_registration_that_gets_no_answer_is_lost_before_its_row_expires() {
 /// lock and waits for the server; migrator B, started 1 s later, waits for
 /// the lock until A gives up and then for the server, and gives up at its
 /// own timeout from its start, not one timeout after it took the lock.
+///
+/// B's status reads before its deadline starts, A's release and B's take
+/// of the lock each wait for schema agreement, and other tests' schema
+/// changes can make these waits last seconds (#2836). So the test stops the
+/// server 38 s after A returns. With short waits, A returns about 20 s into
+/// B's wait, 25 s before B's deadline, and the stop comes about 13 s after
+/// that deadline. A wait for the servers counted from when B took the lock
+/// would go on until about 65 s. It would find no server once the server
+/// stopped, and take the catalog. B's refusal gives the seconds from the
+/// start of its deadline, and the test checks that they are at most one
+/// more than B's timeout.
 #[tokio::test]
 async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
     if helpers::skip_without_cassandra() {
@@ -607,34 +618,36 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
         let target = target.clone();
         tokio::spawn(async move {
             CassandraCatalogMigrations
-                .lock(&target, Duration::from_secs(8))
+                .lock(&target, Duration::from_secs(21))
                 .await
                 .map(drop)
         })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let started = Instant::now();
-    let second = CassandraCatalogMigrations
-        .lock(&target, Duration::from_secs(12))
-        .await
-        .map(drop);
-    let waited = started.elapsed();
-    assert!(
-        matches!(&second, Err(MigrationError::Locked(m)) if m.contains("for the lock and the servers")),
-        "{second:?}"
-    );
-    // B gives up at about 12 s. The 4 s over that are for the steps outside
-    // its deadline: the connect and the status reads before it, and the last
-    // read at ALL and the release after it. A wait for the servers that
-    // starts when B takes the lock, 7 s in, would give up at about 19 s.
-    assert!(
-        waited < Duration::from_secs(16),
-        "B waited {waited:?} with a 12 s lock timeout"
-    );
+    let mut second = tokio::spawn(async move {
+        CassandraCatalogMigrations
+            .lock(&target, Duration::from_secs(45))
+            .await
+            .map(drop)
+    });
     let first = first.await.expect("join");
     assert!(
         matches!(&first, Err(MigrationError::Locked(_))),
         "{first:?}"
     );
+    let stop = tokio::time::timeout(Duration::from_secs(38), &mut second).await;
     registration.release().await;
+    let second = match stop {
+        Ok(joined) => joined,
+        Err(_) => second.await,
+    }
+    .expect("join");
+    let waited = |joined: &Result<(), MigrationError>| match joined {
+        Err(MigrationError::Locked(m)) => m
+            .split_once("after waiting ")
+            .and_then(|(_, rest)| rest.split_once(" s for the lock and the servers"))
+            .and_then(|(secs, _)| secs.parse::<u64>().ok()),
+        _ => None,
+    };
+    assert!(waited(&second).is_some_and(|secs| secs <= 46), "{second:?}");
 }
