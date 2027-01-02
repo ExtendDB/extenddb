@@ -1,7 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use super::super::ExpressionKind::{Filter, KeyCondition, Projection, Update};
+use super::super::test_timeout::within;
 use super::super::tokenizer::{Token, tokenize, tokenize_for};
 use crate::error::DynamoDbError;
 
@@ -217,15 +220,15 @@ fn a_syntax_error_after_the_group_is_not_redundant_parentheses() {
 
 #[test]
 fn the_prefix_check_is_linear() {
-    // 32767 nested pairs around `a`, then `$`: every inner pair is a doubled
-    // group. A check that rescans the prefix per group takes seconds here.
-    let depth = 32_767;
+    // 262143 nested pairs around `a`, then `$`: every inner pair is a doubled
+    // group. One pass takes less than a second on a loaded host. A check that
+    // walks back the run of `(` for each group takes minutes here.
+    let depth = 262_143;
     let expr = format!("{}a{} $", "(".repeat(depth), ")".repeat(depth));
-    let started = std::time::Instant::now();
-    let msg = message(tokenize_for(&expr, usize::MAX, Filter));
-    let took = started.elapsed();
+    let msg = within(Duration::from_secs(60), "the nested pairs", move || {
+        message(tokenize_for(&expr, usize::MAX, Filter))
+    });
     assert!(msg.contains("token: \"$\""), "{msg}");
-    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
 }
 
 #[test]
