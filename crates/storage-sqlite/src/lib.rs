@@ -179,6 +179,8 @@ mod delete_during_ttl_build_tests;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
+#[cfg(test)]
+mod deleting_window_ttl_tests;
 #[cfg(feature = "test-hooks")]
 mod describe_pause;
 #[cfg(test)]

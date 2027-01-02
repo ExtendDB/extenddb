@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `UpdateTimeToLive` while a table is `DELETING`, on the window the parent
-//! module opens. Amazon DynamoDB runs the ordinary TTL rules on a `DELETING`
-//! table (measured 2026-10-25), so the catalog write is admitted beside
-//! `ACTIVE` and refused for the other statuses. The delete removes the data
-//! table with its index, so the engine sends no index DDL for such a table.
+//! module opens. The storage write is admitted beside `ACTIVE` and refused
+//! for the other statuses. The engine handler serves a change in the first
+//! moments of a `DELETING` window and refuses it after, as Amazon DynamoDB
+//! does (measured 2026-12-28 and 2026-12-31). A mark that lands after the
+//! handler's check is seen by the read after the write, and then the engine
+//! sends no index DDL, because the delete removes the data table with its
+//! index.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,13 +21,28 @@ use super::{
     start_deleting, status_of,
 };
 
+/// [`start_deleting`], with the mark moved 5 s back, past the first moments
+/// in which the engine handler serves a TTL change.
+async fn start_deleting_5_s_ago(s: &Scratch) {
+    start_deleting(s).await;
+    sqlx::query(
+        "UPDATE tables SET status_transition_at = status_transition_at - interval '5 seconds' \
+         WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .execute(&s.catalog)
+    .await
+    .expect("move the mark back");
+}
+
 /// UpdateTimeToLive by the status of `TABLE`'s catalog row, on one window,
-/// row after row. DELETING is admitted beside ACTIVE in both directions, the
-/// way the service runs its ordinary TTL rules in the window (measured
-/// 2026-10-25): the write lands on the row and leaves the status alone. A
-/// CREATING table keeps `TableNotActive` and a missing one `TableNotFound`;
-/// the engine turns a CREATING refusal into the service's answer for the
-/// table's age and kind (#1455).
+/// row after row. DELETING is admitted beside ACTIVE in both directions, for
+/// a change the engine handler serves in the first moments of the window and
+/// for a mark that lands after its status check: the write lands on the row
+/// and leaves the status alone. A CREATING table keeps `TableNotActive` and a
+/// missing one `TableNotFound`; the engine turns a CREATING refusal into the
+/// service's answer for the table's age and kind (#1455).
 #[tokio::test]
 async fn update_ttl_by_table_status() {
     // (status of `TABLE`, table named, the calls' `enabled` in order, the
@@ -169,27 +187,184 @@ async fn assert_disabled_without_drop_index(s: &Scratch, built: &[String]) {
     );
 }
 
-/// UpdateTimeToLive disabling TTL during the window, through the engine
-/// handler, sends no DROP INDEX.
+/// UpdateTimeToLive disabling TTL 5 s into the window, through the engine
+/// handler, is refused as the service refuses it (measured 2026-12-28): no
+/// catalog write and no DROP INDEX.
 #[tokio::test]
-async fn update_ttl_disable_during_the_window_sends_no_drop_index() {
+async fn update_ttl_disable_during_the_window_is_refused() {
     if base_conn().is_none() {
-        return skip("update_ttl_disable_during_the_window_sends_no_drop_index");
+        return skip("update_ttl_disable_during_the_window_is_refused");
     }
     let s = scratch().await;
     let built = table_with_a_ttl_index(&s).await;
-    start_deleting(&s).await;
+    start_deleting_5_s_ago(&s).await;
 
     let ctx = engine_context(&s);
-    let out = extenddb_engine::handle_update_time_to_live(disable_ttl(), &ctx)
+    let out = extenddb_engine::handle_update_time_to_live(disable_ttl(), &ctx).await;
+    drop(ctx);
+    let in_use = format!(
+        "Attempt to change a resource which is still in use: Table {TABLE} is being deleted"
+    );
+    assert!(
+        matches!(&out, Err(extenddb_core::error::DynamoDbError::ResourceInUseException(m))
+            if *m == in_use),
+        "UpdateTimeToLive disable during the window: {out:?}"
+    );
+    assert_eq!(ttl_indexes(&s).await, built, "no DROP INDEX was sent");
+    let attr: Option<String> = sqlx::query_scalar(
+        "SELECT ttl_attribute FROM tables WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(&s.catalog)
+    .await
+    .expect("read the TTL attribute");
+    assert_eq!(attr.as_deref(), Some("ttl"), "no catalog write");
+
+    s.cleanup().await;
+}
+
+/// A DELETING table whose TTL reads ENABLING, as an enable that raced the
+/// DeleteTable mark leaves it (no index is built on a DELETING row), gets the
+/// answers the service gives for an enabled table in the window (measured
+/// 2026-12-28): already enabled, the different AttributeName text, and the
+/// in-use refusal for a disable. It does not get the "being updated" text.
+#[tokio::test]
+async fn an_enabling_ttl_in_the_window_answers_as_enabled() {
+    if base_conn().is_none() {
+        return skip("an_enabling_ttl_in_the_window_answers_as_enabled");
+    }
+    let s = scratch().await;
+    create_table_named(&s, TABLE).await;
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "ttl", true)
         .await
-        .expect("UpdateTimeToLive disable during the window");
+        .expect("enable TTL with no index build");
+    start_deleting_5_s_ago(&s).await;
+    let ctx = engine_context(&s);
+    let before = s
+        .engine
+        .describe_ttl(ACCOUNT, TABLE)
+        .await
+        .expect("the TTL description");
     assert_eq!(
-        out["TimeToLiveSpecification"],
-        json!({"Enabled": false, "AttributeName": "ttl"})
+        before.time_to_live_status,
+        extenddb_core::types::TimeToLiveStatus::Enabling,
+        "the row must read ENABLING for this test"
+    );
+
+    let in_use = format!(
+        "Attempt to change a resource which is still in use: Table {TABLE} is being deleted"
+    );
+    let other = "TimeToLive is active on a different AttributeName: current AttributeName is ttl"
+        .to_owned();
+    for (enabled, attribute, in_use_answer, text) in [
+        (false, "ttl", true, in_use.clone()),
+        (
+            true,
+            "ttl",
+            false,
+            "TimeToLive is already enabled".to_owned(),
+        ),
+        (true, "other", false, other.clone()),
+        (false, "other", false, other),
+    ] {
+        let row = format!("{enabled} {attribute}");
+        let out = extenddb_engine::handle_update_time_to_live(
+            json!({"TableName": TABLE,
+                   "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": attribute}}),
+            &ctx,
+        )
+        .await;
+        match out {
+            Err(extenddb_core::error::DynamoDbError::ResourceInUseException(m))
+                if in_use_answer =>
+            {
+                assert_eq!(m, text, "{row}");
+            }
+            Err(extenddb_core::error::DynamoDbError::ValidationException(m)) if !in_use_answer => {
+                assert_eq!(m, text, "{row}");
+            }
+            other => panic!("{row}: {other:?}"),
+        }
+    }
+    drop(ctx);
+    let attr: Option<String> = sqlx::query_scalar(
+        "SELECT ttl_attribute FROM tables WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(&s.catalog)
+    .await
+    .expect("read the TTL attribute");
+    assert_eq!(attr.as_deref(), Some("ttl"), "no catalog write");
+
+    s.cleanup().await;
+}
+
+/// An enable sent right after the DeleteTable mark is served, as the service
+/// served one 0.1 to 1.0 s after `DeleteTable` (measured 2026-12-31, six
+/// tables). No index is built on the DELETING row, so it reads ENABLING, and a
+/// second enable gets `TimeToLive is already enabled`, as on the service. On
+/// an ACTIVE table the same ENABLING row answers the "being updated" text:
+/// only a DELETING row is checked as ENABLED.
+#[tokio::test]
+async fn an_enable_in_the_first_moments_of_the_window_is_served() {
+    use extenddb_core::error::DynamoDbError;
+    if base_conn().is_none() {
+        return skip("an_enable_in_the_first_moments_of_the_window_is_served");
+    }
+    let enable = || {
+        json!({"TableName": TABLE,
+               "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}})
+    };
+    let s = scratch().await;
+    create_table_named(&s, TABLE).await;
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "ttl", true)
+        .await
+        .expect("enable TTL with no index build");
+    let ctx = engine_context(&s);
+    let err = extenddb_engine::handle_update_time_to_live(enable(), &ctx)
+        .await
+        .expect_err("an ENABLING ACTIVE table refuses an enable");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m.starts_with("Time to live is being updated for this table.")),
+        "ACTIVE, ENABLING: {err:?}"
     );
     drop(ctx);
-    assert_disabled_without_drop_index(&s, &built).await;
+    s.cleanup().await;
+
+    let s = scratch().await;
+    create_table_named(&s, TABLE).await;
+    start_deleting(&s).await;
+    let ctx = engine_context(&s);
+    let out = extenddb_engine::handle_update_time_to_live(enable(), &ctx)
+        .await
+        .expect("an enable at the mark is served");
+    assert_eq!(
+        out["TimeToLiveSpecification"],
+        json!({"Enabled": true, "AttributeName": "ttl"})
+    );
+    let err = extenddb_engine::handle_update_time_to_live(enable(), &ctx)
+        .await
+        .expect_err("a second enable is refused");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m == "TimeToLive is already enabled"),
+        "second enable: {err:?}"
+    );
+    drop(ctx);
+    assert_eq!(
+        ttl_indexes(&s).await,
+        Vec::<String>::new(),
+        "no index built"
+    );
+    assert_eq!(
+        status_of(&s.catalog, TABLE).await.as_deref(),
+        Some("DELETING")
+    );
 
     s.cleanup().await;
 }

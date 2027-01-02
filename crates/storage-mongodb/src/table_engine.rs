@@ -907,7 +907,17 @@ impl MongoEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
-        self.doc_to_table_description(&table_doc).await
+        let mut desc = self.doc_to_table_description(&table_doc).await?;
+        if desc.table_status == TableStatus::Deleting
+            && let Ok(due) = table_doc.get_datetime("status_transition_at")
+        {
+            // DeleteTable marks the document due `DELETE_FINISH_AFTER` later.
+            let after = crate::worker_store::DELETE_FINISH_AFTER.as_secs_f64();
+            #[allow(clippy::cast_precision_loss)]
+            let due_secs = due.timestamp_millis() as f64 / 1000.0;
+            desc.deleting_since = Some(due_secs - after);
+        }
+        Ok(desc)
     }
 
     async fn list_tables_impl(

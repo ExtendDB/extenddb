@@ -93,11 +93,11 @@ impl MetadataEngine for MongoEngine {
 
             let result = coll
                 .update_one(
-                    // DELETING is admitted beside ACTIVE: the service runs
-                    // UpdateTimeToLive's ordinary rules during the window and
-                    // the write lands on the catalog document the delete then
-                    // removes (measured 2026-10-25). The other non-ACTIVE
-                    // statuses keep their refusal.
+                    // DELETING is admitted beside ACTIVE: the engine serves a change in the
+                    // first moments of the window and refuses it after, so the write reaches
+                    // such a document then, or when DeleteTable marked it after the engine's
+                    // check. It lands on the catalog document the delete then removes. The
+                    // other non-ACTIVE statuses keep their refusal.
                     doc! {
                         "_id": { "account_id": &account_id, "table_name": &table_name },
                         "table_status": { "$in": ["ACTIVE", "DELETING"] },

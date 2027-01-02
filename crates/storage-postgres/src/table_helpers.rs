@@ -192,9 +192,15 @@ impl PostgresEngine {
 
         let table_name_owned = row.table_name.clone();
         let table_id = row.table_id.clone();
+        let transition_in_secs = row.transition_in_secs;
         let mut desc = self.build_table_description_from_row(account_id, row, index_rows)?;
         desc.restore_summary =
             Self::restore_summary_on(conn, &table_id, &desc.table_status).await?;
+        if desc.table_status == TableStatus::Deleting
+            && let Some(due_in) = transition_in_secs
+        {
+            desc.deleting_since = Some(deleting_since(conn, due_in).await?);
+        }
         desc.vector_indexes = vector_index_descriptions(
             &self.region,
             account_id,
@@ -416,4 +422,21 @@ impl PostgresEngine {
             },
         ))
     }
+}
+
+/// When a `DELETING` row whose removal is due `due_in` seconds from now was
+/// marked: `DeleteTable` sets the removal `control_plane_delay_seconds` after
+/// the mark, or at the mark when the delay is under 1 s. shortcut: the delay
+/// is read now, so a change of the setting inside the window moves the mark;
+/// store the mark time if that ever matters.
+async fn deleting_since(conn: &mut sqlx::PgConnection, due_in: f64) -> Result<f64, StorageError> {
+    let delay_row: (f64,) = sqlx::query_as(
+        "SELECT COALESCE((SELECT value::FLOAT8 FROM settings WHERE key = 'control_plane_delay_seconds'), $1)",
+    )
+    .bind(crate::DEFAULT_CONTROL_PLANE_DELAY_SECONDS)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let schedule_secs = if delay_row.0 < 1.0 { 0.0 } else { delay_row.0 };
+    Ok(extenddb_core::types::epoch_seconds_now() + due_in - schedule_secs)
 }

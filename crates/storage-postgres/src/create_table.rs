@@ -842,6 +842,7 @@ impl PostgresEngine {
             // service reports no RestoreSummary member on it. See the field's
             // measured provenance on `TableDescription`.
             restore_summary: None,
+            deleting_since: None,
         })
     }
 }

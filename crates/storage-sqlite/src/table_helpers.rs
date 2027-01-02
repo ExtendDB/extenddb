@@ -137,6 +137,25 @@ pub(crate) fn parse_transition_at(
         .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))
 }
 
+/// When a `DELETING` row whose removal is due at `transition_at` was marked:
+/// `DeleteTable` sets the removal `control_plane_delay_seconds` after the
+/// mark. shortcut: the delay is read now, so a change of the setting inside
+/// the window moves the mark; store the mark time if that ever matters.
+async fn deleting_since(
+    conn: &mut sqlx::SqliteConnection,
+    transition_at: time::OffsetDateTime,
+) -> Result<f64, StorageError> {
+    let delay_secs: f64 = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM settings WHERE key = 'control_plane_delay_seconds'",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| StorageError::Internal(e.to_string()))?
+    .and_then(|v| v.parse::<f64>().ok())
+    .unwrap_or(crate::DEFAULT_CONTROL_PLANE_DELAY_SECONDS);
+    Ok((transition_at - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64() - delay_secs)
+}
+
 /// A GSI's stored `provisioned_throughput`. Written as a
 /// `ProvisionedThroughputDescription`; earlier builds stored the request's
 /// `ProvisionedThroughput` (no `NumberOfDecreasesToday`) for a GSI added by
@@ -220,9 +239,15 @@ impl SqliteEngine {
 
         let table_name_owned = row.table_name.clone();
         let table_id = row.table_id.clone();
+        let transition_at = parse_transition_at(row.status_transition_at.as_deref())?;
         let mut desc = self.build_table_description_from_row(account_id, row, index_rows)?;
         desc.restore_summary =
             Self::restore_summary_on(conn, &table_id, &desc.table_status).await?;
+        if desc.table_status == TableStatus::Deleting
+            && let Some(at) = transition_at
+        {
+            desc.deleting_since = Some(deleting_since(conn, at).await?);
+        }
         let catalog_rows = vector_rows
             .into_iter()
             .map(VectorIndexRow::into_catalog_row)

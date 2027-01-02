@@ -554,11 +554,11 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
     remove_row(&engine, &account.account_id).await;
 }
 
-/// UpdateTimeToLive during the window writes the catalog row, the way the
-/// service runs its ordinary TTL rules there (measured 2026-10-25), and leaves
-/// the status alone. A CREATING table keeps `TableNotActive`, ExtendDB's
-/// current answer: the service answers `ResourceNotFoundException` for a
-/// CREATING table (measured 2026-11-20). The enable reports ENABLING, as on an
+/// The storage TTL write during the window lands on the catalog row and leaves
+/// the status alone. The engine handler refuses a change on a DELETING table
+/// first; this write serves a mark that lands after that check. A CREATING
+/// table keeps `TableNotActive`; the engine turns it into the service's answer
+/// for the table's age and kind (#1455). The enable reports ENABLING, as on an
 /// ACTIVE table before its backfill runs. The enable is undone before the row
 /// is removed so the account keyspace's TTL entries do not outlive the test.
 #[tokio::test]

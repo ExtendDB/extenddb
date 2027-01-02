@@ -63,10 +63,12 @@ impl Fixture {
     }
 }
 
-/// UpdateTimeToLive during the window writes the catalog document, the way the
-/// service runs its ordinary TTL rules there (measured 2026-10-25). A CREATING
-/// table keeps `TableNotActive`; the engine turns it into the service's
-/// answer for the table's age and kind (#1455).
+/// The storage TTL write during the window lands on the catalog document. The
+/// engine handler serves a change in the first moments of the window and
+/// refuses it after; this write serves both that change and a mark that lands
+/// after the handler's check. A CREATING table keeps `TableNotActive`; the
+/// engine turns it into the service's answer for the table's age and kind
+/// (#1455).
 #[tokio::test]
 async fn update_ttl_during_the_window_is_served() {
     let Some(f) = Fixture::new().await else {
@@ -184,9 +186,11 @@ async fn a_ttl_index_build_refuses_a_deleting_document_only() {
 /// answers after `DeleteTable` returns (measured 2026-10-25), for the stream
 /// ARN its answers in the window (measured 2026-10-26), and for a stream label
 /// that names no stream its `ResourceNotFoundException` (measured 2026-11-20).
-/// The `DescribeTimeToLive` rows for `DELETING` and `CREATING` match it too.
-/// The enable runs after the data collection is dropped, as the delete call
-/// drops it before it removes the document, and leaves no collection behind.
+/// The `DescribeTimeToLive` rows for `DELETING` and `CREATING` match it too,
+/// and so does the `UpdateTimeToLive` refusal (measured 2026-12-28). The
+/// enable is sent after the data collection is dropped, as the delete call
+/// drops it before it removes the document; it is refused before any storage
+/// call, so no catalog write lands and no collection is created again.
 #[tokio::test]
 async fn engine_tag_and_ttl_handlers_during_the_window() {
     let Some(f) = Fixture::new().await else {
@@ -305,11 +309,13 @@ async fn engine_tag_and_ttl_handlers_during_the_window() {
                "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}}),
         &ctx,
     )
-    .await
-    .expect("UpdateTimeToLive is served");
-    assert_eq!(
-        updated["TimeToLiveSpecification"],
-        json!({"Enabled": true, "AttributeName": "ttl"})
+    .await;
+    let ttl_in_use = format!(
+        "Attempt to change a resource which is still in use: Table {TABLE} is being deleted"
+    );
+    assert!(
+        matches!(&updated, Err(DynamoDbError::ResourceInUseException(m)) if *m == ttl_in_use),
+        "UpdateTimeToLive: {updated:?}"
     );
     let collections = f.data_collections().await;
     assert!(
@@ -321,11 +327,7 @@ async fn engine_tag_and_ttl_handlers_during_the_window() {
         .describe_ttl(ACCOUNT, TABLE)
         .await
         .expect("the TTL description");
-    assert_eq!(
-        ttl.attribute_name.as_deref(),
-        Some("ttl"),
-        "the catalog write landed"
-    );
+    assert_eq!(ttl.attribute_name, None, "no catalog write");
     assert_eq!(f.status().await.as_deref(), Some("DELETING"));
 
     f.set_status("CREATING").await;

@@ -329,6 +329,7 @@ impl CassandraEngine {
             vector_indexes: None,
             warm_throughput: None,
             warm_throughput_record,
+            deleting_since: None,
         })
     }
 }

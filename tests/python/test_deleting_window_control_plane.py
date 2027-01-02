@@ -25,9 +25,14 @@ returns; after that the service answers all three with
 2026-11-20, five runs), and the stream ARN stays served. The tests assert the
 first answer after ``DeleteTable``. ``DescribeTimeToLive`` answers
 ``ValidationException`` ``Cannot describe time to live while table is in
-DELETING state: Current table state is DELETING``, and ``UpdateTimeToLive`` is
-served and answers with the specification it wrote (both measured
-2026-10-25).
+DELETING state: Current table state is DELETING`` (measured 2026-10-25).
+``UpdateTimeToLive`` runs its TTL state checks. It serves a change sent right
+after ``DeleteTable`` returns (measured 2026-12-31, six tables) and refuses one
+later with ``ResourceInUseException`` ``Attempt to change a resource which is
+still in use: Table <name> is being deleted``. The first refusal came between
+0.76 and 2.44 s and the windows lasted 3.9 s or more (measured 2026-12-28 and
+2026-12-29), so the refusal test waits 3.0 s on both targets and sends the
+change first.
 
 Against the service these tests run on its natural window. Against ExtendDB on
 PostgreSQL the window is held open the way a slow reader would hold it: an
@@ -425,6 +430,11 @@ WINDOW_ROWS = [
                 {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
                 {"TimeToLiveSpecification": _TTL_ON},
             ),
+            (
+                "update_time_to_live",
+                {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
+                ("ValidationException", "TimeToLive is already enabled"),
+            ),
             ("describe_time_to_live", {"TableName": "{name}"}, _DESCRIBE_TTL_REFUSED),
         ],
         id="update-ttl",
@@ -488,8 +498,8 @@ def _run_step(dynamodb_client, step, values: dict) -> None:
 
 class TestDeletingWindowTimeToLiveAndStreamTags:
     """``DescribeTimeToLive`` is refused during the window and
-    ``UpdateTimeToLive`` runs its ordinary rules. The table's stream ARN is a
-    resource of its own: both tag writes and the read are served on it, where
+    ``UpdateTimeToLive`` serves a change at once and refuses one later. The
+    table's stream ARN is a resource of its own: both tag writes and the read are served on it, where
     the table ARN refuses the writes (``TestDeletingWindowControlPlane``). A
     stream ARN whose label names no stream is ``ResourceNotFoundException``.
     ``DescribeTimeToLive`` on a ``CREATING`` table is refused with the same
@@ -513,6 +523,45 @@ class TestDeletingWindowTimeToLiveAndStreamTags:
             _delete_table_after_tag_write(dynamodb_client, name)
             deleted = True
             for step in after:
+                _run_step(dynamodb_client, step, values)
+        finally:
+            if lock is not None:
+                lock.release()
+            if not deleted:
+                _delete_table_after_tag_write(dynamodb_client, name)
+        wait_for_deleted(dynamodb_client, name, timeout=120.0)
+
+    def test_update_ttl_in_the_window(self, dynamodb_client, is_extenddb):
+        """3.0 s into the window a change is refused and the state check still
+        answers."""
+        name = unique_name("del-window")
+        lock = _open_window(dynamodb_client, is_extenddb, name, stream=False)
+        deleted = False
+        try:
+            _delete_table_after_tag_write(dynamodb_client, name)
+            deleted = True
+            time.sleep(3.0)
+            values = {"name": name}
+            for step in [
+                (
+                    "update_time_to_live",
+                    {"TableName": "{name}", "TimeToLiveSpecification": _TTL_ON},
+                    (
+                        "ResourceInUseException",
+                        "Attempt to change a resource which is still in use: "
+                        "Table {name} is being deleted",
+                    ),
+                ),
+                (
+                    "update_time_to_live",
+                    {
+                        "TableName": "{name}",
+                        "TimeToLiveSpecification": {"Enabled": False, "AttributeName": "ttl"},
+                    },
+                    ("ValidationException", "TimeToLive is already disabled"),
+                ),
+                ("describe_time_to_live", {"TableName": "{name}"}, _DESCRIBE_TTL_REFUSED),
+            ]:
                 _run_step(dynamodb_client, step, values)
         finally:
             if lock is not None:

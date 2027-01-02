@@ -23,8 +23,7 @@ use crate::serialize_output;
 /// `ACTIVE` or `UPDATING`. Measured: `DELETING` on 2026-10-25 on three tables,
 /// the refusal coming back before and after an `UpdateTimeToLive` inside the
 /// same window; `CREATING` and `UPDATING` on 2026-10-26, five calls each.
-/// `UpdateTimeToLive` has no equivalent refusal, so the gate is on this path
-/// only.
+/// `UpdateTimeToLive` has its own refusal, see [`deleting_for`].
 fn check_describe_status(status: TableStatus) -> Result<(), DynamoDbError> {
     let state = match status {
         TableStatus::Creating => "CREATING",
@@ -118,6 +117,59 @@ fn check_ttl_transition(
     }
 }
 
+/// How long a `DELETING` table serves a TTL change: the service served an
+/// enable sent 0.1, 0.5 and 1.0 s after `DeleteTable` returned, two tables
+/// each (measured 2026-12-31), and refused one from 0.76 to 2.44 s in other
+/// windows (measured 2026-12-28 and 2026-12-29). shortcut: the service's
+/// cutoff varies from window to window; this is the one value both runs of
+/// every measured time agree on.
+const DELETING_SERVED_SECONDS: f64 = 1.0;
+
+/// How long `table_name` has been `DELETING`, for
+/// [`handle_update_time_to_live`], or `None` when it is not `DELETING`.
+///
+/// In the window the service runs the TTL state checks first: a second enable
+/// answers `TimeToLive is already enabled`, a request naming another attribute
+/// of an enabled table answers that check's text, and a disable of a disabled
+/// table answers `TimeToLive is already disabled`. A request that would change
+/// the TTL is served for the first moments of the window and answers
+/// `ResourceInUseException` after (measured 2026-12-28, six windows of 4.3 to
+/// 9.9 s; see [`DELETING_SERVED_SECONDS`]). A backend that does not record
+/// when the window began (Cassandra, whose only `DELETING` row is a restore
+/// target being removed) reports it as begun long ago. A failed status read
+/// answers `None`, so the request goes on and the read after the write
+/// decides the index work, as before; a missing table is left to the TTL read
+/// below, which refuses it.
+async fn deleting_for(table_name: &str, ctx: &OperationContext) -> Option<f64> {
+    match crate::table_lifecycle::read_table_description(table_name, ctx).await {
+        Ok(desc) if desc.table_status == TableStatus::Deleting => Some(
+            desc.deleting_since
+                .map_or(f64::INFINITY, |at| epoch_seconds_now() - at),
+        ),
+        Ok(_) | Err(StorageError::TableNotFound(_)) => None,
+        Err(e) => {
+            tracing::warn!("TTL status read failed for {table_name}, the write goes on: {e}");
+            None
+        }
+    }
+}
+
+/// The TTL description the state checks see on a `DELETING` table. The
+/// service reports `ENABLED` and `DISABLED` at once after a change (measured
+/// 2026-12-28), so it has no `ENABLING` or `DISABLING` state in the window to
+/// answer for. ExtendDB can hold one there: an enable served in the window,
+/// or one whose write lands after `DeleteTable` marked the row, builds no
+/// index, so PostgreSQL reads `ENABLING` until the table is gone (Cassandra
+/// too, for a restore target being removed). Such a row is checked as the
+/// state it moves to.
+fn settled(mut current: TimeToLiveDescription) -> TimeToLiveDescription {
+    current.time_to_live_status = match current.time_to_live_status {
+        TimeToLiveStatus::Enabling | TimeToLiveStatus::Enabled => TimeToLiveStatus::Enabled,
+        TimeToLiveStatus::Disabling | TimeToLiveStatus::Disabled => TimeToLiveStatus::Disabled,
+    };
+    current
+}
+
 /// Handle `UpdateTimeToLive`: enable or disable TTL on a table attribute.
 ///
 /// When enabling, kicks off creation of a `PostgreSQL` expression index on the
@@ -129,6 +181,8 @@ fn check_ttl_transition(
 /// Returns `ValidationException` if the attribute name is empty, if TTL is
 /// already in the requested state (idempotency check), or if TTL is enabled
 /// on an attribute other than the one the request names.
+/// Returns `ResourceInUseException` if the table has been `DELETING` for
+/// [`DELETING_SERVED_SECONDS`] or longer and the request passed those checks.
 /// Returns `ResourceNotFoundException` if the table does not exist or is
 /// `CREATING` and less than 2 s old, and `ResourceInUseException` on an older
 /// `CREATING` table or a restore target (see [`refusal_for_status`]).
@@ -143,14 +197,26 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    let current = ctx
+    let deleting_for = deleting_for(&input.table_name, ctx).await;
+    let mut current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
         .await
         .map_err(storage_to_dynamo)?;
+    if deleting_for.is_some() {
+        current = settled(current);
+    }
 
     if let Err(refusal) = check_ttl_transition(&current, &input.time_to_live_specification) {
         return Err(refusal_by_status(&input.table_name, ctx, refusal, false).await);
+    }
+    if deleting_for.is_some_and(|secs| secs >= DELETING_SERVED_SECONDS) {
+        return Err(DynamoDbError::ResourceInUseException(
+            extenddb_core::error::error_message(
+                extenddb_core::error::ErrorMessageKey::TtlTableBeingDeleted,
+                &[&input.table_name],
+            ),
+        ));
     }
 
     // Resolve the old attribute before committing the disable. If the catalog
@@ -183,8 +249,8 @@ pub async fn handle_update_time_to_live(
     }
 
     // The status decides whether the index work below runs at all. It is read
-    // after the write, so a delete that marked the row at any point before
-    // this read is seen here. A mark that lands after this read and before the
+    // again after the write, so a delete that marked the row after the check
+    // above and before this read is seen here. A mark that lands after this read and before the
     // index statements is not: that work then runs on a DELETING table. A
     // missing row means the delete finished after the write and removed the
     // row the write landed on, so there is no index left to change. A failed
@@ -536,6 +602,26 @@ mod tests {
             });
             let want = want.map(|(class, text)| (class, text.to_owned()));
             assert_eq!(got, want, "{read:?} write {write}");
+        }
+    }
+
+    /// On a `DELETING` table each TTL state is checked as the steady state it
+    /// moves to, and the attribute name is kept.
+    #[test]
+    fn a_deleting_table_checks_the_settled_ttl_state() {
+        use TimeToLiveStatus::{Disabled, Disabling, Enabled, Enabling};
+        for (status, want) in [
+            (Enabling, Enabled),
+            (Enabled, Enabled),
+            (Disabling, Disabled),
+            (Disabled, Disabled),
+        ] {
+            let got = settled(TimeToLiveDescription {
+                time_to_live_status: status,
+                attribute_name: Some("ttl".to_owned()),
+            });
+            assert_eq!(got.time_to_live_status, want, "{status:?}");
+            assert_eq!(got.attribute_name.as_deref(), Some("ttl"), "{status:?}");
         }
     }
 

@@ -1075,6 +1075,11 @@ pub struct TableDescription {
     /// wire member; see [`super::WarmThroughputRecord`]. Nothing acts on it.
     #[serde(skip)]
     pub warm_throughput_record: Option<super::WarmThroughputRecord>,
+    /// When `DeleteTable` marked the table `DELETING`, in seconds since the
+    /// epoch, for `UpdateTimeToLive`. Not a wire member. `None` on a table
+    /// that is not `DELETING` and where the backend does not record it.
+    #[serde(skip)]
+    pub deleting_since: Option<f64>,
 }
 
 /// Details of a restore reported on the restored table's description.
