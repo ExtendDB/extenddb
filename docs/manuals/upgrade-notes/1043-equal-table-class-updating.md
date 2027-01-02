@@ -1,0 +1,5 @@
+### UpdateTable answers UPDATING to a TableClass equal to the class in force
+
+**What changed** (#1043). An `UpdateTable` whose `TableClass` is the class in force now answers `TableStatus` `UPDATING`. Amazon DynamoDB gives this answer to `TableClass` `STANDARD` on a table created with no `TableClass` (measured 2026-12-16 and 2027-01-02). Its answer for another class in force is not measured. On a table created with no `TableClass`, the class in force is `STANDARD`. The request opens no `UPDATING` window. A `DescribeTable` sent right after reports `ACTIVE`. ExtendDB, like DynamoDB, serves a second such request sent at once. Earlier releases answered `ACTIVE`. The answer is `UPDATING` at every `control_plane_delay_seconds`, 0 included. Such a request sent while another change applies answers `ACTIVE`, as before.
+
+**Who is affected.** A client that reads `TableStatus` in the `UpdateTable` answer, for example to wait until the table is `ACTIVE` again. Its first `DescribeTable` reports `ACTIVE`. No catalog migration and no configuration change is required.
