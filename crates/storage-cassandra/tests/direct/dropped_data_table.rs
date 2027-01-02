@@ -47,6 +47,8 @@ async fn requests_during_delete_table_never_answer_internal() {
     let live =
         TestTable::with_account_and_schema(&engine, &info.account_id, "KeptTable", None, false)
             .await;
+    // DeleteTable refuses a table that is still CREATING.
+    crate::backup_engine::activate_tables(&engine).await;
     let live_info = &live.key_info;
     let item: BTreeMap<_, _> = [
         ("id".to_owned(), AttributeValue::S("a".to_owned())),
