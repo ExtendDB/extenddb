@@ -2086,15 +2086,17 @@ mod write_lock_tests {
     /// lock the moment CreateBackup answers CREATING and holds it for three
     /// periods. The timer's first beat and the job's re-check before the
     /// manifest queue behind it; their bound starts once they hold the lock
-    /// (`heartbeat_within`), so both confirm when the lock is released and
-    /// the backup ends AVAILABLE with its manifest in the store. With the
-    /// bound over the whole call the re-check, first in the lock's queue,
-    /// ends the job as a lost claim during the hold ("the heartbeat did not
-    /// return within 1 s"), before the test's check that the job waits on
-    /// the lock. After the release each `UPDATE` must still return within
-    /// one period on the wall clock, so an `UPDATE` slower than a period
-    /// there, as under a hold of the test process, also ends the job as a
-    /// lost claim; with a period of 300 ms a loaded host did that (#2931).
+    /// (`heartbeat_within`), so both confirm when the lock is released, the
+    /// row's `heartbeat_at` moves past the one read under the hold, and the
+    /// backup ends AVAILABLE with its manifest in the store. With the bound
+    /// over the whole call, the re-check or the timer's first beat,
+    /// whichever parked on the lock first, runs out of its bound during the
+    /// hold, and the job stops as a lost claim ("the heartbeat did not
+    /// return within 1 s") with the row left CREATING. After the release
+    /// each `UPDATE` must still return within one period on the wall clock,
+    /// so an `UPDATE` slower than a period there, as under a hold of the
+    /// test process, also ends the job as a lost claim; with a period of
+    /// 300 ms a loaded host did that (#2931).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_writer_holding_the_lock_past_two_periods_delays_the_beat_and_ends_no_job() {
         let period = Duration::from_secs(1);
@@ -2110,6 +2112,12 @@ mod write_lock_tests {
         // The writer: the lock taken as the row exists, held for three
         // periods, past the first beat's tick and its whole-call bound.
         let held = f.engine.write_lock.lock().await;
+        let at_the_hold = f
+            .engine
+            .read_backup_row(&arn)
+            .await
+            .expect("read the row")
+            .expect("the row exists");
         tokio::time::sleep(3 * period).await;
         assert_eq!(f.runtime.running_jobs(), 1, "the job waits on the lock");
         drop(held);
@@ -2129,10 +2137,10 @@ mod write_lock_tests {
             "the manifest is in the store"
         );
         assert!(
-            row.heartbeat_at > row.created_at,
-            "a beat landed after the insert ({} > {})",
+            row.heartbeat_at > at_the_hold.heartbeat_at,
+            "a beat landed once the lock was released ({} > {})",
             row.heartbeat_at,
-            row.created_at
+            at_the_hold.heartbeat_at
         );
         f.engine.pool.close().await;
     }
