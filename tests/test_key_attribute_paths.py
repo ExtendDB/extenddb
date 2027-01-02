@@ -957,6 +957,50 @@ ROWS = [
                  error(FILTER_KEY + "sk"), id="partiql-query-or-not-attribute-equal-to-sort-key"),
     pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' AND NOT note = lsi1sk"),
                  error(FILTER_KEY + "lsi1sk"), id="partiql-index-query-not-attribute-equal-to-index-key"),
+    # In a read by key, an OR that holds a NOT over a comparison or function
+    # of a key attribute gets the filter refusal of the key, also beside a
+    # key or a path into a key after another attribute, in either order
+    # (measured 2026-12-20).
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' "
+                            "AND (NOT note = sk.leaf OR NOT begins_with(sk, 'x'))"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-attribute-equal-to-sort-key-path-not-begins-with"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' "
+                            "AND (NOT begins_with(sk, 'x') OR NOT note = sk.leaf)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-begins-with-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT note = sk.leaf OR NOT sk = 'x')"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-attribute-equal-to-sort-key-path-not-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT sk = 'x' OR NOT note = sk.leaf)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-sort-key-not-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' "
+                            "AND (NOT note = lsi1sk.leaf OR NOT begins_with(lsi1sk, 'x'))"),
+                 error(FILTER_KEY + "lsi1sk"),
+                 id="partiql-index-query-or-not-attribute-equal-to-index-key-path-not-begins-with"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"gsi1\" WHERE lsi1sk = 'g' "
+                            "AND (NOT begins_with(lsi1sk, 'x') OR NOT note = lsi1sk.leaf)"),
+                 error(FILTER_KEY + "lsi1sk"),
+                 id="partiql-index-query-or-not-begins-with-not-attribute-equal-to-index-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT}.\"lsi1\" WHERE pk = 'key-paths' "
+                            "AND (NOT note = lsi1sk.leaf OR NOT begins_with(lsi1sk, 'x'))"),
+                 error(FILTER_KEY + "lsi1sk"),
+                 id="partiql-local-index-query-or-not-attribute-equal-to-index-key-path-not-begins-with"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' "
+                            "AND (note = sk.leaf OR NOT begins_with(sk, 'x'))"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-attribute-equal-to-sort-key-path-not-begins-with"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' "
+                            "AND (NOT begins_with(sk, 'x') OR note = sk.leaf)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-begins-with-attribute-equal-to-sort-key-path"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT note = sk OR NOT begins_with(sk, 'x'))"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-attribute-equal-to-sort-key-not-begins-with"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT begins_with(sk, 'x') OR NOT note = sk)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-begins-with-not-attribute-equal-to-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT sk = 'x' OR note = sk)"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-sort-key-attribute-equal-to-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (note = sk OR NOT sk = 'x')"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-attribute-equal-to-sort-key-not-sort-key"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (NOT begins_with(sk, 'x') OR note = 'a')"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-not-begins-with-attribute-equal-to-value"),
+    pytest.param(*statement(f"SELECT * FROM {QT} WHERE pk = 'key-paths' AND (note = 'a' OR NOT sk = 'x')"),
+                 error(FILTER_KEY + "sk"), id="partiql-query-or-attribute-equal-to-value-not-sort-key"),
     # The other refusals of a WHERE with such a comparison: an ORDER BY term,
     # a scan, every disjunct refused, keys compared with paths into keys, and
     # a read of an index with a path into a key of the table.

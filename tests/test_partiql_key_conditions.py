@@ -669,7 +669,7 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         # Such an OR that reads a path into a key gets the refusal of the path.
         ("gtable.gix", "g = 1 AND (gs.x = 's1' OR a = gs)", SCALAR_KEY.format("gs")),
         # Such an OR that also holds another predicate on a key attribute, here
-        # one under a NOT, makes a scan, whose filter is checked first.
+        # one under a NOT, gets the operand type refusal of its begins_with first.
         ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
         # Measured 2026-12-12 and 2026-12-18. A call refused for an operand
         # type comes ahead of a key attribute in the filter.

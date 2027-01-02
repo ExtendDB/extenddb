@@ -26,9 +26,10 @@
 //!   scan makes the whole statement one: nothing after it is examined.
 //! * The other comparisons of a key with a path (`sk = a`), a key compared
 //!   with a function of an attribute (`sk <> size(a)`), a path into a key
-//!   attribute (`sk.x`), and a NOT over an AND or an OR that names a key
-//!   attribute, are not predicates on the key: they stay in the disjunct's
-//!   filter, which a keyed read refuses.
+//!   attribute (`sk.x`), a NOT over an AND or an OR that names a key
+//!   attribute, and an OR that holds a NOT over a comparison, BETWEEN, IN or
+//!   function of a key attribute, are not predicates on the key: they stay
+//!   in the disjunct's filter, which a keyed read refuses.
 //! * A key condition (an equality of the partition key with a value, a key
 //!   condition on the sort key, or an AND of them) compared with a boolean
 //!   literal is read by that key condition, and the literal alone decides:

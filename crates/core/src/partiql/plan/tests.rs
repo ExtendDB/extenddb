@@ -419,8 +419,9 @@ fn disjuncts_are_read_in_order_until_the_first_scan() {
         ),
         ("pk = 'a' AND (b = c OR sk <> a)", vec!["a +1"], false),
         ("pk = 'a' AND (b = c OR pk < a)", vec!["a +1"], false),
-        // An OR that also tests a key attribute under a NOT is a scan.
-        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec![], false),
+        // An OR that also tests a key attribute under a NOT stays in the
+        // filter of the read by key.
+        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec!["a +1"], true),
         // An OR with no key attribute on either side is one condition.
         ("pk = 'a' AND (x = 1 OR y = 2)", vec!["a +1"], true),
     ] {
@@ -501,6 +502,13 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         // after another attribute, as without it.
         ("pk = 'a' AND NOT a = sk", path("sk")),
         ("pk = 'a' AND NOT a = sk.x", path("sk")),
+        // An OR with a NOT over a comparison or function of a key attribute
+        // names the key, also beside a path into it after another attribute.
+        (
+            "pk = 'a' AND (NOT begins_with(sk, 'x') OR a = 1)",
+            path("sk"),
+        ),
+        ("pk = 'a' AND (NOT a = sk.x OR NOT sk = 'x')", path("sk")),
         // Under a NOT over an AND or an OR, a path into a key attribute
         // gets the filter refusal.
         ("pk = 'a' AND NOT (a = 1 AND sk.x = 1)", path("sk")),

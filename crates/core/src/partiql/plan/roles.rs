@@ -148,25 +148,25 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         // of a path into a key when the OR reads one (measured 2026-12-12:
         // beside `pk = 'p'`, `(a = b OR samesk = sk)` names sk and `(a = b OR
         // samepk = pk)` names pk; `gk = 'g' AND (gs.x = 's1' OR samegs = gs)`
-        // on an index gets the refusal of a path into gs). An OR that also
-        // holds a `Role::OnKey` condition is read as before, and its disjunct
-        // is a scan. `split` keeps such an OR whole only when that condition
-        // is under a NOT: any other predicate on a key attribute splits it
-        // (measured 2026-12-12: `pk = 'p' AND (NOT begins_with(sk, 1) OR
-        // samesk = sk)` gets the operand type refusal of begins_with, and `pk
-        // = 'p' AND (samesk = sk OR pk < samesk)` returns p/r1 and p/r2). An
-        // OR compared with true or false still reaches this arm whole, through
+        // on an index gets the refusal of a path into gs). An OR that holds a
+        // `Role::OnKey` condition stays in the filter too, and its refusal
+        // names the key, also when the OR holds a key path after another
+        // attribute (measured 2026-12-20 beside `pk = 'key-paths'`: `(NOT
+        // begins_with(sk, 'x') OR note = 'a')`, `(NOT sk = 'x' OR note = sk)`
+        // and `(NOT note = sk.leaf OR NOT begins_with(sk, 'x'))` name sk in
+        // the filter refusal, in either order). `split` keeps such an OR whole
+        // only when that condition is under a NOT: any other predicate on a
+        // key attribute splits it (measured 2026-12-12: `pk = 'p' AND (samesk
+        // = sk OR pk < samesk)` returns p/r1 and p/r2). An OR compared with
+        // true or false still reaches this arm whole, through
         // `first_path_into_key`, which asks the role of the comparison as one
         // condition. Such an OR that holds `sk <> a`, `a = sk` and `sk.x = 1`
         // gets the refusal of a path into sk here, where DynamoDB names sk in
         // the filter (measured 2026-12-13: `pk = 'p' AND (sk <> a OR sk.x = 1
         // OR a = sk) = true`).
-        WhereExpr::Or(..) => match named_key(expr, keys) {
-            Some(key) if kept_whole(expr, keys) => {
-                path_into_key(expr, keys).map_or(Role::KeyAndPath(key), Role::IntoKey)
-            }
-            _ => other_role(expr, keys),
-        },
+        WhereExpr::Or(..) => named_key(expr, keys)
+            .and_then(|key| kept_whole(expr, key, keys))
+            .unwrap_or_else(|| other_role(expr, keys)),
         other => other_role(other, keys),
     }
 }
@@ -196,18 +196,22 @@ pub(super) fn first_role<'a, T>(
     None
 }
 
-/// Whether an OR holds, through AND and OR, a condition with a key attribute
-/// after another attribute (`Role::PathAndKey`) and no `Role::OnKey`
-/// condition. One walk asks each condition its role once: an OR nested
-/// in it as `(...) = true` is asked again at each level, and two walks would
-/// double the cost with each level.
-fn kept_whole(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+/// The role of an OR that names `key`, when it holds, through AND and OR, a
+/// `Role::OnKey` condition or a condition with a key attribute after another
+/// attribute (`Role::PathAndKey`): `Role::KeyAndPath(key)`, or with no
+/// `Role::OnKey` condition `Role::IntoKey` when the OR reads a path into a
+/// key. One walk asks each condition its role once: an OR nested in it as
+/// `(...) = true` is asked again at each level, and two walks would double
+/// the cost with each level.
+fn kept_whole<'a>(expr: &'a WhereExpr, key: &'a str, keys: KeyNames<'_>) -> Option<Role<'a>> {
     let mut path_and_key = false;
-    let on_key = first_role(expr, keys, |role| {
+    first_role(expr, keys, |role| {
         path_and_key |= matches!(role, Role::PathAndKey(_));
-        matches!(role, Role::OnKey).then_some(())
-    });
-    path_and_key && on_key.is_none()
+        matches!(role, Role::OnKey).then_some(Role::KeyAndPath(key))
+    })
+    .or_else(|| {
+        path_and_key.then(|| path_into_key(expr, keys).map_or(Role::KeyAndPath(key), Role::IntoKey))
+    })
 }
 
 /// Whether a condition is a key condition, or an AND of key conditions: an
