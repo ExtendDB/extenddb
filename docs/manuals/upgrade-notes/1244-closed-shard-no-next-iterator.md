@@ -1,5 +1,0 @@
-### GetRecords on a closed shard read to its end leaves NextShardIterator out
-
-**What changed** (#1244). `GetRecords` on a shard of a disabled stream always sent `NextShardIterator`, so a consumer that ends a shard on a missing `NextShardIterator` kept polling it. On PostgreSQL and SQLite, a page that reaches the last record of a closed shard now has no `NextShardIterator` when `Limit` is 100 or more or absent. DynamoDB answers the same at `Limit` 100, 200, 999 and 1000 and with no `Limit` (measured in us-east-1 on 2026-12-24 and 2026-12-26). A page that holds `Limit` records keeps it, and so does every page of an open shard. Below `Limit` 100 DynamoDB sometimes ends the shard the same way and sometimes keeps `NextShardIterator` on empty pages and on short pages with records, by no rule of `Limit` alone. ExtendDB keeps it on every page there, as before (#2875). MongoDB and Cassandra keep it on every page of a closed shard.
-
-**Who is affected.** A stream consumer that polls a closed shard on PostgreSQL or SQLite. It now ends the shard on the missing member when it reads at `Limit` 100 or more. No catalog migration or configuration change is required.

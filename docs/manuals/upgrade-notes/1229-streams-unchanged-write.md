@@ -1,5 +1,0 @@
-### A write that leaves the item as it was records no stream event
-
-**What changed** (#1229, #1735). A write whose item after the write equals the item before it now writes no stream record, as Amazon DynamoDB does (measured 2026-12-28 and 2026-12-29). This holds for PutItem, UpdateItem, BatchWriteItem, TransactWriteItems, ExecuteStatement, BatchExecuteStatement and ExecuteTransaction, in every stream view type and on every backend. Numbers compare by value, so `1.0` over `1` is no change. A string set or a map in another order is no change. A list in another order, or a value of another type, still records a `MODIFY`. In a transaction, only the items that changed record. Before this change, ExtendDB wrote a `MODIFY` record for each such write.
-
-**Who is affected.** Stream consumers, such as Lambda triggers and Kinesis adapters, that acted on the `MODIFY` of an unchanged write no longer receive it. Tests that expect such a record. No catalog migration or configuration change is required.

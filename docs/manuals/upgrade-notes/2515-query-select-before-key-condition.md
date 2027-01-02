@@ -1,5 +1,0 @@
-### Query reports a Select fault ahead of a key condition fault
-
-**What changed** (#2515, #712). `Query` checks `Select` against `ProjectionExpression` and the index name before it checks the key condition, as Amazon DynamoDB does (measured 2026-12-18 and 2026-12-23). A request with both faults now gets the `Select` text, such as `1 validation error detected: Cannot specify the ProjectionExpression when choosing to get only the Count`. Before this change, ExtendDB sent the key condition text for it: a missing key schema element, a missing HASH equality, a wrong-typed key value, a clause outside the key schema, or a RANGE shape fault on a key schema with several RANGE attributes. On a vector index, the `Select` text now comes ahead of `Query operation not supported on this index type.` An empty legacy `KeyConditions` now gets `Conditions must be at least length 1`, on a table and on every index type. Before this change, ExtendDB sent `Query condition missed key schema element: <HASH attribute>` for it.
-
-**Who is affected.** Clients and tests that expect the earlier texts from `Query`. No catalog migration or configuration change is required.

@@ -154,7 +154,7 @@ migration_ids! {
 /// each backend pins their checksums, kinds and convergent flags, and
 /// `forget` refuses them. Each release PR raises it to the last id
 /// (CONTRIBUTING.md, "Adding a catalog migration", step 7).
-pub const RELEASED_THROUGH: u32 = 15;
+pub const RELEASED_THROUGH: u32 = 17;
 
 impl MigrationId {
     /// The highest id this binary carries.

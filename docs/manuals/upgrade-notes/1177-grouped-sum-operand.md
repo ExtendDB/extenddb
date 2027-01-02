@@ -1,5 +1,0 @@
-### UpdateExpression refuses a sum in parentheses as an operand of a sum
-
-**What changed** (#1177). `UpdateItem` and `TransactWriteItems` refuse an `UpdateExpression` whose `+` or `-` has an operand that is a sum in parentheses, such as `SET a = s + (z + :v)` or `SET a = (z + :v) + s`. The answer is the syntax error that Amazon DynamoDB sends, at the `+` or `-` it names (measured 2026-12-25). Parentheses around one operand, such as `SET a = (n) + :v`, and around a whole SET value, such as `SET a = (n - :v)`, are still accepted. Before this change, ExtendDB ran the sum or answered another refusal. Nested groups such as `SET qty = (qty + (qty + :v))` now answer the syntax error at any depth, as on the service, instead of the nesting depth refusal past 150 levels. A PartiQL `UPDATE` with such a sum, such as `SET a = (n + 1) + 1`, still runs, as on the service.
-
-**Who is affected.** Clients that send a sum in parentheses as an operand of `+` or `-` in an `UpdateExpression`. No catalog migration or configuration change is required.

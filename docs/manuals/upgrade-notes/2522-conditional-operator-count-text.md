@@ -1,5 +1,0 @@
-### PutItem, UpdateItem and DeleteItem send the ConditionalOperator count refusals with the prefix
-
-**What changed** (#2522, #1881). `PutItem`, `UpdateItem` and `DeleteItem` send `ConditionalOperator can only be used when Filter or Expected has two or more elements` and `ConditionalOperator cannot be used without Filter or Expected` with the prefix `1 validation error detected: `, as Amazon DynamoDB does (measured 2026-12-19). A `ConditionalOperator` outside `[AND, OR]`, such as `XOR`, beside one `Expected` entry or none now gets the count refusal. Before this change, ExtendDB sent `1 validation error detected: Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member must satisfy enum value set: [AND, OR]` for it, and sent the count refusals without the prefix. Beside two or more entries, such a value still gets the value set refusal. `Query` and `Scan` send the count refusals without the prefix, as before and as DynamoDB does.
-
-**Who is affected.** Clients and tests that expect the earlier texts from these three writes. No catalog migration or configuration change is required.

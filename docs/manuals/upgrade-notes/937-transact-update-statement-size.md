@@ -1,5 +1,0 @@
-### A transacted Update over the statement size limit is refused with a top-level ValidationException
-
-**What changed.** Issue #937, PR #2680. `TransactWriteItems` now sizes each `Update` by its statement. A statement over 409,600 bytes is refused with a top-level `ValidationException`, `Item size to update has exceeded the maximum allowed size`. The check comes after the item's own key schema fault and any earlier item's key fault, and ahead of every condition, the duplicate check and every later item. Before, such an `Update` ran, or was cancelled with a `ValidationError` reason, depending on the backend. A PartiQL `UPDATE` in `ExecuteTransaction` is unchanged and is sized by its finished item. DynamoDB gives the same answer (measured 2026-12-10, 2026-12-12 and 2026-12-23).
-
-**Who is affected.** A client that sends a transacted `Update` with a statement over 409,600 bytes, or that matches on the cancellation reason such a request got before. Other requests get the same answer as before. No catalog migration or configuration change is required.
