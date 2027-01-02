@@ -74,3 +74,93 @@ fn exists_outside_a_transaction_is_refused_ahead_of_its_other_faults() {
         }
     });
 }
+
+/// An `ExecuteTransaction` `EXISTS` member whose further condition names no
+/// attribute runs as the service runs it (measured 2026-12-28 on a pk(S)/sk(S)
+/// table, each shape twice): `size('hello') = 5`, `size(?) = 5` with the S
+/// parameter `hello` and `begins_with('hello', 'h')` hold, also on a key
+/// that holds no item, and the other member is written; beside `a = 1` on
+/// an item where a is 1 the condition holds, and beside `a = 2` it fails, so
+/// a member that names an attribute still carries its names; `size('hello') = 4`
+/// cancels the transaction with `ConditionalCheckFailed` at the check and
+/// `None` at the other member, which is not written.
+#[tokio::test]
+async fn an_exists_condition_without_an_attribute_path_runs() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let mut ctx = crate::test_context::catalog_context(&dir).await;
+    ctx.item_authorizer = Some(super::test_context::Fixed::allowing());
+    let table = json!({
+        "TableName": "lit",
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    });
+    let _ = crate::dispatch("CreateTable", table, &ctx, "")
+        .await
+        .expect("table");
+    for sk in ["b", "d"] {
+        let item = json!({"pk": {"S": "w"}, "sk": {"S": sk}, "a": {"N": "1"}});
+        let put = json!({"TableName": "lit", "Item": item});
+        let _ = crate::dispatch("PutItem", put, &ctx, "")
+            .await
+            .expect("put");
+    }
+    let hello = json!([{ "S": "hello" }]);
+    // (sk of the check, condition, parameters, holds)
+    let rows = [
+        ("b", "size('hello') = 5", None, true),
+        ("b", "size(?) = 5", Some(&hello), true),
+        ("b", "begins_with('hello', 'h')", None, true),
+        ("zz", "size('hello') = 5", None, true),
+        ("b", "size('hello') = 4", None, false),
+        ("b", "size('hello') = 5 AND a = 1", None, true),
+        ("b", "size('hello') = 5 AND a = 2", None, false),
+    ];
+    for (n, (sk, condition, parameters, holds)) in rows.into_iter().enumerate() {
+        let mut check = json!({
+            "Statement": format!(
+                "EXISTS(SELECT * FROM \"lit\" WHERE pk = 'w' AND sk = '{sk}' AND {condition})"
+            ),
+        });
+        if let Some(parameters) = parameters {
+            check["Parameters"] = parameters.clone();
+        }
+        let update = json!({
+            "Statement": format!("UPDATE \"lit\" SET c = {n} WHERE pk = 'w' AND sk = 'd'"),
+        });
+        let body = json!({ "TransactStatements": [check, update] });
+        let answer = crate::dispatch("ExecuteTransaction", body, &ctx, "")
+            .await
+            .map(|answer| answer.body);
+        let get = json!({"TableName": "lit", "Key": {"pk": {"S": "w"}, "sk": {"S": "d"}}});
+        let stored = crate::dispatch("GetItem", get, &ctx, "")
+            .await
+            .expect("get")
+            .body["Item"]["c"]["N"]
+            .clone();
+        if holds {
+            assert!(answer.is_ok(), "{condition} on {sk}: {answer:?}");
+            assert_eq!(stored, json!(n.to_string()), "{condition} on {sk}");
+        } else {
+            let Err(DynamoDbError::TransactionCanceledException {
+                cancellation_reasons,
+                ..
+            }) = answer
+            else {
+                panic!("{condition} on {sk}: {answer:?}");
+            };
+            let codes: Vec<&str> = cancellation_reasons
+                .iter()
+                .map(|r| r.code.as_str())
+                .collect();
+            assert_eq!(codes, ["ConditionalCheckFailed", "None"], "{condition}");
+            assert_ne!(stored, json!(n.to_string()), "{condition}");
+        }
+    }
+}

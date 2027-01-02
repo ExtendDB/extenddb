@@ -161,8 +161,13 @@ async fn exists_member(
         "TableName": parts.table,
         "Key": Value::Object(parts.key),
         "ConditionExpression": parts.condition,
-        "ExpressionAttributeNames": Value::Object(parts.names),
     });
+    // A condition with no attribute path, such as `size('hello') = 5`, has
+    // no names. The service runs the check (measured 2026-12-28), where an
+    // empty `ExpressionAttributeNames` is refused.
+    if !parts.names.is_empty() {
+        check["ExpressionAttributeNames"] = Value::Object(parts.names);
+    }
     if !parts.values.is_empty() {
         check["ExpressionAttributeValues"] = Value::Object(parts.values);
     }
