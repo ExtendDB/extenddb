@@ -257,15 +257,16 @@ fn parse_json<T: serde::de::DeserializeOwned>(s: &str, what: &str) -> Result<T, 
 }
 
 /// `SourceTableDetails.TableCreationDateTime` of a backup: the table's
-/// `CreationDateTime` as `DescribeTable` reported it at `CreateBackup`, which
-/// the definition records (`recorded`) and which `DynamoDB` keeps after the
-/// table is deleted. A backup whose definition does not record it, one taken by an
-/// earlier release, reports the time of the table's row (`table_row`) while
-/// the table exists, and the backup's own creation time once it is gone.
-fn source_table_creation(recorded: Option<f64>, table_row: Option<&str>, backup: f64) -> f64 {
+/// stored creation time at `CreateBackup`, which the definition records
+/// (`recorded`) and which `DynamoDB` keeps after the table is deleted,
+/// converted as `DescribeTable` converts it. A backup whose definition does
+/// not record it, one taken by an earlier release, reports the time of the
+/// table's row (`table_row`) while the table exists, and the backup's own
+/// creation time once it is gone.
+fn source_table_creation(recorded: Option<&str>, table_row: Option<&str>, backup: f64) -> f64 {
     recorded
-        .or_else(|| table_row.map(table_creation_epoch_seconds))
-        .unwrap_or(backup)
+        .or(table_row)
+        .map_or(backup, table_creation_epoch_seconds)
 }
 
 /// A secondary index of a restore target, as the copy needs it.
@@ -376,7 +377,7 @@ impl SqliteEngine {
                 .as_deref()
                 .map(|s| parse_json::<StreamSpecification>(s, "stream specification"))
                 .transpose()?,
-            table_creation_date_time: Some(table_creation_epoch_seconds(&created)),
+            table_creation_date_time: Some(created),
         })
     }
 
@@ -1120,7 +1121,7 @@ impl LegacyBackupReader for SqliteEngine {
                 String,
                 String,
                 String,
-                Option<f64>,
+                Option<String>,
                 Option<String>,
             )> = sqlx::query_as(
                 "SELECT b.backup_name, b.backup_status, b.table_id, b.table_name, \
@@ -1129,7 +1130,8 @@ impl LegacyBackupReader for SqliteEngine {
                    'arn:aws:dynamodb:' || ? || ':' || b.account_id || ':table/' || b.table_name), \
                  b.created_at, \
                  CASE WHEN json_valid(d.definition) \
-                   THEN CAST(json_extract(d.definition, '$.TableCreationDateTime') AS REAL) END, \
+                   AND json_type(d.definition, '$.TableCreationDateTime') = 'text' \
+                   THEN json_extract(d.definition, '$.TableCreationDateTime') END, \
                  t.creation_date_time \
                  FROM backups b LEFT JOIN tables t ON t.table_id = b.table_id \
                  LEFT JOIN backup_definitions d ON d.backup_arn = b.backup_arn \
@@ -1181,7 +1183,7 @@ impl LegacyBackupReader for SqliteEngine {
                     table_size_bytes: size,
                     billing_mode: Some(billing),
                     table_creation_date_time: source_table_creation(
-                        recorded,
+                        recorded.as_deref(),
                         table_created.as_deref(),
                         ts_to_epoch(&created),
                     ),
@@ -1448,7 +1450,9 @@ impl LegacyBackupReader for SqliteEngine {
             let created = ts_to_epoch(&created);
             // As DescribeBackup reports it.
             let table_creation_date_time = source_table_creation(
-                definition.as_ref().and_then(|d| d.table_creation_date_time),
+                definition
+                    .as_ref()
+                    .and_then(|d| d.table_creation_date_time.as_deref()),
                 table_created.as_deref(),
                 created,
             );
