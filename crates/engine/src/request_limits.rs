@@ -380,7 +380,11 @@ fn check_batch_get_tables(
         } else if keys == Some(0) {
             found.add("[]", &path, AT_LEAST_ONE);
         } else if let Some(n) = keys.filter(|&n| n > MAX_BATCH_GET_KEYS) {
-            found.add(&format!("[{}]", vec!["Key"; n].join(", ")), &path, &too_many);
+            found.add(
+                &format!("[{}]", vec!["Key"; n].join(", ")),
+                &path,
+                &too_many,
+            );
         }
     }
     found.into_result()

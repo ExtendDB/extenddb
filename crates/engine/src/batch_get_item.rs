@@ -371,8 +371,8 @@ pub(crate) async fn batch_get_item(
             // the read that reaches storage and the capacity it is charged.
             let strongly_consistent = ka.consistent_read == Some(true);
             // The first key is always read, so a call makes progress.
-            let table_cut = table_bytes.get(table_name).copied().unwrap_or(0)
-                >= table_bytes_budget(keys.len());
+            let table_cut =
+                table_bytes.get(table_name).copied().unwrap_or(0) >= table_bytes_budget(keys.len());
             // shortcut: a request of one table is cut by its own budget alone, as
             // 40 keys came back 17 on the service; the total cuts 16. Requests
             // of several tables with long key lists (4 tables of 10 keys, 17

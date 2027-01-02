@@ -132,9 +132,8 @@ fn batch_write_limits_in_order() {
     let mut body = bwi(&[("t-a", 13), ("t-b", 13)]);
     body["ReturnConsumedCapacity"] = json!("BOGUS");
     assert!(
-        message(check("BatchWriteItem", &body)).starts_with(
-            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity'"
-        )
+        message(check("BatchWriteItem", &body))
+            .starts_with("1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity'")
     );
     // Two type descriptors, in the first request of a table too, keep the
     // count (see the module docs).
@@ -183,8 +182,8 @@ fn the_service_reads_these_refused_texts() {
         assert_eq!(reread_fault([&json!({ "B": text })]), None, "{text}");
     }
     for text in [
-        "==", "-_-_", "YQ=A", "YQ==YQ==", "Y,QjYQ==", "!!!!", "Y Q=", "Y'Q=", "YQ\u{e9}",
-        "w_==", "YQ,=", ",,==",
+        "==", "-_-_", "YQ=A", "YQ==YQ==", "Y,QjYQ==", "!!!!", "Y Q=", "Y'Q=", "YQ\u{e9}", "w_==",
+        "YQ,=", ",,==",
     ] {
         let fault = reread_fault([&json!({ "B": text })]);
         assert!(
@@ -203,9 +202,7 @@ fn batch_count_refusals_name_each_path() {
     const LE100: &str = "less than or equal to 100";
     const GE1: &str = "greater than or equal to 1";
     let at = |path: &str, bound: &str| {
-        format!(
-            "Value at '{path}' failed to satisfy constraint: Member must have length {bound}"
-        )
+        format!("Value at '{path}' failed to satisfy constraint: Member must have length {bound}")
     };
     let g = |t: &str, bound: &str| at(&format!("RequestItems.{t}.member.Keys"), bound);
     let one = |c: String| format!("1 validation error detected: {c}");
@@ -856,8 +853,7 @@ fn batch_get_tables_without_keys() {
         .enumerate()
         .filter_map(|(row, (body, expected))| {
             let raw = check("BatchGetItem", &body);
-            let handler =
-                crate::batch_get_item::check_request(Cow::Owned(body), &limits).map(drop);
+            let handler = crate::batch_get_item::check_request(Cow::Owned(body), &limits).map(drop);
             let got: Vec<String> = [raw, handler]
                 .into_iter()
                 .map(|checked| match checked {
