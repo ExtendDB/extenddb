@@ -13,9 +13,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{
-    bare_nesting_text, expected_nesting_is_bare, older_form, older_form_expected,
-};
+use self::expected_nesting::{bare_nesting_text, older_form, older_form_expected};
 use crate::AppState;
 use crate::request_helpers::{
     acts_on_table_name, authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -566,8 +564,10 @@ async fn serve_request(
     };
 
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
-    // form gets the member checks of that form ahead of the table name gate in
-    // `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    // form gets the member checks, the parameter checks, then the
+    // `AttributeUpdates` nesting check of that form ahead of the table name
+    // gate in `authorize_request` (see `extenddb_engine::check_older_form_members`,
+    // `check_older_form_expressions` and `check_older_form_attribute_updates`).
     // A request that `cross_account::find` names another account's table in
     // skips them, so `authorize_request` answers it as main does: with the
     // cross-account refusal when the ARN passes the table name gate. The
@@ -578,6 +578,15 @@ async fn serve_request(
     if older
         && crate::authz_resource::cross_account::find(operation, &input, &account_id).is_none()
         && let Err(e) = extenddb_engine::check_older_form_members(operation, &input, &state.limits)
+            .and_then(|()| extenddb_engine::check_older_form_expressions(operation, &input))
+            .and_then(|()| {
+                extenddb_engine::check_older_form_attribute_updates(
+                    operation,
+                    &input,
+                    &state.limits,
+                )
+                .map_err(bare_nesting_text)
+            })
     {
         record_refused_request(&state.metrics, &e, &account_id, operation);
         return Err(Refused {
@@ -823,7 +832,6 @@ async fn serve_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
-    let bare_nesting = expected_nesting_is_bare(older, &input);
     let older_expected = older_form_expected(older, &input);
 
     // --- Dispatch segment ---
@@ -837,16 +845,24 @@ async fn serve_request(
     let rerun_input = crate::index_read_rerun::input(operation, &input);
     let mut dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
-        None => {
-            extenddb_engine::dispatch_with_throttle_events(
-                operation,
-                input,
-                &ctx,
-                &state.server_addr,
-                &mut batch_throttle_events,
-            )
-            .await
-        }
+        // In the older form the key (the item on PutItem) is read one
+        // attribute at a time after authorization, as the engine reads it
+        // in the other form (see `extenddb_engine::check_older_form_key`).
+        None => match older
+            .then(|| extenddb_engine::check_older_form_key(operation, &input, &state.limits))
+        {
+            Some(Err(e)) => Err(e),
+            _ => {
+                extenddb_engine::dispatch_with_throttle_events(
+                    operation,
+                    input,
+                    &ctx,
+                    &state.server_addr,
+                    &mut batch_throttle_events,
+                )
+                .await
+            }
+        },
     };
     if let Some(input) = rerun_input
         && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
@@ -873,7 +889,10 @@ async fn serve_request(
         dispatch_result = dispatch_result
             .map_err(|err| extenddb_engine::older_form_expected_fault(expected, err));
     }
-    if bare_nesting {
+    // In the older form the nesting text goes without the prefix. The
+    // parameter checks above answer every body in that form that carries
+    // `ExpressionAttributeValues` beside `Expected` or with no expression.
+    if older {
         dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]

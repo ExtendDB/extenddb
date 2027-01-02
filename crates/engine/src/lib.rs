@@ -85,12 +85,15 @@ mod legacy_filter;
 mod list_tables;
 mod nested_enums;
 mod older_form;
-mod table_constraints;
-pub use older_form::check_older_form_members;
+pub use older_form::{
+    check_older_form_attribute_updates, check_older_form_expressions, check_older_form_key,
+    check_older_form_members,
+};
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
 mod pre_dispatch;
+mod table_constraints;
 #[cfg(test)]
 mod tag_count_tests;
 #[cfg(test)]
