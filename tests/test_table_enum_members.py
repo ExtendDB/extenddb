@@ -703,6 +703,21 @@ ROWS += [
       "AttributeDefinitions": _defs("g"),
       "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
      _both(SSE_BOGUS, _projection("BOGUS", "globalSecondaryIndexUpdates.1.member.create"))),
+    # The sentences come before the index rules and the stream rules, and the
+    # "only operation" sentence after the index rules (measured 2 Jan 2027).
+    ("ut-sse-aes256-undefined-index-key", "UpdateTable",
+     {"AttributeDefinitions": _defs("pk"),
+      "GlobalSecondaryIndexUpdates": [{"Create": _index("gsi1", "gk", "ALL")}],
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}}, AES256),
+    ("ut-sse-kms-undefined-index-key", "UpdateTable",
+     {"AttributeDefinitions": _defs("pk"),
+      "GlobalSecondaryIndexUpdates": [{"Create": _index("gsi1", "gk", "ALL")}],
+      "SSESpecification": {"Enabled": True, "SSEType": "KMS"}},
+     _invalid("Some index key attributes are not defined in AttributeDefinitions. "
+              "Keys: [gk], AttributeDefinitions: [pk]")),
+    ("ut-sse-aes256-stream-no-view", "UpdateTable",
+     {"StreamSpecification": {"StreamEnabled": True},
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}}, AES256),
 ]
 
 # Measured on 2 Dec 2026 on a table that does not exist, each body twice. An

@@ -176,6 +176,17 @@ pub async fn handle_update_table(
         extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
     }
 
+    // `check_sse_member_types` has read Enabled with `read_sse_enabled`. On
+    // UpdateTable too, the service reads a specification without Enabled
+    // that names SSEType or KMSMasterKeyId as one with Enabled true
+    // (measured 2026-11-18), and a null Enabled as absent (measured
+    // 2026-12-02: a null Enabled beside AES256 gets the AES256 sentence).
+    // It answers these sentences after a BillingMode of PROVISIONED without
+    // ProvisionedThroughput (measured 2026-11-18), and before the index
+    // rules and the stream rules (measured 2027-01-02 beside an undefined
+    // index key and beside StreamEnabled without a view type).
+    crate::create_table::check_sse_specification(input.sse_specification.as_ref())?;
+
     // The index rules answer before the stream rules and the table
     // WarmThroughput rule below, and after the billing mode and throughput
     // rules above (measured 2026-12-09: a 9-element index Create, an undefined
@@ -225,17 +236,9 @@ pub async fn handle_update_table(
         ));
     }
 
-    // `check_sse_member_types` has read Enabled with `read_sse_enabled`. On
-    // UpdateTable too, the service reads a specification without Enabled
-    // that names SSEType or KMSMasterKeyId as one with Enabled true
-    // (measured 2026-11-18), and a null Enabled as absent (measured
-    // 2026-12-02: a null Enabled beside AES256 gets the AES256 sentence).
-    // It answers these sentences after a BillingMode of PROVISIONED without
-    // ProvisionedThroughput, and before the table lookup (measured
-    // 2026-11-18).
-    crate::create_table::check_sse_specification(input.sse_specification.as_ref())?;
-    // A specification travels alone, refused before the table lookup
-    // (measured 2026-11-18 beside each of these). A stream change beside
+    // A specification travels alone, refused before the table lookup and
+    // after the index rules above (measured 2026-11-18 beside each of these,
+    // and 2027-01-02 beside an undefined index key). A stream change beside
     // ProvisionedThroughput answers its own sentence first (measured
     // 2026-11-18), and beside WarmThroughput the specification gets the same
     // sentence from the WarmThroughput rule below.

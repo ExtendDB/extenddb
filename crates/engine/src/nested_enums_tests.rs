@@ -728,6 +728,35 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         let kms = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
         rows.push((update(with(companion, kms)), only.clone()));
     }
+    // The sentences come before the index rules and the stream rules, and
+    // the "only operation" sentence after the index rules (measured
+    // 2027-01-02).
+    let undefined_key = json!({
+        "AttributeDefinitions": defs(&["pk"]),
+        "GlobalSecondaryIndexUpdates": [{"Create": index("gsi1", "gk", "ALL")}],
+    });
+    let aes256_spec = json!({"SSESpecification": {"Enabled": true, "SSEType": "AES256"}});
+    let kms_spec = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
+    rows.extend([
+        (
+            update(with(undefined_key.clone(), aes256_spec.clone())),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            update(with(undefined_key, kms_spec)),
+            invalid(
+                "Some index key attributes are not defined in AttributeDefinitions. \
+                 Keys: [gk], AttributeDefinitions: [pk]",
+            ),
+        ),
+        (
+            update(with(
+                json!({"StreamSpecification": {"StreamEnabled": true}}),
+                aes256_spec,
+            )),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
     // An Enabled written as a string reads as a boolean, in any ASCII case,
     // and another string is refused. The service reads these strings so on
     // UpdateTable (measured 2026-12-02, and "true", "yes" and "false" on
