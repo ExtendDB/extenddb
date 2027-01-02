@@ -22,8 +22,7 @@ mod tests {
     use futures::StreamExt;
 
     use crate::helpers::{
-        create_catalog_store, is_one_node_cluster, isolated_engine, setup_engine, table_metric,
-        test_config,
+        create_catalog_store, is_one_node_cluster, isolated_engine, table_metric,
     };
 
     async fn rows(engine: &CassandraEngine, query: String) -> Vec<Row> {
@@ -40,16 +39,19 @@ mod tests {
     /// A cleanup sweep deletes the records past its age and keeps the
     /// others, which the limiter still counts. Each failure is a row in both
     /// tables, and the rows hold the keyed form of the principal, never its
-    /// text.
+    /// text. The sweep deletes the old records of every principal in its
+    /// catalog, so the catalog is the test's own. On the shared one it
+    /// deleted a failure that the iam leftovers test counts (#3237).
     #[tokio::test]
     async fn a_cleanup_sweep_deletes_the_login_attempts_past_its_age() {
         if crate::helpers::skip_without_cassandra() {
             return;
         }
-        let engine = setup_engine().await;
+        let isolated = isolated_engine("login_age").await;
+        let engine = &isolated.engine;
         let keys = Arc::new(SecretKeys::dek_for_tests([9; 32], 1, "catalog"));
         let store =
-            create_catalog_store(&engine, &test_config()).with_secret_keys(Some(keys.clone()));
+            create_catalog_store(engine, &isolated.config).with_secret_keys(Some(keys.clone()));
         let ran = extenddb_storage::login_attempts_conformance::run(&store).await;
 
         let stored = stored_principal(Some(&keys), &ran.principal);
@@ -59,7 +61,7 @@ mod tests {
                 engine.catalog_keyspace()
             );
             let mut of_source = 0;
-            for row in rows(&engine, query).await {
+            for row in rows(engine, query).await {
                 let principal: String = row.get_r_by_name("principal").expect("a principal");
                 assert!(
                     !principal.contains(&ran.principal),
