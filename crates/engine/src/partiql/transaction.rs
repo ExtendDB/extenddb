@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection as ItemProjection;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Projection, Returning, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_request;
@@ -82,7 +83,7 @@ pub(super) async fn run(
     let mut parsed: Vec<(SingleRequest, Statement)> = Vec::with_capacity(statements.len());
     let mut refusal = None;
     for (i, obj) in statements.iter().enumerate() {
-        match parse_member(i, obj) {
+        match parse_member(&ctx.limits, i, obj) {
             Ok(member) => parsed.push(member),
             Err(error) => {
                 refusal = Some(error);
@@ -144,7 +145,13 @@ pub(super) async fn run(
 /// ahead of every table lookup (measured 2026-11-02), and so are a
 /// projection list that names an identifier twice or two paths that
 /// overlap, and a `?` without a parameter (measured 2026-11-05).
-fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), DynamoDbError> {
+/// The condition and the update expression of a write member come last
+/// (see `write::check_member_expressions`).
+fn parse_member(
+    limits: &LimitsConfig,
+    i: usize,
+    obj: &Value,
+) -> Result<(SingleRequest, Statement), DynamoDbError> {
     let positional = |message: &str| member_refusal(i, message);
     let statement = SingleRequest::without_parameters(obj)?.statement;
     if super::request_checks::is_blank_statement(&statement) {
@@ -160,6 +167,10 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
         .map_err(|message| positional(&message))?;
     super::check_parameter_count(&stmt, req.parameters.len())
         .map_err(|message| positional(&message))?;
+    write::check_member_expressions(limits, &stmt, &req.parameters).map_err(|err| match err {
+        DynamoDbError::ValidationException(message) => positional(&message),
+        other => other,
+    })?;
     Ok((req, stmt))
 }
 
@@ -556,6 +567,85 @@ mod tests {
         reject_returning(&parse(sql).unwrap(), index)
             .err()
             .map(|e| e.message().to_owned())
+    }
+
+    /// The answer to an `ExecuteTransaction` of `statements` on the table
+    /// "nosuch", which does not exist, with `parameters` for the last
+    /// statement.
+    fn answer_on_a_missing_table(statements: &[&str], parameters: Option<Value>) -> String {
+        let mut members: Vec<Value> = statements
+            .iter()
+            .map(|s| json!({ "Statement": s }))
+            .collect();
+        if let (Some(parameters), Some(last)) = (parameters, members.last_mut()) {
+            last["Parameters"] = parameters;
+        }
+        let body = json!({ "TransactStatements": members });
+        crate::partiql::test_context::block_on(async {
+            let mut ctx = crate::partiql::test_context::context(None).await;
+            ctx.authorized_key_info.insert("nosuch".to_owned(), None);
+            match run(&crate::partiql::translation_context(&ctx), &body).await {
+                Ok(_) => "served".to_owned(),
+                Err(e) => e.message().to_owned(),
+            }
+        })
+    }
+
+    #[test]
+    fn a_member_condition_or_update_expression_comes_before_tables_and_later_members() {
+        let refused = |i: usize, op: &str, t: &str| {
+            format!(
+                "Validation failed in TransactStatements[{i}]: Incorrect operand type for \
+                 operator or function; operator or function: {op}, operand type: {t}"
+            )
+        };
+        let append = "UPDATE \"nosuch\" SET l = list_append(l, 1) WHERE pk = 'w'";
+        for (statements, parameters, expected) in [
+            (
+                &["UPDATE \"nosuch\" SET c = 1 WHERE pk = 'x' AND b < attribute_exists(a)"][..],
+                None,
+                refused(0, "<", "BOOL"),
+            ),
+            (&[append][..], None, refused(0, "list_append", "N")),
+            (
+                &[
+                    "UPDATE \"nosuch\" SET n = n + [1] WHERE pk = 'p'",
+                    "UPDATE \"nosuch\" SET s = 'b' WHERE pk = 'k' AND begins_with(s, 1)",
+                ][..],
+                None,
+                refused(0, "+", "L"),
+            ),
+            (
+                &[
+                    append,
+                    "INSERT INTO \"nosuch\" VALUE {'pk': 'i', 'a': <<>>}",
+                ][..],
+                None,
+                refused(0, "list_append", "N"),
+            ),
+            (
+                &[append, "INSERT INTO \"nosuch\" VALUE {'pk': 'i', 'a': ?}"][..],
+                Some(json!([{ "SS": [] }])),
+                refused(0, "list_append", "N"),
+            ),
+            (
+                &["UPDATE \"nosuch\" SET l = list_append(l, 1) WHERE pk = 'x' RETURNING ALL NEW *"]
+                    [..],
+                None,
+                refused(0, "list_append", "N"),
+            ),
+            (
+                &["UPDATE \"nosuch\" SET a = 1 WHERE pk = 'x'", append][..],
+                None,
+                refused(1, "list_append", "N"),
+            ),
+        ] {
+            assert_eq!(
+                answer_on_a_missing_table(statements, parameters),
+                expected,
+                "{statements:?}"
+            );
+        }
     }
 
     #[test]

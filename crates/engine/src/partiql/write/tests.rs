@@ -190,6 +190,60 @@ fn a_partiql_name_that_starts_with_an_underscore_is_written_as_a_placeholder() {
 }
 
 #[test]
+fn a_transaction_member_is_checked_without_its_table() {
+    let refused = |op: &str, t: &str| {
+        Some(format!(
+            "Incorrect operand type for operator or function; operator or function: {op}, \
+             operand type: {t}"
+        ))
+    };
+    let limits = crate::partiql::translation_limits(&LimitsConfig::default());
+    for (sql, expected) in [
+        (
+            "UPDATE \"t\" SET c = 1 WHERE pk = 1 AND b < attribute_exists(a)",
+            refused("<", "BOOL"),
+        ),
+        (
+            "UPDATE \"t\" REMOVE sk WHERE pk = 'w' AND sk = 'b' AND b < attribute_exists(a)",
+            refused("<", "BOOL"),
+        ),
+        (
+            "UPDATE \"t\" SET pk = 'z', l = list_append(l, 1) WHERE pk = 'w'",
+            refused("list_append", "N"),
+        ),
+        (
+            "UPDATE \"t\" SET n = n + [1] WHERE pk = 'p'",
+            refused("+", "L"),
+        ),
+        (
+            "DELETE FROM \"t\" WHERE 'r' = pk AND b < attribute_exists(a)",
+            refused("<", "BOOL"),
+        ),
+        (
+            "EXISTS(SELECT * FROM \"t\" WHERE pk = 's' AND b < attribute_exists(a))",
+            refused("<", "BOOL"),
+        ),
+        // An EXISTS through an index is refused for its form.
+        (
+            "EXISTS(SELECT * FROM \"t\".\"idx\" WHERE pk = 's' AND b < attribute_exists(a))",
+            None,
+        ),
+        (
+            "UPDATE \"t\" SET a = 1 WHERE pk = 'x' AND 'y' = sk AND a = 2",
+            None,
+        ),
+        ("DELETE FROM \"t\" WHERE pk = 'x'", None),
+        ("INSERT INTO \"t\" VALUE {'pk': 'x', 'l': 1}", None),
+    ] {
+        let stmt = extenddb_core::partiql::parse(sql).unwrap();
+        let answer = check_member_expressions(&limits, &stmt, &[])
+            .err()
+            .map(|e| e.message().to_owned());
+        assert_eq!(answer, expected, "{sql}");
+    }
+}
+
+#[test]
 fn update_paths_that_overlap_are_refused_naming_the_later_one_first() {
     for (assignments, one, two) in [
         ("SET q = 1, q = 2", "[q]", "[q]"),

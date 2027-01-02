@@ -258,29 +258,7 @@ pub(crate) async fn build_update_parts(
         .or_else(|| common::condition_key_refusal(where_clause, &key_info, params));
 
     let mut builder = ExprBuilder::default();
-
-    let mut set_parts = Vec::new();
-    for action in &update.sets {
-        let path = builder.path(&action.path);
-        let value = builder.operand(&action.value, params)?;
-        set_parts.push(format!("{path} = {value}"));
-    }
-    let mut remove_parts = Vec::new();
-    for path in &update.removes {
-        remove_parts.push(builder.path(path));
-    }
-    let (add_parts, delete_parts) = set_member_parts(&mut builder, &update.set_members, params)?;
-    let update_expression = [
-        ("SET", set_parts),
-        ("REMOVE", remove_parts),
-        ("ADD", add_parts),
-        ("DELETE", delete_parts),
-    ]
-    .into_iter()
-    .filter(|(_, parts)| !parts.is_empty())
-    .map(|(clause, parts)| format!("{clause} {}", parts.join(", ")))
-    .collect::<Vec<_>>()
-    .join(" ");
+    let update_expression = update_expression(&mut builder, update, params)?;
 
     // UPDATE is not an upsert: an implicit existence condition on the partition
     // key makes a missing item fail with ConditionalCheckFailedException. Any
@@ -301,6 +279,43 @@ pub(crate) async fn build_update_parts(
         target_key_refusal,
         condition_key_refusal,
     })
+}
+
+/// The `UpdateItem` update expression of `update`: its SET, REMOVE, ADD and
+/// DELETE clauses, in that order.
+///
+/// # Errors
+///
+/// The refusal of a value the expression cannot take, such as an arithmetic
+/// operand that is not a number (see `ExprBuilder::operand`), or a `set_add`
+/// or `set_delete` argument that is not a set.
+pub(super) fn update_expression(
+    builder: &mut ExprBuilder,
+    update: &UpdateStatement,
+    params: &[AttributeValue],
+) -> Result<String, DynamoDbError> {
+    let mut set_parts = Vec::new();
+    for action in &update.sets {
+        let path = builder.path(&action.path);
+        let value = builder.operand(&action.value, params)?;
+        set_parts.push(format!("{path} = {value}"));
+    }
+    let mut remove_parts = Vec::new();
+    for path in &update.removes {
+        remove_parts.push(builder.path(path));
+    }
+    let (add_parts, delete_parts) = set_member_parts(builder, &update.set_members, params)?;
+    Ok([
+        ("SET", set_parts),
+        ("REMOVE", remove_parts),
+        ("ADD", add_parts),
+        ("DELETE", delete_parts),
+    ]
+    .into_iter()
+    .filter(|(_, parts)| !parts.is_empty())
+    .map(|(clause, parts)| format!("{clause} {}", parts.join(", ")))
+    .collect::<Vec<_>>()
+    .join(" "))
 }
 
 /// Refuse an `UPDATE` whose targets name one document path twice, a path and

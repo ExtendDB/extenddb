@@ -1066,6 +1066,35 @@ _ADD_A_LIST = "UPDATE {t} SET a = a + [1] WHERE pk = '{s}' AND sk = 'b'"
 _APPEND_A_NUMBER = "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b'"
 _CALL_OPERAND = "UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND b < attribute_exists(a)"
 _MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
+_APPEND_W = "UPDATE {t} SET l = list_append(l, 1) WHERE pk = 'w' AND sk = 'b'"
+_ORDERING_W = "UPDATE {t} SET c = 1 WHERE pk = 'w' AND sk = 'b' AND b < attribute_exists(a)"
+# A first member with a fault of its condition or update expression, and a
+# later member with each of these faults: the first member's fault is
+# reported (measured 2027-01-02, #2466).
+_FIRST_FAULTS = [
+    ("list-append", _APPEND_W, _OPERAND_TYPE.format("list_append", "N")),
+    ("call-as-an-ordering-operand", _ORDERING_W, _OPERAND_TYPE.format("<", "BOOL")),
+]
+_XY = "WHERE pk = 'x' AND sk = 'y'"
+_LATER_FAULTS = [
+    ("between", f"UPDATE {{t}} SET q = 1 {_XY} AND a BETWEEN 2 AND 1"),
+    ("in-101", f"UPDATE {{t}} SET q = 1 {_XY} AND a IN [" + ", ".join(map(str, range(101))) + "]"),
+    ("or-301", f"UPDATE {{t}} SET q = 1 {_XY} AND ("
+     + " OR ".join(f"a = {i}" for i in range(302)) + ")"),
+    ("size-of-two", f"UPDATE {{t}} SET q = 1 {_XY} AND size(a, b) > 1"),
+    ("attribute-type-number", f"UPDATE {{t}} SET q = 1 {_XY} AND attribute_type(a, 1)"),
+    ("attribute-type-name", f"UPDATE {{t}} SET q = 1 {_XY} AND attribute_type(a, 'Q')"),
+    ("unknown-function", f"UPDATE {{t}} SET q = 1 {_XY} AND nofn(a)"),
+    ("set-add-of-a-number", f"UPDATE {{t}} SET ss = set_add(ss, 1) {_XY}"),
+    ("set-twice", f"UPDATE {{t}} SET a = 1, a = 2 {_XY}"),
+    ("set-size", f"UPDATE {{t}} SET a = size(b) {_XY}"),
+    ("if-not-exists-of-a-literal", f"UPDATE {{t}} SET a = if_not_exists(1, 2) {_XY}"),
+    ("is-int", f"UPDATE {{t}} SET q = 1 {_XY} AND a IS INT"),
+    ("number-overflow", f"UPDATE {{t}} SET a = 1E+200 {_XY}"),
+    ("begins-with-a-number-second", f"UPDATE {{t}} SET q = 1 {_XY} AND begins_with(s, 1)"),
+    ("empty-bag", "INSERT INTO {t} VALUE {{'pk': 'x', 'sk': 'y', 'a': <<>>}}"),
+    ("unbound-parameter", f"UPDATE {{t}} SET a = ? {_XY}"),
+]
 
 
 @pytest.mark.parametrize(
@@ -1138,6 +1167,49 @@ _MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
         # Measured 2026-12-18 (#1209).
         (["UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND size(1) = 1"],
          _positional(0, _OPERAND_TYPE.format("size", "N"))),
+        # Measured 2027-01-02 (#2464, #2466): a member's condition and update
+        # expression come ahead of its own RETURNING clause, missing table,
+        # key value of the wrong type and update of a key attribute, and
+        # ahead of every check of a later member.
+        (["UPDATE nosuch_tbl SET c = 1 WHERE pk = 'x' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["UPDATE nosuch_tbl SET l = list_append(l, 1) WHERE pk = 'x'"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE nosuch_tbl SET l = list_append(l, 1) WHERE pk = 'x' RETURNING ALL NEW *"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["DELETE FROM nosuch_tbl WHERE pk = 'x' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["EXISTS(SELECT * FROM nosuch_tbl WHERE pk = 'x' AND b < attribute_exists(a))",
+          "UPDATE nosuch_tbl SET a = 1 WHERE pk = 'y'"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["UPDATE {t} SET c = 1 WHERE pk = 1 AND sk = 'b' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["UPDATE {t} SET l = list_append(l, 1) WHERE pk = 1 AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} REMOVE sk WHERE pk = 'w' AND sk = 'b' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["UPDATE {t} SET pk = 'zz', l = list_append(l, 1) WHERE pk = 'w' AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET a = 1 WHERE pk = 1 AND sk = 'b'",
+          "UPDATE nosuch_tbl SET l = list_append(l, 1) WHERE pk = 'x'"],
+         _positional(1, _OPERAND_TYPE.format("list_append", "N"))),
+        ([_ADD_A_LIST,
+          "UPDATE {t} SET s = 'beta' WHERE pk = 'k1' AND sk = 'b' AND begins_with(s, 1)"],
+         _positional(0, _OPERAND_TYPE.format("+", "L"))),
+        ([_APPEND_W, _RETURNING_UPDATE], _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        ([_APPEND_W, _SEED_READ], _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        ([_CALL_OPERAND, "EXISTS(SELECT * FROM {t}.\"gsi\" WHERE g = 'a' AND gs = '1' AND x = 0)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_APPEND_W, _KEY_ONLY_EXISTS], _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b' RETURNING ALL NEW *"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        ([_CALL_OPERAND + " RETURNING ALL NEW *"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        # Measured 2026-12-19 (#2587).
+        (["UPDATE nosuch_tbl SET q = 1 WHERE pk = 'p' AND x BETWEEN begins_with(1, c) "
+          "AND contains(a, a)"], _positional(0, _OPERAND_TYPE.format("begins_with", "N"))),
+        *[([first, later], _positional(0, message))
+          for _, first, message in _FIRST_FAULTS for _, later in _LATER_FAULTS],
     ],
     ids=[
         "read-write-then-syntax",
@@ -1187,6 +1259,25 @@ _MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
         "list-append-then-arithmetic",
         "call-as-an-ordering-operand-then-list-append",
         "size-of-a-number",
+        "call-as-an-ordering-operand-on-a-missing-table",
+        "list-append-of-a-number-on-a-missing-table",
+        "list-append-with-returning-on-a-missing-table",
+        "delete-with-a-call-as-an-ordering-operand-on-a-missing-table",
+        "exists-with-a-call-as-an-ordering-operand-on-a-missing-table",
+        "call-as-an-ordering-operand-with-a-key-type",
+        "list-append-with-a-key-type",
+        "call-as-an-ordering-operand-with-a-key-removal",
+        "list-append-with-a-key-update",
+        "key-type-then-list-append-on-a-missing-table",
+        "arithmetic-on-a-list-then-parse-refusal",
+        "list-append-then-returning",
+        "list-append-then-read",
+        "call-as-an-ordering-operand-then-exists-on-an-index",
+        "list-append-then-key-only-exists",
+        "list-append-with-returning",
+        "call-as-an-ordering-operand-with-returning",
+        "refused-call-as-a-between-bound-on-a-missing-table",
+        *[f"{name}-then-{fault}" for name, _, _ in _FIRST_FAULTS for fault, _ in _LATER_FAULTS],
     ],
 )
 def test_the_first_member_that_fails_is_reported(dynamodb_client, gtable, templates, message):
@@ -1572,7 +1663,28 @@ def test_a_parameter_refused_for_its_content_fails_the_request_without_a_positio
     update = _sql("UPDATE {t} SET v = ? WHERE pk = '{k}' AND sk = 'b'", gtable, **names)
     other = _sql("UPDATE {t} SET x = 1 WHERE pk = '{o}' AND sk = 'b'", gtable, **names)
     empty = [{"SS": []}]
+    # A fault of an earlier member's condition or update expression comes
+    # first (measured 2027-01-02, #2466).
+    append = {"Statement": _sql(_APPEND_W, gtable)}
+    ordering = {"Statement": _sql(_ORDERING_W, gtable)}
+    insert = _sql("INSERT INTO {t} VALUE {{'pk': 'x', 'sk': 'y', 'a': ?}}", gtable)
+    nested = {"S": "leaf"}
+    for _ in range(33):
+        nested = {"M": {"n": nested}}
+    add = _sql("UPDATE {t} SET a = a + ? WHERE pk = '{k}' AND sk = 'b'", gtable, **names)
+    between = _sql(_LATER_FAULTS[0][1], gtable)
+    append_first = _positional(0, _OPERAND_TYPE.format("list_append", "N"))
+    ordering_first = _positional(0, _OPERAND_TYPE.format("<", "BOOL"))
     for members, message in [
+        ([append, {"Statement": insert, "Parameters": empty}], append_first),
+        ([ordering, {"Statement": insert, "Parameters": empty}], ordering_first),
+        ([append, {"Statement": insert, "Parameters": [nested]}], append_first),
+        ([ordering, {"Statement": insert, "Parameters": [nested]}], ordering_first),
+        ([append, {"Statement": update, "Parameters": empty}], append_first),
+        (
+            [{"Statement": add, "Parameters": [{"S": "x"}]}, {"Statement": between}],
+            _positional(0, _OPERAND_TYPE.format("+", "S")),
+        ),
         ([{"Statement": update, "Parameters": empty}], _PARAMETER_SS_EMPTY),
         ([{"Statement": other}, {"Statement": update, "Parameters": empty}], _PARAMETER_SS_EMPTY),
         (

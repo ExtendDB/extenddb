@@ -38,7 +38,7 @@ use crate::{DispatchResult, OperationContext};
 use delete::run_delete;
 use expr_builder::ExprBuilder;
 use insert::run_insert;
-use update::run_update;
+use update::{run_update, update_expression};
 
 pub(super) use delete::{DeleteParts, build_delete_parts};
 pub(super) use exists::build_exists_parts;
@@ -128,6 +128,55 @@ pub(super) fn check_expressions(
         parse_update_expr_checked(update, &maps, limits, true)?;
     }
     Ok(())
+}
+
+/// Check the condition and the update expression of the `ExecuteTransaction`
+/// member `stmt` with [`check_expressions`], before any table is read. The
+/// condition holds every term of the WHERE. The member runs with each of
+/// them but its key equalities, and a key equality has no operand that the
+/// check refuses, so the check refuses what a check of that condition
+/// refuses. An EXISTS through an index is left to the refusal of its form.
+///
+/// The service makes these checks for each member in turn, ahead of the
+/// checks of a later member, and ahead of the member's own `RETURNING`
+/// clause, missing table, key value of the wrong type and update of a key
+/// attribute (measured 2026-12-18 and 2027-01-02).
+///
+/// # Errors
+///
+/// The refusal of a value the update expression cannot take (see
+/// [`update_expression`]), then the refusal of the condition or the update
+/// expression, without the label that names the expression.
+pub(super) fn check_member_expressions(
+    limits: &LimitsConfig,
+    stmt: &Statement,
+    params: &[AttributeValue],
+) -> Result<(), DynamoDbError> {
+    let mut builder = ExprBuilder::default();
+    let (where_clause, update) = match stmt {
+        Statement::Update(update) => (
+            update.where_clause.as_ref(),
+            Some(update_expression(&mut builder, update, params)?),
+        ),
+        Statement::Delete(delete) => (Some(&delete.where_clause), None),
+        Statement::Exists(select) if select.from.index.is_none() => {
+            (select.where_clause.as_ref(), None)
+        }
+        _ => return Ok(()),
+    };
+    let mut terms = Vec::new();
+    if let Some(where_clause) = where_clause {
+        common::flatten_and_lossy(where_clause, &mut terms);
+    }
+    let condition = build_condition(&mut builder, &terms, params)?;
+    check_expressions(
+        limits,
+        condition.as_deref(),
+        update.as_deref(),
+        &builder.names,
+        &builder.values,
+    )
+    .map_err(super::bare_expression_error)
 }
 
 // --- response shaping -----------------------------------------------------
