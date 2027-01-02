@@ -939,3 +939,65 @@ async fn concurrent_hard_miss_errors_are_returned_to_each_caller() {
         "8 concurrent hard-miss callers must collapse to exactly one loader call"
     );
 }
+
+/// A refresh that passes its epoch and identity guards before an
+/// invalidation and inserts after it must not keep its value, which it loaded
+/// before the invalidation: the next read loads again. The test pauses the
+/// refresh between its identity guard and its insert, and runs each
+/// invalidation form there. A paused current-thread runtime moves its clock
+/// only once every task waits, so the sleep after the release returns only
+/// after the refresh task has ended.
+#[tokio::test(start_paused = true)]
+async fn refresh_dropped_when_invalidation_races_its_insert() {
+    let mut kept = Vec::new();
+    for form in [
+        "invalidate",
+        "invalidate_if",
+        "invalidate_if_value",
+        "invalidate_all",
+    ] {
+        let (loader, _) = CountingLoader::new();
+        // A zero soft TTL makes each hit after the first load a stale hit.
+        // The hard TTL is far past the test's run.
+        let mut cache = SwrCache::new(
+            loader.into_loader(),
+            SwrCacheConfig {
+                ttl: Duration::from_mins(1),
+                soft_ttl: Duration::ZERO,
+                ..fast_config()
+            },
+        );
+        let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        cache.refresh_insert_pause = Some(pause.clone());
+        let (passed_guards, release) = &*pause;
+        let key = "k".to_owned();
+
+        // n=1, then a stale hit whose refresh loads n=2 and passes both guards.
+        cache.get(key.clone()).await.unwrap();
+        cache.get(key.clone()).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), passed_guards.notified())
+                .await
+                .is_ok(),
+            "{form}: the refresh did not pass its guards"
+        );
+        match form {
+            "invalidate" => cache.invalidate(&key).await,
+            "invalidate_if" => cache.invalidate_if(|k: &String| k == "k").unwrap(),
+            "invalidate_if_value" => cache.invalidate_if_value(|_| true).unwrap(),
+            _ => cache.invalidate_all(),
+        }
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let m = cache.metrics().snapshot();
+        let v = cache.get(key).await.unwrap().unwrap();
+        if v != "v=k, n=3" || m.refresh_success != 0 || m.refresh_dropped_epoch != 1 {
+            kept.push(format!("{form}: the next read returned {v:?}, {m:?}"));
+        }
+    }
+    assert!(
+        kept.is_empty(),
+        "a refresh kept its value after the invalidation, or was not counted as dropped: {kept:#?}"
+    );
+}
