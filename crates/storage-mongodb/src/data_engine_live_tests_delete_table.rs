@@ -12,8 +12,21 @@ use extenddb_core::types::{
 use extenddb_storage::{MetadataEngine, TableEngine};
 
 use super::{def, finish, key, scratch_engine};
+use crate::MongoEngine;
 
 const ACCOUNT: &str = "111111111111";
+
+/// Set `control_plane_delay_seconds` to 0 in the scratch catalog, so that
+/// CreateTable makes a table `ACTIVE` at once: DeleteTable refuses a table
+/// that is still `CREATING`.
+async fn no_delay(engine: &MongoEngine) {
+    engine
+        .catalog_db
+        .collection::<bson::Document>("settings")
+        .insert_one(doc! { "_id": "control_plane_delay_seconds", "value": "0" })
+        .await
+        .expect("settings");
+}
 
 /// A DeleteTable that stops after the collection drops, while the document
 /// says DELETING, leaves the tags in place; the run of the remaining steps
@@ -25,6 +38,7 @@ const ACCOUNT: &str = "111111111111";
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
 async fn live_delete_table_keeps_tags_while_deleting() {
     let engine = scratch_engine().await;
+    no_delay(&engine).await;
     let tags = vec![Tag {
         key: "team".to_owned(),
         value: "a".to_owned(),
@@ -104,6 +118,7 @@ async fn live_delete_retry_spares_a_table_created_again() {
     use futures::stream::FuturesUnordered;
 
     let engine = scratch_engine().await;
+    no_delay(&engine).await;
     let tag = |value: &str| Tag {
         key: "gen".to_owned(),
         value: value.to_owned(),
