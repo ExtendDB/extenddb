@@ -84,10 +84,10 @@ pub fn parse_authorization(
         )));
     }
 
-    // Measured 2026-12-31: a tab or the byte A0 or 85 after the algorithm
-    // ends it as a space does, on every operation.
+    // Measured 2026-11-21 and 2026-12-31: a comma, a tab or the byte A0 or 85
+    // after the algorithm ends it as a space does, on every operation.
     let (algorithm, rest) = header
-        .split_once([' ', '\t', '\u{a0}', '\u{85}'])
+        .split_once([' ', '\t', '\u{a0}', '\u{85}', ','])
         .unwrap_or((header, ""));
 
     let mut credential = None;
@@ -104,11 +104,8 @@ pub fn parse_authorization(
     if by_position && aws4 && names_key_for_position(header) {
         // Measured 2026-12-29 on GetItem and PutItem: DynamoDB refuses another
         // algorithm before it reads the parts. It reads a `Bearer` value by key.
-        // The algorithm it checks here ends at a comma, so it lets
-        // `AWS4-HMAC-SHA256,` through and names `AWS4-X,` as `AWS4-X`.
-        let named = algorithm.split(',').next().unwrap_or(algorithm);
-        if named != "AWS4-HMAC-SHA256" {
-            return Err(unsupported_algorithm(named));
+        if algorithm != "AWS4-HMAC-SHA256" {
+            return Err(unsupported_algorithm(algorithm));
         }
         // Measured 2026-12-02 to 2026-12-08 and 2026-12-29 on the item
         // operations: DynamoDB reads the parts by position from the start of
@@ -117,7 +114,13 @@ pub fn parse_authorization(
         // non-empty one of the three, the first one and starts with `C`, or the
         // second one and starts with `S`. The third part is the rest of the
         // value, so a part after the signature is part of the signature.
-        let (first, after) = next_part(rest);
+        // Measured 2027-01-01 on PutItem: a tab right after a comma that ends
+        // the algorithm leaves the first part empty.
+        let (first, after) = if header[algorithm.len()..].starts_with(",\t") {
+            ("", rest)
+        } else {
+            next_part(rest)
+        };
         let (second, after) = next_part(after);
         let slots = [first, second, after.trim_start_matches([' ', '\t'])];
         if slots.iter().any(|slot| slot.starts_with('=')) {
@@ -510,6 +513,13 @@ mod tests {
                 pair(eq, "XUinbQeSOqQmlK+0Rlsvau5dUqd+5nD9Uuw1MpQxMDE="),
             ),
             (
+                format!("{alg},{cred}, {sh}, {sig}"),
+                false,
+                hashed(&[d], "k9ZniCm661ym+L0+NfddBO1S3uB45sGroJr9Eyehky4="),
+            ),
+            (format!("{alg}, {cred2}, {sh}, {sig}"), true, None),
+            (format!("{alg},,{cred2}, {sh}, {sig}"), true, None),
+            (
                 format!("{alg} {cred} {sh} {sig}"),
                 false,
                 hashed(&[d], "W/vVkMb/4skiNtLoi1bF0ceXeHOzLJ6++2unscls6fI="),
@@ -751,6 +761,71 @@ mod tests {
                 .err()
                 .map(|e| e.message().to_owned());
             assert_eq!(got, want, "{header} {has_date}");
+        }
+        // Measured 2026-12-03: a comma and a space, or two commas, after the
+        // algorithm end it, and DynamoDB went on to the key lookup. Measured
+        // 2026-12-08 and 2027-01-01 with PutItem: after a comma, DynamoDB reads
+        // the parts after the signature by key. After a space, they are part of
+        // the signature. They are also part of it after a comma when the first
+        // `Credential=` after a space names a key ID. After two commas, or a
+        // comma and a tab, that part leaves all three parameters missing.
+        // Measured 2027-01-02 on PutItem: two commas and a space, or a comma
+        // and `x`, after the algorithm leave all three parameters missing.
+        // With `Signature` before `SignedHeaders`, they leave `Credential` and
+        // `SignedHeaders` missing. #1292 records that text on GetItem and
+        // PutItem on 2026-12-29. DynamoDB refuses `{alg}, , {parts}` and
+        // `{alg},{sig}, {cred3}, {sh}`, and their text here is the parse's
+        // own, not measured. `Ok` holds what the signature has after its 64
+        // zeros, and `{hash}` stands for the hash of the value.
+        let alg = "AWS4-HMAC-SHA256";
+        let parts = format!("{cred3}, {sh}, {sig}");
+        let later = format!(", {cred3}");
+        let other = ", Credential=x/20261203/us-east-1/dynamodb/aws4_request";
+        let five = "Credential must have exactly 5 slash-delimited elements, \
+                    e.g. keyid/date/region/service/term, got 'x'";
+        let missing = hashed(&[c, s, h], "{hash}").unwrap();
+        let no_cred = hashed(&[c, h], "{hash}").unwrap();
+        let rows = [
+            (format!("{alg}, {parts}"), Ok("")),
+            (format!("{alg},,{parts}"), Ok("")),
+            (format!("{alg},{parts},"), Ok("")),
+            (format!("{alg} {parts},"), Ok(",")),
+            (format!("{alg}, {parts},"), Ok(",")),
+            (format!("{alg},{parts}, Credential=x"), Err(five.to_owned())),
+            (format!("{alg} {parts}, Credential=x"), Ok(", Credential=x")),
+            (
+                format!("{alg}, {parts}, Credential=x"),
+                Ok(", Credential=x"),
+            ),
+            (format!("{alg},{parts} x"), Err(invalid_pair(eq, "{hash}"))),
+            (format!("{alg} {parts} x"), Ok(" x")),
+            (format!("{alg}, {parts} x"), Ok(" x")),
+            (format!("{alg},{parts}{later}"), Ok(later.as_str())),
+            (format!("{alg},{parts}{}", &later[1..]), Ok(&later[1..])),
+            (format!("{alg},{parts},{}", &later[2..]), Ok("")),
+            (format!("{alg},{parts}\t{}", &later[2..]), Ok("")),
+            (format!("{alg},{parts}{other}"), Ok("")),
+            (format!("{alg},,{parts}{later}"), Err(missing.clone())),
+            (format!("{alg},\t{parts}{later}"), Err(missing.clone())),
+            (format!("{alg}, , {parts}"), Err(missing.clone())),
+            (format!("{alg},, {parts}"), Err(missing.clone())),
+            (format!("{alg},x {parts}"), Err(missing.clone())),
+            (format!("{alg},{sig}, {cred3}, {sh}"), Err(missing)),
+            (
+                format!("{alg},, {cred3}, {sig}, {sh}"),
+                Err(no_cred.clone()),
+            ),
+            (format!("{alg},x {cred3}, {sig}, {sh}"), Err(no_cred)),
+        ];
+        for (header, want) in rows {
+            let hash = BASE64.encode(Sha256::digest(&header));
+            let want = want
+                .map(|tail| format!("{}{tail}", "0".repeat(64)))
+                .map_err(|text| text.replace("{hash}", &hash));
+            let got = parse_authorization(header.as_bytes(), true, true)
+                .map(|parsed| parsed.signature)
+                .map_err(|e| e.message().to_owned());
+            assert_eq!(got, want, "{header}");
         }
     }
 
