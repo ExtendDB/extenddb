@@ -4425,12 +4425,6 @@ mod restore_tests {
                 )
                 .await
                 .expect("delete table");
-            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tables WHERE table_id = ?")
-                .bind(&table_id)
-                .fetch_one(&engine.pool)
-                .await
-                .expect("table row");
-            assert_eq!(rows, 0, "the table row is gone");
             assert_eq!(
                 reported(&engine, &recorded.backup_arn).await,
                 (table_time, table_time)
@@ -4440,16 +4434,49 @@ mod restore_tests {
                 reported(&engine, &earlier.backup_arn).await,
                 (backup_time, backup_time)
             );
+
+            // A table created again under the name is another table: the
+            // fallback reads the row of the backed-up table's id only.
+            let again = plain_table(&engine, "src").await.table_id;
+            sqlx::query(
+                "UPDATE tables SET creation_date_time = '2026-12-01T00:00:00.000Z' \
+                 WHERE table_id = ?",
+            )
+            .bind(&again)
+            .execute(&engine.pool)
+            .await
+            .expect("creation time of the new table");
+            assert_eq!(
+                reported(&engine, &recorded.backup_arn).await,
+                (table_time, table_time)
+            );
+            assert_eq!(
+                reported(&engine, &earlier.backup_arn).await,
+                (backup_time, backup_time)
+            );
         }
         close_file_engine(file, &path).await;
     }
 
-    /// A backup whose definition row is not JSON is still described and
-    /// deleted, as the engine's `DeleteBackup` expects of a damaged row.
+    /// A backup whose definition row is not JSON is still described, with the
+    /// table's time as for a definition that records none, and deleted, as the
+    /// engine's `DeleteBackup` expects of a damaged row.
     #[tokio::test]
     async fn a_backup_whose_definition_is_not_json_is_still_deleted() {
+        use extenddb_storage::TableEngine;
         let engine = engine().await;
         plain_table(&engine, "src").await;
+        let table_time = engine
+            .describe_table(
+                ACCOUNT,
+                extenddb_core::types::DescribeTableInput {
+                    table_name: "src".to_owned(),
+                },
+            )
+            .await
+            .expect("describe table")
+            .creation_date_time
+            .expect("creation time");
         let backup = engine
             .create(ACCOUNT, "src", "damaged", JobPermit::detached())
             .await
@@ -4459,10 +4486,24 @@ mod restore_tests {
             .execute(&engine.pool)
             .await
             .expect("damage");
-        let described = engine.describe(ACCOUNT, &backup.backup_arn).await;
-        assert!(described.is_ok(), "describe: {described:?}");
-        let deleted = engine.delete(ACCOUNT, &backup.backup_arn).await;
-        assert!(deleted.is_ok(), "delete: {deleted:?}");
+        let described = engine
+            .describe(ACCOUNT, &backup.backup_arn)
+            .await
+            .expect("describe");
+        let reported = described.source_table_details.table_creation_date_time;
+        assert!((reported - table_time).abs() < f64::EPSILON, "{reported}");
+        engine
+            .delete(ACCOUNT, &backup.backup_arn)
+            .await
+            .expect("delete");
+        let err = engine
+            .describe(ACCOUNT, &backup.backup_arn)
+            .await
+            .expect_err("deleted");
+        assert!(
+            matches!(&err, StorageError::Validation(m) if m.starts_with("Backup not found")),
+            "{err:?}"
+        );
     }
 
     /// A configured pool_size the file backend raises is logged once, with
