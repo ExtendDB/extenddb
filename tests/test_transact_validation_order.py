@@ -751,6 +751,12 @@ EMPTY_KEY_ROWS = [
     pytest.param(_gets(("hash", {"pk": E, "x": {"S": "1"}})), _reasons(MISMATCH), id="after-an-extra-attribute"),
     pytest.param(_gets(("table", {"pk": E})), _reasons(MISMATCH), id="after-a-missing-sk"),
     pytest.param(_gets(("hash", {"pk": {"B": b""}})), _reasons(MISMATCH), id="after-the-type-of-its-attribute"),
+    pytest.param(_gets(("table", {"pk": LONG, "sk": {"N": "1"}})), _reasons(HASH_SIZE),
+                 id="oversized-pk-before-a-mistyped-sk"),
+    pytest.param(_gets(("table", {"pk": E, "x": {"S": "1"}})), _top(EMPTY_PK),
+                 id="before-an-attribute-in-place-of-sk"),
+    pytest.param(_gets(("table", {"pk": LONG, "x": {"S": "1"}})), _reasons(HASH_SIZE),
+                 id="oversized-pk-before-an-attribute-in-place-of-sk"),
     pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ''"), _reasons(MISMATCH), id="partiql-literal"),
     pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ?", E), _reasons(MISMATCH), id="partiql-parameter"),
     pytest.param(_select("SELECT * FROM \"{table}\" WHERE pk = ? AND sk = ?", LONG, E), _reasons(MISMATCH),
@@ -790,15 +796,12 @@ def test_empty_key_value(dynamodb_client, key_tables, sent, expected):
         if parameters:
             member["Parameters"] = list(parameters)
         kwargs = {"TransactStatements": [member]}
-    with pytest.raises(ClientError) as exc_info:
-        getattr(dynamodb_client, operation)(**kwargs)
     code, detail = expected
-    err = exc_info.value.response["Error"]
-    assert err["Code"] == code, err
-    if code != "TransactionCanceledException":
-        assert err["Message"] == detail, err
+    cancelled = code == "TransactionCanceledException"
+    response = _expect(lambda: getattr(dynamodb_client, operation)(**kwargs), code, None if cancelled else detail)
+    if not cancelled:
         return
-    got = [(r["Code"], r.get("Message")) for r in exc_info.value.response["CancellationReasons"]]
+    got = [(r["Code"], r.get("Message")) for r in response["CancellationReasons"]]
     want = [("None", None) if m is None else ("ValidationError", m) for m in detail]
     if operation == "execute_transaction":
         got, want = [c for c, _ in got], [c for c, _ in want]
