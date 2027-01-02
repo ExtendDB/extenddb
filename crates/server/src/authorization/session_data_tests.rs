@@ -9,6 +9,10 @@
 //! several sessions with one session name. These tests store such sessions in
 //! an in-memory `SQLite` catalog and authorize requests through
 //! [`check_authorization`] and the authorization cache over that catalog.
+//!
+//! A request signed by a session the catalog no longer holds (removed after
+//! authentication accepted its key) is refused, never evaluated as the role
+//! without the session's policy.
 
 use std::sync::Arc;
 
@@ -74,13 +78,8 @@ impl Fixture {
             .create_account(ACCOUNT, "sessions")
             .await
             .expect("create the account");
-        let trust = policy(json!([{
-            "Effect": "Allow",
-            "Principal": {"AWS": format!("arn:aws:iam::{ACCOUNT}:root")},
-            "Action": "sts:AssumeRole",
-        }]));
         catalog
-            .create_role(ACCOUNT, ROLE, &trust)
+            .create_role(ACCOUNT, ROLE, &trust())
             .await
             .expect("create the role");
         catalog
@@ -121,6 +120,28 @@ impl Fixture {
             .expect("store the session");
     }
 
+    /// Remove the session with `key` from the catalog, leaving the role.
+    async fn remove(&self, key: &str) {
+        let done = sqlx::query("DELETE FROM iam_sessions WHERE access_key_id = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .expect("remove the session");
+        assert_eq!(done.rows_affected(), 1, "session {key} was stored");
+    }
+
+    /// Create the role again, with `role_policy` attached.
+    async fn recreate_role(&self, role_policy: Value) {
+        self.catalog
+            .create_role(ACCOUNT, ROLE, &trust())
+            .await
+            .expect("create the role again");
+        self.catalog
+            .put_policy(ACCOUNT, "role", ROLE, "p", &role_policy)
+            .await
+            .expect("attach the role policy");
+    }
+
     /// Set the issue time the catalog holds for the session with `key`.
     async fn issued_at(&self, key: &str, created_at: &str) {
         sqlx::query("UPDATE iam_sessions SET created_at = ? WHERE access_key_id = ?")
@@ -150,6 +171,11 @@ impl Fixture {
         {
             Ok(()) => "ALLOW",
             Err(DynamoDbError::AccessDeniedException(_)) => "DENY",
+            Err(DynamoDbError::UnrecognizedClientException(message))
+                if message == "The security token included in the request is invalid." =>
+            {
+                "REFUSED"
+            }
             Err(e) => panic!("{op} signed with {key}: {e:?}"),
         }
     }
@@ -161,6 +187,15 @@ impl Fixture {
             self.outcome(key, "PutItem").await,
         ]
     }
+}
+
+/// The role's trust policy.
+fn trust() -> Value {
+    policy(json!([{
+        "Effect": "Allow",
+        "Principal": {"AWS": format!("arn:aws:iam::{ACCOUNT}:root")},
+        "Action": "sts:AssumeRole",
+    }]))
 }
 
 fn allow_get_and_put() -> Value {
@@ -277,4 +312,88 @@ async fn live_sessions_of_one_name_each_have_their_own_issue_time() {
     f.issued_at("ASIANEWER", "2026-06-01T00:00:00.000Z").await;
     assert_eq!(f.outcomes("ASIAOLDER").await, ["DENY", "DENY"]);
     assert_eq!(f.outcomes("ASIANEWER").await, ["ALLOW", "ALLOW"]);
+}
+
+/// A request signed by a session whose stored row is gone is refused, not
+/// evaluated with the role's policy alone, which allows both actions.
+#[tokio::test]
+async fn a_session_no_longer_stored_is_refused() {
+    let f = Fixture::new(allow_get_and_put()).await;
+    f.session(
+        "ASIAKEPT",
+        time::Duration::hours(1),
+        Some(allow_only("dynamodb:GetItem")),
+        None,
+    )
+    .await;
+    f.session(
+        "ASIAGONE",
+        time::Duration::hours(1),
+        Some(allow_only("dynamodb:GetItem")),
+        None,
+    )
+    .await;
+    f.remove("ASIAGONE").await;
+    assert_eq!(f.outcomes("ASIAGONE").await, ["REFUSED", "REFUSED"]);
+    // The role's other session still has its own policy.
+    assert_eq!(f.outcomes("ASIAKEPT").await, ["ALLOW", "DENY"]);
+}
+
+/// A request signed by a session of a role that was deleted and created again
+/// under its name, through the catalog and not through this server (as
+/// another server sharing the catalog does), is refused: the new role holds
+/// no session with that key, and its policy allows both actions.
+#[tokio::test]
+async fn a_session_of_a_deleted_and_recreated_role_is_refused() {
+    let f = Fixture::new(allow_get_and_put()).await;
+    f.session(
+        "ASIABEFORE",
+        time::Duration::hours(1),
+        Some(allow_only("dynamodb:GetItem")),
+        None,
+    )
+    .await;
+    f.catalog
+        .delete_role(ACCOUNT, ROLE)
+        .await
+        .expect("delete the role");
+    f.recreate_role(allow_get_and_put()).await;
+    assert_eq!(f.outcomes("ASIABEFORE").await, ["REFUSED", "REFUSED"]);
+}
+
+/// A session removed after its data was read is judged by that data while
+/// the cache holds it, and refused once the cache reads the catalog again: at
+/// no point is it evaluated as the role alone.
+#[tokio::test]
+async fn a_session_removed_after_its_data_was_read_is_never_evaluated_as_the_role() {
+    let f = Fixture::new(allow_get_and_put()).await;
+    f.session(
+        "ASIALATER",
+        time::Duration::hours(1),
+        Some(allow_only("dynamodb:GetItem")),
+        None,
+    )
+    .await;
+    assert_eq!(f.outcomes("ASIALATER").await, ["ALLOW", "DENY"]);
+    f.remove("ASIALATER").await;
+    // The test cache holds an entry for 200 ms (`fast_authz_cfg`); poll past
+    // that, with a deadline, and record every answer to the PutItem the
+    // session policy denies.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let outcome = f.outcome("ASIALATER", "PutItem").await;
+        assert_ne!(
+            outcome, "ALLOW",
+            "the removed session's PutItem was allowed"
+        );
+        if outcome == "REFUSED" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the removed session was still evaluated with its cached data after 5 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(f.outcome("ASIALATER", "GetItem").await, "REFUSED");
 }

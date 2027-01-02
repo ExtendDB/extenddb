@@ -9,10 +9,9 @@ use extenddb_core::types::{QueryInput, ScanInput};
 use serde_json::{Value, json};
 
 use super::{
-    QUERY_RANGES, RangeField, SCAN_RANGES, int32_from_decimal_text, read_floats_as_written,
-    saturate,
+    QUERY_RANGES, RangeField, SCAN_RANGES, saturate, truncate_int32_members, truncated_int32,
 };
-use crate::query_key_values::validate_query_request_body;
+use crate::query_key_values::{validate_query_request_body, validate_query_select};
 use crate::scan_request::validate_scan_request_body;
 
 /// The `Limit`, `Segment` and `TotalSegments` a handler reads.
@@ -29,7 +28,7 @@ fn scan(fields: &str) -> Value {
 /// digits as written, as the server does before any check.
 fn as_written(operation: &str, text: &str) -> Value {
     let mut body: Value = serde_json::from_str(text).expect("JSON");
-    read_floats_as_written(operation, &mut body, text.as_bytes());
+    truncate_int32_members(operation, &mut body, || serde_json::from_str(text).ok());
     body
 }
 
@@ -119,10 +118,12 @@ fn a_range_member_of_another_json_type_is_a_shape_fault_with_the_service_text() 
         ),
     ];
     for (body, operation, expected) in rows {
+        // Query checks Select after the raw-body checks, as `check_request`
+        // runs them.
         let check = if operation == "Scan" {
             validate_scan_request_body(&body)
         } else {
-            validate_query_request_body(&body)
+            validate_query_request_body(&body).and_then(|()| validate_query_select(&body))
         };
         assert_eq!(shape_fault(check).as_deref(), Some(expected), "{body}");
         let mut accepted = body.clone();
@@ -151,6 +152,20 @@ fn a_range_member_of_another_json_type_is_a_shape_fault_with_the_service_text() 
 #[test]
 fn a_decimal_text_is_truncated_toward_zero_and_saturated() {
     for (text, expected) in [
+        ("999999.99999999999", Some(999_999)),
+        ("-9.99999999999999999e-1", Some(0)),
+        ("-1.0", Some(-1)),
+        ("-1e0", Some(-1)),
+        ("-0", Some(0)),
+        ("0.5e1", Some(5)),
+        ("12.5e-1", Some(1)),
+        ("1e7", Some(10_000_000)),
+        ("1e10", Some(i32::MAX)),
+        ("-1e30", Some(i32::MIN)),
+        ("-2147483648.9", Some(i32::MIN)),
+        ("9223372036854775808.5", Some(i32::MAX)),
+        ("1e308", Some(i32::MAX)),
+        ("1e-400", Some(0)),
         ("0.99999999999999999999", Some(0)),
         ("-0.99999999999999999999", Some(0)),
         ("0.9999999999999999", Some(0)),
@@ -178,7 +193,7 @@ fn a_decimal_text_is_truncated_toward_zero_and_saturated() {
         ("1e99999999999999999999", None),
         ("x", None),
     ] {
-        assert_eq!(int32_from_decimal_text(text), expected, "{text}");
+        assert_eq!(truncated_int32(text), expected, "{text}");
     }
 }
 
@@ -285,4 +300,30 @@ fn a_float_member_is_read_from_the_digits_the_request_wrote() {
     let text = r#"{"TableName": "t", "Limit": 2.99999999999999999999}"#;
     let body = as_written("GetItem", text);
     assert_eq!(body["Limit"].as_f64(), Some(3.0));
+}
+
+/// Only a decimal `Limit`, `Segment` or `TotalSegments` of a `Query` or `Scan`
+/// is rewritten, and the texts are read only when one is present.
+#[test]
+fn only_a_decimal_query_or_scan_member_is_rewritten() {
+    let body = r#"{"Limit": 0.99999999999999999999, "Segment": -0.99999999999999999999, "TotalSegments": 3, "X": 0.99999999999999999999}"#;
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    for operation in ["Query", "Scan"] {
+        let mut value = parsed.clone();
+        truncate_int32_members(operation, &mut value, || serde_json::from_str(body).ok());
+        assert!(value["Limit"].is_f64() && value["Limit"].as_f64() == Some(0.0));
+        assert_eq!(value["Segment"].as_f64(), Some(0.0));
+        assert!(value["TotalSegments"].is_u64());
+        assert_eq!(value["X"], parsed["X"]);
+    }
+    let mut value = parsed.clone();
+    truncate_int32_members("ExecuteStatement", &mut value, || {
+        panic!("the texts of another operation are not read")
+    });
+    assert_eq!(value, parsed);
+    let mut value = json!({"Limit": 5, "TotalSegments": 3});
+    truncate_int32_members("Scan", &mut value, || {
+        panic!("the texts of a body with no decimal member are not read")
+    });
+    assert_eq!(value, json!({"Limit": 5, "TotalSegments": 3}));
 }

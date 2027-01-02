@@ -174,9 +174,7 @@ class TestScanEdgeCases:
                 TableName=name,
                 ExclusiveStartKey={"bad": {"S": "p"}},
             )
-        err = exc_info.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert err["Message"] == "The provided starting key is invalid: The provided key element does not match the schema"
+        assert_validation(exc_info.value, INVALID_START_KEY)
 
     def test_query_malformed_exclusive_start_key(self, table_factory, dynamodb_client):
         """Query with ExclusiveStartKey that doesn't match schema returns ValidationException."""
@@ -265,12 +263,7 @@ class TestScanEdgeCases:
         name = table_factory()
         with pytest.raises(ClientError) as exc_info:
             dynamodb_client.scan(TableName=name, ExclusiveStartKey={})
-        err = exc_info.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert err["Message"] == (
-            "The provided starting key is invalid: "
-            "The provided key element does not match the schema"
-        )
+        assert_validation(exc_info.value, INVALID_START_KEY)
 
     def test_query_empty_exclusive_start_key(self, table_factory, dynamodb_client):
         """Query with an empty {} ExclusiveStartKey returns ValidationException."""
@@ -302,12 +295,7 @@ class TestScanEdgeCases:
                     "extra": {"S": "junk"},
                 },
             )
-        err = exc_info.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert err["Message"] == (
-            "The provided starting key is invalid: "
-            "The provided key element does not match the schema"
-        )
+        assert_validation(exc_info.value, INVALID_START_KEY)
 
     def test_query_extra_attribute_in_exclusive_start_key(self, table_factory, dynamodb_client):
         """Query with a valid composite start key plus an extra non-key attr."""
@@ -348,12 +336,7 @@ class TestScanEdgeCases:
                     "sk": {"S": "S"},
                 },
             )
-        err = exc_info.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert err["Message"] == (
-            "The provided starting key is invalid: "
-            "The provided key element does not match the schema"
-        )
+        assert_validation(exc_info.value, INVALID_START_KEY)
 
     def test_query_wrong_scalar_type_in_exclusive_start_key(
         self, table_factory, dynamodb_client
@@ -392,12 +375,7 @@ class TestScanEdgeCases:
                 TableName=name,
                 ExclusiveStartKey={"pk": {"S": "P"}, "sk": {"S": "S"}},
             )
-        err = exc_info.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert err["Message"] == (
-            "The provided starting key is invalid: "
-            "The provided key element does not match the schema"
-        )
+        assert_validation(exc_info.value, INVALID_START_KEY)
 
     def test_query_simple_table_extra_attribute_in_exclusive_start_key(
         self, table_factory, dynamodb_client
@@ -591,4 +569,36 @@ def test_index_start_key_types(
         )
     with pytest.raises(ClientError) as exc_info:
         read(**request)
+    assert_validation(exc_info.value, expected)
+
+
+# Table Scan start keys that do not fit the key schema, measured on Amazon
+# DynamoDB in us-east-1 on 2026-11-19 and 2026-11-20 on tables that held one
+# item. Table "a" is keyed on pk, table "b" on pk and sk, both S.
+# (table, Segment of a TotalSegments of 2, ExclusiveStartKey, expected)
+TABLE_START_KEY_ROWS = [
+    ("a", None, {"pk": {"N": "42"}}, INVALID_START_KEY),
+    ("b", None, {"pk": A, "sk": SS}, INVALID_START_KEY),
+    ("b", None, {"pk": {"S": "P"}}, INVALID_START_KEY),
+    ("b", None, {}, INVALID_START_KEY),
+    ("b", 0, {"pk": {"N": "42"}, "sk": {"S": "S"}}, INVALID_START_KEY),
+    ("b", 0, {"pk": {"S": "P"}}, INVALID_START_KEY),
+]
+
+
+@pytest.mark.parametrize(
+    "table,segment,start_key,expected",
+    TABLE_START_KEY_ROWS,
+    ids=[_row_id(row) for row in TABLE_START_KEY_ROWS],
+)
+def test_table_start_keys(table_factory, dynamodb_client, table, segment, start_key, expected):
+    range_key = "sk" if table == "b" else None
+    name = table_factory(range_key=range_key)
+    item = {"pk": {"S": "P"}, "sk": {"S": "S"}} if range_key else {"pk": {"S": "P"}}
+    dynamodb_client.put_item(TableName=name, Item=item)
+    request = {"TableName": name, "ExclusiveStartKey": start_key}
+    if segment is not None:
+        request |= {"Segment": segment, "TotalSegments": 2}
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client.scan(**request)
     assert_validation(exc_info.value, expected)

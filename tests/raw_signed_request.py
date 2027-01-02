@@ -7,7 +7,8 @@ boto3 validates and reshapes the parameters before it signs, so it cannot send
 a tag written as ``["k", "v"]``. ``signed_post`` signs the bytes it is given with
 botocore's signer and posts them unchanged, with the credentials of the caller
 rather than the ones in the environment. ``client_post`` signs and sends them
-with a boto3 client's own signer and connection.
+with a boto3 client's own signer and connection. ``answer`` reads the status,
+the error type and the message of the response.
 """
 
 from __future__ import annotations
@@ -23,8 +24,11 @@ from botocore.credentials import Credentials
 
 def client_post(client, operation: str, body: Any) -> tuple[int, dict]:
     """POST ``body`` to ``operation`` as written, signed with ``client``'s
-    credentials, and return the status and the decoded answer."""
-    req = AWSRequest(method="POST", url=client.meta.endpoint_url, data=json.dumps(body),
+    credentials, and return the status and the decoded answer. ``bytes`` are
+    sent as they are, so a body can repeat a member, and a ``str`` body is
+    sent as its text, so a number keeps every digit written."""
+    data = body if isinstance(body, (bytes, str)) else json.dumps(body)
+    req = AWSRequest(method="POST", url=client.meta.endpoint_url, data=data,
                      headers={"Content-Type": "application/x-amz-json-1.0",
                               "X-Amz-Target": f"DynamoDB_20120810.{operation}"})
     client._request_signer.sign(operation, req)
@@ -66,4 +70,19 @@ def signed_post(
         headers=dict(request.headers),
         verify=not endpoint.startswith("https://"),
         timeout=30,
+    )
+
+
+def answer(resp: requests.Response) -> tuple[int, str, str]:
+    """The HTTP status, the error type after the ``#`` and the message of a
+    JSON answer, or the status, an empty type and the text of an answer that
+    is not JSON."""
+    try:
+        doc = resp.json()
+    except ValueError:
+        return resp.status_code, "", resp.text
+    return (
+        resp.status_code,
+        doc.get("__type", "").rsplit("#", 1)[-1],
+        doc.get("message", doc.get("Message", "")),
     )

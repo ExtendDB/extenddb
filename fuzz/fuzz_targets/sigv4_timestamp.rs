@@ -16,5 +16,5 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let mut headers = HeaderMap::new();
     extenddb_fuzz::insert_header(&mut headers, "x-amz-date", data);
-    let _ = extenddb_auth::sigv4::verify::validate_timestamp(&headers);
+    let _ = extenddb_auth::sigv4::verify::validate_timestamp(&headers, false);
 });

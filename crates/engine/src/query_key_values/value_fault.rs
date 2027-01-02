@@ -182,6 +182,11 @@ fn set_fault<'a>(descriptor: &str, members: &[Value]) -> Option<Fault<'a>> {
     }
 }
 
+/// Whether [`set_fault`] refuses a set of type `descriptor` with `members`.
+pub(crate) fn is_set_fault(descriptor: &str, members: &[Value]) -> bool {
+    set_fault(descriptor, members).is_some()
+}
+
 /// The `ValidationException` the `AttributeValue` deserializer reports for
 /// `value`, such as an empty set and a set with a duplicate member, with the
 /// deserializer's text, in the value or in any value an `L` or `M` holds.

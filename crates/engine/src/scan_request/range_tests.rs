@@ -14,7 +14,7 @@ use extenddb_core::types::ScanInput;
 use serde_json::Value;
 
 use super::validate_scan_request_body;
-use crate::int32_member::{SCAN_RANGES, read_floats_as_written, saturate};
+use crate::int32_member::{SCAN_RANGES, saturate, truncate_int32_members};
 
 const LIMIT: &str = "Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
 const SEGMENT_LOW: &str = "Value at 'Segment' failed to satisfy constraint: Member must have value greater than or equal to 0";
@@ -35,11 +35,11 @@ fn check(body: &Value) -> Option<String> {
 /// A Scan body with `fields` added to the table name, written as JSON text so
 /// a number keeps the form the request wrote (`0.0`, `1e2`), read as the
 /// server reads it: parsed, then the float range members read from their
-/// digits (see `int32_member::read_floats_as_written`).
+/// digits (see `int32_member::truncate_int32_members`).
 fn scan(fields: &str) -> Value {
     let text = format!(r#"{{"TableName": "t", {fields}}}"#);
     let mut body: Value = serde_json::from_str(&text).expect("JSON");
-    read_floats_as_written("Scan", &mut body, text.as_bytes());
+    truncate_int32_members("Scan", &mut body, || serde_json::from_str(&text).ok());
     body
 }
 

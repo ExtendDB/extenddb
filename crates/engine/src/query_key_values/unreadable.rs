@@ -11,11 +11,15 @@
 //! [`has_unreadable`]). On that path the checks take another order (see
 //! [`older_form_checks`]), and the shape fault check reads each such value
 //! with the parts the service cannot read replaced (see
-//! [`readable_for_shape_check`]).
+//! [`readable_for_shape_check`]). A null name in `ExpressionAttributeNames`
+//! puts a `Query` on the same path: the service reads it as an empty name and
+//! reports it last (see [`empty_name_fault`]).
 
 use std::borrow::Cow;
 
 use extenddb_core::error::{DynamoDbError, validation_errors};
+use extenddb_core::map_order::hash_map_order;
+use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
 use super::value_fault::{TYPE_DESCRIPTORS, first_fault};
@@ -158,7 +162,7 @@ pub(crate) fn readable_for_shape_check<'a>(body: &'a Value, conditions: &[&str])
 /// (measured 2026-11-11: `{"L": [{"S": "a", "N": "1"}, "x"]}` and `{"S": "a",
 /// "N": 1}` answer `SerializationException`). A
 /// value of another JSON type is left for the deserializer to report.
-fn make_readable(value: &mut Value) {
+pub(crate) fn make_readable(value: &mut Value) {
     let replacement = match value {
         Value::Null => Some(null_value()),
         Value::Object(map) => {
@@ -194,31 +198,39 @@ fn make_readable(value: &mut Value) {
 }
 
 /// `{"NULL": true}`, a value the deserializer reads.
-fn null_value() -> Value {
+pub(crate) fn null_value() -> Value {
     Value::Object(Map::from_iter([("NULL".to_owned(), Value::Bool(true))]))
 }
+
+/// The members of `ConditionalOperator`, in the order the service lists them
+/// here, alone or beside other clauses (measured 2026-12-30, each request
+/// twice).
+const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 
 /// The checks for a request on the service's older validation path: one that
 /// holds a value the service cannot read as one type (see [`has_unreadable`])
 /// or whose `Limit`, `Segment` or `TotalSegments` is a float or an integer
-/// outside int32 (`ranges` holds their faults; see `int32_member::ranges`).
-/// Measured 2026-11-11 and 2026-11-23, the service then answers in this
-/// order:
+/// outside int32 (`ranges` holds their faults; see `int32_member::ranges`),
+/// and a `Query` with a null name in `ExpressionAttributeNames`. Measured
+/// 2026-11-11 and 2026-11-23, the service then answers in this order:
 ///
 /// 1. an invalid `Select`, the `TotalSegments` fault, an invalid
-///    `ReturnConsumedCapacity`, the `Segment` fault and the `Limit` fault,
-///    reported together in that order, each value echoed as the service reads
-///    it: `5 validation errors detected: Value 'BAD' at 'select' failed to
-///    satisfy constraint: ...; Value '1000001' at 'totalSegments' ...; Value
-///    'BAD' at 'returnConsumedCapacity' ...; Value '-1' at 'segment' ...;
-///    Value '0' at 'limit' failed to satisfy constraint: Member must have
-///    value greater than or equal to 1` (measured on `Scan` 2026-11-23 14:51
-///    UTC for `Limit: 0.0, Segment: -1, TotalSegments: 1000001` beside both
-///    enums; on `Query` 18:45 UTC, `Limit: -2147483649` beside both enums
-///    answers `select`, `returnConsumedCapacity`, then `limit` with
-///    `-2147483648`). Two invalid enums beside a float `Limit` that satisfies
-///    its constraint answer the two enum clauses (measured 2026-11-23 on
-///    `Scan` and `Query`);
+///    `ReturnConsumedCapacity`, an invalid `ConditionalOperator`, the
+///    `Segment` fault and the `Limit` fault, reported together in that order,
+///    each value echoed as the service reads it: `5 validation errors
+///    detected: Value 'BAD' at 'select' failed to satisfy constraint: ...;
+///    Value '1000001' at 'totalSegments' ...; Value 'BAD' at
+///    'returnConsumedCapacity' ...; Value '-1' at 'segment' ...; Value '0' at
+///    'limit' failed to satisfy constraint: Member must have value greater
+///    than or equal to 1` (measured on `Scan` 2026-11-23 14:51 UTC for
+///    `Limit: 0.0, Segment: -1, TotalSegments: 1000001` beside both enums; on
+///    `Query` 18:45 UTC, `Limit: -2147483649` beside both enums answers
+///    `select`, `returnConsumedCapacity`, then `limit` with `-2147483648`).
+///    Two invalid enums beside a float `Limit` that satisfies its constraint
+///    answer the two enum clauses (measured 2026-11-23 on `Scan` and
+///    `Query`). The set of the `ConditionalOperator` clause is `[OR, AND]`
+///    here (measured 2026-12-24 and 2026-12-30 beside a value the service
+///    cannot read, on both, each request twice);
 /// 2. the expression and non-expression parameter mix, which
 ///    `validate_parameter_mix` checks with the operation's members (measured
 ///    2026-11-23 18:45 UTC: on `Scan` a mix beside `Limit: 1.5` and an
@@ -264,10 +276,13 @@ fn null_value() -> Value {
 ///    checked with its numbers, in the order of `TYPE_DESCRIPTORS`: `{"SS":
 ///    ["a", "a"], "N": "1"}` and `{"SS": ["a", "a"], "N": "bob"}` answer the
 ///    duplicate text, and `{"NS": ["1", "1"], "N": "bob"}` the numeric text
-///    (measured 2026-11-24);
-/// 5. an empty name in `ExpressionAttributeNames` (measured 2026-11-19 in
-///    either member order). `{"#a": ""}` beside `{"X": "1"}`, `{}`, `{"N":
-///    "1", "S": "x"}`, a null or `{"S": null}` answers that value's text.
+///    (measured 2026-11-24). Beside a null name every value has its sets
+///    checked with its numbers (see below);
+/// 5. an empty name in `ExpressionAttributeNames`, or a null one, which the
+///    service reads as an empty name (measured 2026-11-19 in either member
+///    order; see [`empty_name_fault`]). `{"#a": ""}` beside `{"X": "1"}`,
+///    `{}`, `{"N": "1", "S": "x"}`, a null or `{"S": null}` answers that
+///    value's text.
 ///    Beside `{"S": "a", "X": "1"}`, which has no fault of its own, it answers
 ///    the empty name text. `{"#a": "", "b": "c"}` beside `{"X": "1"}` answers
 ///    the invalid key text for `b`.
@@ -277,12 +292,18 @@ fn null_value() -> Value {
 /// "bob"}` beside `:z` with `{"X": "1"}` names `:z` in 28 of 28 requests, and
 /// twelve other shapes of `:z` beside that `:u` name `:z` too. Five shapes of
 /// `:a` beside that `:u` name `:a`. So the values the service cannot read are
-/// visited first, then the others, each group in placeholder order. Three
-/// measured requests name another value than this order does. `:a` and `:b`
-/// with numbers that are not numbers beside `:z` with `{"X": "1"}` name `:b`.
-/// `:a` with `{"X": "1"}` beside `:b` with a null names `:b`, and `:a` with a
-/// null beside `:b` with `{"X": "1"}` names `:b`. This order names `:z`, `:a`
-/// and `:a` for them.
+/// visited first, in the order of [`hash_map_order`], then the others in
+/// placeholder order. `:a` with `{"X": "1"}` beside `:b` with a null names
+/// `:b`, and so does `:a` with a null beside `:b` with `{"X": "1"}`. Measured
+/// 2026-12-18 on `Scan` and `Query`, each body twice: with `{}` in one value
+/// and `{"X": "1"}` in the other, `:a` beside `:b` names `:b` and `:a` beside
+/// `:z` names `:z`, and with `{}` in `:a`, `:b` and `:c` the service names
+/// `:b`. Beside a null name, the others are visited in the order of
+/// [`hash_map_order`] too (`:a` with `{"N": "bob"}` beside `:b` with a
+/// duplicate `NS` names `:b`, as four other bodies with the set fault in `:a`
+/// do). One measured request names another value than this order does: `:a`
+/// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
+/// name `:b`, where this order names `:z`.
 ///
 /// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
 /// `ReturnConsumedCapacity` beside `{}` answer both clauses in one message,
@@ -324,6 +345,12 @@ pub(crate) fn older_form_checks(
             "returnConsumedCapacity",
             RETURN_CONSUMED_CAPACITY,
         ),
+        enum_violation(
+            body,
+            "ConditionalOperator",
+            "conditionalOperator",
+            CONDITIONAL_OPERATOR,
+        ),
         range(&SEGMENT),
         range(&LIMIT),
     ]
@@ -343,29 +370,149 @@ pub(crate) fn older_form_checks(
     validate_parameter_mix(body)?;
     validate_name_keys(body)?;
 
+    let null_name = has_null_name(body);
     if let Some(values) = values {
-        // The values the service cannot read first; the sort is stable, so
-        // each group keeps the placeholder order. The numbers of every value
-        // come ahead of the sets, as on the newer path, and the sets of a
-        // value the service reads as one type are checked only when an
-        // expression that can read a value is present (item 4). A value it
-        // cannot read as one type has its sets checked with its numbers.
-        let mut entries = sorted_entries(values);
-        entries.sort_by_key(|(_, value)| !unreadable(value));
+        // The values the service cannot read first, in the order it walks the
+        // map (see [`hash_map_order`]). Beside a null name, the values it can
+        // read follow in that order too; without one, in placeholder order.
+        // Measured 2026-12-09 by a reviewer of #1617: `{"#a": null}` with `:a`
+        // `{"N": "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both
+        // value orders, as do four other bodies with the set fault in `:a` and
+        // bob in `:b`. So beside a null name each value has its sets checked
+        // with its numbers. Otherwise the numbers of every value come ahead of
+        // the sets, as on the newer path, and the sets of a value the service
+        // reads as one type are checked only when an expression that can read
+        // a value is present (item 4); a value it cannot read as one type has
+        // its sets checked with its numbers.
+        let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = hash_map_order(values)
+            .into_iter()
+            .partition(|(_, value)| unreadable(value));
+        let readable_entries = if null_name {
+            readable_entries
+        } else {
+            sorted_entries(values)
+                .into_iter()
+                .filter(|(_, value)| !unreadable(value))
+                .collect()
+        };
+        let entries: Vec<_> = unreadable_entries
+            .into_iter()
+            .chain(readable_entries)
+            .collect();
         let sets = value_expressions.iter().any(|field| present(body, field));
-        let passes: &[bool] = if sets { &[false, true] } else { &[false] };
+        let passes: &[bool] = match (null_name, sets) {
+            (true, _) => &[true],
+            (false, true) => &[false, true],
+            (false, false) => &[false],
+        };
         for &with_sets in passes {
-            for (key, value) in &entries {
-                if let Some(fault) = first_fault(value, None, with_sets || unreadable(value)) {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "ExpressionAttributeValues contains invalid value: {} for key {key}",
-                        fault.reason()
-                    )));
-                }
+            if let Some((key, fault)) = entries.iter().find_map(|(key, value)| {
+                Some((
+                    key,
+                    first_fault(value, None, with_sets || unreadable(value))?,
+                ))
+            }) {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "ExpressionAttributeValues contains invalid value: {} for key {key}",
+                    fault.reason()
+                )));
             }
         }
     }
-    validate_names(body)
+    if !null_name {
+        return validate_names(body);
+    }
+    // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
+    // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
+    // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
+    // as a name keeps the empty name text, as on `main`. A start key with an
+    // unknown type descriptor is left to the handler's deserializer, which
+    // answers its `SerializationException` as it did on `main` (not measured
+    // on DynamoDB).
+    match start_key_fault(body) {
+        Some(fault @ DynamoDbError::ValidationException(_)) => Err(fault),
+        Some(_) => Ok(()),
+        None => empty_name_fault(body),
+    }
+}
+
+/// The deserializer's fault for the `ExclusiveStartKey` of
+/// `body` read on its own (an AttributeValue with no type descriptor, for
+/// one), under a table name that is not the body's, so a fault of the table
+/// name does not answer here.
+fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
+    let start_key = body.get("ExclusiveStartKey")?;
+    let one = Value::Object(Map::from_iter([
+        ("TableName".to_owned(), Value::from("table")),
+        ("ExclusiveStartKey".to_owned(), start_key.clone()),
+    ]));
+    serde_json::from_value::<QueryInput>(one)
+        .map_err(crate::deserialize_error)
+        .err()
+}
+
+/// Whether `ExpressionAttributeNames` holds a null name.
+pub(super) fn has_null_name(body: &Value) -> bool {
+    empty_names(body).any(|(_, name)| name.is_null())
+}
+
+/// The placeholders of `ExpressionAttributeNames` whose name is empty or a
+/// JSON null, which the service reads as an empty name.
+fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    body.get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, name)| name.is_null() || name.as_str() == Some(""))
+}
+
+/// The empty name refusal, naming one placeholder: the first empty or null
+/// name in the order the service walks the map ([`hash_map_order`]: the
+/// buckets of a Java `HashMap` sized from the map, and the names of one bucket
+/// in the order written until the bucket becomes a red-black tree, which lists
+/// its root first). Measured on DynamoDB, each body in both member
+/// orders (2026-12-07 to 2026-12-09, by the reviewers of #1617):
+///
+/// - `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`, `{"#a": "", "#b":
+///   null}`, `{"#z": null, "#a": null}` and `{"#b": "", "#a": null}` name
+///   `#a`, and `{"#c": null, "#b": ""}` names `#c`;
+/// - `{"#a": null, "#e": null}` answers `#a`. The review says the answer
+///   depends on the member order for `#a` and `#e`, which share a bucket;
+/// - a map of 7 names with `#a` and `#z` null answers `#z`;
+/// - `{"#b": null, "#d": null}` answers `#d` in both member orders, as
+///   [`hash_map_order`] gives.
+///
+/// The `MongoDB` build keeps the order written (`serde_json/preserve_order`);
+/// a build without it holds the names sorted, so the answer for `#e` written
+/// ahead of `#a` differs there. The order is a fit to these bodies, not a
+/// known rule of the service.
+fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
+    let Some(names) = body
+        .get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    let Some(key) = hash_map_order(names)
+        .into_iter()
+        .find(|(_, name)| name.is_null() || name.as_str() == Some(""))
+        .map(|(key, _)| key)
+    else {
+        return Ok(());
+    };
+    // The text is the deserializer's own (`serde_helpers.rs`), read for the
+    // name as an empty string under a table name that is not the body's.
+    let one = Value::Object(Map::from_iter([
+        ("TableName".to_owned(), Value::from("table")),
+        (
+            "ExpressionAttributeNames".to_owned(),
+            Value::Object(Map::from_iter([(key.clone(), Value::from(""))])),
+        ),
+    ]));
+    match serde_json::from_value::<QueryInput>(one).map_err(crate::deserialize_error) {
+        Err(fault) => Err(fault),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// The enum violation for `field` when the body holds a string that is not one

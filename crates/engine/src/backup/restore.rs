@@ -106,7 +106,7 @@ use extenddb_core::backup_format::{
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::metrics::{BackupJobOutcome, QuerySource};
-use extenddb_core::types::{BillingMode, CreateTableInput, TableDescription};
+use extenddb_core::types::{CreateTableInput, TableDescription};
 use extenddb_core::validation::{RestorableKeySchema, RestorableLimits};
 use extenddb_storage::backup_catalog::{
     BackupKey, Heartbeat, JobStatus, RestoreJobRow, RestoreRegistrationRow, RestoreTargetKey,
@@ -227,7 +227,7 @@ where
                 if let Some(metrics) = runtime.metrics() {
                     metrics.record_backup_store_error("get");
                 }
-                tracing::error!("backup {arn_text}: reading {name} from the store failed: {e}");
+                log_storage_fault!(e, "backup {arn_text}: reading {name} from the store failed");
                 Err(DynamoDbError::InternalServerError(
                     "Internal server error".to_owned(),
                 ))
@@ -280,10 +280,13 @@ where
         )));
     }
 
-    // The target's input, with the overrides, validated as CreateTable does.
+    // The target's input, with the overrides, validated as CreateTable does,
+    // less the rules `validate_recorded_table` names, which earlier releases
+    // did not apply at CreateTable, so a backup of a table an earlier release
+    // created restores.
     let mut input = restore_input_from_manifest(source_table, target_table_name, overrides);
     index_overrides.apply(&mut input, overrides)?;
-    extenddb_core::validation::validate_create_table(&input, limits)?;
+    extenddb_core::validation::validate_recorded_table(&input, limits)?;
     // The key schema the validator holds every item to: a pure function of
     // the manifest, resolved here with step 2's refusals rather than after
     // the client was told the target is CREATING.
@@ -296,7 +299,6 @@ where
             "Backup {arn_text} has a manifest whose key schema cannot be checked: {e}"
         ))
     })?;
-    let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
     let source = RestoreSource {
         backup_arn: arn_text.clone(),
         source_table_arn: source_table.table_arn.clone(),
@@ -331,7 +333,7 @@ where
             );
             let desc =
                 await_registration(in_flight, &arn_text, target_table_name, account_id).await?;
-            let response = restore_response(desc, &source, on_demand)?;
+            let response = restore_response(desc, &source)?;
             return Ok((target_table_name.to_owned(), response));
         }
     };
@@ -372,7 +374,7 @@ where
             ));
         }
     };
-    let response = restore_response(desc, &source, on_demand)?;
+    let response = restore_response(desc, &source)?;
     Ok((target_table_name.to_owned(), response))
 }
 

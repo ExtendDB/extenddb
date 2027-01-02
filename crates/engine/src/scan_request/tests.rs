@@ -26,7 +26,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
     }
 }
 
-fn check(body: &Value) -> Option<String> {
+pub(super) fn check(body: &Value) -> Option<String> {
     message(validate_scan_request_body(body))
 }
 
@@ -368,7 +368,73 @@ fn a_shape_fault_anywhere_in_the_body_is_reported_first() {
     assert!(check(&json!({"TableName": "t", "Limit": "0"})).is_none());
 }
 
-// The measured rows stay in one data table.
+// Measured 2026-12-18 (us-east-1, each body twice) with a table ARN whose
+// table name is `ab`, and an empty filter beside a number that is not one.
+#[test]
+fn a_short_table_arn_name_comes_after_the_ranges_and_ahead_of_the_other_checks() {
+    let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/ab";
+    let arn_text = format!(
+        "1 validation error detected: Value '{arn}' at 'tableName' failed to satisfy \
+         constraint: Table name of ARN must have length greater than or equal to 3"
+    );
+    let unreadable =
+        json!({"FilterExpression": "x = :x", "ExpressionAttributeValues": {":x": {"X": "1"}}});
+    let rows = [
+        (json!({}), arn_text.clone()),
+        (json!({"Select": "NOPE"}), arn_text.clone()),
+        (
+            json!({"AttributesToGet": ["a"], "ProjectionExpression": "a"}),
+            arn_text.clone(),
+        ),
+        (json!({"ExpressionAttributeNames": {}}), arn_text.clone()),
+        (
+            json!({"ExpressionAttributeValues": {":n": {"N": "bob"}}}),
+            arn_text.clone(),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":s": {"NS": ["1", "1"]}}}),
+            arn_text.clone(),
+        ),
+        (json!({"FilterExpression": ""}), arn_text.clone()),
+        (unreadable.clone(), arn_text.clone()),
+        (
+            with(
+                unreadable,
+                "ScanFilter",
+                json!({"a": {"ComparisonOperator": "NOT_NULL"}}),
+            ),
+            arn_text.clone(),
+        ),
+        (
+            json!({"Limit": 0, "ReturnConsumedCapacity": "NOPE"}),
+            format!("1 validation error detected: {LIMIT_RANGE}"),
+        ),
+        (
+            json!({"Select": "NOPE", "ReturnConsumedCapacity": "NOPE", "FilterExpression": "x = :x",
+                   "ExpressionAttributeValues": {":x": {}}}),
+            "2 validation errors detected: Value 'NOPE' at 'select' failed to satisfy constraint: \
+             Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, \
+             ALL_PROJECTED_ATTRIBUTES]; Value 'NOPE' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
+                .to_owned(),
+        ),
+    ];
+    for (extra, expected) in rows {
+        let mut body = extra.clone();
+        body["TableName"] = json!(arn);
+        assert_eq!(check(&body), Some(expected), "{extra}");
+    }
+    let empty_filter = json!({"TableName": "t", "FilterExpression": "",
+                              "ExpressionAttributeValues": {":v": {"N": "abc"}}});
+    assert_eq!(
+        check(&empty_filter).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: abc")
+    );
+    // An invalid Select waits for the handler's empty filter refusal.
+    assert!(check(&json!({"TableName": "t", "FilterExpression": "", "Select": "NOPE"})).is_none());
+}
+
+// The measured rows stay in two data tables.
 #[allow(clippy::too_many_lines)]
 #[test]
 fn names_sets_and_unreadable_values_are_reported_in_the_measured_order() {
@@ -478,6 +544,41 @@ fn names_sets_and_unreadable_values_are_reported_in_the_measured_order() {
     ];
     for (row, body, expected) in rows {
         assert_eq!(check(&body).as_deref(), Some(expected), "{row}");
+    }
+    // Of the values the service cannot read as one type, the first in the
+    // order of a Java `HashMap` of the values is named (measured 2026-12-18,
+    // each body twice, the members in the order written). In 4 buckets `:b`,
+    // `:j` and `:z` are in bucket 0, `:c` in 1, `:p` in 2 and `:a` in 3.
+    let (p, x) = (json!({"S": "p0"}), json!({"X": "1"}));
+    let (pab, abc) = ("pk IN (:p, :a, :b)", "pk IN (:a, :b, :c)");
+    for (filter, values, key) in [
+        (pab, json!({":p": p, ":b": {}, ":a": x}), ":b"),
+        (pab, json!({":p": p, ":a": x, ":b": {}}), ":b"),
+        (pab, json!({":p": p, ":a": {}, ":b": x}), ":b"),
+        (pab, json!({":p": p, ":b": x, ":a": {}}), ":b"),
+        ("pk IN (:a, :b)", json!({":b": {}, ":a": x}), ":b"),
+        ("pk IN (:a, :b)", json!({":a": x, ":b": {}}), ":b"),
+        ("pk IN (:a, :b)", json!({":a": {}, ":b": x}), ":b"),
+        ("pk IN (:a, :b)", json!({":b": x, ":a": {}}), ":b"),
+        ("pk IN (:a, :z)", json!({":a": {}, ":z": x}), ":z"),
+        ("pk IN (:a, :z)", json!({":z": x, ":a": {}}), ":z"),
+        ("pk IN (:a, :z)", json!({":a": x, ":z": {}}), ":z"),
+        ("pk IN (:a, :z)", json!({":z": {}, ":a": x}), ":z"),
+        ("pk IN (:a, :j)", json!({":a": {}, ":j": {}}), ":j"),
+        ("pk IN (:a, :j)", json!({":j": {}, ":a": {}}), ":j"),
+        (abc, json!({":a": {}, ":b": {}, ":c": {}}), ":b"),
+        (abc, json!({":c": {}, ":b": {}, ":a": {}}), ":b"),
+    ] {
+        let body = json!({"TableName": "t", "FilterExpression": filter,
+                          "ExpressionAttributeValues": values});
+        assert_eq!(
+            check(&body),
+            Some(format!(
+                "ExpressionAttributeValues contains invalid value: Supplied AttributeValue is \
+                 empty, must contain exactly one of the supported datatypes for key {key}"
+            )),
+            "{values}"
+        );
     }
 }
 

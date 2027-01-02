@@ -9,7 +9,9 @@
 //! member from it. Nothing else reads the value: it does not pre-warm, scale,
 //! throttle or size anything.
 
-use extenddb_core::types::{WarmThroughput, WarmThroughputRecord, epoch_seconds_now};
+use extenddb_core::types::{
+    ProvisionedThroughput, WarmThroughput, WarmThroughputRecord, epoch_seconds_now,
+};
 
 use crate::error::StorageError;
 
@@ -32,16 +34,19 @@ pub fn warm_throughput_record_for_create(
 }
 
 /// The record an update path stores over the stored JSON (`None` when the
-/// resource never had one, or when it does not parse).
+/// resource never had one, or when it does not parse). With `units`, the
+/// request's `ProvisionedThroughput`, `spec` is the pair the table reported
+/// before it (`WarmThroughputRecord::apply_update`).
 #[must_use]
 pub fn warm_throughput_record_for_update(
     existing_json: Option<&str>,
     spec: &WarmThroughput,
     delay_secs: f64,
+    units: Option<&ProvisionedThroughput>,
 ) -> WarmThroughputRecord {
     let existing = parse_warm_throughput_record(existing_json);
     let now = epoch_seconds_now();
-    WarmThroughputRecord::apply_update(existing, spec, now + delay_secs.max(0.0), now)
+    WarmThroughputRecord::apply_update(existing, spec, units, now + delay_secs.max(0.0), now)
 }
 
 /// The stored JSON of a record.
@@ -105,6 +110,7 @@ mod tests {
             previous_read_units_per_second: None,
             previous_write_units_per_second: None,
             updating_until: 0.0,
+            capacity_change: false,
         })
         .expect("json");
         let updated = warm_throughput_record_for_update(
@@ -114,6 +120,7 @@ mod tests {
                 write_units_per_second: Some(75),
             },
             0.0,
+            None,
         );
         assert_eq!(updated.read_units_per_second, Some(100));
         assert_eq!(updated.write_units_per_second, Some(75));
@@ -151,6 +158,7 @@ mod tests {
                     write_units_per_second: None,
                 },
                 0.0,
+                None,
             );
             assert_eq!(updated.read_units_per_second, Some(13_000));
             assert_eq!(updated.write_units_per_second, None);

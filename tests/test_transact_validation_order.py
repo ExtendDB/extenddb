@@ -586,9 +586,10 @@ class TestKeySchemaFirstOffenderOnly:
 
 
 class TestItemSizePhase:
-    """The 400 KB item size follows the item's own expressions and precedes the
-    next item's, the table lookup, the key schema, and duplicates (measured
-    2026-10-14)."""
+    """The 400 KB item size follows every item's expressions and the table
+    lookups, comes ahead of the item's own key faults and of duplicates, and
+    follows an earlier item's key faults (measured 2026-10-14, and again
+    2026-12-25 with the answers below)."""
 
     def test_size_follows_the_same_items_expressions(self, dynamodb_client, table):
         _expect_prefix(
@@ -608,26 +609,36 @@ class TestItemSizePhase:
             "ValidationException", "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}",
         )
 
-    def test_size_precedes_the_next_items_expressions(self, dynamodb_client, table):
+    def test_size_follows_every_items_expressions(self, dynamodb_client, table):
+        # Re-measured 2026-12-25: the size of an item is checked in the same
+        # pass as the item's key, after every item is parsed.
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
-            _put(table, BIG_ITEM), _update(table, GOOD_KEY, "SET a = :q")]), "ValidationException", ITEM_SIZE)
+            _put(table, BIG_ITEM), _update(table, GOOD_KEY, "SET a = :q")]), "ValidationException", UNDEF_UPDATE_VALUE)
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
             _update(table, GOOD_KEY, "SET a = :q"), _put(table, BIG_ITEM)]), "ValidationException", UNDEF_UPDATE_VALUE)
         _expect_prefix(lambda: dynamodb_client.transact_write_items(TransactItems=[
             _update(table, GOOD_KEY, "SET a = "), _put(table, BIG_ITEM)]), UPDATE_SYNTAX_PREFIX)
-        _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
-            _put(table, BIG_ITEM), _update(table, GOOD_KEY, "SET a = ")]), "ValidationException", ITEM_SIZE)
-        _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
-            _put(table, BIG_ITEM),
-            _put(table, GOOD_KEY, ConditionExpression="a = :v",
-                 ExpressionAttributeValues={":v": {"N": "1"}, ":u": {"N": "1"}})]),
-            "ValidationException", ITEM_SIZE)
+        _expect_prefix(lambda: dynamodb_client.transact_write_items(TransactItems=[
+            _put(table, BIG_ITEM), _update(table, GOOD_KEY, "SET a = ")]), UPDATE_SYNTAX_PREFIX)
+        unused = _put(table, GOOD_KEY, ConditionExpression="a = :v",
+                      ExpressionAttributeValues={":v": {"N": "1"}, ":u": {"N": "1"}})
+        for items in ([_put(table, BIG_ITEM), unused], [unused, _put(table, BIG_ITEM)]):
+            _expect(lambda: dynamodb_client.transact_write_items(TransactItems=items), "ValidationException",
+                    "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}")
 
-    def test_size_precedes_table_lookup_key_schema_and_duplicates(self, dynamodb_client, table, missing_table):
+    def test_size_follows_table_lookup_and_an_earlier_key_fault_and_precedes_duplicates(
+        self, dynamodb_client, table, missing_table
+    ):
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
-            _put(missing_table, GOOD_KEY), _put(table, BIG_ITEM)]), "ValidationException", ITEM_SIZE)
+            _put(missing_table, GOOD_KEY), _put(table, BIG_ITEM)]), "ResourceNotFoundException")
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
-            _update(table, BAD_TYPE_KEY), _put(table, BIG_ITEM)]), "ValidationException", ITEM_SIZE)
+            _put(table, BIG_ITEM), _put(missing_table, GOOD_KEY)]), "ResourceNotFoundException")
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.transact_write_items(TransactItems=[
+                _update(table, BAD_TYPE_KEY), _put(table, BIG_ITEM)])
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "TransactionCanceledException", err
+        assert err["Message"].endswith("[ValidationError, None]"), err
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[
             _put(table, GOOD_KEY), _put(table, GOOD_KEY), _put(table, BIG_ITEM)]), "ValidationException", ITEM_SIZE)
         _expect(lambda: dynamodb_client.transact_write_items(TransactItems=[

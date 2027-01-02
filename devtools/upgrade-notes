@@ -6,10 +6,15 @@
     devtools/upgrade-notes check
     devtools/upgrade-notes assemble X.Y.Z
 
-docs/manuals/upgrade-notes/README.md gives the format of a note, what `check`
-checks, and the release step. `assemble` refuses a version that is not three
-numbers separated by dots, the shape that devtools/freeze-migrations accepts,
-or that the manual has entries for. It writes nothing when a check fails.
+docs/manuals/upgrade-notes/README.md gives the format of a note and of the
+release's edits of the manual, what `check` checks, and the release step.
+`assemble` makes the edits, then adds the notes. It refuses a version that is
+not three numbers separated by dots, the shape that devtools/freeze-migrations
+accepts, or that the manual has entries for, and a version that is not above
+the workspace version (run it before the bump). It writes nothing when a
+check fails. It records the version in
+docs/manuals/upgrade-notes-assembled.txt, and `check` and `assemble` refuse a
+version there that is above the workspace version.
 
 Exit 0 on success, 1 with one `FAIL:` line per problem otherwise.
 """
@@ -17,12 +22,17 @@ Exit 0 on success, 1 with one `FAIL:` line per problem otherwise.
 import argparse
 import pathlib
 import re
+import stat
 import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOTES = pathlib.Path("docs/manuals/upgrade-notes")
 MANUAL = pathlib.Path("docs/manuals/07-upgrade-manual.md")
+# The version that `assemble` last wrote into the manual.
+ASSEMBLED = pathlib.Path("docs/manuals/upgrade-notes-assembled.txt")
+# The release's edits of the manual's text, which `assemble` makes first.
+EDITS = NOTES / "manual-edits.toml"
 SECTION = "## Behavior Changes by Release\n"
 NAME_RE = re.compile(r"[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 # VERSION_RE of devtools/freeze-migrations, with ASCII digits only.
@@ -35,6 +45,12 @@ def read_notes(root):
     notes, problems = [], []
     for path in sorted((root / NOTES).iterdir()):
         if path.name == "README.md":
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            # release-pr.yml accepts the deletion of a regular file only.
+            problems.append(f"{NOTES / path.name}: the file is a symlink or not a regular file")
+            continue
+        if path.name == EDITS.name:
             continue
         if not NAME_RE.fullmatch(path.name):
             # Not read: a file with another name is no note, and can be binary.
@@ -60,55 +76,142 @@ def read_notes(root):
     return notes, problems
 
 
-def unreleased_entries(root):
-    """A problem for each manual entry of a version above the workspace version."""
+def numbers(version):
+    return [int(part) for part in version.split(".")]
+
+
+def workspace_version(root):
     # The key that workspace_version of devtools/check-crate-packages reads.
     cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    workspace = cargo["workspace"]["package"]["version"]
-    released = [int(part) for part in workspace.split(".")]
-    lines = (root / MANUAL).read_text(encoding="utf-8").splitlines()
-    return [
-        f"{MANUAL}:{number}: the v{entry[1]} entry is above the workspace version {workspace}; "
+    return cargo["workspace"]["package"]["version"]
+
+
+def assembled_problems(root):
+    """A problem when ASSEMBLED is there and is not one MAJOR.MINOR.PATCH line,
+    or names a version above the workspace version, which only an assembly
+    before the release's version bump writes (release.yml, assemble-notes)."""
+    path = root / ASSEMBLED
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    if not (text.endswith("\n") and VERSION_RE.fullmatch(text[:-1])):
+        return [f"{ASSEMBLED}: the file is not one MAJOR.MINOR.PATCH line"]
+    if numbers(text[:-1]) > numbers(workspace := workspace_version(root)):
+        return [f"{ASSEMBLED}: v{text[:-1]} is above the workspace version {workspace}; "
+                "the release PR assembles the notes"]
+    return []
+
+
+def edit_manual(root, manual):
+    """The manual's text with the edits in EDITS made, and the problems found.
+
+    Each `[[edit]]` table replaces the one place where its `old` text occurs
+    with its `new` text, in file order, so an edit reads the text that the
+    edits before it left.
+    """
+    path = root / EDITS
+    if path.is_symlink() or not path.is_file():
+        # No edits, or another kind of file, which read_notes refuses.
+        return manual, []
+    try:
+        edits = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return manual, [f"{EDITS}: {error}"]
+    if list(edits) != ["edit"] or not isinstance(edits["edit"], list) or not edits["edit"]:
+        return manual, [f"{EDITS}: the file is not one or more `[[edit]]` tables"]
+    problems = []
+    for number, edit in enumerate(edits["edit"], 1):
+        if not (isinstance(edit, dict) and sorted(edit) == ["new", "old"]
+                and all(isinstance(text, str) for text in edit.values()) and edit["old"]):
+            problems.append(f"{EDITS}: edit {number} does not hold exactly an `old` text, "
+                            "which is not empty, and a `new` text")
+        elif (at := manual.find(edit["old"])) == -1:
+            problems.append(f"{EDITS}: the `old` text of edit {number} is not in {MANUAL}")
+        elif at != manual.rfind(edit["old"]):
+            # find and rfind also see two places that overlap, which count does not.
+            problems.append(f"{EDITS}: the `old` text of edit {number} occurs more than once in {MANUAL}")
+        else:
+            manual = manual.replace(edit["old"], edit["new"], 1)
+    return manual, problems
+
+
+def entry_index(lines):
+    """The index of the first `### v` entry under SECTION, where `assemble` adds the notes, or None."""
+    start = lines.index(SECTION) if SECTION in lines else len(lines)
+    return next((i for i in range(start, len(lines)) if lines[i].startswith("### v")), None)
+
+
+def check(root):
+    """The notes and the problems that `check` finds.
+
+    Besides the notes, the edits and ASSEMBLED, it checks the manual as the
+    edits leave it, for the refusals of `assemble` with a version above the
+    workspace version: an entry above the workspace version, which belongs
+    in a note file, and no `### v` entry under SECTION. The release PR adds
+    the release's entries after release-please's commit bumps the workspace
+    version (release.yml, assemble-notes), so no commit on main or on the
+    release PR has an entry above it.
+    """
+    notes, problems = read_notes(root)
+    problems += assembled_problems(root)
+    text = (root / MANUAL).read_text(encoding="utf-8")
+    manual, found = edit_manual(root, text)
+    problems += found
+    workspace = workspace_version(root)
+    where = MANUAL if manual == text else f"{MANUAL} with the edits of {EDITS}"
+    problems += [
+        f"{where}:{number}: the v{entry[1]} entry is above the workspace version {workspace}; "
         f"move it into a note file in {NOTES}"
-        for number, line in enumerate(lines, 1)
-        if (entry := ENTRY_RE.match(line)) and [int(part) for part in entry[1].split(".")] > released
+        for number, line in enumerate(manual.splitlines(), 1)
+        if (entry := ENTRY_RE.match(line)) and numbers(entry[1]) > numbers(workspace)
     ]
+    if entry_index(manual.splitlines(keepends=True)) is None:
+        problems.append(f"{where} has no `### v` entry under `{SECTION.strip()}`")
+    return notes, problems
 
 
 def assemble(root, version):
-    """Move the notes into the manual as `### v<version>:` entries.
+    """Make the edits of EDITS, then move the notes into the manual as `### v<version>:` entries.
 
     Returns the notes and the problems found. With a problem, nothing is written.
     """
     if not VERSION_RE.fullmatch(version):
         return [], [f"{version!r} is not MAJOR.MINOR.PATCH"]
     notes, problems = read_notes(root)
-    lines = (root / MANUAL).read_text(encoding="utf-8").splitlines(keepends=True)
+    problems += assembled_problems(root)
+    workspace = workspace_version(root)
+    manual, found = edit_manual(root, (root / MANUAL).read_text(encoding="utf-8"))
+    problems += found
+    lines = manual.splitlines(keepends=True)
     if any(line.startswith(f"### v{version}:") for line in lines):
         problems.append(f"{MANUAL} already has `### v{version}:` entries")
-    start = lines.index(SECTION) if SECTION in lines else len(lines)
-    at = next((i for i in range(start, len(lines)) if lines[i].startswith("### v")), None)
-    if at is None:
+    elif numbers(version) <= numbers(workspace):
+        problems.append(
+            f"v{version} is not above the workspace version {workspace}; "
+            "run assemble before the commit that bumps the workspace version"
+        )
+    if (at := entry_index(lines)) is None:
         problems.append(f"{MANUAL} has no `### v` entry under `{SECTION.strip()}`")
     if problems:
         return notes, problems
     entries = [f"### v{version}: {title}\n{body}\n" for _, title, body in notes]
     (root / MANUAL).write_text("".join(lines[:at] + entries + lines[at:]), encoding="utf-8")
+    (root / ASSEMBLED).write_text(f"{version}\n", encoding="utf-8")
     for path, _, _ in notes:
         path.unlink()
+    (root / EDITS).unlink(missing_ok=True)
     return notes, []
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("check", help="check the note files and the manual's entries")
+    commands.add_parser("check", help="check the note files, the edits and the manual's entries")
     release = commands.add_parser("assemble", help="move the notes into the upgrade manual")
     release.add_argument("version", metavar="X.Y.Z", help="the version being released")
     args = parser.parse_args(argv)
     if args.command == "check":
-        notes, problems = read_notes(ROOT)
-        problems += unreleased_entries(ROOT)
+        notes, problems = check(ROOT)
         done = f"ok: {len(notes)} upgrade notes in {NOTES}"
     else:
         notes, problems = assemble(ROOT, args.version)

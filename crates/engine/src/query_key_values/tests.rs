@@ -10,7 +10,8 @@ use extenddb_core::types::{AttributeDefinition, AttributeValue, ScalarAttributeT
 use serde_json::{Value, json};
 
 use super::{
-    KEY_CONDITION_TYPE_MISMATCH, validate_key_condition_types, validate_query_request_body,
+    KEY_CONDITION_TYPE_MISMATCH, LIMIT_BELOW_ONE, validate_key_condition_types,
+    validate_query_request_body,
 };
 
 /// The request-time number check on typed values, serialized as a request
@@ -69,9 +70,6 @@ pub(super) fn message(result: Result<(), DynamoDbError>) -> Option<String> {
 }
 
 /// The service's texts that the request-time check tests expect.
-pub(super) const LIMIT_BELOW_ONE: &str = "1 validation error detected: Value at 'Limit' failed to \
-                                          satisfy constraint: Member must have value greater than \
-                                          or equal to 1";
 pub(super) const INVALID_VALUE: &str = "ExpressionAttributeValues contains invalid value: ";
 pub(super) const EMPTY: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
@@ -538,4 +536,17 @@ fn an_unreadable_value_in_the_start_key_or_a_condition_list_switches_to_the_olde
         message(validate_query_request_body(&readable)).as_deref(),
         Some(LIMIT_BELOW_ONE)
     );
+}
+
+#[test]
+fn a_boolean_text_is_read_in_any_ascii_case() {
+    for text in ["true", "TRUE", "tRuE", "t", "yes", "Y", "1"] {
+        assert_eq!(super::boolean_text(text).ok(), Some(true), "{text}");
+    }
+    for text in ["false", "False", "f", "NO", "n", "0"] {
+        assert_eq!(super::boolean_text(text).ok(), Some(false), "{text}");
+    }
+    for text in ["", " true", "null", "on", "2"] {
+        assert_eq!(super::boolean_text(text).ok(), None, "{text}");
+    }
 }

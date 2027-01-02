@@ -6,9 +6,9 @@
 //! A parameter may hold 32 maps or lists around its leaf; 33 is refused before
 //! the statement is read (see `core::partiql::params`). A stored attribute may
 //! hold 31, so a 32-level value passes the parameter check and meets the item
-//! check, which refuses it with a shorter message than `PutItem` and
-//! `UpdateItem` give the same item (measured 2026-11-02). Those operations
-//! refuse a 32-level value as part of the request, before the item is read; a
+//! check, which refuses it with a shorter message than `PutItem` gives the
+//! same item (measured 2026-11-02). `PutItem` refuses a 32-level value as
+//! part of the request, before the item is read; a
 //! PartiQL `UPDATE` reaches the item check only once its condition holds and
 //! its update applies, so a missing item fails its condition and a `SET`
 //! through a path the item does not have is the update's own error. A `SET`
@@ -36,6 +36,7 @@ use extenddb_core::validation::{
     validate_attribute_values_nesting_depth, validate_item_nesting_depth, validate_key_only,
     validate_key_sizes,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use super::SingleRequest;
@@ -46,10 +47,9 @@ use crate::create_table::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf}
 use crate::expression_helpers::{
     build_expression_maps, parse_condition_checked, parse_update_expr_checked,
 };
-use crate::transact_write_helpers::validate_no_key_updates;
-
-/// The item check's message on a PartiQL write (measured 2026-11-02).
-pub(super) const ITEM_NESTING_MESSAGE: &str = "Nesting Levels have exceeded supported limits";
+use crate::transact_write_helpers::{
+    STORED_VALUE_NESTING_MESSAGE as ITEM_NESTING_MESSAGE, validate_no_key_updates,
+};
 
 /// Give the engine's item nesting refusal the PartiQL wording. The engine words
 /// it as `PutItem` does, and an `INSERT` is put through `PutItem`.
@@ -115,8 +115,8 @@ fn holds_a_value_past_the_item_limit(operand: &Operand, params: &[AttributeValue
 /// `None` when the updated item passes the item check, which happens only
 /// when the deep value is not stored, such as `if_not_exists` on an attribute
 /// the item has. The caller then sends the update to `UpdateItem`, whose
-/// nesting check of every `ExpressionAttributeValue` refuses it, where the
-/// service applies the update (measured 2026-11-02).
+/// nesting check of every value a `SET` names refuses it, where the service
+/// applies the update (measured 2026-11-02).
 pub(super) async fn unwritable_update_error(
     ctx: &OperationContext,
     parts: &UpdateParts,
@@ -156,7 +156,7 @@ async fn evaluate_without_writing(
         true,
         ExpressionKind::Condition,
     )?;
-    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits)?;
+    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits, true)?;
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
     // The condition is evaluated against the stored item, or an empty one, and
@@ -191,9 +191,11 @@ async fn stored_item_if_condition_holds(
     maps: &ExpressionMaps,
     on_failure: ReturnValuesOnConditionCheckFailure,
 ) -> Result<Option<Item>, DynamoDbError> {
+    // A write condition is evaluated against the item every acknowledged write
+    // has reached, so the read is consistent.
     let stored = ctx
         .storage
-        .get_item(key_info, key)
+        .get_item(key_info, key, ReadOptions::new(true))
         .await
         .map_err(storage_err_to_dynamo)?;
     if evaluate_condition(condition, stored.as_ref().unwrap_or(&Item::new()), maps)? {
@@ -293,8 +295,8 @@ async fn member_reason(
         },
     };
     Ok(Some(match super::bare_expression_error(err) {
-        DynamoDbError::ConditionalCheckFailedException(_, item) => {
-            CancellationReason::condition_check_failed_with_item(item)
+        DynamoDbError::ConditionalCheckFailedException(_, item, _) => {
+            CancellationReason::condition_check_failed_with_item(item.map(|item| *item))
         }
         DynamoDbError::ValidationException(message) => {
             CancellationReason::validation_error(message)

@@ -197,7 +197,10 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
     // Measured 2026-11-11: beside `:u = {"N": "bob"}`, the service names `:z`
     // or `:a` when it holds a value it cannot read as one type (28 of 28
     // requests for `:z = {"X": "1"}`), and names `:u` when the other value has
-    // no fault of its own.
+    // no fault of its own. Measured 2026-12-18, each body twice: of several
+    // values it cannot read, it names the first in the order of a Java
+    // `HashMap` of the values. In 4 buckets `:b` and `:z` are in bucket 0,
+    // `:p` in 2 and `:a` in 3. In 8, `:b` is in 0, `:c` in 1 and `:a` in 7.
     for (value, reason) in [
         (json!({"X": "1"}), EMPTY.to_owned()),
         (Value::Null, NULL.to_owned()),
@@ -243,14 +246,61 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
             "{value}"
         );
     }
-    for values in [
-        json!({":p": {"S": "x"}, ":u": {"N": "bob"}, ":z": {"S": "a", "X": "1"}}),
-        json!({":p": {"S": "x"}, ":a": {"S": "a", "X": "1"}, ":u": {"N": "bob"}}),
+    let filter = |list: &str| json!({"FilterExpression": format!("x IN ({list})")});
+    for (values, extra, reason, key) in [
+        (
+            json!({":p": {"S": "x"}, ":u": {"N": "bob"}, ":z": {"S": "a", "X": "1"}}),
+            json!({}),
+            NUMERIC_BOB,
+            ":u",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": {"S": "a", "X": "1"}, ":u": {"N": "bob"}}),
+            json!({}),
+            NUMERIC_BOB,
+            ":u",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": {"X": "1"}, ":b": null}),
+            json!({}),
+            NULL,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "x"}, ":a": null, ":b": {"X": "1"}}),
+            json!({}),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":b": {"X": "1"}}),
+            filter(":a, :b"),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":b": {}, ":a": {"X": "1"}}),
+            filter(":a, :b"),
+            EMPTY,
+            ":b",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":z": {"X": "1"}}),
+            filter(":a, :z"),
+            EMPTY,
+            ":z",
+        ),
+        (
+            json!({":p": {"S": "p0"}, ":a": {}, ":b": {}, ":c": {}}),
+            filter(":a, :b, :c"),
+            EMPTY,
+            ":b",
+        ),
     ] {
-        let body = body_with(values.clone(), json!({}));
+        let body = body_with(values.clone(), extra);
         assert_eq!(
             message(validate_query_request_body(&body)),
-            Some(format!("{INVALID_VALUE}{NUMERIC_BOB} for key :u")),
+            Some(format!("{INVALID_VALUE}{reason} for key {key}")),
             "{values}"
         );
     }
@@ -303,6 +353,127 @@ fn beside_a_value_the_service_cannot_read_the_enums_and_limit_are_reported_toget
         ))
     );
 }
+
+const OPERATOR_BAD: &str = "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: \
+    Member must satisfy enum value set: [OR, AND]";
+
+#[test]
+fn an_invalid_conditional_operator_is_counted_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice, beside
+    // `:z = {"X": "1"}`: the clause comes after ReturnConsumedCapacity and
+    // ahead of Limit, with the set as [OR, AND], ahead of the parameter mix.
+    let values = json!({":p": {"S": "x"}, ":z": {"X": "1"}});
+    for (extra, expected) in [
+        (
+            json!({"ConditionalOperator": "XOR"}),
+            one_error(OPERATOR_BAD),
+        ),
+        (
+            json!({"ConditionalOperator": "and"}),
+            one_error(&OPERATOR_BAD.replace("XOR", "and")),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "Limit": 0}),
+            format!("2 validation errors detected: {OPERATOR_BAD}; {LIMIT_ZERO}"),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "ReturnConsumedCapacity": "bad", "Limit": 0}),
+            format!("3 validation errors detected: {RCC_BAD}; {OPERATOR_BAD}; {LIMIT_ZERO}"),
+        ),
+        (
+            json!({"ConditionalOperator": "XOR", "Select": "bad", "ReturnConsumedCapacity": "bad",
+                   "Limit": 0}),
+            format!(
+                "4 validation errors detected: {SELECT_BAD}; {RCC_BAD}; {OPERATOR_BAD}; \
+                 {LIMIT_ZERO}"
+            ),
+        ),
+        // Query has no segments: measured the same, each request twice.
+        (
+            json!({"ConditionalOperator": "XOR", "TotalSegments": 0, "Segment": -1}),
+            one_error(OPERATOR_BAD),
+        ),
+        // A valid operator is not a fault: the mix answers, as before.
+        (
+            json!({"ConditionalOperator": "AND"}),
+            MIX_OPERATOR.to_owned(),
+        ),
+    ] {
+        let body = body_with(values.clone(), extra.clone());
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{extra}"
+        );
+    }
+    // A null value and a null name take the same path (measured 2026-12-24,
+    // each request twice).
+    for body in [
+        body_with(
+            json!({":p": {"S": "x"}, ":z": null}),
+            json!({"ConditionalOperator": "XOR"}),
+        ),
+        body_with(
+            json!({":p": {"S": "x"}}),
+            json!({"ConditionalOperator": "XOR", "ExpressionAttributeNames": {"#a": null}}),
+        ),
+    ] {
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(one_error(OPERATOR_BAD)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_limit_outside_32_bits_is_named_saturated_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice.
+    let values = json!({":p": {"S": "x"}, ":z": {"X": "1"}});
+    for (limit, expected) in [
+        (
+            json!(-3_000_000_000_i64),
+            format!(
+                "2 validation errors detected: {OPERATOR_BAD}; Value '-2147483648' at 'limit' \
+                 failed to satisfy constraint: Member must have value greater than or equal to 1"
+            ),
+        ),
+        (json!(2_147_483_648_i64), one_error(OPERATOR_BAD)),
+    ] {
+        let body = body_with(
+            values.clone(),
+            json!({"ConditionalOperator": "XOR", "Limit": limit}),
+        );
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{limit}"
+        );
+    }
+}
+
+#[test]
+fn the_legacy_parameters_beside_a_value_the_service_cannot_read_count_the_operator() {
+    // Measured 2026-12-24 on DynamoDB in us-east-1, each request twice:
+    // `KeyConditions` with an invalid operator and a `Limit` of 0.
+    let body = json!({
+        "TableName": "t",
+        "KeyConditions": {"pk": {"AttributeValueList": [{"S": "x"}], "ComparisonOperator": "EQ"}},
+        "ConditionalOperator": "XOR",
+        "Limit": 0,
+        "ExpressionAttributeValues": {":z": {"X": "1"}},
+    });
+    assert_eq!(
+        message(validate_query_request_body(&body)),
+        Some(format!(
+            "2 validation errors detected: {OPERATOR_BAD}; {LIMIT_ZERO}"
+        ))
+    );
+}
+
+const MIX_OPERATOR: &str = "Can not use both expression and non-expression parameters in the \
+    same request: Non-expression parameters: {ConditionalOperator} Expression parameters: \
+    {KeyConditionExpression}";
 
 #[test]
 fn a_shape_fault_is_still_reported_ahead_of_a_value_the_service_cannot_read() {
@@ -621,4 +792,36 @@ fn an_empty_or_duplicate_set_is_refused_on_the_older_path() {
         json!({"Limit": 1.5, "FilterExpression": "a = :a"}),
     );
     assert_eq!(message(validate_query_request_body(&query)), Some(dup));
+}
+
+#[test]
+fn a_fraction_or_a_number_outside_64_bits_is_saturated_beside_a_value_the_service_cannot_read() {
+    // Measured 2026-12-30 on DynamoDB in us-east-1, each request twice.
+    let limit = |value: &str| {
+        format!(
+            "2 validation errors detected: {OPERATOR_BAD}; Value '{value}' at 'limit' failed to \
+             satisfy constraint: Member must have value greater than or equal to 1"
+        )
+    };
+    for (raw, expected) in [
+        ("0.5", limit("0")),
+        ("0.9", limit("0")),
+        ("0.0", limit("0")),
+        ("-1.5", limit("-1")),
+        ("-1e30", limit("-2147483648")),
+        ("-9223372036854775809", limit("-2147483648")),
+        ("-10000000000000000000", limit("-2147483648")),
+        ("1e2", one_error(OPERATOR_BAD)),
+        ("9223372036854775808", one_error(OPERATOR_BAD)),
+    ] {
+        let body = body_with(
+            json!({":p": {"S": "x"}, ":z": {"X": "1"}}),
+            json!({"ConditionalOperator": "XOR", "Limit": serde_json::from_str::<Value>(raw).unwrap()}),
+        );
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{raw}"
+        );
+    }
 }

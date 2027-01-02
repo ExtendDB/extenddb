@@ -16,7 +16,8 @@
 //!    'Limit' failed to satisfy constraint: Member must have value greater
 //!    than or equal to 1`, or `3 validation errors detected: Value at 'Limit'
 //!    ...; Value at 'Segment' ...; Value at 'TotalSegments' ...` in that
-//!    order; see `int32_member::ranges`;
+//!    order; see `int32_member::ranges`. The length of the table name of a
+//!    table ARN in `TableName` comes next (see `validate_table_arn`);
 //! 2. the `ReturnConsumedCapacity` enum;
 //! 3. the expression and non-expression parameter mix;
 //! 4. the `ExpressionAttributeNames` checks (see `validate_names`);
@@ -26,7 +27,9 @@
 //!    Unicode decimal digit counts as the digit it stands for;
 //! 6. an empty set and a set with a duplicate member (see `validate_sets`);
 //! 7. the `Select` enum. Both enums invalid answers the
-//!    `ReturnConsumedCapacity` error alone.
+//!    `ReturnConsumedCapacity` error alone. Beside an empty
+//!    `FilterExpression` this check is left out: the handler refuses the
+//!    empty filter ahead of `Select` (see `defer_select_to_empty_filter`).
 //!
 //! A body on the service's older validation path takes another order: one
 //! whose `ExpressionAttributeValues`, `ExclusiveStartKey` or `ScanFilter`
@@ -34,12 +37,12 @@
 //! null, no type descriptor, an unknown one, more than one, a null payload),
 //! or whose `Limit`, `Segment` or `TotalSegments` is a float or an integer
 //! outside int32. An invalid `Select`, the `TotalSegments` fault, an invalid
-//! `ReturnConsumedCapacity`, the `Segment` fault and the `Limit` fault are
-//! reported together in one message, in that order, each value echoed as the
-//! service reads it (a fraction truncated toward zero, a value outside int32
-//! saturated: `Value '-2147483648' at 'limit' ...`), then the mix, the names
-//! and the values, an empty or duplicate set among them; see
-//! `older_form_checks`.
+//! `ReturnConsumedCapacity`, an invalid `ConditionalOperator`, the `Segment`
+//! fault and the `Limit` fault are reported together in one message, in that
+//! order, each value echoed as the service reads it (a fraction truncated
+//! toward zero, a value outside int32 saturated: `Value '-2147483648' at
+//! 'limit' ...`), then the table ARN, the mix, the names and the values, an
+//! empty or duplicate set among them; see `older_form_checks`.
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -101,7 +104,7 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             body,
             values,
             &ranges.faults,
-            validate_parameter_mix,
+            validate_table_arn_and_parameter_mix,
             SCAN_VALUE_EXPRESSIONS,
         );
     }
@@ -109,6 +112,7 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return Err(newer_form(&ranges.faults));
     }
 
+    validate_table_arn(body)?;
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -126,6 +130,11 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_sets(values)?;
     }
 
+    // An empty FilterExpression is reported ahead of `Select`, after the
+    // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
+    if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
+        return Ok(());
+    }
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -134,6 +143,28 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             clause: crate::EnumClause::Named("select"),
         }],
     )
+}
+
+/// The length of the table name of a table ARN in `TableName`. The service
+/// checks it after the ranges and ahead of the other checks, and beside a
+/// value it cannot read, after the enums and ahead of the parameter mix
+/// (measured 2026-12-18, each request twice, with the table name `ab`: the
+/// ARN text answers beside an invalid `Select`, a mix, an empty names map,
+/// `{"N": "bob"}`, a duplicate `NS`, `{"X": "1"}` and an empty filter;
+/// `Limit: 0` answers ahead of it; an invalid `Select` and
+/// `ReturnConsumedCapacity` beside `{}` answer both enum clauses alone).
+fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
+    match body.get("TableName").and_then(Value::as_str) {
+        Some(name) => extenddb_core::validation::table_name_length::validate_table_arn_length(name),
+        None => Ok(()),
+    }
+}
+
+/// The checks `older_form_checks` makes after the enums: the table ARN, then
+/// the parameter mix.
+fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    validate_table_arn(body)?;
+    validate_parameter_mix(body)
 }
 
 /// The expression and non-expression parameter mix check.
@@ -181,3 +212,6 @@ fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
 mod range_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod counted_tests;

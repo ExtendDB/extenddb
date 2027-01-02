@@ -5,7 +5,7 @@
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
-use extenddb_storage::{DataEngine, IdempotencyKey, TransactWriteOp};
+use extenddb_storage::{DataEngine, IdempotencyKey, ReadOptions, TransactWriteOp};
 
 use crate::helpers::{TestTable, setup_engine};
 
@@ -48,7 +48,7 @@ async fn test_transact_write_put_simple() {
     key.insert("id".to_string(), AttributeValue::S("test_key".to_string()));
 
     let retrieved = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .expect("get_item should succeed");
 
@@ -122,7 +122,7 @@ async fn test_transact_write_put_and_delete() {
 
     // Verify key1 was deleted
     let retrieved1 = engine
-        .get_item(&table.key_info, &key1)
+        .get_item(&table.key_info, &key1, ReadOptions::default())
         .await
         .expect("get_item should succeed");
     assert!(retrieved1.is_none(), "key1 should be deleted");
@@ -132,7 +132,7 @@ async fn test_transact_write_put_and_delete() {
     key2.insert("id".to_string(), AttributeValue::S("key2".to_string()));
 
     let retrieved2 = engine
-        .get_item(&table.key_info, &key2)
+        .get_item(&table.key_info, &key2, ReadOptions::default())
         .await
         .expect("get_item should succeed");
     assert!(retrieved2.is_some(), "key2 should exist");
@@ -217,7 +217,7 @@ async fn test_transact_write_rollback_on_condition_failure() {
     key2.insert("id".to_string(), AttributeValue::S("key2".to_string()));
 
     let retrieved2 = engine
-        .get_item(&table.key_info, &key2)
+        .get_item(&table.key_info, &key2, ReadOptions::default())
         .await
         .expect("get_item should succeed");
     assert!(
@@ -230,7 +230,7 @@ async fn test_transact_write_rollback_on_condition_failure() {
     key1.insert("id".to_string(), AttributeValue::S("key1".to_string()));
 
     let retrieved1 = engine
-        .get_item(&table.key_info, &key1)
+        .get_item(&table.key_info, &key1, ReadOptions::default())
         .await
         .expect("get_item should succeed");
     assert!(retrieved1.is_some(), "key1 should still exist");
@@ -324,7 +324,7 @@ async fn test_transact_write_rollback_update_existing_item() {
 
     // Item must still exist with original value and be unlocked
     let retrieved = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .expect("get_item");
     assert!(retrieved.is_some(), "item must still exist after rollback");
@@ -405,7 +405,7 @@ async fn test_transact_write_rollback_delete_existing_item() {
 
     // Item must still exist and be readable (not locked)
     let retrieved = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .expect("get_item");
     assert!(retrieved.is_some(), "item must still exist after rollback");
@@ -468,7 +468,9 @@ async fn test_idempotency_token_replay() {
     assert!(
         matches!(
             result,
-            Err(extenddb_storage::error::StorageError::IdempotentReplay)
+            Err(extenddb_storage::error::StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
         ),
         "Expected IdempotentReplay, got: {:?}",
         result
@@ -582,4 +584,99 @@ async fn test_idempotency_token_is_scoped_to_account() {
         )
         .await
         .expect("the same token in another account must not replay");
+}
+
+/// The rollback continues past a key whose row another transaction holds,
+/// and past a key whose rollback fails. `held` holds a marker that
+/// `claim_row` writes, the rollback write of `failing` fails through a test
+/// hook, and the other keys are new. The transaction is cancelled, and the
+/// other new keys must not keep its placeholder: GetItem of each finds no item
+/// and a PutItem of each succeeds. The rollback of `held` has nothing to clear
+/// and does not wait on the other marker. The ledger entry goes when every op
+/// rolls back, and stays in CANCELLING for the recovery worker when the
+/// rollback of `failing` fails. Each case runs on a table without a sort key
+/// and on a table with one.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_transact_write_rollback_continues_past_a_held_key() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use crate::helpers::{claim_row, key};
+    use extenddb_storage::error::StorageError;
+
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    // The keys of each case in request order.
+    for keys in [
+        &["held", "free"][..],
+        &["free1", "held", "free2"],
+        &["free1", "failing", "free2", "held"],
+    ] {
+        for has_sort_key in [false, true] {
+            let case = format!("{keys:?}, sort key {has_sort_key}");
+            let table = TestTable::new(&engine, "TxnRollbackHeldKey", has_sort_key).await;
+            let sort = has_sort_key.then(|| AttributeValue::S("s".to_owned()));
+            claim_row(&engine, &table, "held", has_sort_key.then(|| "s".into())).await;
+            let failing = keys.contains(&"failing");
+            if failing {
+                extenddb_storage_cassandra::test_hooks::fail_rollback_write(
+                    &table.key_info.account_id,
+                    "failing",
+                );
+            }
+            let items: Vec<_> = keys.iter().map(|id| key(id, sort.clone())).collect();
+            let ops: Vec<_> = items
+                .iter()
+                .map(|item| TransactWriteOp::Put {
+                    key_info: &table.key_info,
+                    item,
+                    condition: None,
+                    maps: &maps,
+                    return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                    stream: None,
+                })
+                .collect();
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|id| {
+                    if *id == "held" {
+                        "TransactionConflict"
+                    } else {
+                        "None"
+                    }
+                })
+                .collect();
+            match engine.transact_write_items(&ops, None).await {
+                Err(StorageError::TransactionCanceled(reasons)) => {
+                    let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
+                    assert_eq!(codes, expected, "{case}");
+                }
+                other => panic!("{case}: expected a cancellation, got {other:?}"),
+            }
+            for (id, item) in keys.iter().zip(&items) {
+                if matches!(*id, "held" | "failing") {
+                    continue;
+                }
+                let found = engine
+                    .get_item(&table.key_info, item, ReadOptions::default())
+                    .await;
+                assert_eq!(found.expect("get_item"), None, "{case}: GetItem of {id}");
+                engine
+                    .put_item(&table.key_info, item.clone(), false, None, &maps, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: PutItem of {id}: {e:?}"));
+            }
+            let keyspace = engine.account_keyspace(&table.key_info.account_id);
+            let states: Vec<_> = engine
+                .scan_old_transactions(&keyspace, i64::MAX)
+                .await
+                .expect("scan the ledger")
+                .into_iter()
+                .map(|entry| entry.state)
+                .collect();
+            let left: &[&str] = if failing { &["CANCELLING"] } else { &[] };
+            assert_eq!(states, left, "{case}: ledger entries");
+        }
+    }
 }

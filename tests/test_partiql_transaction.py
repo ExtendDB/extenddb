@@ -1019,7 +1019,10 @@ def test_a_projection_refusal_names_its_member(dynamodb_client, gtable, template
 # read, a read without the full key, a key-only EXISTS, an EXISTS on an index
 # ahead of a missing table, a RETURNING clause), then whether it is a read
 # beside a write. A missing table and a key value of the wrong type cancel the
-# request once every member passes (measured 2026-11-05).
+# request once every member passes (measured 2026-11-05). A refusal of a write
+# member's SET value, WHERE condition or update expression names the member's
+# position too, with no label of an expression, ahead of a later member and of
+# a missing table of a member before it (measured 2026-12-18).
 
 _MIXED = (
     "ExecuteTransaction API does not support both read and write operations in the same "
@@ -1056,6 +1059,13 @@ _INTO_KEY = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
     "allowed: Key pk"
 )
+_OPERAND_TYPE = (
+    "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+)
+_ADD_A_LIST = "UPDATE {t} SET a = a + [1] WHERE pk = '{s}' AND sk = 'b'"
+_APPEND_A_NUMBER = "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b'"
+_CALL_OPERAND = "UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND b < attribute_exists(a)"
+_MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
 
 
 @pytest.mark.parametrize(
@@ -1106,6 +1116,28 @@ _INTO_KEY = (
          _positional(0, _RETURNING)),
         (["UPDATE {t} SET x = 1 WHERE pk = '{r}' AND sk = 'b' AND pk.c = 1", _PARTIAL_READ],
          _positional(1, _PARTIAL_KEY)),
+        ([_ADD_A_LIST], _positional(0, _OPERAND_TYPE.format("+", "L"))),
+        ([_INSERT, "UPDATE {t} SET a = 'x' - a WHERE pk = '{s}' AND sk = 'b'"],
+         _positional(1, _OPERAND_TYPE.format("-", "S"))),
+        ([_MISSING_WRITE, _ADD_A_LIST], _positional(1, _OPERAND_TYPE.format("+", "L"))),
+        ([_APPEND_A_NUMBER], _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND begins_with(1, a)"],
+         _positional(0, _OPERAND_TYPE.format("begins_with", "N"))),
+        ([_INSERT, _CALL_OPERAND], _positional(1, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["DELETE FROM {t} WHERE pk = '{r}' AND sk = 'b' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["EXISTS(SELECT * FROM {t} WHERE pk = '{s}' AND sk = 'b' AND b < attribute_exists(a))",
+          _INSERT], _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_MISSING_WRITE, _CALL_OPERAND], _positional(1, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_CALL_OPERAND, "UPDATE {t} SET a = a + [1] WHERE pk = '{r}' AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_APPEND_A_NUMBER, "UPDATE {t} SET a = a + [1] WHERE pk = '{r}' AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b' "
+          "AND b < attribute_exists(a)"], _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        # Measured 2026-12-18 (#1209).
+        (["UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND size(1) = 1"],
+         _positional(0, _OPERAND_TYPE.format("size", "N"))),
     ],
     ids=[
         "read-write-then-syntax",
@@ -1142,6 +1174,19 @@ _INTO_KEY = (
         "exists-into-a-key-then-syntax",
         "returning-then-negative-zero",
         "write-into-a-key-then-partial-key",
+        "arithmetic-on-a-list",
+        "write-then-arithmetic-on-a-string",
+        "missing-table-then-arithmetic",
+        "list-append-of-a-number",
+        "begins-with-a-number-first",
+        "write-then-call-as-an-ordering-operand",
+        "delete-with-a-call-as-an-ordering-operand",
+        "exists-with-a-call-as-an-ordering-operand",
+        "missing-table-then-call-as-an-ordering-operand",
+        "call-as-an-ordering-operand-then-arithmetic",
+        "list-append-then-arithmetic",
+        "call-as-an-ordering-operand-then-list-append",
+        "size-of-a-number",
     ],
 )
 def test_the_first_member_that_fails_is_reported(dynamodb_client, gtable, templates, message):
@@ -1258,19 +1303,9 @@ def test_each_member_that_gives_an_index_key_the_wrong_type_has_the_reason(
 # --- ConsumedCapacity of an index ------------------------------------------------
 # A write transaction charges each write to an index at the units an
 # UpdateItem charges it, beside the doubled units of the table (measured
-# 2026-11-05). ExtendDB's TransactWriteItems has no old or new item of an
-# Update or Delete member to rate an index write from, so it reports the
-# table alone, for PartiQL and for the classic operation.
-
-TRANSACTION_INDEX_UNITS = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="TransactWriteItems reports no index units",
-    raises=AssertionError,
-    strict=True,
-)
+# 2026-11-05). The same numbers come from PartiQL and the classic operation.
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "ct17")
     resp = _txn(
@@ -1289,7 +1324,6 @@ def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     ]
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "twr")
     put(dynamodb_client, gtable, "tws")
@@ -1309,6 +1343,87 @@ def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
     assert resp["ConsumedCapacity"] == [
         {"TableName": gtable, "CapacityUnits": 6.0, "WriteCapacityUnits": 6.0}
     ]
+
+
+def test_transact_write_items_reports_its_index_units(dynamodb_client, gtable):
+    pk = put(dynamodb_client, gtable, "ct18")
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET g = :g",
+                    "ExpressionAttributeValues": {":g": {"S": "x"}},
+                }
+            }
+        ],
+        ReturnConsumedCapacity="INDEXES",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {
+            "TableName": gtable,
+            "CapacityUnits": 4.0,
+            "WriteCapacityUnits": 4.0,
+            "Table": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0},
+            "GlobalSecondaryIndexes": {"gsi": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}},
+        }
+    ]
+
+
+def test_transact_write_items_total_counts_its_index_units(dynamodb_client, gtable):
+    names = [put(dynamodb_client, gtable, "twi1"), put(dynamodb_client, gtable, "twi2")]
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET a = :a",
+                    "ExpressionAttributeValues": {":a": {"N": "9"}},
+                }
+            }
+            for pk in names
+        ],
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {"TableName": gtable, "CapacityUnits": 6.0, "WriteCapacityUnits": 6.0}
+    ]
+
+
+def test_transact_write_items_members_that_write_no_index_entry_report_no_index_units(
+    dynamodb_client, gtable
+):
+    """A Put of an item outside the sparse index, a ConditionCheck and a Delete
+    of a missing item write nothing to `gsi`, so the total is the table's."""
+    checked = put(dynamodb_client, gtable, "ct19")
+    run = key("ct19-new")
+    try:
+        resp = dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {
+                        "TableName": gtable,
+                        "Item": {"pk": {"S": run}, "sk": {"S": "b"}, "a": {"N": "1"}},
+                    }
+                },
+                {
+                    "ConditionCheck": {
+                        "TableName": gtable,
+                        "Key": {"pk": {"S": checked}, "sk": {"S": "b"}},
+                        "ConditionExpression": "attribute_exists(pk)",
+                    }
+                },
+                {"Delete": {"TableName": gtable, "Key": {"pk": {"S": f"{run}-gone"}, "sk": {"S": "b"}}}},
+            ],
+            ReturnConsumedCapacity="INDEXES",
+        )
+        (capacity,) = resp["ConsumedCapacity"]
+        assert "GlobalSecondaryIndexes" not in capacity
+        assert capacity["CapacityUnits"] == capacity["Table"]["CapacityUnits"]
+    finally:
+        dynamodb_client.delete_item(TableName=gtable, Key={"pk": {"S": run}, "sk": {"S": "b"}})
 
 
 # --- a member with a call an update cannot make ---------------------------------
