@@ -36,7 +36,10 @@ const PAGE_END: u64 = crate::read_helpers::PAGE_END_BYTES as u64;
 ///   item exists or not (`pk IN ['a', 'zz']` with `Limit` 1 gives [a] and a
 ///   NextToken, then an empty page with none);
 /// * any other disjunct is a Query with the units left; a Query that stops
-///   at the limit ends the page, and a later page goes on inside it; a
+///   at the limit ends the page, and a later page goes on inside it unless
+///   the Query has a sort condition and matches no item after the one it
+///   stopped on (see
+///   [`Reader::next_item_unmatched`]); a
 ///   Query that runs out leaves the units it did not evaluate to the next
 ///   disjunct in the same page (`(pk = 'b' AND sk = 'x') OR (pk = 'a' AND
 ///   sk > 'a')` with `Limit` 1 gives [a/x], [a/y], then [b/x]);
@@ -246,7 +249,11 @@ impl Reader<'_> {
                     // the page to its budget: the page ends there.
                     None if page.bytes() >= PAGE_END => Ok(QueryEnd::RanPastBudget),
                     None => Ok(QueryEnd::Ran(evaluated)),
-                    Some(key) if limited => Ok(QueryEnd::AtLimit(key)),
+                    Some(key) if limited => Ok(if self.next_item_unmatched(read, &key).await? {
+                        QueryEnd::Ran(evaluated)
+                    } else {
+                        QueryEnd::AtLimit(key)
+                    }),
                     // The Query ended its own page on the item that brings
                     // this page to its budget.
                     Some(key) => Ok(QueryEnd::AtBudget(key)),
@@ -257,6 +264,35 @@ impl Reader<'_> {
                 None => QueryEnd::RanPastBudget,
             }),
         }
+    }
+
+    /// Whether the Query of `read` that stopped at the limit on `key`
+    /// matches no item after it. The service reads such a disjunct to its
+    /// end (measured 2026-11-14 to 2026-11-19: with r1 at a and r2 at b,
+    /// `lsiSk = 'a' OR lsiSk = 'z'` with `Limit` 1 gives [r1] and a
+    /// NextToken, then an empty page of 0.5, as the table read `pk = 'lk'
+    /// AND (sk < 'r2' OR sk = 'r9')` does on 2026-11-19). When `key` is the
+    /// last item of its partition, the service reads the disjunct to its
+    /// end on most sends and reads it again on the others (measured
+    /// 2027-01-01: with r4 last at c, `lsiSk = 'c' OR lsiSk = 'z'` with
+    /// `Limit` 1 gives [r4] and a NextToken, then an empty page of 0.5 on 3
+    /// of 4 sends and of 1.0 on 1). A disjunct with no sort condition reads
+    /// its whole partition and keeps `key`. The read made here is not
+    /// charged.
+    async fn next_item_unmatched(
+        &self,
+        read: &KeyRead<'_>,
+        key: &Value,
+    ) -> Result<bool, DynamoDbError> {
+        if read.sort.is_none() {
+            return Ok(false);
+        }
+        let next = Paging {
+            start: Some(key),
+            limit: Some(1),
+            ..Paging::default()
+        };
+        Ok(scanned_count(&self.query(read, next, false).await?) == 0)
     }
 
     /// Dispatch the Query of one disjunct, with its filter when `filtered`
@@ -470,3 +506,6 @@ fn add_numbers(sum: &mut Value, more: Value) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod index_tests;
