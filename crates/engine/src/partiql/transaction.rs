@@ -249,8 +249,8 @@ async fn check_read_form(
 /// The members are authorized once their form is checked: after the
 /// refusals of a read of an index and of a read without the full primary
 /// key, which fail the request (see [`check_member`]), and ahead of a
-/// missing table and a key value of the wrong type, which cancel it (see
-/// `authorize::gate`).
+/// missing table and a key that does not fit its table, which cancel it
+/// (see `key_reason`).
 async fn run_read(
     ctx: &OperationContext,
     parsed: &[(SingleRequest, Statement)],
