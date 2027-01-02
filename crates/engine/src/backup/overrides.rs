@@ -428,13 +428,9 @@ impl IndexOverrides {
     /// override, the target's maximum is (measured on `DynamoDB` on 13 and
     /// 14 Nov 2026 and on 2 Jan 2027).
     pub(super) fn answer_on_demand(&self, desc: &mut TableDescription) {
-        let Some((named, _)) = &self.on_demand else {
-            return;
-        };
-        if let Some(target) = desc
-            .on_demand_throughput
-            .as_mut()
-            .filter(|_| *named != OnDemandThroughput::UNSET)
+        if let Some((named, _)) = &self.on_demand
+            && *named != OnDemandThroughput::UNSET
+            && let Some(target) = desc.on_demand_throughput.as_mut()
         {
             if named.max_read_request_units.is_none() {
                 target.max_read_request_units = None;
