@@ -238,10 +238,11 @@ pub async fn handle_update_table(
 
     // A specification travels alone, refused before the table lookup and
     // after the index rules above (measured 2026-11-18 beside each of these,
-    // and 2027-01-02 beside an undefined index key). A stream change beside
-    // ProvisionedThroughput answers its own sentence first (measured
-    // 2026-11-18), and beside WarmThroughput the specification gets the same
-    // sentence from the WarmThroughput rule below.
+    // and 2027-01-02 beside an undefined index key and beside a vector index
+    // Create or Delete). A stream change beside ProvisionedThroughput answers
+    // its own sentence first (measured 2026-11-18), and beside WarmThroughput
+    // the specification gets the same sentence from the WarmThroughput rule
+    // below.
     if input.sse_specification.is_some()
         && !(input.stream_specification.is_some() && input.provisioned_throughput.is_some())
         && (input.billing_mode.is_some()
@@ -250,7 +251,8 @@ pub async fn handle_update_table(
             || input.stream_specification.is_some()
             || input.table_class.is_some()
             || input.on_demand_throughput.is_some()
-            || has_gsi_updates)
+            || has_gsi_updates
+            || has_vector_updates)
     {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::SSE_MUST_BE_ONLY_OPERATION.to_owned(),

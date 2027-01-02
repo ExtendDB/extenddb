@@ -718,6 +718,9 @@ ROWS += [
     ("ut-sse-aes256-stream-no-view", "UpdateTable",
      {"StreamSpecification": {"StreamEnabled": True},
       "SSESpecification": {"Enabled": True, "SSEType": "AES256"}}, AES256),
+    ("ut-sse-aes256-stream-disable-view", "UpdateTable",
+     {"StreamSpecification": {"StreamEnabled": False, "StreamViewType": "NEW_IMAGE"},
+      "SSESpecification": {"Enabled": True, "SSEType": "AES256"}}, AES256),
 ]
 
 # Measured on 2 Dec 2026 on a table that does not exist, each body twice. An

@@ -724,6 +724,12 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         json!({"OnDemandThroughput": {"MaxReadRequestUnits": 100}}),
         json!({"BillingMode": "PROVISIONED", "ProvisionedThroughput": units}),
         json!({"BillingMode": "PAY_PER_REQUEST"}),
+        // A vector index Create or Delete (measured 2027-01-02).
+        json!({"VectorIndexUpdates": [{"Create": vector(json!({
+            "IndexName": "vec1",
+            "VectorAttribute": {"AttributeName": "embedding"},
+        }))}]}),
+        json!({"VectorIndexUpdates": [{"Delete": {"IndexName": "vec1"}}]}),
     ] {
         let kms = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
         rows.push((update(with(companion, kms)), only.clone()));
@@ -752,8 +758,12 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (
             update(with(
                 json!({"StreamSpecification": {"StreamEnabled": true}}),
-                aes256_spec,
+                aes256_spec.clone(),
             )),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            update(with(stream(false, "NEW_IMAGE"), aes256_spec)),
             invalid("SSEType AES256 is not supported"),
         ),
     ]);
