@@ -567,8 +567,9 @@ fn with_indexes(table: &str) -> CreateTableInput {
 /// 2026-12-18). The vector index sweep, at startup and at runtime, and the GSI
 /// sweep leave them alone, and the pass that activates the table activates the
 /// indexes with it and leaves a table that is not due, and its indexes,
-/// CREATING. `DeleteTable` of that table is not refused as a table with an
-/// index build in flight.
+/// CREATING. `DeleteTable` of that table is refused as a table being created,
+/// not as a table with an index build in flight, as the service answers a
+/// table with both indexes `CREATING` (measured in us-east-1 on 2027-01-02).
 #[tokio::test]
 async fn an_index_created_with_its_table_is_active_with_the_table() {
     let test = "an_index_created_with_its_table_is_active_with_the_table";
@@ -660,7 +661,8 @@ async fn an_index_created_with_its_table_is_active_with_the_table() {
         creating,
         "the table that is not due"
     );
-    s.engine
+    let refused = s
+        .engine
         .delete_table(
             ACCOUNT,
             DeleteTableInput {
@@ -668,7 +670,11 @@ async fn an_index_created_with_its_table_is_active_with_the_table() {
             },
         )
         .await
-        .expect("delete the CREATING table");
+        .expect_err("DeleteTable of the CREATING table");
+    assert!(
+        matches!(&refused, StorageError::TableBeingCreated(name) if name == "t_later"),
+        "expected TableBeingCreated, got {refused:?}"
+    );
 
     s.cleanup().await;
 }

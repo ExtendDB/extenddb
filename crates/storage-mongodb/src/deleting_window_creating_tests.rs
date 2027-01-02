@@ -565,3 +565,58 @@ async fn a_gsi_of_a_restore_target_reports_its_stored_status() {
 
     f.finish().await;
 }
+
+/// `DeleteTable` of a table that `CreateTable` is still creating, with and
+/// without deletion protection, is `TableBeingCreated`, and the table and its
+/// GSI stay `CREATING`. A `CREATING` table with no transition time and no
+/// restore source, as a restore of 0.1.14 or earlier left its target, is
+/// deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_table_refuses_a_table_that_create_table_is_creating() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    let delete = |name: &str| DeleteTableInput {
+        table_name: name.to_owned(),
+    };
+    create_creating(engine, "t_made").await;
+    let mut guarded = with_gsi("t_guarded");
+    guarded.deletion_protection_enabled = Some(true);
+    engine
+        .create_table(ACCOUNT, guarded)
+        .await
+        .expect("create the protected table");
+    for name in ["t_made", "t_guarded"] {
+        let err = engine
+            .delete_table(ACCOUNT, delete(name))
+            .await
+            .expect_err("DeleteTable of a table that CreateTable is creating");
+        assert!(
+            matches!(&err, StorageError::TableBeingCreated(n) if n == name),
+            "{name}: expected TableBeingCreated, got {err:?}"
+        );
+        assert_eq!(described(engine, name).await, creating(), "{name}");
+    }
+
+    engine
+        .create_table_impl(ACCOUNT, with_gsi("t_left"), true)
+        .await
+        .expect("create a CREATING table with no transition time");
+    engine
+        .delete_table(ACCOUNT, delete("t_left"))
+        .await
+        .expect("DeleteTable of a CREATING table with no transition time");
+    let left = engine
+        .catalog_db
+        .collection::<Document>("tables")
+        .find_one(table_filter("t_left"))
+        .await
+        .expect("read the table document");
+    assert!(
+        left.is_none(),
+        "the table document is still there: {left:?}"
+    );
+
+    f.finish().await;
+}

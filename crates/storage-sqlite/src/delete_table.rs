@@ -54,6 +54,11 @@ impl SqliteEngine {
             // 2026-10-25, 2026-10-30 and 2026-11-30).
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
+        extenddb_storage::util::refuse_delete_while_creating(
+            &row.table_status,
+            row.status_transition_at.is_some(),
+            &input.table_name,
+        )?;
         // A vector index with `backfilling` set is an UpdateTable build in
         // flight (the with-table path never sets the column), and the service
         // refuses to delete the table underneath one, before it looks at

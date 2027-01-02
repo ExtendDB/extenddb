@@ -417,6 +417,61 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
     s.cleanup().await;
 }
 
+/// DeleteTable of a table that CreateTable is still creating, with and
+/// without deletion protection, is refused as being created, and the row
+/// stays CREATING.
+#[tokio::test]
+async fn delete_table_refuses_a_table_that_create_table_is_creating() {
+    if base_conn().is_none() {
+        return skip("delete_table_refuses_a_table_that_create_table_is_creating");
+    }
+    let s = scratch().await;
+    set_delay(&s.catalog, "600").await;
+    for (table, protected) in [("t_made", false), ("t_guarded", true)] {
+        s.engine
+            .create_table(
+                ACCOUNT,
+                CreateTableInput {
+                    table_name: table.to_owned(),
+                    key_schema: vec![KeySchemaElement {
+                        attribute_name: "pk".to_owned(),
+                        key_type: KeyType::Hash,
+                    }],
+                    attribute_definitions: vec![AttributeDefinition {
+                        attribute_name: "pk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    }],
+                    billing_mode: Some(BillingMode::PayPerRequest),
+                    deletion_protection_enabled: Some(protected),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create the table");
+        let err = s
+            .engine
+            .delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: table.to_owned(),
+                },
+            )
+            .await
+            .expect_err("DeleteTable of a table that CreateTable is creating");
+        assert!(
+            matches!(&err, StorageError::TableBeingCreated(name) if name == table),
+            "{table}: expected TableBeingCreated, got {err:?}"
+        );
+        assert_eq!(
+            status_of(&s.catalog, table).await.as_deref(),
+            Some("CREATING"),
+            "{table}"
+        );
+    }
+
+    s.cleanup().await;
+}
+
 /// Two concurrent DeleteTable calls on one ACTIVE table: the first locks the
 /// row `FOR UPDATE` and marks it DELETING; the second, blocked on that lock,
 /// reads the row again after the commit, finds it DELETING, and answers

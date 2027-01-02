@@ -3,9 +3,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{
-    DeleteTableInput, DeleteTableOutput, DescribeTableInput, TableDescription, TableStatus,
-};
+use extenddb_core::types::{DeleteTableInput, DeleteTableOutput, TableDescription, TableStatus};
 use extenddb_core::validation::validate_table_name;
 
 use crate::OperationContext;
@@ -19,21 +17,6 @@ pub async fn handle_delete_table(
     let input: DeleteTableInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     validate_table_name(&input.table_name, &ctx.limits)?;
-    // A table that CreateTable is still creating is refused with the
-    // service's text, before the backend checks deletion protection (measured
-    // on DynamoDB on 2026-11-21, with and without deletion protection). A
-    // CREATING table with a restore summary is a restore target, which the
-    // backend refuses as a table being restored. When the describe fails, the
-    // backend's delete runs as before: it answers a missing table itself, and
-    // a table whose description cannot be built stays deletable.
-    let probe = DescribeTableInput {
-        table_name: input.table_name.clone(),
-    };
-    if let Ok(desc) = ctx.storage.describe_table(&ctx.account_id, probe).await
-        && crate::create_table::is_being_created(&desc)
-    {
-        return Err(crate::create_table::table_being_created(&input.table_name));
-    }
 
     let table_name = input.table_name.clone();
     // Drop the cached TableKeyInfo before the storage call as well as after

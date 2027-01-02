@@ -701,12 +701,9 @@ impl MongoEngine {
         account_id: &str,
         input: DeleteTableInput,
     ) -> Result<TableDescription, StorageError> {
-        Self::validate_account_id(account_id)?;
-
         // Fetch the table first
-        let desc = self
-            .describe_table_impl(account_id, &input.table_name)
-            .await?;
+        let table_doc = self.table_doc(account_id, &input.table_name).await?;
+        let desc = self.doc_to_table_description(&table_doc).await?;
 
         // The document stays, marked DELETING, while the collections drop
         // below. A second DeleteTable in that window is refused the way the
@@ -715,6 +712,11 @@ impl MongoEngine {
         if desc.table_status == TableStatus::Deleting {
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
+        extenddb_storage::util::refuse_delete_while_creating(
+            table_doc.get_str("table_status").unwrap_or_default(),
+            table_doc.get_datetime("status_transition_at").is_ok(),
+            &input.table_name,
+        )?;
 
         // Check deletion protection
         if desc.deletion_protection_enabled {
@@ -898,16 +900,24 @@ impl MongoEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
+        let table_doc = self.table_doc(account_id, table_name).await?;
+        self.doc_to_table_description(&table_doc).await
+    }
+
+    /// The catalog document of the table `table_name` of `account_id`.
+    async fn table_doc(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<Document, StorageError> {
         Self::validate_account_id(account_id)?;
 
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        let table_doc = tables_coll
+        tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
-            .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
-
-        self.doc_to_table_description(&table_doc).await
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))
     }
 
     async fn list_tables_impl(

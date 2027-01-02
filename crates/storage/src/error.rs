@@ -16,8 +16,9 @@ pub enum StorageError {
     /// differently from the others; the engine owns the sentence.
     #[error("Table is being deleted: {0}")]
     TableBeingDeleted(String),
-    /// An `UpdateTable` refused because `CreateTable` is still creating the
-    /// table: it is `CREATING` and is not a restore target. Distinct from
+    /// An `UpdateTable` or a `DeleteTable` refused because `CreateTable` is
+    /// still creating the table: it is `CREATING` and is not a restore target
+    /// ([`crate::util::refuse_delete_while_creating`]). Distinct from
     /// [`Self::TableNotActive`] for the same reason as
     /// [`Self::TableBeingDeleted`].
     #[error("Table is being created: {0}")]

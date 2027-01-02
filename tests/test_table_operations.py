@@ -446,7 +446,9 @@ class TestDeleteTable:
 
         On ExtendDB the CREATING state is written into the catalog with its
         transition an hour away, on PostgreSQL and SQLite, as the DELETING test
-        above does. MongoDB and Cassandra are not covered here.
+        above does. MongoDB and Cassandra are covered by
+        delete_table_refuses_a_table_that_create_table_is_creating in each
+        backend's tests.
         """
         real = _is_real_dynamodb()
         create_and_cleanup_table(
