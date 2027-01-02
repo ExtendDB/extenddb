@@ -83,6 +83,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 
 pub(crate) mod cross_account;
+pub(crate) mod short_tag_arn;
 pub(crate) mod sub_resource_name;
 
 /// Partition and service are fixed to this deployment's; see module docs.

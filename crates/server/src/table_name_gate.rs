@@ -193,6 +193,13 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
+                // Fewer than five fields, or an empty partition or service,
+                // answers before the table segment and stream label (#1242).
+                if let Some(refusal) =
+                    crate::authz_resource::short_tag_arn::refusal(operation, input, arn)
+                {
+                    return Err(refusal);
+                }
                 // An absent or null list comes ahead of a bad stream ARN
                 // (measured 2026-12-24).
                 // An ARN of another account keeps its earlier answer; the
