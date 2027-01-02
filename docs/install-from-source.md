@@ -379,7 +379,7 @@ export EXTENDDB_PASSWORD='<admin password>'
 ./target/release/extenddb manage --user admin create-account --account-name dev
 ```
 
-`init` refuses to run when the catalog or data database already exists. To start over, run `extenddb destroy --config extenddb.toml --yes` with the same `--pg-user` as `init` first (see [Tear down](#tear-down)). It also refuses to overwrite an existing `extenddb.toml` unless `--overwrite` is given (`Error: Config file "extenddb.toml" already exists. Use --overwrite to delete and regenerate it.`, exit 255); with `--overwrite` it loads the PostgreSQL connection defaults from the existing file and writes a new one. On Cassandra, `init` aborts if the catalog is already initialized. If an earlier `init` stopped partway, `init` finishes it, when its `--replication-factor` and `--datacenter` match the ones the earlier `init` used. If `init` stops because its `--replication-factor` is larger than the number of nodes, an `init` with the same `--replication-factor` stops the same way. To go on, see [Keyspace replication](cassandra-setup.md#keyspace-replication).
+`init` refuses to run when the catalog or data database already exists. To start over, run `extenddb destroy --config extenddb.toml --yes` with the same `--pg-user` or `--cassandra-user` as `init` first (see [Tear down](#tear-down)). It also refuses to overwrite an existing `extenddb.toml` unless `--overwrite` is given (`Error: Config file "extenddb.toml" already exists. Use --overwrite to delete and regenerate it.`, exit 255); with `--overwrite` it loads the PostgreSQL connection defaults from the existing file and writes a new one. On Cassandra, `init` aborts if the catalog is already initialized. If an earlier `init` stopped partway, `init` finishes it, when its `--replication-factor` and `--datacenter` match the ones the earlier `init` used. If `init` stops because its `--replication-factor` is larger than the number of nodes, an `init` with the same `--replication-factor` stops the same way. To go on, see [Keyspace replication](cassandra-setup.md#keyspace-replication).
 
 | Flag | What it does |
 |---|---|
@@ -582,14 +582,14 @@ Stop the server, then drop the databases.
 
 On PostgreSQL, `destroy` connects as the same administrator `init` used: pass the same `--pg-user`, with `EXTENDDB_PG_PASSWORD` set, and omit `--pg-user` where PostgreSQL runs as your own user. It drops both databases; the `extenddb` application role, `extenddb.toml` and the certificate under `~/.extenddb/tls/` are left in place and a later `init` reuses them. On MongoDB it drops the two databases through the configured connection string. On SQLite it removes the database file and its `-wal` and `-shm` files. It leaves the `.lock` file and the default backup store directory `backups/` beside them. Remove `backups/` too before a new `init`; otherwise the new server reports that store as owned by another catalog (see the [backup store section](manuals/05-admin-guide.md#backup-store-and-the-extenddb-backup-commands) of the administration guide). `--yes` is required; there is no interactive prompt.
 
-Stop the database you started in step 1: `docker stop extenddb-mongo extenddb-cassandra` for the containers, `brew services stop postgresql@17` or `brew services stop mongodb-community@7.0` on macOS, `sudo systemctl stop postgresql` or `sudo systemctl stop mongod` on Linux.
-
-On Cassandra, `destroy` has no way to take the superuser's credentials (it accepts only the PostgreSQL flags), so it cannot connect to a node with password authentication. Drop the keyspaces with `cqlsh` instead; `DESCRIBE KEYSPACES` lists them under the prefix, `extenddb_catalog` and `extenddb_account_<id>` by default:
+On Cassandra, `destroy` connects as the same administrator `init` used: pass the same `--cassandra-user`, with `EXTENDDB_CASSANDRA_PASSWORD` set (or `--cassandra-pass`). It drops the catalog keyspace and the account keyspaces. The `extenddb` application role is left in place, and a later `init` reuses it; drop it with `cqlsh` when it is no longer needed:
 
 ```bash
-docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
-    -e "DROP KEYSPACE extenddb_account_<id>; DROP KEYSPACE extenddb_catalog; DROP ROLE extenddb;"
+EXTENDDB_CASSANDRA_PASSWORD=cassandra ./target/release/extenddb destroy --config extenddb.toml --yes --cassandra-user cassandra
+docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra -e "DROP ROLE extenddb;"
 ```
+
+Stop the database you started in step 1: `docker stop extenddb-mongo extenddb-cassandra` for the containers, `brew services stop postgresql@17` or `brew services stop mongodb-community@7.0` on macOS, `sudo systemctl stop postgresql` or `sudo systemctl stop mongod` on Linux.
 
 ## Linux and macOS differences
 
@@ -609,7 +609,7 @@ docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
 | `role "postgres" does not exist` | PostgreSQL runs as your user: omit `--pg-user` |
 | `password authentication failed for user "postgres"` or `Peer authentication failed for user "postgres"` | Give the `postgres` role a password and pass it in `EXTENDDB_PG_PASSWORD` ([Initialize on PostgreSQL](#initialize-on-postgresql)) |
 | `Ident authentication failed for user "postgres"` | The same, and switch the `host` lines of `pg_hba.conf` from `ident` to `scram-sha-256` as [Initialize on PostgreSQL](#initialize-on-postgresql) shows |
-| `Database '<name>' already exists` from `init` | `./target/release/extenddb destroy --config extenddb.toml --yes`, with the same `--pg-user` as `init`, then `init` again |
+| `Database '<name>' already exists` from `init` | `./target/release/extenddb destroy --config extenddb.toml --yes`, with the same `--pg-user` or `--cassandra-user` as `init`, then `init` again |
 | `destroy` exits 1 after about 5 s with `database "extenddb" is being accessed by other users` | A server or another client still has a session on the database. Stop the server (`./target/release/extenddb stop --config extenddb.toml`) and close the other sessions, then run `destroy` again |
 | `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive. Or the request carries a session token with a long-term key, or its date is more than 15 minutes from the server's clock. Check the ID `create-access-key` returned, remove any session token (such as `AWS_SESSION_TOKEN`) from the client's credentials, and check the client's clock |
 | `InvalidSignatureException` from the AWS CLI | The secret does not match the access key ID, or the client signs for another region than the server's `[server] region` |
