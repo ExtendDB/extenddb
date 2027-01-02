@@ -31,7 +31,7 @@ use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::composite_pk_to_text;
 
-use super::index::{IndexMeta, item_has_index_keys, sync_indexes_at};
+use super::index::{IndexMeta, index_row_addressable, item_fits_index, sync_indexes_at};
 use super::transact_stream::{SHARED_BATCH_BUDGET_BYTES, statement_bytes};
 use crate::CassandraEngine;
 use crate::cassandra_util::PolicySession as _;
@@ -136,7 +136,7 @@ impl Units {
             if queries.is_empty() {
                 continue;
             }
-            if one_index_partition(index, old_item, new_item)? {
+            if one_index_partition(index, attr_defs, old_item, new_item)? {
                 self.units.push(queries);
             } else {
                 self.units
@@ -242,14 +242,17 @@ fn statements(builder: BatchQueryBuilder) -> Result<Vec<BatchQuery>, StorageErro
 }
 
 /// Whether the old and new rows of `index` for one write have one partition key.
-/// A write that touches only one of the rows is a single statement.
+/// A write that touches only one of the rows is a single statement. An image
+/// counts only when [`sync_indexes_at`] writes its row: the old image when its
+/// row is addressable, the new image when it fits the index.
 fn one_index_partition(
     index: &IndexMeta,
+    attr_defs: &[AttributeDefinition],
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<bool, StorageError> {
-    let old = old_item.filter(|item| item_has_index_keys(item, &index.key_schema));
-    let new = new_item.filter(|item| item_has_index_keys(item, &index.key_schema));
+    let old = old_item.filter(|item| index_row_addressable(item, &index.key_schema, attr_defs));
+    let new = new_item.filter(|item| item_fits_index(item, &index.key_schema, attr_defs));
     match (old, new) {
         (Some(old), Some(new)) => Ok(composite_pk_to_text(old, &index.key_schema)?
             == composite_pk_to_text(new, &index.key_schema)?),

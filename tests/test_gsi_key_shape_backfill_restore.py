@@ -30,17 +30,8 @@ import pytest
 from conftest import (
     _is_real_dynamodb,
     _poll_interval,
-    configured_backend,
     wait_for_active,
     wait_for_deleted,
-)
-
-# On Cassandra the backfill of these items fails ("partition key must be S, N,
-# or B" for the BOOL key, "Key may not be empty" for the empty string), and the
-# index stays CREATING (measured 2026-12-10).
-pytestmark = pytest.mark.skipif(
-    configured_backend() == "cassandra",
-    reason="Cassandra fails the backfill of an empty or wrong-typed key and the index stays CREATING",
 )
 
 # A backfill and a restore take minutes on the service.
@@ -182,16 +173,16 @@ def backup_arn(dynamodb_client, source):
     arn = dynamodb_client.create_backup(TableName=name, BackupName=f"{name}-bkp")[
         "BackupDetails"
     ]["BackupArn"]
-    deadline = time.monotonic() + TIMEOUT_S
-    while (
-        dynamodb_client.describe_backup(BackupArn=arn)["BackupDescription"]["BackupDetails"][
-            "BackupStatus"
-        ]
-        != "AVAILABLE"
-    ):
-        assert time.monotonic() < deadline, f"backup {arn} not AVAILABLE in {TIMEOUT_S}s"
-        time.sleep(_poll_interval() * 25)
     try:
+        deadline = time.monotonic() + TIMEOUT_S
+        while (
+            dynamodb_client.describe_backup(BackupArn=arn)["BackupDescription"]["BackupDetails"][
+                "BackupStatus"
+            ]
+            != "AVAILABLE"
+        ):
+            assert time.monotonic() < deadline, f"backup {arn} not AVAILABLE in {TIMEOUT_S}s"
+            time.sleep(_poll_interval() * 25)
         yield arn
     finally:
         dynamodb_client.delete_backup(BackupArn=arn)

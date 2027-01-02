@@ -20,6 +20,7 @@ use extenddb_storage::util::{
 use std::sync::Arc;
 
 use super::ddl::{all_sort_key_info, index_table_name};
+pub(crate) use super::index_fit::{index_row_addressable, item_fits_index, same_index_row};
 use crate::cassandra_util::{CassandraSession, get_column, query_rows};
 
 /// Metadata for a single index, used during write-path GSI/LSI sync.
@@ -206,23 +207,6 @@ pub(crate) fn item_has_index_keys(item: &Item, index_ks: &[KeySchemaElement]) ->
         .all(|ks| item.contains_key(&ks.attribute_name))
 }
 
-/// Whether two images of one base item map to the same index-table row.
-///
-/// The index row's primary key is the index key attributes followed by the
-/// base key attributes, so the rows coincide exactly when every one of those
-/// attributes has the same value in both images.
-pub(crate) fn same_index_row(
-    old: &Item,
-    new: &Item,
-    index_ks: &[KeySchemaElement],
-    base_ks: &[KeySchemaElement],
-) -> bool {
-    index_ks
-        .iter()
-        .chain(base_ks.iter())
-        .all(|ks| old.get(&ks.attribute_name) == new.get(&ks.attribute_name))
-}
-
 /// Compute the effective propagation delay for an index.
 ///
 /// Per-GSI setting overrides the system default. `Some(0)` = sync, `None` = use default.
@@ -292,8 +276,9 @@ pub(crate) fn sync_indexes_at(
         let idx_sks = all_sort_key_info(&idx.key_schema, attr_defs);
         let base_sks = all_sort_key_info(base_key_schema, attr_defs);
 
-        let old_indexed = old_item.filter(|old| item_has_index_keys(old, &idx.key_schema));
-        let new_indexed = new_item.filter(|new| item_has_index_keys(new, &idx.key_schema));
+        let old_indexed =
+            old_item.filter(|old| index_row_addressable(old, &idx.key_schema, attr_defs));
+        let new_indexed = new_item.filter(|new| item_fits_index(new, &idx.key_schema, attr_defs));
 
         // Every statement in a batch shares the batch's write timestamp, and
         // a tombstone wins over a cell at the same timestamp, so deleting and

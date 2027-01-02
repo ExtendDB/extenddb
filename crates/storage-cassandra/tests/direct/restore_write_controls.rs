@@ -1,9 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Controls on the restore copy's write path: a backup whose payload does not
-//! fit its target or its recorded count fails the restore, and the rows the
-//! restore writes have the shape the ordinary put path writes.
+//! Controls on the restore copy's write path: a backup item whose index key
+//! does not fit the index is restored without an index row, a backup whose
+//! payload does not match its recorded count fails the restore, and the rows
+//! the restore writes have the shape the ordinary put path writes.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -202,12 +203,36 @@ async fn backed_up_gsi_table(
     (account, source, backup.backup_arn)
 }
 
+/// Poll `target` until it is ACTIVE or `timeout` passes; panic if it is
+/// removed.
+async fn wait_active(engine: &CassandraEngine, account_id: &str, target: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let described = engine
+            .describe_table(
+                account_id,
+                DescribeTableInput {
+                    table_name: target.to_owned(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("describe {target}: {e:?}"));
+        if described.table_status == TableStatus::Active {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{target} not ACTIVE after {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// A backup item whose GSI key attribute has the wrong type (N where the
-/// index declares S) does not fit the target's index key schema: the copy
-/// refuses it and the target is removed, as the ordinary put path refuses
-/// the item.
+/// index declares S) is restored without a row in the index, as the service
+/// restores it, though the ordinary put path refuses the item.
 #[tokio::test]
-async fn test_a_mistyped_index_key_in_a_backup_item_fails_the_restore() {
+async fn test_a_mistyped_index_key_in_a_backup_item_is_left_out_of_the_index() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
@@ -241,13 +266,39 @@ async fn test_a_mistyped_index_key_in_a_backup_item_fails_the_restore() {
     .await
     .expect("restore accepted");
     assert_eq!(initial.table_status, TableStatus::Creating);
-    wait_removed(
+    wait_active(
         &engine,
         &account_id,
         "TypedKeyTarget",
         Duration::from_secs(90),
     )
     .await;
+    let target = engine
+        .table_key_info(&account_id, "TypedKeyTarget")
+        .await
+        .expect("target key info");
+    let keyspace = account_keyspace(&account_id);
+    let base = rows(
+        &engine,
+        &format!(
+            "SELECT pk FROM {keyspace}.{}",
+            items_table(&target.table_id)
+        ),
+    )
+    .await;
+    assert_eq!(base.len(), 4, "the target keeps every item");
+    let indexes = index_tables(&engine, &target.table_id).await;
+    assert_eq!(indexes.len(), 1);
+    let mut indexed: Vec<String> = rows(
+        &engine,
+        &format!("SELECT base_pk FROM {keyspace}.{}", indexes[0].1),
+    )
+    .await
+    .iter()
+    .map(|row| row.get_r_by_name("base_pk").expect("base_pk"))
+    .collect();
+    indexed.sort();
+    assert_eq!(indexed, ["k0", "k1", "k2"], "k3 is left out of the index");
 }
 
 /// A backup whose recorded item count is one more than its payload does not

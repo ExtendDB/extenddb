@@ -40,6 +40,8 @@ mod deleting_window;
 mod dropped_data_table;
 #[path = "direct/groups.rs"]
 mod groups;
+#[path = "direct/gsi_left_out_rows.rs"]
+mod gsi_left_out_rows;
 #[path = "direct/gsi_worker_pass.rs"]
 mod gsi_worker_pass;
 #[path = "direct/iam_leftovers.rs"]

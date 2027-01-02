@@ -431,7 +431,7 @@ pub(crate) async fn backfill_gsi(
     base_attr_defs: &[extenddb_core::types::AttributeDefinition],
     projection: &extenddb_core::types::Projection,
 ) -> Result<(), StorageError> {
-    use crate::data::index::{insert_index_row_multi, item_has_index_keys, project_item_for_index};
+    use crate::data::index::{insert_index_row_multi, item_fits_index, project_item_for_index};
     use cdrs_tokio::error::Error as CdrsError;
     use cdrs_tokio::frame::message_error::ErrorType;
     use cdrs_tokio::types::IntoRustByName as _;
@@ -533,7 +533,9 @@ pub(crate) async fn backfill_gsi(
                 continue;
             };
 
-            if !item_has_index_keys(&item, index_key_schema) {
+            // The service leaves out an item whose key for the index is
+            // absent, of another type than declared, or empty.
+            if !item_fits_index(&item, index_key_schema, attr_defs) {
                 continue;
             }
 
