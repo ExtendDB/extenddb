@@ -406,14 +406,18 @@ fn update_reserved_word_before_the_depth_crossing() {
     ] {
         assert_eq!(update_err(&expr), reserved, "{expr}");
     }
+    // Without the reserved word, the walk over the whole value names the
+    // nested `list_append` (measured 2026-12-24, twice).
     assert_eq!(
         update_err(&format!("SET b = {}", deep(151))),
-        "Invalid UpdateExpression: expression nesting depth exceeded"
+        NESTED_LIST_APPEND
     );
 }
 
-/// With the reserved word check off, the crossing is refused with the depth
-/// text, not the call name or a reserved word.
+const NESTED_LIST_APPEND: &str = "Invalid UpdateExpression: The function is not allowed to be used this way in an expression; function: list_append";
+
+/// With the reserved word check off, the walk names the nested `list_append`
+/// past the limit, not a reserved word.
 #[test]
 fn update_depth_crossing_with_reserved_check_off() {
     let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
@@ -424,10 +428,144 @@ fn update_depth_crossing_with_reserved_check_off() {
     };
     let expr = format!("SET out = :n, b = {}", deep(151));
     match parse_update_expr_checked(&expr, &maps, &limits, false) {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, NESTED_LIST_APPEND),
+        other => panic!("got {other:?}"),
+    }
+}
+
+/// A filter of `size` calls nested past the limit names `size` of type N,
+/// and one of `foo` calls around an undefined `:u` names `:u` (measured
+/// 2026-12-24, Scan, twice each).
+#[test]
+fn filter_calls_past_the_limit_answer_the_first_fault() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    for (expr, expected) in [
+        (
+            format!("{}a{} > :n", "size(".repeat(151), ")".repeat(151)),
+            "Invalid FilterExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N",
+        ),
+        (
+            format!("{}:u{} = :n", "foo(".repeat(151), ")".repeat(151)),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :u",
+        ),
+    ] {
+        match parse_condition_checked(
+            &expr,
+            &maps,
+            &LimitsConfig::default(),
+            true,
+            ExpressionKind::Filter,
+        ) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
+    }
+}
+
+/// A ConditionExpression names its own kind past the limit (measured
+/// 2026-12-24, PutItem, UpdateItem and DeleteItem, twice each). With
+/// function operands, as for a PartiQL statement, a chain of `contains`
+/// around a condition function has no fault and keeps the depth refusal.
+#[test]
+fn condition_calls_past_the_limit_name_the_condition() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let size_chain = format!("{}a{} > :n", "size(".repeat(151), ")".repeat(151));
+    let contains_chain = format!(
+        "contains(a, {}attribute_exists(b){})",
+        "contains(a, ".repeat(151),
+        ")".repeat(151)
+    );
+    let function_operands = LimitsConfig {
+        condition_function_operands: true,
+        ..LimitsConfig::default()
+    };
+    for (expr, limits, expected) in [
+        (
+            size_chain,
+            LimitsConfig::default(),
+            "Invalid ConditionExpression: Incorrect operand type for operator or function; operator or function: size, operand type: N",
+        ),
+        (
+            contains_chain,
+            function_operands,
+            "Invalid ConditionExpression: expression nesting depth exceeded",
+        ),
+    ] {
+        match parse_condition_checked(&expr, &maps, &limits, false, ExpressionKind::Condition) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
+    }
+}
+
+/// With `max_expression_depth = 0` the answer is the parse that stops at
+/// the limit, on both paths, faults or not: the depth refusal, or the
+/// refusal of the call at the limit.
+#[test]
+fn a_limit_of_zero_keeps_the_answer_at_the_limit() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let limits = LimitsConfig {
+        max_expression_depth: 0,
+        ..LimitsConfig::default()
+    };
+    let too_deep = "Invalid FilterExpression: expression nesting depth exceeded";
+    for (expr, expected) in [
+        ("size(size(a)) = :n", too_deep),
+        (
+            "foo(:u) = :n",
+            "Invalid FilterExpression: Invalid function name; function: foo",
+        ),
+        ("size(:n) = :n", too_deep),
+        ("size(a) = :u", too_deep),
+    ] {
+        match parse_condition_checked(expr, &maps, &limits, true, ExpressionKind::Filter) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected, "{expr}"),
+            other => panic!("{expr}: got {other:?}"),
+        }
+    }
+    // Without the limit 0 guard this chunk cuts its own call again and again.
+    let update = super::tests::on_small_stack("max_expression_depth 0", move || {
+        parse_update_expr_checked("SET a = size(:n)", &maps, &limits, false).map(drop)
+    });
+    match update {
         Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
             msg,
-            "Invalid UpdateExpression: expression nesting depth exceeded"
+            "Invalid UpdateExpression: The function is not allowed in an update expression; function: size"
         ),
         other => panic!("got {other:?}"),
+    }
+}
+
+/// A `PartiQL` update may hold a sum in a function operand's group past the
+/// limit: the service runs such a statement (measured 2026-12-31,
+/// ExecuteStatement UPDATE, 151 nested `if_not_exists(q, ` around
+/// `(a + 1) + 1`, twice), so the walk goes on to the undefined `:u`. A
+/// caller's `UpdateExpression` answers the `+` (UpdateItem, twice).
+#[test]
+fn a_translated_update_past_the_limit_holds_sums() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let expr = format!(
+        "SET a = {}(:n + :n){}, b = :u",
+        "if_not_exists(a, ".repeat(151),
+        ")".repeat(151)
+    );
+    for (translated, expected) in [
+        (
+            true,
+            "Invalid UpdateExpression: An expression attribute value used in expression is not defined; attribute value: :u",
+        ),
+        (
+            false,
+            "Invalid UpdateExpression: Syntax error; token: \"+\", near: \":n + :n\"",
+        ),
+    ] {
+        match parse_update_expr_checked(&expr, &maps, &LimitsConfig::default(), translated) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, expected),
+            other => panic!("translated {translated}: got {other:?}"),
+        }
     }
 }

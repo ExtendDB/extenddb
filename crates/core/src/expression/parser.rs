@@ -24,9 +24,11 @@
 //! condition itself nests none. Past `max_depth`, the call that crosses the
 //! limit is checked by name, as an operand, and a call the semantic pass
 //! refuses there gets that refusal instead of the depth error. No other call
-//! is checked.
+//! is checked. The handlers answer such an expression with `deep_nest`, which
+//! reads it to the end in chunks.
 
 use super::ast::{CompareOp, Expr};
+use super::deep_nest::{self, Cuts};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::semantics::check_condition_call_name;
@@ -168,6 +170,61 @@ fn parse_condition_joined(
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
+    parse_joined_with(tokens, source, max_depth, join, &mut Depth::default())
+}
+
+/// [`parse_condition_classified`] cutting the expression into chunks at the
+/// function operands that cross `max_depth` (see `deep_nest`).
+pub(super) fn parse_condition_cutting(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    cuts: &mut Cuts,
+) -> Result<Expr, DynamoDbError> {
+    let mut depth = Depth {
+        level: 0,
+        cuts: Some(cuts),
+    };
+    parse_joined_with(tokens, source, max_depth, Join::Balanced, &mut depth).map_err(Into::into)
+}
+
+/// Parse the function operand at `*pos`, a call that crossed `max_depth`,
+/// as a chunk of its own (see `deep_nest`).
+pub(super) fn parse_operand_call_cutting(
+    tokens: &[Token],
+    source: &str,
+    pos: &mut usize,
+    max_depth: usize,
+    cuts: &mut Cuts,
+) -> Result<Expr, DynamoDbError> {
+    let mut depth = Depth {
+        level: 1,
+        cuts: Some(cuts),
+    };
+    parse_function_call(tokens, source, pos, &mut depth, max_depth).map_err(Into::into)
+}
+
+/// The nesting levels a parse has entered. With chunks, a function operand
+/// that crosses the limit ends the chunk (see `deep_nest`).
+#[derive(Default)]
+struct Depth<'c> {
+    level: usize,
+    cuts: Option<&'c mut Cuts>,
+}
+
+fn too_deep() -> DynamoDbError {
+    DynamoDbError::ValidationException(
+        "Invalid ConditionExpression: expression nesting depth exceeded".to_owned(),
+    )
+}
+
+fn parse_joined_with(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    join: Join,
+    depth: &mut Depth<'_>,
+) -> Result<Expr, ConditionFault> {
     // The service reports redundant parentheses as it reports a syntax error,
     // ahead of a reserved word (measured 2026-12-24: `((status = :v))`).
     parser_common::check_redundant_parens(tokens).map_err(|body| {
@@ -176,8 +233,7 @@ fn parse_condition_joined(
         )))
     })?;
     let mut pos = 0;
-    let mut depth = 0;
-    let expr = parse_or(tokens, source, &mut pos, &mut depth, max_depth, join)?;
+    let expr = parse_or(tokens, source, &mut pos, depth, max_depth, join)?;
     if pos < tokens.len() {
         // A token after a complete condition (measured 2026-10-25: `#v = :v =`
         // answers token "=", near ":v ="; 2026-12-24: `#v = :v )` answers
@@ -191,7 +247,7 @@ fn parse_or(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
@@ -207,7 +263,7 @@ fn parse_and(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
@@ -223,20 +279,18 @@ fn parse_not(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
     if *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        *depth += 1;
-        if *depth > max_depth {
-            return Err(validation_err(
-                "Invalid ConditionExpression: expression nesting depth exceeded",
-            ));
+        depth.level += 1;
+        if depth.level > max_depth {
+            return Err(too_deep().into());
         }
         let expr = parse_not(tokens, src, pos, depth, max_depth, join)?;
-        *depth -= 1;
+        depth.level -= 1;
         return Ok(Expr::Not(Box::new(expr)));
     }
     parse_primary(tokens, src, pos, depth, max_depth, join)
@@ -246,7 +300,7 @@ fn parse_primary(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
     join: Join,
 ) -> Result<Expr, ConditionFault> {
@@ -264,11 +318,9 @@ fn parse_primary(
     // Parenthesized expression
     if tokens[*pos] == Token::LParen {
         *pos += 1;
-        *depth += 1;
-        if *depth > max_depth {
-            return Err(validation_err(
-                "Invalid ConditionExpression: expression nesting depth exceeded",
-            ));
+        depth.level += 1;
+        if depth.level > max_depth {
+            return Err(too_deep().into());
         }
         // The service reads `(a) = :v`: a parenthesised operand in front of a
         // comparator. This parser refuses it as it refuses `a = (b)` (#1507),
@@ -277,7 +329,14 @@ fn parse_primary(
         // syntax error there (measured 2026-12-30: `(a) AND b = :v` answers
         // token "AND", near ") AND b"; `a = :v AND (a)` token "<EOF>", near
         // ")").
-        let (mut ahead, mut ahead_depth) = (*pos, *depth);
+        // The look-ahead cuts into its own `Cuts`, so each leaf is recorded
+        // once, by the parse below.
+        let mut scratch = Cuts::default();
+        let mut ahead = *pos;
+        let mut ahead_depth = Depth {
+            level: depth.level,
+            cuts: depth.cuts.is_some().then_some(&mut scratch),
+        };
         if let Ok(operand) = parse_operand(tokens, src, &mut ahead, &mut ahead_depth, max_depth)
             && tokens.get(ahead) == Some(&Token::RParen)
         {
@@ -294,7 +353,7 @@ fn parse_primary(
             }
         }
         let expr = parse_or(tokens, src, pos, depth, max_depth, join)?;
-        *depth -= 1;
+        depth.level -= 1;
         expect(tokens, src, pos, &Token::RParen)?;
         return Ok(expr);
     }
@@ -380,7 +439,7 @@ fn parse_operand(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
 ) -> Result<Expr, ConditionFault> {
     if *pos >= tokens.len() {
@@ -403,15 +462,17 @@ fn parse_operand(
                 && tokens[*pos + 1] == Token::LParen
                 && parser_common::starts_like_a_name(name)
             {
-                *depth += 1;
-                if *depth > max_depth {
+                if depth.level >= max_depth {
+                    if let Some(cuts) = depth.cuts.as_deref_mut() {
+                        cuts.cross(tokens, pos);
+                        return Ok(deep_nest::leaf(name));
+                    }
                     check_condition_call_name(name, true, ExpressionKind::Condition)?;
-                    return Err(validation_err(
-                        "Invalid ConditionExpression: expression nesting depth exceeded",
-                    ));
+                    return Err(too_deep().into());
                 }
+                depth.level += 1;
                 let call = parse_function_call(tokens, src, pos, depth, max_depth)?;
-                *depth -= 1;
+                depth.level -= 1;
                 return Ok(call);
             }
             let elements = path(tokens, src, pos)?;
@@ -428,8 +489,8 @@ fn parse_operand(
         // `#v = (` answers token "<EOF>", near "(").
         Token::LParen => {
             *pos += 1;
-            *depth += 1;
-            if *depth > max_depth {
+            depth.level += 1;
+            if depth.level > max_depth {
                 return Err(validation_err(
                     "Invalid ConditionExpression: expression nesting depth exceeded",
                 ));
@@ -453,7 +514,7 @@ fn parse_function_call(
     tokens: &[Token],
     src: &str,
     pos: &mut usize,
-    depth: &mut usize,
+    depth: &mut Depth<'_>,
     max_depth: usize,
 ) -> Result<Expr, ConditionFault> {
     let name = match &tokens[*pos] {
