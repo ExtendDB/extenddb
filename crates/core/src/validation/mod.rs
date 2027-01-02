@@ -2361,7 +2361,9 @@ pub fn validate_key_only(
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    validate_key_shape(key, key_schema, attr_defs, true)
+    validate_key_shape(key, key_schema, attr_defs, |ks, value| {
+        validate_no_empty_key_value(&ks.attribute_name, value)
+    })
 }
 
 /// [`validate_key_only`] without the empty-value rule: the count, the missing
@@ -2378,14 +2380,47 @@ pub fn validate_key_shape_only(
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    validate_key_shape(key, key_schema, attr_defs, false)
+    validate_key_shape(key, key_schema, attr_defs, |_, _| Ok(()))
 }
 
+/// The key checks of a `TransactGetItems` item, in the service's order: those
+/// of [`validate_key_only`], with each key attribute's size checked after its
+/// empty value and before the next key attribute (measured 2027-01-02). So an
+/// empty partition key comes ahead of a sort key of the wrong type or over its
+/// size, and a partition key over its size comes ahead of an empty sort key.
+/// ExtendDB's `TransactWriteItems` checks the type of every key attribute
+/// first (see [`validate_key_shape_only`]). DynamoDB does not (#3239).
+///
+/// # Errors
+///
+/// The outer `Err` is an empty key value, which the service answers as a
+/// top-level `ValidationException`. The inner `Err` is any other fault of the
+/// key, the item's cancellation reason.
+pub fn validate_transact_get_key(
+    key: &Item,
+    key_schema: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+    limits: &LimitsConfig,
+) -> Result<Result<(), DynamoDbError>, DynamoDbError> {
+    let mut empty = false;
+    let fault = validate_key_shape(key, key_schema, attr_defs, |ks, value| {
+        let not_empty = validate_no_empty_key_value(&ks.attribute_name, value);
+        empty = not_empty.is_err();
+        not_empty.and_then(|()| check_key_size(ks, value, limits))
+    });
+    match fault {
+        Err(err) if empty => Err(err),
+        reason => Ok(reason),
+    }
+}
+
+/// The attribute count of `key`, then for each key attribute in schema order:
+/// its presence, its type, then `after_type`.
 fn validate_key_shape(
     key: &Item,
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
-    reject_empty: bool,
+    mut after_type: impl FnMut(&KeySchemaElement, &AttributeValue) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     // Must contain exactly the key attributes
     let expected_count = key_schema.len();
@@ -2399,9 +2434,7 @@ fn validate_key_shape(
             .ok_or_else(key_schema_mismatch)?;
         validate_key_attribute_type(&ks.attribute_name, value, attr_defs)
             .map_err(remap_key_shape_errors)?;
-        if reject_empty {
-            validate_no_empty_key_value(&ks.attribute_name, value)?;
-        }
+        after_type(ks, value)?;
     }
     Ok(())
 }
