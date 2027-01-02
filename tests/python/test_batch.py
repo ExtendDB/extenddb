@@ -791,13 +791,15 @@ def test_batch_type_fault_over_the_table_count(raw_client, operation, tables, od
 # path, in one message, at most MAX_CLAUSES of them. Beside such a value, it
 # named a table with an empty Keys list at a path of the same form. It left
 # out the count of the keys of all tables, an empty ExpressionAttributeNames
-# and an empty key value of another table (measured 2026-12-07). It listed
+# and an empty key value of another table (measured 2026-12-07), and a key
+# value of type NULL in another table (measured 2027-01-02). It listed
 # the same names in the same order on each send, and that order was not
 # always the name order (measured 2026-11-25, 2026-12-02 and 2026-12-07), so
 # the test checks the clauses in any order against DynamoDB. ExtendDB lists
 # them in name order. DynamoDB answered a SerializationException when another
 # member of such a value is of another JSON type (measured 2026-11-20 and
-# 2026-11-21).
+# 2026-11-21), and for a B text of another table that it does not decode
+# (measured 2027-01-02).
 NULL_KEYS = (
     "Value null at 'requestItems.{}.member.keys' failed to satisfy constraint: "
     "Member must not be null"
@@ -839,6 +841,10 @@ def _get_keys(start: int, stop: int) -> dict:
             id="beside_empty_names",
         ),
         pytest.param({"a": {}, "b": {"Keys": [{"pk": {"S": ""}}]}}, ["a"], id="beside_empty_value"),
+        pytest.param(
+            {"a": {}, "b": {"Keys": [{"pk": {"NULL": True}}]}}, ["a"], id="beside_null_key"
+        ),
+        pytest.param({"a": {}, "b": {"Keys": [{"pk": {"B": "!"}}]}}, None, id="beside_b_text"),
         pytest.param({"000": {"Keys": None, "ConsistentRead": "x"}}, None, id="string_read"),
         pytest.param(
             {"000": {"Keys": None, "ProjectionExpression": 5}}, None, id="number_projection"

@@ -764,8 +764,11 @@ fn batch_get_tables_without_keys() {
     // only. Beside a count fault, the service names a table with no Keys with
     // the count clause at its model's path (rows 10 and 13), or alone in
     // place of the count of all keys (rows 11 and 12). Row 13 quotes the 101
-    // keys in this server's form. Each row goes through the check before
-    // authorization and through the handler's request checks.
+    // keys in this server's form. Beside a table with no Keys, the service
+    // answers a `B` text it does not decode with its `SerializationException`
+    // (row 14, measured 2027-01-02), and the row checks the text. Each row
+    // goes through the check before authorization and through the handler's
+    // request checks.
     let null = |t: &str| {
         format!(
             "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: Member must not be null"
@@ -842,6 +845,10 @@ fn batch_get_tables_without_keys() {
                 null("t001")
             ),
         ),
+        (
+            get(json!({"t000": {}, "t001": {"Keys": [{"pk": {"B": "!"}}]}})),
+            "Buffer is too short for base64 encoding".to_owned(),
+        ),
     ];
     let limits = LimitsConfig::default();
     let failed: Vec<String> = cases
@@ -855,6 +862,9 @@ fn batch_get_tables_without_keys() {
                 .into_iter()
                 .map(|checked| match checked {
                     Ok(()) => "Ok".to_owned(),
+                    // A row that gives the text of its SerializationException
+                    // checks the text.
+                    Err(DynamoDbError::SerializationException(m)) if expected != ser() => m,
                     Err(DynamoDbError::SerializationException(_)) => ser(),
                     Err(DynamoDbError::ValidationException(m)) => m,
                     Err(other) => format!("{other:?}"),
