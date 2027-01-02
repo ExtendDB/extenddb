@@ -1271,6 +1271,18 @@
       ]
     },
     {
+      "name": "Scan Page with Limit 0.99999999999999999999 is refused as Limit 0, as DynamoDB reads the written digits",
+      "op": "Scan",
+      "rawBody": "{\"TableName\":\"Page\",\"Limit\":0.99999999999999999999}",
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1"
+        }
+      ]
+    },
+    {
       "name": "TransactWriteItems writes two items atomically",
       "op": "TransactWriteItems",
       "body": {
