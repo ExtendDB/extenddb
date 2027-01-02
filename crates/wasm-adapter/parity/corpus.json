@@ -4990,20 +4990,16 @@
       ]
     },
     {
-      "name": "names inside other ARNs: ListStreams with an ExclusiveStartStreamArn whose label has U+0000 lists the streams after it",
+      "name": "names inside other ARNs: ListStreams with an ExclusiveStartStreamArn whose label has U+0000 answers Invalid StreamArn because the label is 3 characters long",
       "op": "ListStreams",
       "body": {
         "ExclusiveStartStreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str/stream/x\u0000y"
       },
-      "error": null,
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Streams/0/TableName",
-          "equals": "Str"
-        },
-        {
-          "path": "/Streams/1",
-          "absent": true
+          "path": "/message",
+          "equals": "Invalid StreamArn"
         }
       ]
     },
