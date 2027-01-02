@@ -819,11 +819,10 @@ mod a_write_that_stalls_past_its_claim_meets_a_delete {
 /// claim (#1632). The caller gives up at the pause between the delete's
 /// batch and its wait, or at the pause right after the delete's claim,
 /// before its batch. The hook leads the UpdateItem that writes the item and
-/// the delete 200 ms, so the delete then waits about 200 ms with no caller.
-/// The wait ends at most 1 s after the delete pinned its time
-/// (`AHEAD_WARNING_MICROS`) and the release follows, so the key must accept
-/// a claim within 2 s, and hold the item only when the caller gave up
-/// before the batch.
+/// the delete 200 ms, so the delete then waits about 200 ms with no caller
+/// and releases its claim. The key must accept a claim within 600 ms, and
+/// hold the item only when the caller gave up before the batch. A wait that
+/// runs to its 1 s cap (`AHEAD_WARNING_MICROS`) holds the key past 600 ms.
 async fn a_delete_whose_caller_gives_up_releases_its_claim(
     tag: &str,
     sort_key: bool,
@@ -859,7 +858,7 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(
             gave_up,
             "{label}: the delete answered before its caller gave up"
         );
-        let stored = claim_within(&isolated, &account, &key, 2_000, &label).await;
+        let stored = claim_within(&isolated, &account, &key, 600, &label).await;
         assert_eq!(stored.is_some(), after_claim, "{label}: the item is stored");
     }
     test_hooks::clear_update_item_losses(&key_info.account_id);
