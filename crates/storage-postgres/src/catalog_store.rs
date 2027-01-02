@@ -335,10 +335,9 @@ async fn data_connection_row(
 /// A pool on the data database at `conn`. Statement logging is off, so a
 /// drop that waits out its lock timeout does not print a slow-statement line
 /// in the middle of the command's report.
-async fn connect_data(conn: &str) -> DiagResult<PgPool> {
-    let options = conn
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .map_err(|e| DiagError::ConnectionFailed(e.to_string()))?;
+pub(crate) async fn connect_data(conn: &str) -> DiagResult<PgPool> {
+    let options = crate::connect_options::parse(conn)
+        .map_err(|e| DiagError::ConnectionFailed(crate::connect_options::not_a_url(e)))?;
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect_with(sqlx::ConnectOptions::disable_statement_logging(options))
