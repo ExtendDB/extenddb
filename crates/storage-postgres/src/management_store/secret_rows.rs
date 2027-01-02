@@ -192,6 +192,7 @@ impl PostgresCatalogStore {
             connection_string,
             crate::unread_parameters::STORED_DATA,
         );
+        crate::pgpass_lines::warn_once(connection_string);
         connection_string.parse::<PgConnectOptions>().map_err(|e| {
             OpError::Validation(format!(
                 "the data database connection string is not a PostgreSQL connection \

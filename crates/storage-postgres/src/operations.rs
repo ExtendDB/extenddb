@@ -64,6 +64,10 @@ impl OperationsEngine for PostgresOperationsEngine {
         }
     }
 
+    fn warn_before_connect(&self, connection_string: &str) {
+        crate::pgpass_lines::warn_once(connection_string);
+    }
+
     fn is_sensitive_key(&self, key: &str) -> bool {
         let lower = key.to_lowercase();
         [

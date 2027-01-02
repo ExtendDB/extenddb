@@ -178,6 +178,9 @@ aws-smithy-http-client = { version = "=1.1.9", default-features = false, feature
 # Already in the graph through aws-config and aws-sdk-s3; named directly so
 # the S3 store refuses at open the endpoints the SDK's URL parser refuses.
 url = { version = "=2.5.8" }
+# Already in the graph through sqlx-postgres on Windows; named directly so
+# the PostgreSQL password file scan finds the file the driver reads.
+etcetera = { version = "=0.11.0" }
 bytes = "1"
 
 # Auth tests

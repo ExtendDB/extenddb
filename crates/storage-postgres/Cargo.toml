@@ -70,3 +70,6 @@ urlencoding = { workspace = true }
 url = { workspace = true }
 libc = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# The driver's lookup of the default PostgreSQL password file.
+etcetera = { workspace = true }

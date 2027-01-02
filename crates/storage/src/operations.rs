@@ -36,6 +36,12 @@ pub trait OperationsEngine: Send + Sync {
     /// does not read. Displays that print a default read it here: no
     /// catalog baseline seeds these rows.
     fn setting_default(&self, key: &str) -> Option<String>;
+
+    /// Log at WARN, with no secret, what the backend's driver reports about
+    /// `connection_string` when it connects and the binary does not print.
+    /// For a command that connects before any read of this backend that
+    /// logs them. The default logs nothing.
+    fn warn_before_connect(&self, _connection_string: &str) {}
 }
 
 /// Parsed connection string components (backend-agnostic). `Debug` prints no
@@ -86,6 +92,14 @@ pub fn setting_default(key: &str) -> Option<String> {
     get_operations_engine()
         .ok()
         .and_then(|ops| ops.setting_default(key))
+}
+
+/// [`OperationsEngine::warn_before_connect`] of the installed backend; no
+/// backend installed logs nothing.
+pub fn warn_before_connect(connection_string: &str) {
+    if let Ok(ops) = get_operations_engine() {
+        ops.warn_before_connect(connection_string);
+    }
 }
 
 /// Redact sensitive information from a connection string.

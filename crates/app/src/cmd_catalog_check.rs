@@ -86,6 +86,10 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     // On PostgreSQL, the diagnostics store opens first: its connection is
     // the catalog connection, and a catalog it cannot reach is refused here.
     let opened = if crate::util::is_postgres() {
+        // No catalog read that scans the connection string runs before this
+        // connection: the warnings the backend logs where it connects are
+        // logged here.
+        extenddb_storage::operations::warn_before_connect(app_config.storage.connection_config());
         let store = extenddb_storage::diagnostics_store::create_diagnostics_store(
             app_config.storage.connection_config(),
         )

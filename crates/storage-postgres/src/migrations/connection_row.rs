@@ -53,6 +53,7 @@ pub(super) async fn connection_row(
     // here; the driver's own warning about these parameters is not logged.
     if let Some(conn) = &opened {
         crate::unread_parameters::warn_once(conn, crate::unread_parameters::STORED_DATA);
+        crate::pgpass_lines::warn_once(conn);
     }
     Ok(opened)
 }

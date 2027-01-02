@@ -254,6 +254,9 @@ impl extenddb_storage::config::StorageConfig for PostgresStorageConfig {
     fn startup_warnings(&self) -> Vec<extenddb_storage::config::StartupWarning> {
         crate::unread_parameters::startup_warning(&self.connection_string)
             .into_iter()
+            .chain(crate::pgpass_lines::startup_warning(
+                &self.connection_string,
+            ))
             .collect()
     }
 
