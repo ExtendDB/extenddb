@@ -248,7 +248,7 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ),
         (
             sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""})),
-            empty_key,
+            empty_key.clone(),
         ),
         (
             create(with(
@@ -690,6 +690,20 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (
             json!({"Enabled": null, "SSEType": "AES256"}),
             invalid("SSEType AES256 is not supported"),
+        ),
+        // An empty key fails the minimum length, and AES256 with a key gets
+        // its own sentence, with or without Enabled (measured 2027-01-02).
+        (
+            json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""}),
+            empty_key,
+        ),
+        (
+            json!({"Enabled": true, "SSEType": "AES256", "KMSMasterKeyId": "alias/x"}),
+            invalid("KMSMasterKeyId is only supported for KMS encryption type"),
+        ),
+        (
+            json!({"SSEType": "AES256", "KMSMasterKeyId": "alias/x"}),
+            invalid("KMSMasterKeyId is only supported for KMS encryption type"),
         ),
     ] {
         rows.push((update(json!({"SSESpecification": spec})), expected));

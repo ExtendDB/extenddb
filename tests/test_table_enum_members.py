@@ -781,6 +781,12 @@ SSE_UPDATE_ROWS = [
     ("kms-specification-string", KMS, "x", (SERIALIZATION, "Unexpected field type")),
     ("sse-type-number", None, {"Enabled": True, "SSEType": 5},
      (SERIALIZATION, "NUMBER_VALUE cannot be converted to String")),
+    # Measured on a table that does not exist on 2 Jan 2027, each body twice.
+    ("key-empty", None, {"Enabled": True, "SSEType": "KMS", "KMSMasterKeyId": ""}, KEY_EMPTY),
+    ("aes256-key", None, {"Enabled": True, "SSEType": "AES256", "KMSMasterKeyId": "alias/x"},
+     KEY_AES256),
+    ("aes256-key-without-enabled", None, {"SSEType": "AES256", "KMSMasterKeyId": "alias/x"},
+     KEY_AES256),
 ]
 
 # KMS beside a stream change and a billing change, on a table created without
