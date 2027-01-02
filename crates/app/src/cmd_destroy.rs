@@ -28,10 +28,43 @@ pub struct DestroyArgs {
     #[arg(long)]
     pg_pass: Option<String>,
 
+    /// Cassandra admin user (for DROP KEYSPACE), the one `init` used
+    /// (default: $USER, else cassandra)
+    #[arg(long)]
+    cassandra_user: Option<String>,
+
+    /// Cassandra admin password.
+    /// Prefer `EXTENDDB_CASSANDRA_PASSWORD` to keep the value out of process arguments.
+    #[arg(long)]
+    cassandra_pass: Option<String>,
+
     /// Confirm destruction (required, no interactive prompt). The backup store is left
     /// untouched; use `extenddb backup purge --confirm` to delete its backups.
     #[arg(long)]
     yes: bool,
+}
+
+/// The argument list the bootstrapper reads: the command line, with each
+/// admin password from its environment variable appended when its flag is
+/// absent.
+fn admin_args(
+    mut cli_args: Vec<String>,
+    pg_password: Option<std::ffi::OsString>,
+    cassandra_password: Option<std::ffi::OsString>,
+) -> anyhow::Result<Vec<String>> {
+    crate::util::append_secret_arg(
+        &mut cli_args,
+        "--pg-pass",
+        pg_password,
+        "EXTENDDB_PG_PASSWORD",
+    )?;
+    crate::util::append_secret_arg(
+        &mut cli_args,
+        "--cassandra-pass",
+        cassandra_password,
+        "EXTENDDB_CASSANDRA_PASSWORD",
+    )?;
+    Ok(cli_args)
 }
 
 pub async fn run(args: DestroyArgs) -> anyhow::Result<()> {
@@ -47,12 +80,10 @@ pub async fn run(args: DestroyArgs) -> anyhow::Result<()> {
 
     // Collect CLI args for backend-specific parsing. The environment-sourced
     // secret is appended only to this in-process copy, not OS-visible argv.
-    let mut cli_args: Vec<String> = std::env::args().collect();
-    crate::util::append_secret_arg(
-        &mut cli_args,
-        "--pg-pass",
+    let cli_args = admin_args(
+        std::env::args().collect(),
         std::env::var_os("EXTENDDB_PG_PASSWORD"),
-        "EXTENDDB_PG_PASSWORD",
+        std::env::var_os("EXTENDDB_CASSANDRA_PASSWORD"),
     )?;
 
     println!("=== extenddb destroy ===");
@@ -142,4 +173,71 @@ pub async fn run(args: DestroyArgs) -> anyhow::Result<()> {
     println!();
     println!("=== extenddb destroy complete ===");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Args as _, FromArgMatches as _};
+
+    fn parse(argv: &[&str]) -> Result<super::DestroyArgs, clap::Error> {
+        let cmd = super::DestroyArgs::augment_args(clap::Command::new("destroy"));
+        let matches =
+            cmd.try_get_matches_from(std::iter::once("destroy").chain(argv.iter().copied()))?;
+        super::DestroyArgs::from_arg_matches(&matches)
+    }
+
+    /// `destroy` takes the Cassandra admin role `init` takes, so it can
+    /// connect to a node with password authentication.
+    #[test]
+    fn destroy_takes_the_cassandra_admin_role() {
+        let args = parse(&[
+            "--yes",
+            "--cassandra-user",
+            "cass_admin",
+            "--cassandra-pass",
+            "secret",
+        ])
+        .expect("parse");
+        assert_eq!(args.cassandra_user.as_deref(), Some("cass_admin"));
+        assert_eq!(args.cassandra_pass.as_deref(), Some("secret"));
+        assert!(args.yes);
+
+        let args =
+            parse(&["--cassandra-user=cass_admin", "--cassandra-pass=secret"]).expect("parse");
+        assert_eq!(args.cassandra_user.as_deref(), Some("cass_admin"));
+        assert_eq!(args.cassandra_pass.as_deref(), Some("secret"));
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// `EXTENDDB_CASSANDRA_PASSWORD` reaches the bootstrapper as
+    /// `--cassandra-pass` when the flag is absent, and a flag given in either
+    /// form wins over it.
+    #[test]
+    fn the_cassandra_password_variable_is_passed_when_the_flag_is_absent() {
+        let base = [
+            "extenddb",
+            "destroy",
+            "--yes",
+            "--cassandra-user",
+            "cass_admin",
+        ];
+        let args = super::admin_args(argv(&base), None, Some("from_env".into())).expect("args");
+        assert_eq!(args[base.len()..], argv(&["--cassandra-pass", "from_env"]));
+
+        for flag in [
+            argv(&["--cassandra-pass", "from_flag"]),
+            argv(&["--cassandra-pass=from_flag"]),
+        ] {
+            let given = [argv(&base), flag.clone()].concat();
+            let args =
+                super::admin_args(given.clone(), None, Some("from_env".into())).expect("args");
+            assert_eq!(args, given);
+        }
+
+        let args = super::admin_args(argv(&base), Some("pg_secret".into()), None).expect("args");
+        assert_eq!(args[base.len()..], argv(&["--pg-pass", "pg_secret"]));
+    }
 }
