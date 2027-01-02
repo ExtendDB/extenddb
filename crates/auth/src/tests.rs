@@ -367,6 +367,37 @@ async fn the_item_operations_read_the_parts_by_position() {
     }
 }
 
+/// Measured 2026-11-21 and 2027-01-02: DynamoDB reads an empty date value as
+/// no date, so the parse names the missing date header.
+#[tokio::test]
+async fn an_empty_date_value_is_no_date() {
+    let base = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+    let rows: [&[(&str, &str)]; 2] = [
+        &[("date", "")],
+        &[
+            ("x-amz-date", ""),
+            ("date", "Sat, 21 Nov 2026 01:36:16 GMT"),
+        ],
+    ];
+    for pairs in rows {
+        let mut headers = base.clone();
+        headers.remove("x-amz-date");
+        for (name, value) in pairs {
+            headers.insert(*name, HeaderValue::from_str(value).unwrap());
+        }
+        let err = provider(false)
+            .authenticate(&headers, b"{}")
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().starts_with(
+                "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header."
+            ),
+            "{pairs:?}: {err:?}"
+        );
+    }
+}
+
 /// Headers for a request dated 2021-01-01, signed with `secret`.
 fn stale_headers(secret: &str) -> HeaderMap {
     let mut headers = make_headers_with_auth("AKIAEXTENDDB00000000", None);
