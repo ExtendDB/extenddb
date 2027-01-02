@@ -247,14 +247,21 @@ pub(crate) fn retryable(error: &MigrationError) -> bool {
 
 /// Whether `error` says that the node does not serve the table of a
 /// statement: "table ... does not exist" or "keyspace ... does not exist"
-/// (Invalid), or "Unknown CF" (Server). A Cassandra 4.1 node gives these
-/// answers for a table that another session's `CREATE TABLE` is still
-/// creating, because it lists the table in `system_schema.tables` before it
-/// serves it (#3201). It gives them for a dropped table or keyspace too. The
-/// caller reads `system_schema.tables` again to tell the two apart.
+/// (Invalid), "Unknown CF" (Server), or a ReadFailure from a replica that has
+/// not applied the table yet (`INCOMPATIBLE_SCHEMA`) or not opened it yet
+/// (`UNKNOWN`). A Cassandra 4.1 node gives these answers for a table that
+/// another session's `CREATE TABLE` is still creating, because it lists the
+/// table in `system_schema.tables` before it serves it (#3201). The Invalid
+/// and Server answers also come for a dropped table or keyspace, and the
+/// caller reads `system_schema.tables` again to tell the cases apart.
+/// `UNKNOWN` also comes for other replica faults. The caller reads again on
+/// those too and returns the answer after 30 s.
 pub(crate) fn not_served_yet(error: &MigrationError) -> bool {
     let text = error.to_string();
-    crate::workers::names_a_missing_table(&text) || text.contains("Unknown CF")
+    crate::workers::names_a_missing_table(&text)
+        || text.contains("Unknown CF")
+        || text.contains("INCOMPATIBLE_SCHEMA")
+        || text.contains("UNKNOWN from /")
 }
 
 /// The rows of a read sent with [`send`].
@@ -754,6 +761,16 @@ mod tests {
             (
                 "java.lang.IllegalArgumentException: Unknown CF \
                  1363c850-0630-11f2-936f-6bc8c10be0a9",
+                true,
+            ),
+            (
+                "Operation failed - received 0 responses and 1 failures: \
+                 INCOMPATIBLE_SCHEMA from /240.11.8.3:7000",
+                true,
+            ),
+            (
+                "Operation failed - received 0 responses and 1 failures: \
+                 UNKNOWN from /240.11.10.3:7000",
                 true,
             ),
             (

@@ -344,16 +344,17 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
 /// new table in `system_schema.tables` before it serves a `SELECT` on it.
 /// A server that reads the ledger meanwhile, as it does before it takes the
 /// lock, reads it once the node serves it (#3201). It used to stop on
-/// "table extenddb_migrations does not exist" or "Unknown CF". A read met
-/// that window in about 9 of 10 creations on an idle node, so the test
-/// creates three ledgers.
+/// "table extenddb_migrations does not exist" or "Unknown CF", and on two
+/// nodes also on a ReadFailure. A round can miss that window, so the test
+/// creates three ledgers. Each round reads the ledger once before the run
+/// and checks that more than one read ran beside it.
 #[tokio::test]
 async fn a_ledger_read_while_another_run_creates_the_ledger_reads_it_once_it_is_served() {
     if helpers::skip_without_cassandra() {
         return;
     }
     let (session, reader) = (session().await, session().await);
-    for _ in 0..3 {
+    for round in 0..3 {
         let (prefix, _drops) = new_prefix("start_ledger");
         legacy_catalog(&session, &prefix).await;
         let created = AtomicBool::new(false);
@@ -362,13 +363,17 @@ async fn a_ledger_read_while_another_run_creates_the_ledger_reads_it_once_it_is_
             kind: StoreKind::Catalog,
             name: format!("{prefix}_catalog"),
         };
+        migrations
+            .read_ledger(&catalog)
+            .await
+            .expect("a read before the run");
         let read = async {
             let mut reads = 0_u32;
             while !created.load(Ordering::SeqCst) {
                 migrations
                     .read_ledger(&catalog)
                     .await
-                    .unwrap_or_else(|e| panic!("read {reads}: {e}"));
+                    .unwrap_or_else(|e| panic!("round {round}, read {reads}: {e}"));
                 reads += 1;
             }
             reads
@@ -387,6 +392,6 @@ async fn a_ledger_read_while_another_run_creates_the_ledger_reads_it_once_it_is_
         };
         let (reads, run) = tokio::join!(read, create);
         assert_eq!(run.expect("migration 1").applied.len(), 1);
-        assert!(reads > 0, "no read ran beside the run");
+        assert!(reads > 1, "round {round}: {reads} read beside the run");
     }
 }
