@@ -18052,7 +18052,12 @@ async fn a_done_write_that_matches_no_record_removes_no_target_and_keeps_the_ent
 /// A job that learnt the record is another's leaves its spool entry in
 /// place for the sweep: one whose claim is lost while it is held inside a
 /// `bulk_load`, and one whose FAILED write matches no record (the
-/// generation moved under it). Both end with no table access.
+/// generation moved under it). Both end with no table access. The first
+/// learns of the loss at its next beat, so the runtime takes a 1 s period,
+/// where the default would hold the test 15 s. It is not the 50 ms of
+/// [`beat_settings`]: the spool entry's open and its fsynced document
+/// writes come before the job's first check, and a loaded host can stretch
+/// them past two such periods.
 #[tokio::test]
 async fn a_job_that_learnt_the_record_is_anothers_leaves_its_spool_entry() {
     for lost_claim in [true, false] {
@@ -18075,7 +18080,10 @@ async fn a_job_that_learnt_the_record_is_anothers_leaves_its_spool_entry() {
             .store = s3_identity();
         let gate = closed_gate();
         *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
-        let runtime = spooled_runtime(&mem, scratch.path());
+        let runtime = spooled_runtime(&mem, scratch.path()).with_job_settings(JobSettings {
+            heartbeat_interval: Duration::from_secs(1),
+            ..job_settings()
+        });
         restore_on(&fake, &runtime, &restore_body(json!({})))
             .await
             .unwrap();
