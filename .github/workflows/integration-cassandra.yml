@@ -52,6 +52,17 @@ concurrency:
 # are skipped; see the note in integration.yml. cassandra-rust builds only
 # tests/rust, whose target/ rust-cache does not save, so it is skipped too.
 
+# cassandra-env.sh in the cassandra:4.1 image sets gc+promotion at trace in
+# its GC log line. At a ParNew promotion failure the JVM then logs every
+# block of the CMS old generation while the node is stopped (#3193). The
+# script appends JVM_EXTRA_OPTS after that line. Each Cassandra node below,
+# except the three nodes of cassandra-tls, gets this option there, so
+# gc+promotion logs at debug. Debug also drops the trace line "CMS: promo
+# attempt is safe", which has the same tags. matrix-nightly.yml holds a
+# copy of this value.
+env:
+  CASSANDRA_GC_LOG_OPTS: "-Xlog:promotion*=debug:file=/opt/cassandra/logs/gc.log:time,uptime,pid,tid,level"
+
 jobs:
   cassandra-storage:
     # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
@@ -68,6 +79,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -210,10 +222,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
-          # The image's GC log line logs gc+promotion at trace, so a promotion
-          # failure logs every old-generation block while the node is stopped
-          # (#3193). cassandra-env.sh appends this option after it, at debug.
-          JVM_EXTRA_OPTS: "-Xlog:promotion*=debug:file=/opt/cassandra/logs/gc.log:time,uptime,pid,tid,level"
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -304,6 +313,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -393,6 +403,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -538,7 +549,8 @@ jobs:
             docker run -d --name "cassandra-$node" --network cassandra-two-nodes \
               -p "127.0.0.1:$((9041 + node)):9042" "${seeds[@]}" \
               -e CASSANDRA_CLUSTER_NAME=extenddb-ci \
-              -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1024M cassandra:4.1
+              -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1024M \
+              -e "JVM_EXTRA_OPTS=$CASSANDRA_GC_LOG_OPTS" cassandra:4.1
             for i in $(seq 1 120); do
               if docker exec "cassandra-$node" \
                   cqlsh -e 'SELECT release_version FROM system.local' >/dev/null 2>&1; then
@@ -616,6 +628,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
