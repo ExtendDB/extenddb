@@ -12,7 +12,7 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, IndexInfo, Item, KeySchemaElement, KeyType,
     ScalarAttributeType,
 };
-use extenddb_core::validation::{IndexKeyRef, validate_index_key_types};
+use extenddb_core::validation::{IndexKeyRef, validate_index_keys, validate_no_empty_key_value};
 
 use crate::index_helpers::combined_lek_key_schema;
 
@@ -21,12 +21,17 @@ use crate::index_helpers::combined_lek_key_schema;
 /// invalid`, as in a Query (measured 2026-11-19 and 2026-11-20).
 ///
 /// An index Scan names a key of another type, table keys included, ahead of a key
-/// left out or an extra attribute (measured 2026-11-14 to 2026-11-19).
+/// left out or an extra attribute (measured 2026-11-14 to 2026-11-19). A key
+/// with an empty value gets the secondary index sentence, which names the
+/// index and the key, also ahead of a key left out or an extra attribute.
+/// When two keys have such a value, the service names one of them and the
+/// one it names changes from request to request; this checks the types first
+/// (measured 2026-12-13, each such start key twelve times).
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` if the start key has missing keys, extras,
-/// or scalar type mismatches.
+/// scalar type mismatches or an empty key value.
 pub fn validate_scan_exclusive_start_key(
     start_key: &Item,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -38,18 +43,18 @@ pub fn validate_scan_exclusive_start_key(
             index_name: &index.index_name,
             key_schema: &required,
         };
-        validate_index_key_types(start_key, &[keys], &key_info.attribute_definitions)?;
+        validate_index_keys(start_key, &[keys], &key_info.attribute_definitions)?;
     }
     check_exclusive_start_key(start_key, &required, &key_info.attribute_definitions)
 }
 
 /// Validate `ExclusiveStartKey` for `Query`. Same rules and message as a
-/// table Scan.
+/// table Scan, the index key ahead of the table key.
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` if the start key has missing keys, extras,
-/// or scalar type mismatches.
+/// scalar type mismatches or an empty key value.
 pub fn validate_query_exclusive_start_key(
     start_key: &Item,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -391,7 +396,14 @@ fn condition_attribute_name<'a>(
     }
 }
 
-/// Three rules: required-keys-present, no-extras, scalar-type-match.
+/// The checks of a `Query` and a table `Scan` start key, in the service's
+/// order (measured 2026-12-13). The start key's values of the `required`
+/// attributes, in `required` order, are paired with the `required`
+/// attributes in order, so a key the start key leaves out moves each later
+/// value to the key before it. Each pair is checked for the declared type,
+/// then for an empty value, which names the key of the pair. Then the start
+/// key must hold each key and nothing else. A fault other than an empty
+/// value gets `The provided starting key is invalid`.
 fn check_exclusive_start_key(
     start_key: &Item,
     required: &[KeySchemaElement],
@@ -399,6 +411,19 @@ fn check_exclusive_start_key(
 ) -> Result<(), extenddb_core::error::DynamoDbError> {
     let invalid = || validation(INVALID_START_KEY);
 
+    let supplied = required
+        .iter()
+        .filter_map(|ks| start_key.get(&ks.attribute_name));
+    for (ks, value) in required.iter().zip(supplied) {
+        let declared = attribute_definitions
+            .iter()
+            .find(|ad| ad.attribute_name == ks.attribute_name)
+            .ok_or_else(invalid)?;
+        if !attr_value_matches_scalar(value, declared.attribute_type) {
+            return Err(invalid());
+        }
+        validate_no_empty_key_value(&ks.attribute_name, value)?;
+    }
     for ks in required {
         if !start_key.contains_key(&ks.attribute_name) {
             return Err(invalid());
@@ -406,16 +431,6 @@ fn check_exclusive_start_key(
     }
     if start_key.len() != required.len() {
         return Err(invalid());
-    }
-    for ks in required {
-        let declared = attribute_definitions
-            .iter()
-            .find(|ad| ad.attribute_name == ks.attribute_name)
-            .ok_or_else(invalid)?;
-        let supplied = start_key.get(&ks.attribute_name).ok_or_else(invalid)?;
-        if !attr_value_matches_scalar(supplied, declared.attribute_type) {
-            return Err(invalid());
-        }
     }
 
     Ok(())

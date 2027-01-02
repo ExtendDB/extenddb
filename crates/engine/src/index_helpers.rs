@@ -14,8 +14,13 @@ use crate::OperationContext;
 
 /// Build the combined key schema for `LastEvaluatedKey` extraction.
 ///
-/// For index queries/scans, the LEK includes both the base table key attributes
-/// and the index key attributes (deduplicated), matching real `DynamoDB` behavior.
+/// For index queries/scans, the LEK includes both the index key attributes
+/// and the base table key attributes (deduplicated), as `DynamoDB` returns it.
+/// The index key comes first: a `Query` checks the `ExclusiveStartKey`
+/// attributes in this order, and an index `Scan` names the first key of
+/// another type in this order, else the first empty key, one of the keys the
+/// service names (measured 2026-12-13). The LEK itself is a map, so the order
+/// does not change it.
 pub fn combined_lek_key_schema(
     base_key_schema: &[KeySchemaElement],
     index_info: Option<&IndexInfo>,
@@ -23,8 +28,8 @@ pub fn combined_lek_key_schema(
     let Some(idx) = index_info else {
         return base_key_schema.to_vec();
     };
-    let mut combined = base_key_schema.to_vec();
-    for ks in &idx.key_schema {
+    let mut combined = idx.key_schema.clone();
+    for ks in base_key_schema {
         if !combined
             .iter()
             .any(|k| k.attribute_name == ks.attribute_name)
