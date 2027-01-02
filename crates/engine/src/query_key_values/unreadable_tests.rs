@@ -7,6 +7,7 @@
 //! and `Query` here, since both take it through `older_form_checks`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use serde_json::{Value, json};
 
 use super::tests::{
@@ -782,7 +783,7 @@ fn an_empty_or_duplicate_set_is_refused_on_the_older_path() {
     ];
     for (body, expected) in rows {
         assert_eq!(
-            message(validate_scan_request_body(&body)),
+            message(validate_scan_request_body(&body, &LimitsConfig::default())),
             expected,
             "{body}"
         );

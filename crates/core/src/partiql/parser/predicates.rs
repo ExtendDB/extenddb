@@ -117,7 +117,11 @@ impl Parser {
     /// `b = begins_with(a)`, `b = attribute_type(a, 1)`, `b = size(a, b)`,
     /// `attribute_type(a, 1)`, `attribute_type(a, 'X')` and `attribute_type(a,
     /// ?)` with an N or a BOOL parameter before `b = contains(a, a)`, and
-    /// `attribute_type(a, 1) AND d = d`, name their own fault).
+    /// `attribute_type(a, 1) AND d = d`, name their own fault). So does a
+    /// call taken as an operand that `statement_call_fault` refuses for an
+    /// operand type, ahead of a repeat later in the same predicate (measured
+    /// 2026-12-19: `c IN [begins_with(1, c), contains(a, a)]` names
+    /// `begins_with` and N).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         if !self.in_where
             || self.found.distinct_operand.is_some()
@@ -135,7 +139,8 @@ impl Parser {
             let Operand::Function(name, args) = operand else {
                 continue;
             };
-            if self.call_fault(name, &args.iter().collect::<Vec<_>>()) {
+            let args: Vec<&Operand> = args.iter().collect();
+            if self.call_fault(name, &args) {
                 self.found.ordering_fault_first = true;
                 return;
             }
@@ -147,12 +152,16 @@ impl Parser {
                     return;
                 }
             }
+            if statement_call_fault(name, &args, &self.parameter_values, true).is_some() {
+                self.found.ordering_fault_first = true;
+                return;
+            }
         }
-        if ordering_fault(expr, &self.parameter_values)
-            || matches!(expr, WhereExpr::BeginsWith(first, prefix)
+        if matches!(expr, WhereExpr::BeginsWith(first, prefix)
                 if self.call_fault("begins_with", &[first, prefix]))
             || matches!(expr, WhereExpr::AttributeType(first, other)
                 if self.call_fault("attribute_type", &[first, other]))
+            || ordering_fault(expr, &self.parameter_values)
         {
             self.found.ordering_fault_first = true;
             return;
@@ -193,10 +202,12 @@ impl Parser {
     /// parameter or another `size` call, which is checked first (measured
     /// 2026-12-18: `size(1) = 1 AND d = d` and `size(?) = 1 AND d = d` with
     /// a BOOL parameter name `size`). The operand types of `begins_with` and
-    /// `attribute_type` are left to the checks of the condition (#2164), and
-    /// so is the operand type of a `size` call written after one of them
-    /// that those checks refuse (measured 2026-12-18: `begins_with(1, c) AND
-    /// size(1) = 1` names `begins_with` in an `ExecuteTransaction` member).
+    /// `attribute_type` are left to the statement checks, which
+    /// [`ordering_fault`] asks for, and so is the operand type of a `size`
+    /// call written after one of them that those checks refuse, in the same
+    /// predicate too (measured 2026-12-18: `begins_with(1, c) AND size(1) =
+    /// 1` and `c IN [begins_with(1, c), size(1)]` name `begins_with` in an
+    /// `ExecuteTransaction` member).
     ///
     /// In a member of an `ExecuteTransaction` request the fault is the
     /// statement's refusal, without the prefix that names an expression, and
@@ -205,8 +216,11 @@ impl Parser {
     /// with `b = contains(a, a)` after the call, or followed by a member with
     /// `b = contains(a, a)`, and one with `begins_with(c, 1)` followed by
     /// that member, are each refused for the call in
-    /// `TransactStatements[0]`). `ExecuteStatement` and `BatchExecuteStatement`
-    /// leave the fault to the checks of the condition.
+    /// `TransactStatements[0]`). In `ExecuteStatement` and
+    /// `BatchExecuteStatement` the statement checks refuse an operand type or
+    /// a type name before the table lookup (see `operand_types`), and the
+    /// checks of the condition refuse an operand count or a document path
+    /// after it.
     fn call_fault(&mut self, name: &str, args: &[&Operand]) -> bool {
         if !forms::CONDITION_FUNCTIONS.contains(&name) {
             return false;

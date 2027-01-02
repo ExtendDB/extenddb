@@ -7,6 +7,7 @@
 //! range constraint rows are in `range_tests`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
@@ -27,7 +28,7 @@ fn message(result: Result<(), DynamoDbError>) -> Option<String> {
 }
 
 pub(super) fn check(body: &Value) -> Option<String> {
-    message(validate_scan_request_body(body))
+    message(validate_scan_request_body(body, &LimitsConfig::default()))
 }
 
 /// A Scan whose filter reads `:n = {"N": "bob"}`.
@@ -337,7 +338,7 @@ fn a_shape_fault_anywhere_in_the_body_is_reported_first() {
     for body in shape_faults {
         assert!(
             matches!(
-                validate_scan_request_body(&body),
+                validate_scan_request_body(&body, &LimitsConfig::default()),
                 Err(DynamoDbError::SerializationException(_))
             ),
             "{body}"
@@ -626,5 +627,86 @@ fn unicode_decimal_digits_pass_the_number_check() {
             Some(format!("The parameter cannot be converted to a numeric value: {raw}").as_str()),
             "{raw:?}"
         );
+    }
+}
+
+/// Measured 2026-12-29 and 2026-12-30 (us-east-1, each request twice), except
+/// the rows after the comment at the end: beside an invalid
+/// `Select`, a fault of the expression members answers first, and a body
+/// whose expression members pass, or that does not deserialize without its
+/// `Select`, answers the `Select` enum.
+#[test]
+fn an_invalid_select_answers_after_the_expression_checks() {
+    for (member, expected) in [
+        (
+            json!({"FilterExpression": "a = :undef"}),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :undef",
+        ),
+        (
+            json!({"ProjectionExpression": "a,,b"}),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\"",
+        ),
+        (
+            json!({"ConditionalOperator": "AND"}),
+            "ConditionalOperator cannot be used without Filter or Expected",
+        ),
+        (
+            json!({"ExpressionAttributeNames": {"#n": "x"}}),
+            "ExpressionAttributeNames can only be specified when using expressions",
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            "ExpressionAttributeValues can only be specified when using expressions",
+        ),
+        (
+            json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": []}}}),
+            "Invalid FilterExpression: An expression attribute value used in expression is not defined; attribute value: :undef",
+        ),
+        (
+            json!({"ProjectionExpression": "a,,b", "ExclusiveStartKey": {"pk": {"NULL": false}}}),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\"",
+        ),
+    ] {
+        let mut body = json!({"TableName": "t", "Select": "NOPE"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(member.as_object().unwrap().clone());
+        assert_eq!(check(&body).as_deref(), Some(expected), "{body}");
+    }
+    for member in [
+        json!({}),
+        json!({"Segment": 5, "TotalSegments": 2}),
+        json!({"FilterExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+        json!({"ProjectionExpression": "a"}),
+        json!({"ProjectionExpression": "a", "ConsistentRead": "yes"}),
+        json!({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
+        json!({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}, "ConditionalOperator": "XOR"}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"S": "x", "N": "1"}]}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": null}}}),
+        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
+    ] {
+        let mut body = json!({"TableName": "t", "Select": "NOPE"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(member.as_object().unwrap().clone());
+        assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
+    }
+    // Not measured answers: the service answers the `AttributesToGet` length
+    // text here (#3046), and `SerializationException: NUMBER_VALUE cannot be
+    // converted to String` for a JSON number in a set of a start key (#3107).
+    // These rows pin the current answer.
+    let body = json!({"TableName": "t", "Select": "NOPE", "FilterExpression": "a = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}, "AttributesToGet": []});
+    assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
+    for key in [
+        json!({"pk": {"NS": [1]}}),
+        json!({"pk": {"SS": [1]}}),
+        json!({"pk": {"L": [{"NS": [1]}]}}),
+        json!({"pk": {"M": {"k": {"SS": [1]}}}}),
+    ] {
+        let body = json!({"TableName": "t", "Select": "NOPE",
+            "FilterExpression": "a = :undef", "ExclusiveStartKey": key});
+        assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
     }
 }

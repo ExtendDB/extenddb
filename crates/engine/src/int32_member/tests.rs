@@ -5,6 +5,7 @@
 //! them and how a member of another JSON type is reported.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{QueryInput, ScanInput};
 use serde_json::{Value, json};
 
@@ -68,7 +69,10 @@ fn the_handler_reads_the_range_members_truncated_and_saturated() {
         (r#""Limit": null, "Segment": null"#, (None, None, None)),
     ] {
         let mut body = scan(fields);
-        assert!(validate_scan_request_body(&body).is_ok(), "{fields}");
+        assert!(
+            validate_scan_request_body(&body, &LimitsConfig::default()).is_ok(),
+            "{fields}"
+        );
         saturate(&mut body, &SCAN_RANGES).expect("a JSON number");
         let input: ScanInput = serde_json::from_value(body).expect("deserializes");
         assert_eq!(
@@ -121,7 +125,7 @@ fn a_range_member_of_another_json_type_is_a_shape_fault_with_the_service_text() 
         // Query checks Select after the raw-body checks, as `check_request`
         // runs them.
         let check = if operation == "Scan" {
-            validate_scan_request_body(&body)
+            validate_scan_request_body(&body, &LimitsConfig::default())
         } else {
             validate_query_request_body(&body).and_then(|()| validate_query_select(&body))
         };
@@ -129,7 +133,7 @@ fn a_range_member_of_another_json_type_is_a_shape_fault_with_the_service_text() 
         let mut accepted = body.clone();
         accepted["Select"] = json!("COUNT");
         let read = if operation == "Scan" {
-            validate_scan_request_body(&accepted)
+            validate_scan_request_body(&accepted, &LimitsConfig::default())
                 .and_then(|()| saturate(&mut accepted, &SCAN_RANGES))
         } else {
             validate_query_request_body(&accepted)
@@ -140,7 +144,7 @@ fn a_range_member_of_another_json_type_is_a_shape_fault_with_the_service_text() 
     // A body that passes every check is not deserialized by the checks; the
     // handler's read reports the member.
     let mut body = json!({"TableName": "t", "Limit": false});
-    assert!(validate_scan_request_body(&body).is_ok());
+    assert!(validate_scan_request_body(&body, &LimitsConfig::default()).is_ok());
     assert_eq!(
         shape_fault(saturate(&mut body, &SCAN_RANGES)).as_deref(),
         Some("FALSE_VALUE cannot be converted to Integer")
@@ -271,7 +275,7 @@ fn a_float_member_is_read_from_the_digits_the_request_wrote() {
             (query(fields), &QUERY_RANGES)
         };
         let check = if operation == "Scan" {
-            validate_scan_request_body(&body)
+            validate_scan_request_body(&body, &LimitsConfig::default())
         } else {
             validate_query_request_body(&body)
         };

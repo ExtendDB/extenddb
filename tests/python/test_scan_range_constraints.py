@@ -8,9 +8,9 @@ written here (``0.0``, ``1e2``, ``9223372036854775808``). Each request is a
 row of the table measured against DynamoDB (us-east-1) on 2026-10-25 at 09:23,
 09:25, 09:28, 10:38, 10:55 and 12:56 UTC, or of the ones measured on
 2026-10-30 at 12:40 UTC, 2026-10-31 at 12:36 UTC, 2026-10-31 between 23:54
-and 23:56 UTC, 2026-11-12, 2026-11-23 at 14:51 and 18:45 UTC, and 2026-11-24
-at 05:41 UTC (a table that does not exist) where a row says so, each sent
-twice, and each expected
+and 23:56 UTC, 2026-11-12, 2026-11-23 at 14:51 and 18:45 UTC, 2026-11-24
+at 05:41 UTC and 2027-01-02 at 06:49 UTC (a table that does not exist) where
+a row says so, each sent twice, and each expected
 answer is the service's. Where a table records only that the service accepted
 a request, the test asserts what a Scan with that limit returns on this table
 of 12 items. ``Segment: 0, TotalSegments: 1`` with ``ConsistentRead: true``
@@ -93,6 +93,8 @@ RCC_BAD = (
 )
 RCC_LOWER_BAD = RCC_BAD.replace("'BAD'", "'bad'")
 RCC_NOPE = RCC_BAD.replace("'BAD'", "'NOPE'")
+SELECT_LOWER_BAD = SELECT_BAD.replace("'BAD'", "'bad'")
+SELECT_UNDEFINED = '"Select": "bad", "FilterExpression": "a = :undef"'
 
 # (id, the fields after TableName as JSON text, the expected message)
 NEWER_FORM = [
@@ -195,6 +197,20 @@ OLDER_FORM_WITH_ENUMS = [
     ("newer-Limit-0-both-enums", '"Limit": 0, "Select": "NOPE", "ReturnConsumedCapacity": "NOPE"',
      one(LIMIT)),
     ("newer-both-enums", '"Select": "NOPE", "ReturnConsumedCapacity": "NOPE"', one(RCC_NOPE)),
+    # Measured 2027-01-02 at 06:49 UTC (a table that does not exist): beside an
+    # invalid Select and an undefined value, both forms answer ahead of the
+    # expression fault, which an invalid Select alone does not.
+    ("newer-Limit-0-Select-undefined", f'{SELECT_UNDEFINED}, "Limit": 0', one(LIMIT)),
+    ("newer-three-faults-Select-undefined",
+     f'{SELECT_UNDEFINED}, "Limit": 0, "Segment": -1, "TotalSegments": 1000001',
+     f"3 validation errors detected: {LIMIT}; {SEGMENT_LOW}; {TOTAL_HIGH}"),
+    ("Limit-1.5-Select-undefined", f'{SELECT_UNDEFINED}, "Limit": 1.5', one(SELECT_LOWER_BAD)),
+    ("Limit-0.5-Select-undefined", f'{SELECT_UNDEFINED}, "Limit": 0.5',
+     f"2 validation errors detected: {SELECT_LOWER_BAD}; {OLDER_LIMIT_0}"),
+    ("Segment-0.5-TotalSegments-0-Select-undefined",
+     f'{SELECT_UNDEFINED}, "Segment": 0.5, "TotalSegments": 0',
+     f"2 validation errors detected: {SELECT_LOWER_BAD}; "
+     f"{older('0', 'totalSegments', 'greater than or equal to 1')}"),
 ]
 
 
@@ -225,6 +241,10 @@ OLDER_FORM_BEFORE_THE_MIX = [
      '"Limit": 1.5, "FilterExpression": "a = :n", "ExpressionAttributeValues": {":n": {"N": "bob"}}',
      "ExpressionAttributeValues contains invalid value: "
      "The parameter cannot be converted to a numeric value: bob for key :n"),
+    # Measured 2027-01-02 at 06:49 UTC (a table that does not exist).
+    ("Limit-1.5-beside-an-undefined-value", '"Limit": 1.5, "FilterExpression": "a = :undef"',
+     "Invalid FilterExpression: An expression attribute value used in expression is not "
+     "defined; attribute value: :undef"),
 ]
 
 # Measured 2026-11-23 at 18:45 UTC, each beside Select BAD: a range field of

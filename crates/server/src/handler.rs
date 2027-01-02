@@ -1018,6 +1018,8 @@ mod observer_tests;
 #[cfg(test)]
 mod request_scope_tests;
 #[cfg(test)]
+mod scan_select_limits_tests;
+#[cfg(test)]
 mod start_server_tests;
 #[cfg(test)]
 mod stray_table_name_tests;

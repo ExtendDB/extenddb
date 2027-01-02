@@ -44,18 +44,28 @@
 //! 'limit' ...`), then the table ARN, the mix, the names and the values, an
 //! empty or duplicate set among them; see `older_form_checks`.
 //!
-//! On the service the undefined placeholder, unused value and filter syntax
-//! checks also come ahead of the `Select` enum and the table lookup (measured
-//! 2026-11-19 and 2026-11-23: `{"Select": "bad", "FilterExpression": "a =
-//! :undef"}` answers the undefined placeholder text). Here those checks stay
-//! in the handler, after the `Select` enum, beside the `Segment` pairing,
-//! `IndexName`, `ConsistentRead`, `Select` with `ProjectionExpression` and
-//! `ExclusiveStartKey` checks.
+//! On the service the checks of the expression members (the values size,
+//! the parameter usage, `ConditionalOperator`, the filter and projection
+//! syntax and references, the operator count, the `ScanFilter` operators,
+//! the unused names and values) also come ahead of the `Select` enum, the
+//! table lookup and the IAM decision (measured 2026-11-19, 2026-11-23 and
+//! 2026-12-29: `{"Select": "bad", "FilterExpression": "a = :undef"}` answers
+//! the undefined placeholder text, also for a caller who may not read the
+//! table). The `Segment` pairing comes after the `Select` enum. So for an
+//! invalid `Select` this module runs those checks first, with the handler's
+//! code (see `scan::check_expressions`), and answers their fault. For a
+//! valid `Select` the handler runs them after the IAM decision. The range
+//! faults come ahead of those checks, and so does the one message of the
+//! older path, also with the `Select` clause alone (measured 2027-01-02, each
+//! request twice: beside an invalid `Select` and `a = :undef`, `Limit: 0`
+//! answers `Value at 'Limit' ...`, `Limit: 0.5` the `select` and `limit`
+//! clauses, and `Limit: 1.5` the `select` clause).
 //!
 //! A member of the wrong JSON type is reported ahead of all of these, as a
 //! `SerializationException`; see `shape_fault_first`.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::ScanInput;
 use serde_json::{Map, Value};
 
@@ -63,7 +73,8 @@ use crate::int32_member::{SCAN_RANGES, newer_form, ranges};
 use crate::query_key_values::{
     RETURN_CONSUMED_CAPACITY, SCAN_CONDITIONS, SCAN_VALUE_EXPRESSIONS, SELECT, deserializer_fault,
     has_unreadable, non_empty, older_form_checks, present, readable_for_shape_check,
-    shape_fault_first, sorted_entries, validate_expression_attribute_value_numbers, validate_names,
+    shape_fault_first, sorted_entries, unreadable::unreadable,
+    validate_expression_attribute_value_numbers, validate_names,
 };
 
 /// The `Scan` checks that run on the raw request body, in the order the
@@ -86,15 +97,18 @@ use crate::query_key_values::{
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    scan_request_checks(body).map_err(|check| {
+pub fn validate_scan_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    scan_request_checks(body, limits).map_err(|check| {
         shape_fault_first::<ScanInput>(&readable_for_shape_check(body, SCAN_CONDITIONS), check)
     })
 }
 
 /// The `Scan` checks in the service's order; see
 /// [`validate_scan_request_body`].
-fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     let ranges = ranges(body, &SCAN_RANGES);
     let values = body
         .get("ExpressionAttributeValues")
@@ -135,6 +149,61 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
         return Ok(());
     }
+    let Err(select) = validate_select(body) else {
+        return Ok(());
+    };
+    Err(expression_fault(body, limits).unwrap_or(select))
+}
+
+/// The fault of the expression checks of a body with an invalid `Select`,
+/// which the service reports ahead of the `Select` enum (measured
+/// 2026-12-29). A body that does not deserialize without its `Select` keeps
+/// the `Select` answer, as the service gives it ahead of those faults.
+///
+/// The expression checks do not read `ExclusiveStartKey`, so it is left out
+/// when the service can read each of its values as one type. Beside an empty
+/// set, a repeated set member or a NULL of false there, the service answers
+/// the expression fault, and beside a value with two type descriptors, the
+/// `Select` text (measured 2026-12-30, each request twice).
+fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
+    let mut rest = body.clone();
+    let members = rest.as_object_mut()?;
+    members.remove("Select");
+    if members
+        .get("ExclusiveStartKey")
+        .and_then(Value::as_object)
+        .is_some_and(|key| {
+            !key.values()
+                .any(|v| unreadable(v) || has_non_string_set_member(v))
+        })
+    {
+        members.remove("ExclusiveStartKey");
+    }
+    // shortcut: the `AttributesToGet` checks the service makes ahead of
+    // `Select` are not made here (#3046), so it keeps the `Select` answer.
+    members.remove("AttributesToGet");
+    let input: ScanInput = crate::read_body(rest).ok()?;
+    crate::scan::check_expressions(&input, limits).err()
+}
+
+/// Whether `value`, or a value an `L` or `M` in it holds, has a set with a
+/// member that is not a JSON string. The service answers a
+/// `SerializationException` for it ahead of the expression checks (measured
+/// 2026-12-30, each request twice, `{"NS": [1]}` and `{"SS": [1]}`), which the
+/// copy cannot report, so the `Select` text stays.
+fn has_non_string_set_member(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    map.iter().any(|(key, inner)| match (key.as_str(), inner) {
+        ("NS" | "SS" | "BS", Value::Array(items)) => items.iter().any(|i| !i.is_string()),
+        ("L", Value::Array(items)) => items.iter().any(has_non_string_set_member),
+        ("M", Value::Object(members)) => members.values().any(has_non_string_set_member),
+        _ => false,
+    })
+}
+
+fn validate_select(body: &Value) -> Result<(), DynamoDbError> {
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {

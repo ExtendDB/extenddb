@@ -10,6 +10,7 @@
 //! (a table that does not exist) where a test says so.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::ScanInput;
 use serde_json::Value;
 
@@ -25,7 +26,7 @@ const SELECT_BAD: &str = "Value 'BAD' at 'select' failed to satisfy constraint: 
 const RCC_BAD: &str = "Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
 
 fn check(body: &Value) -> Option<String> {
-    match validate_scan_request_body(body) {
+    match validate_scan_request_body(body, &LimitsConfig::default()) {
         Ok(()) => None,
         Err(DynamoDbError::ValidationException(msg)) => Some(msg),
         Err(other) => panic!("unexpected error {other:?}"),
@@ -222,13 +223,19 @@ fn a_float_or_saturated_limit_switches_a_segment_fault_to_the_older_form() {
 /// parameter mix and the names checks. A float `Limit` that satisfies its
 /// constraint beside `{"N": "bob"}` answers the wrapped numeric text. In the
 /// newer form the enums keep their places: a range fault alone, then
-/// `ReturnConsumedCapacity` alone.
+/// `ReturnConsumedCapacity` alone. Measured 2027-01-02 06:49 UTC (the same
+/// way): both forms also come ahead of a fault of the expression members,
+/// which an invalid `Select` alone does not (see `expression_fault`).
 #[test]
 fn the_enum_clauses_sit_inside_the_older_form_message() {
     let limit_0 = older("0", "limit", "greater than or equal to 1");
     let limit_min = older("-2147483648", "limit", "greater than or equal to 1");
     let scan_filter =
         r#""ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}"#;
+    let select_bad = SELECT_BAD.replace("'BAD'", "'bad'");
+    let undefined = r#""Select": "bad", "FilterExpression": "a = :undef""#;
+    let values = r#""Select": "bad", "ExpressionAttributeValues": {":v": {"S": "x"}}"#;
+    let projection = r#""Select": "bad", "ProjectionExpression": "a,,b""#;
     let cases = [
         (
             r#""Limit": 0.0, "Select": "BAD""#.to_owned(),
@@ -296,6 +303,69 @@ fn the_enum_clauses_sit_inside_the_older_form_message() {
         (
             r#""Select": "NOPE", "ReturnConsumedCapacity": "NOPE""#.to_owned(),
             one(&RCC_BAD.replace("'BAD'", "'NOPE'")),
+        ),
+        // Beside an invalid `Select` and an undefined value, values with no
+        // expression, a projection syntax error, an unused value or a lone
+        // `ConditionalOperator`: the newer form's range faults answer first.
+        (format!(r#"{undefined}, "Limit": 0"#), one(LIMIT)),
+        (
+            format!(r#"{undefined}, "Segment": -1, "TotalSegments": 2"#),
+            one(SEGMENT_LOW),
+        ),
+        (
+            format!(r#"{undefined}, "Segment": 0, "TotalSegments": 0"#),
+            one(TOTAL_LOW),
+        ),
+        (
+            format!(r#"{undefined}, "Limit": 0, "Segment": -1, "TotalSegments": 1000001"#),
+            format!("3 validation errors detected: {LIMIT}; {SEGMENT_LOW}; {TOTAL_HIGH}"),
+        ),
+        (format!(r#"{values}, "Limit": 0"#), one(LIMIT)),
+        (format!(r#"{projection}, "Limit": 0"#), one(LIMIT)),
+        (
+            r#""Select": "bad", "FilterExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}, ":w": {"S": "x"}}, "Segment": 1000000, "TotalSegments": 2"#.to_owned(),
+            one(SEGMENT_HIGH),
+        ),
+        (
+            r#""Select": "bad", "ConditionalOperator": "AND", "Limit": 0"#.to_owned(),
+            one(LIMIT),
+        ),
+        // The same on the older path: the one message, the `Select` clause
+        // alone when no range member has a fault.
+        (format!(r#"{undefined}, "Limit": 1.5"#), one(&select_bad)),
+        (
+            format!(r#"{undefined}, "Limit": 0.5"#),
+            format!("2 validation errors detected: {select_bad}; {limit_0}"),
+        ),
+        (
+            format!(r#"{undefined}, "Limit": 2147483648"#),
+            one(&select_bad),
+        ),
+        (
+            format!(r#"{undefined}, "Limit": -2147483649"#),
+            format!("2 validation errors detected: {select_bad}; {limit_min}"),
+        ),
+        (
+            format!(r#"{undefined}, "Segment": 0.5, "TotalSegments": 0"#),
+            format!(
+                "2 validation errors detected: {select_bad}; {}",
+                older("0", "totalSegments", "greater than or equal to 1")
+            ),
+        ),
+        (format!(r#"{projection}, "Limit": 1.5"#), one(&select_bad)),
+        (format!(r#"{values}, "Limit": 1.5"#), one(&select_bad)),
+        (
+            format!(r#"{values}, "Limit": 0.5"#),
+            format!("2 validation errors detected: {select_bad}; {limit_0}"),
+        ),
+        // Without `Select`.
+        (
+            r#""FilterExpression": "a = :undef", "Limit": 0.5"#.to_owned(),
+            one(&limit_0),
+        ),
+        (
+            r#""FilterExpression": "a = :undef", "Limit": 0"#.to_owned(),
+            one(LIMIT),
         ),
     ];
     for (fields, expected) in cases {

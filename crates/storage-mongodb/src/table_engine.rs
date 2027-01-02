@@ -1130,17 +1130,14 @@ impl MongoEngine {
         // Build update document
         let mut update_doc = Document::new();
 
-        let clear_provisioned_throughput =
-            matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
+        // A switch to PAY_PER_REQUEST keeps the stored units and their change
+        // times, as the other backends do; the engine reports the units as 0.
         if let Some(billing_mode) = &input.billing_mode {
             let billing_str = match billing_mode {
                 BillingMode::Provisioned => "PROVISIONED",
                 BillingMode::PayPerRequest => "PAY_PER_REQUEST",
             };
             update_doc.insert("billing_mode", billing_str);
-            if clear_provisioned_throughput {
-                update_doc.insert("provisioned_throughput", bson::Bson::Null);
-            }
         }
 
         // The end of the UPDATING window this request opens, written to
@@ -1337,27 +1334,6 @@ impl MongoEngine {
             updating_until.map(crate::backup_catalog::datetime_epoch_secs),
         )
         .await?;
-
-        if clear_provisioned_throughput {
-            let table_doc = tables_coll
-                .find_one(doc! {
-                    "_id": { "account_id": account_id, "table_name": &input.table_name },
-                })
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
-                .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-            let table_id = table_doc
-                .get_str("table_id")
-                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
-            self.catalog_db
-                .collection::<Document>("indexes")
-                .update_many(
-                    doc! { "_id.table_id": table_id, "index_type": "GSI" },
-                    doc! { "$set": { "provisioned_throughput": bson::Bson::Null } },
-                )
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-        }
 
         // Handle GSI updates
         if let Some(gsi_updates) = &input.global_secondary_index_updates {
