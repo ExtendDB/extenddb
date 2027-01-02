@@ -5,9 +5,10 @@
 the pages of a read by key whose refused disjuncts are held back.
 
 Every expected answer here was measured against live DynamoDB and IAM on
-2026-11-03, with the principals of test_partiql_authorization.py. B (pqb-*)
-is outside the caller's policy, so there a check the service makes after
-authorization is hidden by the refusal, and one it makes before is answered.
+2026-11-03, with the principals of test_partiql_authorization.py, unless its
+test names another date. B (pqb-*) is outside the caller's policy, so there
+a check the service makes after authorization is hidden by the refusal, and
+one it makes before is answered.
 
 Measured model:
   - Before authorization: the parse of the statement, a VALUE that names an
@@ -290,6 +291,15 @@ class TestPartiqlAuthorizationOrder(PartiqlAuthzCase):
         self._cancelled_by(
             cancelled(c, [refused, f"UPDATE \"{r.b}\" SET q = 2 WHERE pk = 'b'"]),
             [("PartiQLUpdate", r.b), ("PartiQLUpdate", r.b)], me)
+
+    @pytest.mark.parametrize("where", ["pk = ''", f"pk = '{'z' * 2049}'"],
+                             ids=["empty-key", "oversized-key"])
+    def test_a_transaction_read_member_is_authorized_before_its_key_checks(self, r, where):
+        # Measured 2027-01-02 on a table whose resource-based policy denies
+        # PartiQLSelect: a read member with an empty key value or a key over
+        # the size limit is refused.
+        c, me = self._identity()
+        self._cancelled_by(cancelled(c, [select(r.b, where)]), [("PartiQLSelect", r.b)], me)
 
     def test_a_transaction_member_on_a_missing_table_is_authorized_first(self, r):
         # Measured 2026-11-03: the EXISTS form is not checked on a missing
