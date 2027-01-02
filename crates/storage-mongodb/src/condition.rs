@@ -496,6 +496,20 @@ fn regex_escape(s: &str) -> String {
     result
 }
 
+/// The longest `$regex` pattern every supported MongoDB release accepts, in
+/// bytes. MongoDB 7.0.0 to 7.0.34 and 8.0.0 to 8.0.20 refuse a pattern longer
+/// than 16,384 bytes with error 51091; 7.0.35 and later, and 8.0.24 and
+/// later, refuse one longer than 32,764 bytes.
+const MAX_REGEX_PATTERN_BYTES: usize = 16_384;
+
+/// Whether MongoDB accepts the `$regex` pattern [`compile_function`] builds
+/// for the string `s`, with the `^` anchor of `begins_with` when `anchored`.
+/// MongoDB refuses a pattern that holds U+0000 (error 2) or is longer than
+/// [`MAX_REGEX_PATTERN_BYTES`] (error 51091).
+pub(crate) fn regex_pattern_accepted(s: &str, anchored: bool) -> bool {
+    !s.contains('\0') && usize::from(anchored) + regex_escape(s).len() <= MAX_REGEX_PATTERN_BYTES
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
