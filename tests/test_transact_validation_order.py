@@ -685,9 +685,9 @@ class TestItemSizePhase:
 # item. Inside an item the service checks the attribute count of the key,
 # then each key attribute in schema order: its type, an empty value, then its
 # size. A projection path into a key attribute comes after these. The PartiQL
-# read transaction cancels for an empty key value instead. Its reason is "The
-# provided key element does not match the schema" on the service and the
-# empty-value text on ExtendDB, so the PartiQL rows compare the reason codes.
+# read transaction cancels for an empty key value instead, with the reason "The
+# provided key element does not match the schema" (#3218, measured 2027-01-02).
+# Inside a member an empty value comes before a key attribute over its size.
 EMPTY_PK = (
     "One or more parameter values are not valid. The AttributeValue for a key "
     "attribute cannot contain an empty string value. Key: pk"
@@ -721,9 +721,10 @@ def _gets(*members: tuple) -> tuple:
     return ("transact_get_items", members)
 
 
-def _select(statement: str, *parameters: dict) -> tuple:
-    """ExecuteTransaction of one SELECT, whose table is `{hash}` or `{table}`."""
-    return ("execute_transaction", (statement, parameters))
+def _select(*members: tuple) -> tuple:
+    """ExecuteTransaction of `members`, each (table, WHERE clause, parameter...)
+    for one SELECT *."""
+    return ("execute_transaction", members)
 
 
 EMPTY_KEY_ROWS = [
@@ -757,10 +758,17 @@ EMPTY_KEY_ROWS = [
                  id="before-an-attribute-in-place-of-sk"),
     pytest.param(_gets(("table", {"pk": LONG, "x": {"S": "1"}})), _reasons(HASH_SIZE),
                  id="oversized-pk-before-an-attribute-in-place-of-sk"),
-    pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ''"), _reasons(MISMATCH), id="partiql-literal"),
-    pytest.param(_select("SELECT * FROM \"{hash}\" WHERE pk = ?", E), _reasons(MISMATCH), id="partiql-parameter"),
-    pytest.param(_select("SELECT * FROM \"{table}\" WHERE pk = ? AND sk = ?", LONG, E), _reasons(MISMATCH),
-                 id="partiql-oversized-pk"),
+    pytest.param(_select(("hash", "pk = ''")), _reasons(MISMATCH), id="partiql-literal"),
+    pytest.param(_select(("hash", "pk = ?", E)), _reasons(MISMATCH), id="partiql-parameter"),
+    pytest.param(_select(("table", "pk = ? AND sk = ?", LONG, E)), _reasons(MISMATCH), id="partiql-oversized-pk"),
+    pytest.param(_select(("table", "pk = 'a' AND sk = ''")), _reasons(MISMATCH), id="partiql-empty-sk"),
+    pytest.param(_select(("hash", "pk = 'a'"), ("hash", "pk = ''")), _reasons(None, MISMATCH),
+                 id="partiql-second-member"),
+    pytest.param(_select(("binary", "pk = ? AND sk = 'a'", {"B": b""})), _reasons(MISMATCH),
+                 id="partiql-empty-binary"),
+    pytest.param(_select(("table", "pk = '' AND sk = ?", {"S": "b" * 1025})), _reasons(MISMATCH),
+                 id="partiql-before-an-oversized-sk"),
+    pytest.param(_select(("hash", "pk = ?", LONG)), _reasons(HASH_SIZE), id="partiql-oversized-key"),
 ]
 
 
@@ -791,11 +799,11 @@ def test_empty_key_value(dynamodb_client, key_tables, sent, expected):
             for name, key, *rest in body
         ]}
     else:
-        statement, parameters = body
-        member = {"Statement": statement.format(**key_tables)}
-        if parameters:
-            member["Parameters"] = list(parameters)
-        kwargs = {"TransactStatements": [member]}
+        kwargs = {"TransactStatements": [
+            {"Statement": f'SELECT * FROM "{key_tables[name]}" WHERE {where}',
+             **({"Parameters": list(parameters)} if parameters else {})}
+            for name, where, *parameters in body
+        ]}
     code, detail = expected
     cancelled = code == "TransactionCanceledException"
     response = _expect(lambda: getattr(dynamodb_client, operation)(**kwargs), code, None if cancelled else detail)
@@ -803,6 +811,4 @@ def test_empty_key_value(dynamodb_client, key_tables, sent, expected):
         return
     got = [(r["Code"], r.get("Message")) for r in response["CancellationReasons"]]
     want = [("None", None) if m is None else ("ValidationError", m) for m in detail]
-    if operation == "execute_transaction":
-        got, want = [c for c, _ in got], [c for c, _ in want]
     assert got == want
