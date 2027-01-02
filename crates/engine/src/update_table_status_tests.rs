@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `TableStatus` an `UpdateTable` answers, what the table serves while
-//! that status lasts, and the `LastIncreaseDateTime` a raise stamps, against
-//! the SQLite backend in process. The expected answers are Amazon DynamoDB's,
-//! measured in us-east-1 on 2026-11-13, 2026-11-14, 2026-11-16, 2026-11-17
-//! and 2026-11-19 on tables keyed on one S attribute.
+//! that status lasts, the `LastIncreaseDateTime` a raise stamps, and the units
+//! of an on-demand table, against the SQLite backend in process. The expected
+//! answers are Amazon DynamoDB's, measured in us-east-1 on 2026-11-13,
+//! 2026-11-14, 2026-11-16, 2026-11-17, 2026-11-19, 2026-12-18 and 2026-12-28
+//! on tables keyed on one S attribute.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -183,7 +184,8 @@ async fn each_change_answers_updating_until_the_window_ends() {
 /// Inside a capacity change's window: another capacity change is refused
 /// with the service's IOPS sentence; a `DeletionProtectionEnabled` change
 /// answers ACTIVE while DescribeTable still says UPDATING; the item
-/// operations, UpdateTimeToLive and CreateBackup are served.
+/// operations, `UpdateTimeToLive` and (with the `backup` feature) `CreateBackup`
+/// are served.
 #[tokio::test]
 async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() {
     let (ctx, settings) = context().await;
@@ -239,6 +241,8 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
             "/TimeToLiveSpecification/AttributeName",
             json!("ttl"),
         ),
+        // Served only by a build with the `backup` feature.
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         (
             "CreateBackup",
             json!({"TableName": "tbl", "BackupName": "bkp"}),
@@ -256,6 +260,64 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
             "after {operation}"
         );
     }
+}
+
+/// While `CreateTable` creates a table, the service answers `UpdateTimeToLive`
+/// as for a missing table for the first 1.4 to 2.9 s, an enable and a disable
+/// alike. After that it answers an enable `Table <name> is being created` and
+/// a disable `TimeToLive is already disabled`. `DescribeTimeToLive` gets its
+/// CREATING sentence throughout (measured 2026-12-24 and 2026-12-30, twice
+/// each).
+#[tokio::test]
+async fn update_time_to_live_on_a_creating_table_answers_by_its_age() {
+    let (ctx, settings) = context().await;
+    set_delay(&settings, "3600").await;
+    let mut body = request("tbl", &on_demand());
+    body["KeySchema"] = json!([{"AttributeName": KEY, "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([{"AttributeName": KEY, "AttributeType": "S"}]);
+    call(&ctx, "CreateTable", body).await.expect("CreateTable");
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
+    let ttl = |enabled: bool| {
+        call(
+            &ctx,
+            "UpdateTimeToLive",
+            json!({"TableName": "tbl",
+                "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": "ttl"}}),
+        )
+    };
+
+    for enabled in [true, false] {
+        let err = ttl(enabled).await.expect_err("refused while CREATING");
+        assert!(
+            matches!(&err, DynamoDbError::ResourceNotFoundException(_)),
+            "new, Enabled {enabled}: {err:?}"
+        );
+    }
+    // CreationDateTime is in whole seconds on SQLite.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let err = ttl(true).await.expect_err("enable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ResourceInUseException(m)
+            if m == "Attempt to change a resource which is still in use: Table tbl is being created"),
+        "old, enable: {err:?}"
+    );
+    let err = ttl(false)
+        .await
+        .expect_err("disable refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m == "TimeToLive is already disabled"),
+        "old, disable: {err:?}"
+    );
+    let err = call(&ctx, "DescribeTimeToLive", json!({"TableName": "tbl"}))
+        .await
+        .expect_err("refused while CREATING");
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(m)
+            if m.contains("while table is in CREATING state")),
+        "{err:?}"
+    );
+    assert_eq!(describe_status(&ctx, "tbl").await, "CREATING");
 }
 
 /// Of capacity changes sent at the same moment, one applies and the others
@@ -307,30 +369,39 @@ async fn a_zero_delay_answers_active_at_once() {
     assert_eq!(describe_status(&ctx, "tbl").await, "ACTIVE");
 }
 
-/// An UpdateTable's members, and whether the service sent the member while
-/// the table was UPDATING and once it was ACTIVE again.
-type Change = (Value, [bool; 2]);
+/// What the service sent as the member: none, an instant from the request
+/// on, or the instant the table reported before the request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    No,
+    New,
+    Kept,
+}
+
+/// The members of an `UpdateTable`, and what the service sent as the member
+/// while the table was UPDATING and once it was ACTIVE again.
+type Change = (Value, [Sent; 2]);
 
 /// `ProvisionedThroughput.LastIncreaseDateTime` around capacity changes: the
 /// table before, then each change in order. While UPDATING covers the
-/// UpdateTable response and a DescribeTable right after. Measured in
-/// us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19. The service sent none
-/// after CreateTable, and none in the DeleteTable response. The last row, a
-/// raise and then a lowering, is not measured: ExtendDB sends no member after
-/// the lowering.
+/// `UpdateTable` response and a `DescribeTable` right after. Measured in
+/// us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19, and the last row, a
+/// raise and then a lowering, on 2026-12-18. The service sent none after
+/// `CreateTable`, and none in the `DeleteTable` response.
 fn last_increase_rows() -> [(Value, Vec<Change>); 6] {
+    use Sent::{Kept, New, No};
     [
         (
             provisioned(5, 7),
-            vec![(units(9, 11), [true, true]), (units(12, 13), [true, true])],
+            vec![(units(9, 11), [New, New]), (units(12, 13), [New, New])],
         ),
-        (provisioned(5, 7), vec![(units(9, 7), [true, true])]),
-        (provisioned(5, 7), vec![(units(9, 6), [true, true])]),
-        (provisioned(5, 7), vec![(units(4, 6), [false, false])]),
-        (on_demand(), vec![(provisioned(5, 7), [true, false])]),
+        (provisioned(5, 7), vec![(units(9, 7), [New, New])]),
+        (provisioned(5, 7), vec![(units(9, 6), [New, New])]),
+        (provisioned(5, 7), vec![(units(4, 6), [No, No])]),
+        (on_demand(), vec![(provisioned(5, 7), [New, No])]),
         (
             provisioned(5, 7),
-            vec![(units(9, 11), [true, true]), (units(4, 6), [false, false])],
+            vec![(units(9, 11), [New, New]), (units(4, 6), [Kept, Kept])],
         ),
     ]
 }
@@ -355,6 +426,19 @@ fn last_increase(desc: &Value, sent: f64) -> Option<f64> {
     Some(at)
 }
 
+/// The member of `desc`, held to `expected` for a request sent at `sent` to
+/// a table that reported `reported` before it.
+fn sent_member(desc: &Value, expected: Sent, sent: f64, reported: Option<f64>) -> Option<f64> {
+    let at = last_increase(desc, if expected == Sent::Kept { 0.0 } else { sent });
+    let held = match expected {
+        Sent::No => at.is_none(),
+        Sent::New => at.is_some(),
+        Sent::Kept => at.is_some() && at == reported,
+    };
+    assert!(held, "{expected:?}, reported before {reported:?}: {desc}");
+    at
+}
+
 #[tokio::test]
 async fn a_raise_stamps_last_increase_date_time_as_measured() {
     let (ctx, settings) = context().await;
@@ -364,7 +448,8 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
         let created = epoch_seconds_now();
         create(&ctx, &table, &before).await;
         let after_create = describe(&ctx, &table).await;
-        assert_eq!(last_increase(&after_create, created), None, "row {i}");
+        let mut reported = last_increase(&after_create, created);
+        assert_eq!(reported, None, "row {i}");
         set_delay(&settings, "1").await;
         for (members, [updating, active]) in changes {
             let sent = epoch_seconds_now();
@@ -374,20 +459,12 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
             let right_after = describe(&ctx, &table).await;
             for desc in [&response["TableDescription"], &right_after] {
                 assert_eq!(desc["TableStatus"], "UPDATING", "row {i} {members}");
-                assert_eq!(
-                    last_increase(desc, sent).is_some(),
-                    updating,
-                    "row {i} {members}: {desc}"
-                );
+                sent_member(desc, updating, sent, reported);
             }
             tokio::time::sleep(Duration::from_millis(1100)).await;
             let settled = describe(&ctx, &table).await;
             assert_eq!(settled["TableStatus"], "ACTIVE", "row {i} {members}");
-            assert_eq!(
-                last_increase(&settled, sent).is_some(),
-                active,
-                "row {i} {members}: once ACTIVE"
-            );
+            reported = sent_member(&settled, active, sent, reported);
         }
         let deleted = call(&ctx, "DeleteTable", json!({"TableName": table}))
             .await
@@ -398,4 +475,94 @@ async fn a_raise_stamps_last_increase_date_time_as_measured() {
             "row {i}: DeleteTable"
         );
     }
+}
+
+/// `ReadCapacityUnits` and `WriteCapacityUnits` of the table and of each
+/// GSI in `desc`.
+fn reported_units(desc: &Value) -> Vec<(Value, Value)> {
+    let pt = |d: &Value| {
+        let pt = &d["ProvisionedThroughput"];
+        (
+            pt["ReadCapacityUnits"].clone(),
+            pt["WriteCapacityUnits"].clone(),
+        )
+    };
+    let gsis = desc["GlobalSecondaryIndexes"].as_array().cloned();
+    std::iter::once(pt(desc))
+        .chain(gsis.iter().flatten().map(pt))
+        .collect()
+}
+
+/// A switch to PAY_PER_REQUEST reports units 0 and 0 for the table and its
+/// GSI in the response, while UPDATING and once ACTIVE, and keeps the
+/// `LastIncreaseDateTime` of a raise before it. A switch back reports the
+/// units it sets; the GSI's switch back needs an index `Update` (#716).
+/// The index a GSI `Delete` lists as DELETING, and DeleteTable, report 0 and
+/// 0 too; DeleteTable lists no GSI. Measured in us-east-1 on 2026-12-28, two
+/// tables per sequence: PROVISIONED 5/7 raised to 9/11, switched to
+/// PAY_PER_REQUEST and back to 3/4; 7/2 with a GSI at 1/9, switched, the GSI
+/// deleted, then the table deleted.
+#[tokio::test]
+async fn an_on_demand_table_reports_zero_units_and_keeps_the_raise() {
+    let (ctx, settings) = context().await;
+    create(&ctx, "odt", &provisioned(5, 7)).await;
+    update(&ctx, "odt", &units(9, 11)).await.expect("a raise");
+    let raised =
+        describe(&ctx, "odt").await["ProvisionedThroughput"]["LastIncreaseDateTime"].clone();
+    assert!(raised.is_f64(), "{raised}");
+    let mut body = request("odgsi", &provisioned(7, 2));
+    body["KeySchema"] = json!([{"AttributeName": KEY, "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([
+        {"AttributeName": KEY, "AttributeType": "S"},
+        {"AttributeName": "g", "AttributeType": "S"}
+    ]);
+    body["GlobalSecondaryIndexes"] = json!([{
+        "IndexName": "gsi",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 9}
+    }]);
+    call(&ctx, "CreateTable", body).await.expect("CreateTable");
+
+    let zero = (json!(0), json!(0));
+    set_delay(&settings, "1").await;
+    for (table, count) in [("odt", 1), ("odgsi", 2)] {
+        let response = update(&ctx, table, &on_demand()).await.expect("the switch");
+        let right_after = describe(&ctx, table).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let settled = describe(&ctx, table).await;
+        assert_eq!(settled["TableStatus"], "ACTIVE", "{table}");
+        for desc in [&response["TableDescription"], &right_after, &settled] {
+            assert_eq!(
+                reported_units(desc),
+                vec![zero.clone(); count],
+                "{table}: {desc}"
+            );
+        }
+        if table == "odt" {
+            for desc in [&response["TableDescription"], &right_after, &settled] {
+                let at = &desc["ProvisionedThroughput"]["LastIncreaseDateTime"];
+                assert_eq!(at, &raised, "{desc}");
+            }
+        }
+    }
+
+    let back = provisioned(3, 4);
+    let response = update(&ctx, "odt", &back).await.expect("the switch back");
+    assert_eq!(
+        reported_units(&response["TableDescription"]),
+        [(json!(3), json!(4))]
+    );
+    let dropped = json!({"GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gsi"}}]});
+    let response = update(&ctx, "odgsi", &dropped).await.expect("the Delete");
+    let entry = &response["TableDescription"]["GlobalSecondaryIndexes"][0];
+    assert_eq!(entry["IndexStatus"], "DELETING", "{response}");
+    assert_eq!(
+        reported_units(&response["TableDescription"]),
+        [zero.clone(), zero.clone()]
+    );
+    let deleted = call(&ctx, "DeleteTable", json!({"TableName": "odgsi"}))
+        .await
+        .expect("DeleteTable");
+    assert_eq!(reported_units(&deleted["TableDescription"]), [zero]);
 }

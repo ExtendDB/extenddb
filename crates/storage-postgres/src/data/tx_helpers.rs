@@ -7,8 +7,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
-    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, item_size_bytes,
+    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, TableKeyInfo,
+    item_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
@@ -272,7 +272,9 @@ pub(super) async fn delete_item_in_tx(
 /// - old=Some, new=Some → Modify
 /// - old=Some, new=None → Remove
 ///
-/// For Delete operations where the item didn't exist, no stream record is written.
+/// No stream record is written for a Delete of an item that did not exist,
+/// or for a write that left the item as it was
+/// ([`StreamEventName::of_write`]).
 pub(super) async fn write_stream_record_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key_info: &TableKeyInfo,
@@ -287,8 +289,10 @@ pub(super) async fn write_stream_record_in_tx(
 }
 
 /// The open shard that receives the stream record of a write. `None` when
-/// the write records nothing: no item changed (a delete of an item that did
-/// not exist), or the table has no open shard. This reads the shard rows in
+/// no item exists before or after the write (a delete of an item that did
+/// not exist), or the table has no open shard. A write that leaves the item
+/// as it was still gets a shard here; [`write_stream_record_to_shard_in_tx`]
+/// records nothing for it. This reads the shard rows in
 /// the caller's transaction without a lock.
 /// [`write_stream_record_to_shard_in_tx`] locks the chosen shard and checks
 /// that it is still open.
@@ -347,7 +351,8 @@ pub(super) async fn stream_record_shard_in_tx(
 
 /// Store the stream record of a write in `stream_pending`, in shard
 /// `shard_id` ([`stream_record_shard_in_tx`]), within the caller's
-/// transaction. Records nothing when no item changed, or when a disable
+/// transaction. Records nothing when the write left the item as it was
+/// ([`StreamEventName::of_write`]), or when a disable
 /// closed the shard after [`stream_record_shard_in_tx`] chose it.
 ///
 /// This locks the shard's row FOR KEY SHARE and checks again that the shard
@@ -372,13 +377,9 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         return Ok(());
     };
 
-    // Determine the correct event type from old/new state.
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        // Unreachable: early return above handles (None, None).
-        (None, None) => return Ok(()),
+    // Before the shard lock, so a write that left the item as it was takes none.
+    let Some(event) = StreamEventName::of_write(old_item, new_item) else {
+        return Ok(());
     };
 
     // Extract key attributes.
@@ -392,15 +393,11 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         })
         .collect();
 
-    // Build images based on view type.
-    let new_image = match capture.view_type {
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-        _ => None,
-    };
-    let old_image = match capture.view_type {
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-        _ => None,
-    };
+    // The shard's stream decides the view type, not the capture, which can
+    // come from key info cached before the stream was replaced.
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(shard_id, capture.view_type);
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
 
     let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
@@ -444,7 +441,7 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
             // Set when the record is numbered, after this write commits.
             sequence_number: String::new(),
             size_bytes: size,
-            stream_view_type: capture.view_type,
+            stream_view_type: view_type,
         },
         user_identity: capture.user_identity.clone(),
     };
@@ -498,18 +495,21 @@ pub(super) async fn check_idempotency_token_in_tx(
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
-    let row: Option<(String, bool)> = sqlx::query_as(
+    // `created_at` is read as `TableKeyInfo::creation_date_time` is read
+    // (`ddl.rs`): epoch seconds of the `TIMESTAMPTZ`, microseconds.
+    let row: Option<(String, bool, f64)> = sqlx::query_as(
         r"WITH ins AS (
             INSERT INTO idempotency_tokens (account_id, token, fingerprint)
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
                 WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
-            RETURNING fingerprint, TRUE AS inserted
+            RETURNING fingerprint, TRUE AS inserted,
+                EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
-          SELECT fingerprint, inserted FROM ins
+          SELECT fingerprint, inserted, created_epoch FROM ins
           UNION ALL
-          SELECT fingerprint, FALSE AS inserted
+          SELECT fingerprint, FALSE AS inserted, EXTRACT(EPOCH FROM created_at)::FLOAT8
           FROM idempotency_tokens
           WHERE account_id = $1
             AND token = $2
@@ -525,8 +525,12 @@ pub(super) async fn check_idempotency_token_in_tx(
     .map_err(db_error)?;
 
     match row {
-        Some((_, true)) | None => Ok(()),
-        Some((stored, false)) if stored == fingerprint => Err(StorageError::IdempotentReplay),
-        Some((_, false)) => Err(StorageError::IdempotentMismatch),
+        Some((_, true, _)) | None => Ok(()),
+        Some((stored, false, created_at)) if stored == fingerprint => {
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(created_at),
+            })
+        }
+        Some((_, false, _)) => Err(StorageError::IdempotentMismatch),
     }
 }

@@ -38,9 +38,11 @@ use creation_parameters::validate_table_creation_parameters;
 /// `TableCreationParameters`, then read the items from the local file named by
 /// `FileSource` and insert them.
 pub(super) async fn import_table(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let enum_faults = crate::nested_enums::EnumFaults::import_table(&mut body)?;
+    enum_faults.check()?;
     let input: ImportTableInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     let start_time = epoch_seconds();
@@ -50,7 +52,7 @@ pub(super) async fn import_table(
     // The service refuses parameters CreateTable would refuse before it reads
     // the source: a bad name with an S3 bucket that does not exist is the
     // name's refusal (measured 2026-11-02 and 2026-12-04).
-    validate_table_creation_parameters(&create_input, &ctx.limits)?;
+    validate_table_creation_parameters(&create_input, &ctx.limits, enum_faults.null_projections())?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
@@ -77,7 +79,7 @@ pub(super) async fn import_table(
         )));
     }
 
-    crate::table_limits::enforce_create_table(ctx, &create_input).await?;
+    crate::table_limits::enforce_create_table(ctx, &create_input, true).await?;
 
     let table_desc = ctx
         .storage
@@ -102,7 +104,7 @@ pub(super) async fn import_table(
         .storage
         .table_key_info(&ctx.account_id, &tcp.table_name)
         .await
-        .map_err(storage_err_to_dynamo)?;
+        .map_err(after_create)?;
 
     // Read items using spawn_blocking to avoid blocking the async runtime.
     let format = input.input_format;
@@ -239,7 +241,7 @@ pub(super) async fn import_table(
         ctx.storage
             .put_item(&key_info, item, false, None, &maps, None)
             .await
-            .map_err(storage_err_to_dynamo)?;
+            .map_err(after_create)?;
         imported_count += 1;
     }
 
@@ -359,6 +361,10 @@ pub(super) async fn export_table(
         |exclusive_start_key: Option<Item>| {
             let (storage, key_info) = (&ctx.storage, &key_info);
             async move {
+                // An export reflects every write acknowledged before the
+                // export time, so its pages are read consistent; a backend
+                // that serves eventually consistent reads from a replica must
+                // not serve these from it.
                 storage
                     .scan(
                         key_info,
@@ -367,6 +373,7 @@ pub(super) async fn export_table(
                         None,
                         None,
                         None,
+                        extenddb_storage::ReadOptions::new(true),
                     )
                     .await
                     .map_err(storage_err_to_dynamo)
@@ -473,6 +480,12 @@ async fn wait_for_table_active(
     Err(DynamoDbError::InternalServerError(format!(
         "Table {table_name} did not become ACTIVE within timeout"
     )))
+}
+
+/// The answer to a storage error after the import created its table. The
+/// request has written, so a `Transient` error answers 500, not 503.
+fn after_create(error: extenddb_storage::error::StorageError) -> DynamoDbError {
+    storage_err_to_dynamo(extenddb_storage::error::written(error))
 }
 
 /// Log the file an import reads or an export writes. The table name and the

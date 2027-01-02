@@ -3,31 +3,33 @@
 
 //! `Scan` operation handler.
 
-use std::collections::HashMap;
-
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
+use extenddb_core::expression::{
+    ExpressionMaps, deep_path_roots, expression_paths, refuse_read_path_into_key,
+};
 use extenddb_core::types::{
     IndexType, ProjectionType, ScanInput, ScanOutput, Select, TableKeyInfo,
     VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
-use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
     index_read_result, unresolved_index_error,
 };
-use crate::legacy_filter::desugar_filter;
 use crate::read_helpers::{PostRead, read_page};
 use crate::serialize_output;
 use crate::start_key::validate_scan_exclusive_start_key;
 use crate::{DispatchMetrics, DispatchResult};
+
+mod expressions;
+pub(crate) use expressions::{ScanExpressions, check_expressions};
 
 /// Handle a `Scan` request.
 ///
@@ -42,210 +44,28 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // Request-time checks on the raw body, in the service's order; see `scan_request`.
+    crate::scan_request::validate_scan_request_body(&body, &ctx.limits)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
-    // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
-    // enums with Select's clause ahead of ReturnConsumedCapacity's, the
-    // opposite of Query on both counts (Query stops at the first, RCC-first).
-    // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
-    // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "Select",
-                valid: &[
-                    "SPECIFIC_ATTRIBUTES",
-                    "COUNT",
-                    "ALL_ATTRIBUTES",
-                    "ALL_PROJECTED_ATTRIBUTES",
-                ],
-                clause: crate::EnumClause::Named("select"),
-            },
-            crate::EnumField {
-                json_name: "ReturnConsumedCapacity",
-                valid: &["INDEXES", "TOTAL", "NONE"],
-                clause: crate::EnumClause::Named("returnConsumedCapacity"),
-            },
-        ],
-    )?;
-    let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
-    // Limit and the Segment range checks come first, then the Filter and
-    // Projection expressions and the Segment pairing checks, all before the
-    // existence check; index resolution, the Select checks that need the index
-    // and the key checks stay after it.
-
-    // --- Legacy vs expression mutual exclusivity checks ---
-    let has_fe = input.filter_expression.is_some();
-    let has_sf = input.scan_filter.as_ref().is_some_and(|m| !m.is_empty());
-    let has_pe = input.projection_expression.is_some();
-    let has_atg = input
-        .attributes_to_get
-        .as_ref()
-        .is_some_and(|a| !a.is_empty());
-    let has_cond_op = input.conditional_operator.is_some();
-
-    // The range checks on Limit, Segment and TotalSegments are parameter-level
-    // checks the service runs ahead of every expression check (measured
-    // 2026-10-14: a Scan with an undefined filter value and Limit 0 reports the
-    // limit). That Segment and TotalSegments go together, and Segment is below
-    // TotalSegments, is checked after the expressions (see below).
-    if let (Some(seg), Some(total)) = (input.segment, input.total_segments) {
-        if total < 1 {
-            return Err(DynamoDbError::ValidationException(
-                "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
-            ));
-        }
-        if total > 1_000_000 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have value less than or equal to 1000000"
-            )));
-        }
-        if seg < 0 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value greater than or equal to 0"
-            )));
-        }
-        if seg > 999_999 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value less than or equal to 999999"
-            )));
-        }
-    }
-
-    // Validate Limit >= 1. The service's text carries neither the value nor a
-    // lower-case member name, for Scan as for Query (measured 2026-10-27).
-    if let Some(limit) = input.limit
-        && limit < 1
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
-        ));
-    }
-
-    extenddb_core::validation::validate_no_expression_param_mixing(
-        &[
-            ("AttributesToGet", has_atg),
-            ("ScanFilter", has_sf),
-            ("ConditionalOperator", has_cond_op),
-        ],
-        &[
-            ("ProjectionExpression", has_pe),
-            ("FilterExpression", has_fe),
-        ],
-    )?;
-    // An empty FilterExpression comes next (see `expression_helpers::empty`).
-    crate::expression_helpers::empty::refuse_empty_expression(
-        input.filter_expression.as_deref(),
-        ExpressionKind::Filter,
-    )?;
-
-    let maps = build_expression_maps(
-        input.expression_attribute_names.as_ref(),
-        input.expression_attribute_values.as_ref(),
-    );
-
-    let has_filter_expr = input
-        .filter_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
-    let has_proj_expr = input
-        .projection_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
-    // No values suffix when the request's AttributeValues parse.
-    extenddb_core::expression::validate_expression_param_usage(
-        input.expression_attribute_names.as_ref(),
-        has_proj_expr || has_filter_expr,
-        input.expression_attribute_values.as_ref(),
-        has_filter_expr,
-        &[],
-    )?;
-
-    // ConditionalOperator requires a ScanFilter with two or more conditions.
-    extenddb_core::validation::validate_conditional_operator_usage(
-        has_cond_op,
-        input.scan_filter.as_ref().map_or(0, HashMap::len),
-    )?;
-
-    // Parse FilterExpression or desugar legacy ScanFilter. The expression
-    // form runs the service's ordered semantic walk (references, functions,
-    // operand types) here, ahead of the projection, the unused check, and the
-    // table lookup, so an undefined `:q` is a request error even when no row
-    // would be evaluated (measured 2026-10-14 on an empty table). A legacy
-    // ScanFilter skips the parser; desugar_filter checks each
-    // ComparisonOperator against its value count and types with the service's
-    // messages, still before any row is read.
-    let (filter, filter_maps) =
-        if let Some(sf) = input.scan_filter.as_ref().filter(|sf| !sf.is_empty()) {
-            let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(sf, cond_op)?;
-            (Some(expr), Some(fmaps))
-        } else {
-            match input.filter_expression.as_deref() {
-                Some(expr) => (
-                    Some(crate::expression_helpers::parse_condition_checked(
-                        expr,
-                        &maps,
-                        &ctx.limits,
-                        true,
-                        ExpressionKind::Filter,
-                    )?),
-                    None,
-                ),
-                None => (None, None),
-            }
-        };
-
-    // Parse ProjectionExpression or desugar legacy AttributesToGet
-    let (effective_projection_str, extra_proj_names) = if input.projection_expression.is_some() {
-        (input.projection_expression.clone(), HashMap::new())
-    } else if let Some(ref attrs) = input.attributes_to_get {
-        let mut names_map = HashMap::new();
-        let placeholders: Vec<String> = attrs
-            .iter()
-            .enumerate()
-            .map(|(i, attr)| {
-                let placeholder = format!("#_ag{i}");
-                names_map.insert(placeholder.clone(), attr.clone());
-                placeholder
-            })
-            .collect();
-        (Some(placeholders.join(", ")), names_map)
-    } else {
-        (None, HashMap::new())
-    };
-
-    let projection = if let Some(ref proj_str) = effective_projection_str {
-        Some(crate::expression_helpers::parse_projection_expr(
-            proj_str,
-            &ctx.limits,
-        )?)
-    } else {
-        None
-    };
-
-    // Compile once: resolves #names and rejects overlapping paths. Overlap
-    // rejection is scoped to a user-supplied ProjectionExpression.
-    let compiled_projection = match projection {
-        Some(ref paths) => {
-            let mut names = maps.names.clone();
-            for (k, v) in &extra_proj_names {
-                let stripped = k.strip_prefix('#').unwrap_or(k);
-                names.insert(stripped.to_owned(), v.clone());
-            }
-            let proj_maps = ExpressionMaps::new(names, HashMap::new());
-            Some(Projection::compile(
-                paths,
-                &proj_maps,
-                input.projection_expression.is_some(),
-            )?)
-        }
-        None => None,
-    };
+    // The Filter and Projection expressions and the Segment pairing checks
+    // come before the existence check; index resolution, the Select checks
+    // that need the index and the key checks stay after it.
+    let ScanExpressions {
+        maps,
+        filter,
+        filter_maps,
+        projection,
+        effective_projection_str,
+        extra_proj_names,
+        compiled_projection,
+    } = check_expressions(&input, &ctx.limits)?;
 
     // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Query so both reject the same combinations identically).
+    // with Query so both reject the same combinations identically). The
+    // service checks them after the unused names and values (measured
+    // 2026-12-29).
     extenddb_core::validation::validate_select_projection(
         input.select,
         input
@@ -257,33 +77,7 @@ pub async fn handle_scan(
             .as_ref()
             .is_some_and(|a| !a.is_empty()),
         input.index_name.is_some(),
-        extenddb_core::validation::IS_SCAN,
     )?;
-
-    // Validate unused expression attributes
-    {
-        let exprs: Vec<&extenddb_core::expression::Expr> = filter.iter().collect();
-        let mut extra_names = std::collections::HashSet::new();
-        if let Some(ref proj) = projection {
-            for path in proj {
-                for el in path {
-                    if let extenddb_core::expression::PathElement::Attribute(name) = el
-                        && let Some(ref_name) = name.strip_prefix('#')
-                    {
-                        extra_names.insert(ref_name.to_owned());
-                    }
-                }
-            }
-        }
-        extenddb_core::expression::validate_unused_attributes(
-            &maps.names,
-            &maps.values,
-            &exprs,
-            &[],
-            &extra_names,
-            &std::collections::HashSet::new(),
-        )?;
-    }
 
     // Segment and TotalSegments go together, and Segment is below
     // TotalSegments. The service checks this after the expressions and the
@@ -367,6 +161,14 @@ pub async fn handle_scan(
         None => None,
     };
 
+    // A map or list value over the item size limit follows the table and index
+    // lookups and the Select checks, and comes ahead of the ConsistentRead
+    // check (measured 2026-12-25).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
+
     // ConsistentRead is not supported on GSI scans (tenet 1: fidelity).
     if input.consistent_read == Some(true)
         && let Some(ref idx) = index_info
@@ -406,6 +208,15 @@ pub async fn handle_scan(
     } else {
         key_info.clone()
     };
+
+    // A projection path, then a filter path, into a key attribute of the
+    // table or of the index scanned (measured 2026-12-12).
+    let key_paths = projection
+        .iter()
+        .flat_map(|(paths, _)| paths)
+        .map(Vec::as_slice)
+        .chain(filter.iter().flat_map(expression_paths));
+    refuse_read_path_into_key(&deep_path_roots(key_paths, &maps)?, &scan_key_info, false)?;
 
     // Validate Select vs ProjectionExpression and index requirements
     if let Some(Select::AllProjectedAttributes) = input.select
@@ -495,9 +306,12 @@ pub async fn handle_scan(
         maps: &combined_maps,
         lek_key_schema: &lek_key_schema,
         select: input.select.as_ref(),
+        key_at_budget: true,
         index_proj,
         base_key_schema: &key_info.key_schema,
     };
+    let strongly_consistent = input.consistent_read == Some(true);
+    let read_opts = ReadOptions::new(strongly_consistent);
     let page = read_page(
         input.limit,
         input.exclusive_start_key.as_ref(),
@@ -510,6 +324,7 @@ pub async fn handle_scan(
                 input.segment,
                 input.total_segments,
                 input.index_name.as_deref(),
+                read_opts,
             );
             let key_info = &key_info;
             Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
@@ -520,7 +335,6 @@ pub async fn handle_scan(
 
     // Capacity metering: RCU based on the pre-projection size of the evaluated items.
     let pre_projection_bytes = page.evaluated_bytes;
-    let strongly_consistent = input.consistent_read == Some(true);
     let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
 
     let output = ScanOutput {
@@ -528,9 +342,10 @@ pub async fn handle_scan(
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::read_capacity(
+        consumed_capacity: capacity_helpers::page_read_capacity(
             input.return_consumed_capacity,
             &input.table_name,
+            index_info.as_ref(),
             rcu,
         ),
     };

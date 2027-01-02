@@ -75,8 +75,8 @@ fn prepare_order_key(op: &TransactWriteOp<'_>) -> String {
 }
 
 /// Map a key-type validation failure in PREPARE (table key, or a
-/// secondary-index key checked on a written item or a literal operand) to the
-/// internal reason the shared resolver recognises.
+/// secondary-index key checked on a written item or on an operand whose type
+/// the statement fixes) to the internal reason the shared resolver recognises.
 fn key_type_mismatch_cancel(e: extenddb_core::error::DynamoDbError) -> CancellationReason {
     CancellationReason::key_type_mismatch(e.to_string())
 }
@@ -131,10 +131,11 @@ impl CassandraEngine {
             .map_err(key_type_mismatch_cancel)
     }
 
-    /// A literal operand an Update member assigns to a secondary-index key
-    /// must carry the key's declared type. The service checks this on the
-    /// statement itself, ahead of the member's condition and ahead of
-    /// applying any action. Same carrier code as the Put form.
+    /// An operand whose type the statement fixes (a placeholder,
+    /// `list_append`, arithmetic) that an Update member assigns to a
+    /// secondary-index key must carry the key's declared type. The service
+    /// checks this on the statement itself, ahead of the member's condition
+    /// and ahead of applying any action. Same carrier code as the Put form.
     fn cancel_on_index_key_literal_mismatch(
         key_info: &TableKeyInfo,
         actions: &[expression::UpdateAction],
@@ -398,10 +399,13 @@ impl CassandraEngine {
     /// Implements a two-phase commit protocol using Lightweight Transactions (LWT):
     /// 1. PREPARE: Mark all items with transaction ID using LWT
     /// 2. COMMIT/ROLLBACK: Apply or revert changes atomically
+    ///
+    /// `committed` is set once the ledger row is COMMITTING.
     pub(crate) async fn transact_write_items_impl(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
@@ -439,7 +443,8 @@ impl CassandraEngine {
 
         // Generate unique transaction ID
         let txn_id = Uuid::new_v4();
-        let started_at = crate::cassandra_util::now_millis();
+        let started_at = crate::cassandra_util::now_millis()
+            + crate::test_hooks::update_item_timestamp_lead_micros(first_account) / 1_000;
 
         // Build initial ledger ops (pk/sk known; item_data for UPDATE filled in after PREPARE)
         let mut ledger_ops = Self::initial_ledger_ops(ops)?;
@@ -485,6 +490,7 @@ impl CassandraEngine {
                     &prepared_items,
                     txn_id,
                     started_at,
+                    committed,
                 )
                 .await?;
                 // The (old, new) image of each member: PREPARE's read for the
@@ -1072,10 +1078,12 @@ impl CassandraEngine {
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
+        committed: &std::sync::atomic::AtomicBool,
     ) -> Result<(), StorageError> {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        committed.store(true, std::sync::atomic::Ordering::Relaxed);
         // The recovery worker commits a transaction whose ledger row is
         // COMMITTING, so a read that fails from here on has not kept the
         // request from applying.
@@ -1228,6 +1236,14 @@ fn eval_condition(
     Ok(())
 }
 
+/// The `created_at` of a token row, read as `TableKeyInfo::creation_date_time`
+/// is read (`ddl.rs`): epoch milliseconds, as seconds. `None` when the column
+/// is null.
+fn token_created_at(row: &cdrs_tokio::types::rows::Row) -> Option<f64> {
+    let millis: Option<i64> = row.get_by_name("created_at").ok().flatten();
+    millis.map(crate::cassandra_util::millis_to_seconds_f64)
+}
+
 /// Extract `account_id` from a `TransactWriteOp`.
 fn transact_write_op_account_id<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     match op {
@@ -1322,7 +1338,7 @@ impl CassandraEngine {
         fingerprint: &str,
     ) -> Result<(), StorageError> {
         let select_query = format!(
-            "SELECT fingerprint FROM {keyspace}.idempotency_tokens_by_account \
+            "SELECT fingerprint, created_at FROM {keyspace}.idempotency_tokens_by_account \
              WHERE account_id = ? AND \"token\" = ?"
         );
 
@@ -1337,7 +1353,9 @@ impl CassandraEngine {
         {
             let stored_fp: String = get_column(&row, "fingerprint", "check_idempotency_token")?;
             return if stored_fp == fingerprint {
-                Err(StorageError::IdempotentReplay)
+                Err(StorageError::IdempotentReplay {
+                    created_at: token_created_at(&row),
+                })
             } else {
                 Err(StorageError::IdempotentMismatch)
             };
@@ -1370,7 +1388,9 @@ impl CassandraEngine {
                 let stored_fp: String =
                     get_column(&row, "fingerprint", "check_idempotency_token recheck")?;
                 return if stored_fp == fingerprint {
-                    Err(StorageError::IdempotentReplay)
+                    Err(StorageError::IdempotentReplay {
+                        created_at: token_created_at(&row),
+                    })
                 } else {
                     Err(StorageError::IdempotentMismatch)
                 };
@@ -2313,7 +2333,8 @@ impl CassandraEngine {
 
     /// Build the stream record statement for one transacted mutation, or `None`
     /// when the table has no stream enabled or the mutation records nothing (a
-    /// delete of a key that was already absent).
+    /// delete of a key that was already absent, or a write that left the item
+    /// as it was).
     ///
     /// Calls the same `stream_util::stream_record_statement` the single-item
     /// write paths call, with the same image pair, so a transacted write records
@@ -2447,14 +2468,14 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
+        self.run_record_batches(
+            &data_keyspace,
             secondary_effect_batches(index_batch, stream_stmt),
             stream_unstored,
             &key_info.account_id,
+            "commit_secondary_effects batch",
         )
-        .await
-        .map_err(|e| StorageError::Internal(format!("commit_secondary_effects batch: {e}")))?;
+        .await?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();

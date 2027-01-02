@@ -22,6 +22,8 @@ table iam_users
 table idempotency_tokens_by_account
 table indexes
 table login_attempts
+table login_attempts_by_principal
+table login_attempts_by_source
 table schema_history
 table settings
 table tables
@@ -181,6 +183,14 @@ column login_attempts.principal: text partition_key 0
 column login_attempts.attempted_at: timestamp clustering 0 desc
 column login_attempts.source_ip: text regular
 column login_attempts.success: boolean regular
+column login_attempts_by_principal.principal: text partition_key 0
+column login_attempts_by_principal.attempted_at: timestamp clustering 0 desc
+column login_attempts_by_principal.attempt_id: uuid clustering 1 asc
+column login_attempts_by_principal.source_ip: text regular
+column login_attempts_by_source.source_ip: text partition_key 0
+column login_attempts_by_source.attempted_at: timestamp clustering 0 desc
+column login_attempts_by_source.attempt_id: uuid clustering 1 asc
+column login_attempts_by_source.principal: text regular
 column schema_history.version: int partition_key 0
 column schema_history.applied_at: timestamp regular
 column schema_history.description: text regular
@@ -219,6 +229,7 @@ column tables.stream_label: text regular
 column tables.stream_specification: text regular
 column tables.table_arn: text regular
 column tables.table_class: text regular
+column tables.table_class_updates: text regular
 column tables.table_id: text regular
 column tables.table_size_bytes: bigint regular
 column tables.table_status: text regular

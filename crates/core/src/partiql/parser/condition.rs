@@ -241,11 +241,11 @@ impl Parser {
         start: usize,
         refused_operators: usize,
     ) -> PResult<WhereExpr> {
-        // A refusal of the operand names its first token inside any group
-        // around it (measured 2026-11-05: `(a) IS INT4` names the `a`).
-        let left_span = self.inner_span(start);
         let left_start = start;
         if self.eat_keyword("IS") {
+            // A refusal of the operand names its first token inside any group
+            // around it (measured 2026-11-05: `(a) IS INT4` names the `a`).
+            let left_span = self.inner_span(start);
             // An IS after the test is refused for its left side (measured
             // 2026-11-02 with `a IS NULL IS NULL`). A comparison with a
             // boolean after it is not measured.
@@ -461,7 +461,7 @@ impl Parser {
 }
 
 /// Whether `token` is the unquoted word `word`, in any case.
-fn is_word(token: Option<&Token>, word: &str) -> bool {
+pub(super) fn is_word(token: Option<&Token>, word: &str) -> bool {
     matches!(
         token.map(|t| &t.kind),
         Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case(word)

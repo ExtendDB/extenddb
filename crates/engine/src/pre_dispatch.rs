@@ -71,7 +71,9 @@ pub struct ParsedRequest<'a> {
 /// # Errors
 ///
 /// `UnknownOperationException` for an operation the engine does not
-/// dispatch.
+/// dispatch, the error `dispatch` answers it with. Its message is empty,
+/// except for a store-backed backup operation in a native build without the
+/// `backup` feature, where it names the feature.
 // Public for the HTTP server's `handle_request`, not for other users of the
 // crate.
 #[doc(hidden)]
@@ -79,7 +81,7 @@ pub fn check_operation(operation: &str) -> Result<KnownOperation<'_>, DynamoDbEr
     if crate::is_known_operation(operation) {
         Ok(KnownOperation { operation })
     } else {
-        Err(DynamoDbError::UnknownOperationException(String::new()))
+        Err(crate::unknown_operation_error(operation))
     }
 }
 
@@ -92,8 +94,9 @@ pub fn check_operation(operation: &str) -> Result<KnownOperation<'_>, DynamoDbEr
 ///
 /// # Errors
 ///
-/// `UnknownOperationException` for an operation the engine does not
-/// dispatch; `SerializationException` for a body that does not parse as JSON.
+/// The `UnknownOperationException` of [`check_operation`] for an operation
+/// the engine does not dispatch, and `SerializationException` for a body
+/// that does not parse as JSON.
 // Public for the WebAssembly adapter's `Engine::dispatch`, not for other users
 // of the crate.
 #[doc(hidden)]

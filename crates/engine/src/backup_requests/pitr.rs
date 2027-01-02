@@ -44,11 +44,10 @@ use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 use extenddb_core::types::{
     ContinuousBackupsDescription, DescribeTableInput, PointInTimeRecoveryDescription,
 };
-use extenddb_storage::error::StorageError;
 use serde_json::{Value, json};
 
 use super::storage_err_to_dynamo;
-use crate::{OperationContext, serialize_output};
+use crate::{OperationContext, is_missing_table, serialize_output};
 
 /// The service's text for a request without the table name member it routes
 /// on: `TableName` on the two continuous-backups operations, and
@@ -166,7 +165,7 @@ fn pitr_unsupported_error() -> DynamoDbError {
 /// `PointInTimeRecoveryUnavailableException` is the exception the service
 /// models on this operation, with the message of every point-in-time recovery
 /// refusal.
-fn pitr_restore_unavailable_error() -> DynamoDbError {
+pub(crate) fn pitr_restore_unavailable_error() -> DynamoDbError {
     DynamoDbError::PointInTimeRecoveryUnavailableException(PITR_UNSUPPORTED_MESSAGE.to_owned())
 }
 
@@ -224,7 +223,7 @@ async fn require_table_exists(
         .await
     {
         Ok(_) => Ok(()),
-        Err(StorageError::TableNotFound(_)) => Err(DynamoDbError::TableNotFoundException(format!(
+        Err(e) if is_missing_table(&e) => Err(DynamoDbError::TableNotFoundException(format!(
             "Table not found: {table_name}"
         ))),
         Err(other) => Err(storage_err_to_dynamo(other)),
@@ -236,12 +235,13 @@ async fn require_table_exists(
 /// is truncated toward zero and saturated to the int32 range (measured: 0.5,
 /// -0 and -0.5 read as 0, 36.5 as 36, 1e20 and 2147483648 as 2147483647,
 /// -2147483649 as -2147483648), absent and null are `None`, and a member of
-/// another JSON type is the service's `SerializationException`. Here it runs
-/// in the handler, after authorization and the `TableName` name and ARN
-/// checks, and before the handler's other checks (the service's answer
-/// measured on DynamoDB in us-east-1 on 9 Dec 2026, two samples each, on a
-/// missing table, on one that exists, and with a bad or missing `TableName`
-/// or flag). A list gets no message.
+/// another JSON type is the service's `SerializationException` (measured on
+/// DynamoDB in us-east-1 on 9 Dec 2026, two samples each, on a missing
+/// table, on one that exists, and with a bad or missing `TableName` or
+/// flag). A list gets no message. The server answers a member of another
+/// JSON type before authorization, in written order, so this read answers
+/// it only where no such check runs first, as in the browser build; there it
+/// runs before the handler's `TableName` checks.
 fn recovery_period(body: &Value) -> Result<Option<i32>, DynamoDbError> {
     crate::int32_member::read(
         body.get("PointInTimeRecoverySpecification")

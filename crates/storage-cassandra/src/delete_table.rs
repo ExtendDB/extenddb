@@ -170,8 +170,10 @@ impl CassandraEngine {
         self.drop_data_table(&account_keyspace, &table_id)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // After the drop, so a read that fails answers 500.
         self.clear_ttl_entries_for_table_id(account_id, &table_id)
-            .await?;
+            .await
+            .map_err(crate::cassandra_util::written)?;
 
         // Delete index data tables
         for idx_row in &index_rows {
@@ -181,6 +183,18 @@ impl CassandraEngine {
             self.drop_index_data_table(&account_keyspace, &index_id)
                 .await
                 .map_err(|e| StorageError::Internal(format!("Drop index table: {e}")))?;
+        }
+
+        // A request that holds the key info can reach any node, and a node
+        // that still lists the tables serves it. Every live node drops them
+        // before the catalog rows go, so none is served once this answers.
+        if let Err(e) = crate::migrations::wait_for_agreement(
+            &self.session,
+            crate::migrations::AGREEMENT_TIMEOUT,
+        )
+        .await
+        {
+            tracing::warn!("DeleteTable {}: {e}", input.table_name);
         }
 
         // Delete catalog entries (indexes first due to FK)

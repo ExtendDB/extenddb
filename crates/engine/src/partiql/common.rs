@@ -13,13 +13,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::refuse_statement_path_into_key;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{
-    CompareOp, InsertStatement, Operand, SelectStatement, WhereExpr,
+    CompareOp, InsertStatement, Operand, Path, SelectStatement, WhereExpr,
 };
 use extenddb_core::partiql::plan::{
-    CONDITION_KEY_REFUSAL, KeyEquality, KeyNames, SortCondition, WhereAnalysis, condition_key_path,
-    key_equality, path_tested_against_values, same_value,
+    KeyEquality, KeyNames, SortCondition, WhereAnalysis, key_equality, path_tested_against_values,
+    same_value, where_path_roots,
 };
 use extenddb_core::types::{
     AttributeValue, CancellationReason, IndexInfo, KeySchemaElement, KeyType, ScalarAttributeType,
@@ -197,6 +198,15 @@ pub(super) fn key_names(schema: &[KeySchemaElement]) -> (Option<&str>, Option<&s
     (partition, sort)
 }
 
+/// The partition and sort key names of a table's key schema, for the
+/// `KeyNames::table` of a read of one of its indexes.
+pub(super) fn table_keys(schema: &[KeySchemaElement]) -> Option<(&str, Option<&str>)> {
+    match key_names(schema) {
+        (Some(partition), sort) => Some((partition, sort)),
+        (None, _) => None,
+    }
+}
+
 /// The target table name of any parsed statement.
 pub(super) fn statement_table(stmt: &Statement) -> &str {
     match stmt {
@@ -228,6 +238,8 @@ pub(super) fn point_read_key(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let analysis = WhereAnalysis::new(where_clause, keys, &value_of);
     // A key condition compared with a boolean is not measured in these
@@ -294,6 +306,8 @@ pub(super) fn where_key<'a>(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let value_of = |op: &Operand| bound_value(op, params).cloned();
     let mut terms = Vec::new();
@@ -419,38 +433,56 @@ fn pinned_key(
 
 /// The refusal of a write, or of an `EXISTS` check, whose WHERE pins its
 /// item and whose other conditions read a path into a key attribute in a
-/// way [`where_key`] does not refuse, naming the attribute
-/// `plan::condition_key_path` gives; `None` otherwise. The service makes
+/// way [`where_key`] does not refuse; `None` otherwise. It names a key of
+/// the table, the sort key when a path goes into it (measured 2026-11-05:
+/// `NOT pk.c = 1 AND NOT sk.d = 1`, either way round, and `pk.c = sk.d`
+/// name sk; `pk.c = 1 OR sk = 'b'` names pk). The service makes
 /// this check after the key's types, the refusal of a SET of a key
 /// attribute and the refusal of a secondary index key given a value of the
 /// wrong type, whether or not the item exists. A batch member's error names
 /// its table, and the member counts as a write but not in the check for two
 /// statements on one item; a transaction member has it as its cancellation
-/// reason (measured 2026-11-05).
+/// reason (measured 2026-11-05). A path into a key of a secondary index of
+/// `key_info` comes after a path into a key of the table (see
+/// `refuse_statement_path_into_key`; measured 2026-12-15 on UPDATE, DELETE
+/// and EXISTS: `lsi2sk.leaf = 'x' AND NOT pk.leaf = 'x'` names `Key: pk`).
 pub(super) fn condition_key_refusal(
     where_clause: &WhereExpr,
-    pk: &str,
-    sk: Option<&str>,
+    key_info: &TableKeyInfo,
     params: &[AttributeValue],
 ) -> Option<String> {
+    let (Some(pk), sk) = key_names(&key_info.key_schema) else {
+        return None;
+    };
     let WhereKey::Pinned { residual, .. } = where_key(where_clause, pk, sk, params) else {
         return None;
     };
-    let keys = KeyNames {
-        partition: pk,
-        sort: sk,
-    };
-    condition_key_path(&residual, keys).map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
+    statement_path_refusal(&where_path_roots(residual.iter().copied()), key_info)
+}
+
+/// The attribute that each of `paths` starts at, for the paths that go on
+/// into a map member or a list element, in order.
+pub(super) fn deep_roots<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    let deep = paths.into_iter().filter(|path| !path.steps.is_empty());
+    deep.map(|path| path.root.clone()).collect()
+}
+
+/// The refusal of a path of a statement into a key attribute among `roots`
+/// (see `refuse_statement_path_into_key`), or `None`.
+pub(super) fn statement_path_refusal(roots: &[String], key_info: &TableKeyInfo) -> Option<String> {
+    refuse_statement_path_into_key(roots, key_info)
+        .err()
+        .map(|error| error.message().to_owned())
 }
 
 /// A canonical string identity for an item: its table and wire-form key. Two
 /// statements share an identity when they address the same item.
 pub(super) fn canonical_identity(table: &str, key: &Map<String, Value>) -> String {
     // A JSON map holds its members in the order the build gives it: the order
-    // they were inserted in when the build includes the MongoDB storage crate
-    // (any build of the whole workspace), name order otherwise. The key is
-    // always built pk before sk, so in either order equal (table, key) pairs
-    // serialise identically.
+    // they were inserted in when the build includes the server, whose crate
+    // turns on serde_json's `preserve_order` feature, name order otherwise.
+    // The key is always built pk before sk, so in either order equal
+    // (table, key) pairs serialise identically.
     serde_json::json!({ "t": table, "k": key }).to_string()
 }
 
@@ -496,10 +528,13 @@ pub(super) fn flatten_and_lossy<'a>(expr: &'a WhereExpr, out: &mut Vec<&'a Where
 ///
 /// Per-statement failures inside a batch surface as short Codes without the
 /// `Exception` suffix, and the call itself stays HTTP 200. `TableName` is echoed
-/// only for an authorization refusal and the failures of the item operation a
-/// statement runs as (see [`StatementError::from_item_error`]); the errors of
-/// reading and translating a statement carry the `Error` object alone,
-/// matching the service. A conditional failure on a
+/// for an authorization refusal, for the failures of the item operation a
+/// statement runs as (see [`StatementError::from_item_error`]), and for every
+/// `TransactionConflict` entry, also one that [`StatementError::from_error`]
+/// makes from a `ServiceUnavailable` raised before the statement reaches its
+/// item. The service's answer for that last case is not measured. The other
+/// errors of reading and translating a statement carry the `Error` object
+/// alone, matching the service. A conditional failure on a
 /// statement that set `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`
 /// carries the existing item on the `Error` itself, never on the entry
 /// (measured 2026-11-02).
@@ -520,7 +555,7 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
-            DynamoDbError::ConditionalCheckFailedException(m, item) => Self {
+            DynamoDbError::ConditionalCheckFailedException(m, item, _) => Self {
                 code: "ConditionalCheckFailed",
                 message: m.clone(),
                 include_table_name: true,
@@ -540,10 +575,28 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
-            // Everything else a well-formed statement can raise per-statement is
-            // a validation error (partial key, bad value, key-type mismatch).
+            // A write the backend could not apply now. On MongoDB that is a
+            // write that reached its contention deadline or spent its attempt
+            // budget, which a single-item request answers 503. The engine
+            // answers a transient storage fault, a lost connection among them,
+            // with the same 503, so it takes this entry too. An item that a
+            // transaction holds arrives as `TransactionConflictException`. The
+            // service answers a statement whose item concurrent transactions
+            // hold with this code and message, and the statement's `TableName`
+            // (184 of 184 entries in us-east-1, measured by 2026-11-26).
+            DynamoDbError::ServiceUnavailable(_)
+            | DynamoDbError::TransactionConflictException(_) => Self {
+                code: "TransactionConflict",
+                message: CancellationReason::transaction_conflict()
+                    .message
+                    .unwrap_or_default(),
+                include_table_name: true,
+                item: None,
+            },
+            // Every other error keeps its class as the code the API Reference
+            // lists for a batch statement's error (see `batch_code`).
             other => Self {
-                code: "ValidationError",
+                code: batch_code(other),
                 message: other.message().to_owned(),
                 include_table_name: false,
                 item: None,
@@ -594,6 +647,27 @@ impl StatementError {
             entry.insert("TableName".to_owned(), Value::String(table.to_owned()));
         }
         Value::Object(entry)
+    }
+}
+
+/// The `Code` of a batch statement's error for an error that
+/// [`StatementError::from_error`] has no arm of its own for: the code the API
+/// Reference lists for its class (`BatchStatementError`), so a throttle or a
+/// fault that a backend reports for one statement keeps its class. Any other
+/// class is a validation error: the failures a well-formed statement raises
+/// on its own (partial key, bad value, key-type mismatch).
+fn batch_code(err: &DynamoDbError) -> &'static str {
+    match err {
+        DynamoDbError::ProvisionedThroughputExceededException { .. } => {
+            "ProvisionedThroughputExceeded"
+        }
+        DynamoDbError::ThrottlingException { .. } => "ThrottlingError",
+        DynamoDbError::RequestLimitExceeded { .. } => "RequestLimitExceeded",
+        DynamoDbError::ItemCollectionSizeLimitExceededException { .. } => {
+            "ItemCollectionSizeLimitExceeded"
+        }
+        DynamoDbError::InternalServerError { .. } => "InternalServerError",
+        _ => "ValidationError",
     }
 }
 

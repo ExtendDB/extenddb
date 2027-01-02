@@ -7,7 +7,7 @@
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
-use extenddb_storage::{DataEngine, TransactWriteOp};
+use extenddb_storage::{DataEngine, ReadOptions, TransactWriteOp};
 
 use crate::helpers::{TestTable, setup_engine};
 
@@ -71,7 +71,10 @@ async fn test_transact_write_rollback_delete_missing_item() {
                 matches!(result, Err(StorageError::TransactionCanceled(_))),
                 "sort key {has_sort_key}: expected cancellation, got {result:?}"
             );
-            let found = engine.get_item(&table.key_info, &key).await.unwrap();
+            let found = engine
+                .get_item(&table.key_info, &key, ReadOptions::default())
+                .await
+                .unwrap();
             assert_eq!(found, None, "sort key {has_sort_key}, {write:?}");
 
             let result = match write {
@@ -224,7 +227,9 @@ async fn test_transact_write_rollback_release_faults() {
                 other => panic!("{case}: expected a cancellation, got {other:?}"),
             }
             for (id, item) in released {
-                let found = engine.get_item(&table.key_info, item).await;
+                let found = engine
+                    .get_item(&table.key_info, item, ReadOptions::default())
+                    .await;
                 assert_eq!(found.expect("get_item"), None, "{case}: GetItem of {id}");
                 engine
                     .put_item(&table.key_info, item.clone(), false, None, &maps, None)

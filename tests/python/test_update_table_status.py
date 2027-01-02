@@ -253,7 +253,10 @@ def test_deletion_protection_inside_the_window_answers_active(run, is_extenddb):
 # on 14, 16 and 19 Nov 2026: the table before, then each UpdateTable's members
 # and whether the service sent the member while the table was UPDATING (the
 # UpdateTable response and a DescribeTable right after) and once it was ACTIVE
-# again. It sent none in the DeleteTable response.
+# again. It sent none in the DeleteTable response. KEPT, measured on 18 Dec
+# 2026: the service sent the instant the table reported once ACTIVE before the
+# request.
+KEPT = "kept"
 INCREASES = {
     "raise_twice": (
         _provisioned(5, 7),
@@ -263,6 +266,10 @@ INCREASES = {
     "raise_read_lower_write": (_provisioned(5, 7), [(_units(9, 6), (True, True))]),
     "lower": (_provisioned(5, 7), [(_units(4, 6), (False, False))]),
     "switch_to_provisioned": (ON_DEMAND, [(_provisioned(5, 7), (True, False))]),
+    "raise_then_lower": (
+        _provisioned(1, 1),
+        [(_units(2, 2), (True, True)), (_units(1, 1), (KEPT, KEPT))],
+    ),
 }
 # The service's clock and this host's can differ by this much.
 CLOCK_SLACK_SECONDS = 5.0
@@ -304,15 +311,82 @@ def increases(dynamodb_client):
 @pytest.mark.parametrize("row", list(INCREASES))
 def test_last_increase_date_time_follows_the_measured_answers(increases, row):
     """Each answer carries the member when the service's answer with the same
-    TableStatus did, as epoch seconds from the request to now. On ExtendDB a
-    window can end before an answer is built: that answer says ACTIVE and is
+    TableStatus did, as epoch seconds from the request to now, or for KEPT as
+    the member of the DescribeTable once ACTIVE before the request. On ExtendDB
+    a window can end before an answer is built: that answer says ACTIVE and is
     held to the answer once ACTIVE."""
+    reported = None
     for (_members, (updating, active)), step in zip(INCREASES[row][1], increases[row]["steps"]):
         for answer in step["answers"]:
             stamp = answer["ProvisionedThroughput"].get("LastIncreaseDateTime")
             expected = updating if answer["TableStatus"] == "UPDATING" else active
-            assert (stamp is not None) == expected, answer
-            if stamp is not None:
+            assert (stamp is not None) == bool(expected), answer
+            if expected == KEPT:
+                assert stamp == reported, (answer, reported)
+            elif stamp is not None:
                 at = stamp.timestamp()
                 assert step["sent"] - CLOCK_SLACK_SECONDS <= at <= time.time(), (at, step)
+        reported = step["answers"][-1]["ProvisionedThroughput"].get("LastIncreaseDateTime")
     assert "LastIncreaseDateTime" not in increases[row]["deleted"]["ProvisionedThroughput"]
+
+
+# Units of an on-demand table, measured in us-east-1 on 28 and 29 Dec 2026, two
+# tables per sequence: after a switch to PAY_PER_REQUEST the UpdateTable
+# answer, DescribeTable while UPDATING, DescribeTable once ACTIVE and the
+# DeleteTable answer report ReadCapacityUnits 0 and WriteCapacityUnits 0 for
+# the table and for each GSI, and the table keeps the LastIncreaseDateTime of
+# an earlier raise.
+GSI_BODY = {
+    "AttributeDefinitions": [
+        {"AttributeName": "pk", "AttributeType": "S"},
+        {"AttributeName": "g", "AttributeType": "S"},
+    ],
+    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "GlobalSecondaryIndexes": [
+        {
+            "IndexName": "gsi",
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4},
+        }
+    ],
+}
+
+
+def _reported_units(desc: dict) -> list[tuple[int, int]]:
+    members = [desc["ProvisionedThroughput"]] + [
+        g["ProvisionedThroughput"] for g in desc.get("GlobalSecondaryIndexes", [])
+    ]
+    return [(m["ReadCapacityUnits"], m["WriteCapacityUnits"]) for m in members]
+
+
+def test_an_on_demand_table_reports_zero_units_and_keeps_the_raise(dynamodb_client):
+    ddb = dynamodb_client
+    name = unique_name("t1198")
+    try:
+        ddb.create_table(TableName=name, **GSI_BODY, **_provisioned(5, 7))
+        wait_for_active(ddb, name)
+        ddb.update_table(TableName=name, **_units(9, 11))
+        wait_for_active(ddb, name, timeout=300)
+        raised = ddb.describe_table(TableName=name)["Table"]["ProvisionedThroughput"][
+            "LastIncreaseDateTime"
+        ]
+        assert _reported_units(ddb.describe_table(TableName=name)["Table"]) == [(9, 11), (3, 4)]
+
+        update = ddb.update_table(TableName=name, **ON_DEMAND)["TableDescription"]
+        right_after = ddb.describe_table(TableName=name)["Table"]
+        wait_for_active(ddb, name, timeout=300)
+        settled = ddb.describe_table(TableName=name)["Table"]
+        for desc in (update, right_after, settled):
+            assert _reported_units(desc) == [(0, 0), (0, 0)], desc
+            assert desc["ProvisionedThroughput"]["LastIncreaseDateTime"] == raised, desc
+
+        deleted = ddb.delete_table(TableName=name)["TableDescription"]
+        assert _reported_units(deleted)[0] == (0, 0), deleted
+        wait_for_deleted(ddb, name)
+    finally:
+        try:
+            ddb.delete_table(TableName=name)
+            wait_for_deleted(ddb, name)
+        except ClientError:
+            pass

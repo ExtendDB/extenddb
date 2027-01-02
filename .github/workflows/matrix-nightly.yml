@@ -27,6 +27,11 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+# A copy of CASSANDRA_GC_LOG_OPTS in integration-cassandra.yml (#3193):
+# gc+promotion at debug, in place of the image's trace.
+env:
+  CASSANDRA_GC_LOG_OPTS: "-Xlog:promotion*=debug:file=/opt/cassandra/logs/gc.log:time,uptime,pid,tid,level"
+
 jobs:
   matrix:
     runs-on: extenddb_ubuntu-2404_4-core
@@ -51,6 +56,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -398,6 +404,7 @@ jobs:
           CASSANDRA_CLUSTER_NAME: extenddb-ci
           HEAP_NEWSIZE: 128M
           MAX_HEAP_SIZE: 1024M
+          JVM_EXTRA_OPTS: ${{ env.CASSANDRA_GC_LOG_OPTS }}
         options: >-
           --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
           --health-interval 15s
@@ -518,7 +525,8 @@ jobs:
             docker create --name "cassandra-rf3-$node" --network cassandra-rf3 \
               -p "127.0.0.1:$((9041 + node)):9042" "${seeds[@]}" \
               -e CASSANDRA_CLUSTER_NAME=extenddb-ci \
-              -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1024M cassandra:4.1
+              -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1024M \
+              -e "JVM_EXTRA_OPTS=$CASSANDRA_GC_LOG_OPTS" cassandra:4.1
             docker cp "$RUNNER_TEMP/cassandra.yaml" "cassandra-rf3-$node:/etc/cassandra/cassandra.yaml"
             docker start "cassandra-rf3-$node"
             for i in $(seq 1 120); do

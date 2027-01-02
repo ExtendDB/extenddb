@@ -40,11 +40,10 @@
 
 # These keys sit at the top level and must appear before the first [section]
 # header of the file. A top-level key placed after a header lands inside that
-# section. Every section except [storage] and the sections of the other
-# backends then refuses to start the server with "unknown field" and the key
-# named. [storage] reads only `backend` and the section of the binary's own
-# backend, and drops any other key without an error. A binary does not read
-# the sections of the other backends.
+# section. Every section except the sections of the other backends then
+# refuses to start the server with "unknown field" and the key named; [storage]
+# refuses it with "unknown key". A binary does not read the sections of the
+# other backends.
 
 # Path to the rendered documentation directory (HTML and PDF files) produced
 # by `python3 docs/build-docs.py`. When set, the web console serves the
@@ -203,9 +202,12 @@
 [storage]
 # Each ExtendDB binary contains exactly one storage backend and reads the
 # [storage.<backend>] section with that backend's name. The other
-# [storage.*] sections are ignored, so one file can carry all four. ExtendDB
-# owns the collections, tables and indexes of its catalog and data databases.
-# A change to them, such as an added index, is not supported and can make a
+# [storage.*] sections are ignored, so one file can carry all four. Any key
+# or table under [storage] other than `backend` and the four backend
+# sections, such as [storage.tls] written for [storage.cassandra.tls], is
+# refused with "unknown key" and the key named. ExtendDB owns the
+# collections, tables and indexes of its catalog and data databases. A
+# change to them, such as an added index, is not supported and can make a
 # later migration fail.
 
 # Name of the storage backend this file is written for: "postgres",
@@ -398,6 +400,40 @@
 # Maximum connections per host.
 # max_connections = 10
 
+# [storage.cassandra.tls]
+# TLS between the server and the Cassandra nodes. Without this section the
+# server connects in plaintext, and the role's password and item data cross
+# the network in clear text. The section turns TLS on, so its header stays
+# commented here. The node certificate is always checked, against `ca_path`
+# or the platform's root certificates. The setup guide's
+# [Connection encryption](./cassandra-setup.md#connection-encryption) section
+# gives the node configuration. `extenddb init` and `extenddb destroy` read
+# the section from the file only, and refuse to start while an
+# `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable is set.
+
+# Connect over TLS. false keeps the section and connects in plaintext.
+# enabled = true
+
+# PEM bundle of the certificate authorities that signed the node
+# certificates. Unset: the platform's root certificates. A relative path, here
+# and in the two client keys below, is made absolute against the working
+# directory when the file is read, after a leading `~` expands. No default.
+# ca_path = "/etc/extenddb/cassandra-ca.pem"
+
+# The name every node certificate is checked against, a DNS name or an IP
+# address. Unset: the host name of a contact point given as one, for the
+# nodes reached through it, and each other node's IP address, the address the
+# server connects to it at. No default.
+# server_name = "cassandra.example.internal"
+
+# PEM client certificate for nodes that require one (require_client_auth),
+# set with client_key_path. No default.
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"
+
+# PEM private key of client_cert_path. Root or the server's user owns it,
+# and other users have no access. No default.
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption
 # key and the admin user before the first start.
@@ -485,7 +521,10 @@
 # tables. RestoreTableFromBackup does not check it.
 # max_tables_per_account = 2500
 
-# Maximum number of global secondary indexes per table.
+# Maximum number of global secondary indexes per table. CreateTable and an
+# UpdateTable GSI Create count the table's vector indexes in it too. A restore
+# counts only the GSIs, and an UpdateTable vector index Create is not checked
+# against it.
 # max_gsis_per_table = 20
 
 # Maximum number of local secondary indexes per table.
@@ -539,11 +578,25 @@
 # #name and :value substitution.
 # max_expression_length_bytes = 4096
 
+# Maximum size of a request's ExpressionAttributeValues in bytes: each
+# placeholder's bytes plus its value's size as an item counts it.
+# max_expression_values_bytes = 2097152
+
+# Maximum size of one ConditionExpression or FilterExpression in bytes: its
+# text plus, for each use of a #name or :value, the bytes of the name or the
+# size of the value.
+# max_resolved_expression_bytes = 1048576
+
 # Maximum nesting depth of one expression. In a ConditionExpression or
 # FilterExpression a parenthesized group, a NOT and a `size` operand each nest
 # one level. AND and OR do not. In an UpdateExpression a parenthesized value
 # and a function call each nest one level.
 # max_expression_depth = 150
+
+# Maximum operators in one ConditionExpression, FilterExpression or
+# KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and
+# function call counts one.
+# max_expression_operators = 300
 
 # Maximum size of a policy document in bytes, measured before JSON parsing.
 # The management API, the console and AssumeRole refuse a new policy above

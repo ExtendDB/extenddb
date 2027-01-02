@@ -301,6 +301,48 @@ fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
     assert_copies_within("16 raw values, retry of the body", &body, RETRY_FACTOR);
 }
 
+/// The most the check holds, as a multiple of the body, for a body whose
+/// retry rewrites both a leading zero and every capacity figure in it. The
+/// copy of `rewrite_numbers` and the copy of the capacity rewrite, at most
+/// about 1.8 times the body, are alive together, and each grows by doubling.
+const CAPACITY_RETRY_FACTOR: usize = 6;
+
+/// The most the check holds, as a multiple of the body, for one object of
+/// the shortest distinct names. Measured: 3.00 times the body. Whole names
+/// in the repeat set instead of hashes held 4.93 times.
+const WIDE_OBJECT_FACTOR: usize = 4;
+
+#[test]
+fn the_retry_of_capacity_figures_holds_a_bounded_copy() {
+    // The shortest figure the rewrite writes longer, `1e309`, after the
+    // shortest key, in 2 MiB of members, and a `01` that needs the first
+    // rewrite too.
+    let mut body = b"[".to_vec();
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(b"{\"ReadCapacityUnits\":1e309},");
+    }
+    body.extend_from_slice(b"01]");
+    assert_copies_within("capacity figures, retry", &body, CAPACITY_RETRY_FACTOR);
+}
+
+#[test]
+fn the_retry_of_capacity_figures_in_one_wide_object_holds_a_bounded_copy() {
+    // The names of an open object are kept as hashes to find a repeat: the
+    // shortest distinct names, one after another in one object.
+    let mut body = b"{\"ReadCapacityUnits\":1e309".to_vec();
+    let mut n = 0u32;
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(format!(",\"{n:x}\":0").as_bytes());
+        n += 1;
+    }
+    body.extend_from_slice(b",\"z\":01}");
+    assert_copies_within(
+        "capacity figure in a wide object, retry",
+        &body,
+        WIDE_OBJECT_FACTOR,
+    );
+}
+
 /// An authentication provider that knows no caller.
 pub(crate) struct NoCaller;
 
@@ -366,6 +408,7 @@ pub(crate) async fn server_with(auth: Arc<dyn extenddb_auth::AuthProvider>) -> A
         table_key_info_cache,
         config_entries: Vec::new(),
         docs_store: None,
+        request_observer: None,
         admission: crate::registration::Admission::default(),
     })
 }
@@ -401,27 +444,40 @@ async fn handler_peak(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String
 }
 
 /// An unauthenticated wide array that reaches the handler is refused at
-/// authentication without a tree. This test fails when `handle_request`
-/// parses the body before `authenticate` again.
+/// authentication without a tree, with and without a request observer. This
+/// test fails when `handle_request` parses the body before `authenticate`
+/// again on either path.
 #[tokio::test]
 async fn the_handler_builds_no_tree_before_authenticating() {
-    let state = refusing_server().await;
+    struct Nop;
+    impl crate::extensions::RequestObserver for Nop {
+        fn on_response(&self, _: crate::extensions::RequestRecord) {}
+    }
     let body = wide_array(4 * 1024 * 1024);
-    let (status, error, peak) = handler_peak(&state, &body).await;
-    println!(
-        "handler, wide array, {} bytes: {status} {error}, peak {peak} bytes",
-        body.len()
-    );
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        error.ends_with("MissingAuthenticationTokenException"),
-        "{error}"
-    );
-    // The body is copied into `Bytes` before the counter starts, so the
-    // handler holds almost nothing of its own. A tree of this body is 64 MiB.
-    assert!(
-        peak < body.len() / 4,
-        "the handler held {peak} bytes for a {} byte body before it refused the caller",
-        body.len()
-    );
+    for observed in [false, true] {
+        let mut state = refusing_server().await;
+        if observed {
+            Arc::get_mut(&mut state)
+                .expect("only reference")
+                .request_observer = Some(Arc::new(Nop));
+        }
+        let (status, error, peak) = handler_peak(&state, &body).await;
+        println!(
+            "handler, observer {observed}, wide array, {} bytes: {status} {error}, peak {peak} bytes",
+            body.len()
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "observer {observed}");
+        assert!(
+            error.ends_with("MissingAuthenticationTokenException"),
+            "observer {observed}: {error}"
+        );
+        // The body is copied into `Bytes` before the counter starts, so the
+        // handler holds almost nothing of its own. A tree of this body is
+        // 64 MiB.
+        assert!(
+            peak < body.len() / 4,
+            "observer {observed}: the handler held {peak} bytes for a {} byte body before it refused the caller",
+            body.len()
+        );
+    }
 }

@@ -35,12 +35,27 @@ fn a_scale_outside_32_bits_cannot_be_converted() {
     );
 }
 
+/// Precision minus scale of 2147483647 or more gets the underflow text, and
+/// 2147483646 the overflow text (measured on 2026-12-14, as a parameter and
+/// as a literal, twice each).
 #[test]
 fn the_largest_exponent_wraps_to_an_underflow() {
-    assert_eq!(problem("1e2147483647"), Some(NumberProblem::Underflow));
-    assert_eq!(problem("-1e2147483647"), Some(NumberProblem::Underflow));
-    // 1e2147483646 has precision minus scale 2147483647: no wrap.
-    assert_eq!(problem("1e2147483646"), Some(NumberProblem::Overflow));
+    let forty = "1234567890123456789012345678901234567890";
+    for (text, expected) in [
+        ("1e2147483647".to_owned(), NumberProblem::Underflow),
+        ("-1e2147483647".to_owned(), NumberProblem::Underflow),
+        ("1e2147483646".to_owned(), NumberProblem::Underflow),
+        ("-1e2147483646".to_owned(), NumberProblem::Underflow),
+        (
+            format!("{}E2147483608", &forty[..39]),
+            NumberProblem::Underflow,
+        ),
+        (format!("{forty}E2147483607"), NumberProblem::Underflow),
+        ("1e2147483645".to_owned(), NumberProblem::Overflow),
+        (format!("{forty}E2147483606"), NumberProblem::Overflow),
+    ] {
+        assert_eq!(problem(&text), Some(expected), "{text}");
+    }
 }
 
 #[test]
@@ -64,6 +79,35 @@ fn significant_digits_ignore_leading_and_trailing_zeros() {
     assert_eq!(problem(&format!("000{}", &digits39[..38])), None);
     assert_eq!(problem(&format!("1{}", "0".repeat(60))), None);
     assert_eq!(problem(&format!("0.{}", &digits39[..38])), None);
+}
+
+/// The magnitude range comes before the digit count (measured on 2026-11-23,
+/// each as a parameter, twice; the `forty` rows with E86, E87, E-169 and
+/// E-170 on 2026-12-14).
+#[test]
+fn the_magnitude_range_comes_before_the_digit_count() {
+    let forty = "1234567890123456789012345678901234567890";
+    let digits39 = &forty[..39];
+    for (text, expected) in [
+        (format!("{forty}E200"), NumberProblem::Overflow),
+        (format!("-{forty}E200"), NumberProblem::Overflow),
+        (format!("{forty}E-200"), NumberProblem::Underflow),
+        (forty.to_owned(), NumberProblem::TooManyDigits),
+        (format!("{digits39}E87"), NumberProblem::TooManyDigits),
+        (format!("{digits39}E88"), NumberProblem::Overflow),
+        (format!("{digits39}E-168"), NumberProblem::TooManyDigits),
+        (format!("{digits39}E-169"), NumberProblem::Underflow),
+        // `forty` ends in a zero, which the magnitude counts and the digit
+        // count does not.
+        (format!("{forty}E86"), NumberProblem::TooManyDigits),
+        (format!("{forty}E87"), NumberProblem::Overflow),
+        (format!("{forty}E-169"), NumberProblem::TooManyDigits),
+        (format!("{forty}E-170"), NumberProblem::Underflow),
+        (format!("{forty}E2147483600"), NumberProblem::Overflow),
+        (format!("{forty}E2147483647"), NumberProblem::Underflow),
+    ] {
+        assert_eq!(problem(&text), Some(expected), "{text}");
+    }
 }
 
 #[test]
@@ -209,6 +253,40 @@ fn a_literal_that_breaks_a_rule_names_its_position() {
         err("INSERT INTO \"t\" VALUE {'pk': 1, 'm': {'x': [{'y': 1e126}]}}"),
         format!("{OVERFLOW_MESSAGE} under root.x[0].y")
     );
+}
+
+/// A literal of forty or 39 digits names the magnitude fault (measured on
+/// 2026-11-23 and 2026-12-14, twice each).
+#[test]
+fn a_literal_names_the_magnitude_before_the_digit_count() {
+    let forty = "1234567890123456789012345678901234567890";
+    let over = |path: &str| format!("{OVERFLOW_MESSAGE} under {path}");
+    let under = |path: &str| format!("{UNDERFLOW_MESSAGE} under {path}");
+    let set = |value: &str| format!("UPDATE \"t\" SET n = {value} WHERE pk = 'k'");
+    for (sql, expected) in [
+        (set(&format!("{forty}E200")), over("root")),
+        (set(&format!("{forty}E-200")), under("root")),
+        (set(forty), format!("{TOO_MANY_DIGITS_MESSAGE} under root")),
+        (set(&format!("{}E88", &forty[..39])), over("root")),
+        (set(&format!("{{'x': {forty}E200}}")), over("root.x")),
+        (set(&format!("[{forty}E-200]")), under("root[0]")),
+        (set(&format!("<<{forty}E200>>")), over("root")),
+        (
+            format!("INSERT INTO \"t\" VALUE {{'pk': 'k', 'n': {forty}E200}}"),
+            over("root"),
+        ),
+        (
+            format!("SELECT * FROM \"t\" WHERE pk = 'k' AND n = {forty}E-200"),
+            under("root"),
+        ),
+        // ExtendDB's answer, not the service's: DynamoDB rounds these two
+        // literals to 38 digits, 1E-130, and accepts them (measured
+        // 2026-12-14; #1931). `main` gave them the digit count text.
+        (set(&format!("{}E-169", "9".repeat(39))), under("root")),
+        (set(&format!("{}E-170", "9".repeat(40))), under("root")),
+    ] {
+        assert_eq!(err(&sql), expected, "{sql}");
+    }
 }
 
 #[test]

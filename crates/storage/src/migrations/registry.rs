@@ -116,13 +116,45 @@ migration_ids! {
     /// release into the escape that stores U+0000 (#364).
     EscapeControlChars = 13, "escape_control_chars",
         "re-encode the strings PostgreSQL stores so that they can hold U+0000";
+    /// Sets the creation time of every Cassandra user and role to the whole
+    /// second that earlier releases read, so that each keeps its
+    /// `aws:userid` once creation times are read to the millisecond (#1831).
+    PrincipalCreationSeconds = 14, "principal_creation_seconds",
+        "set the creation times of Cassandra users and roles to whole seconds, which keeps \
+         their aws:userid";
+    /// Adds a nullable `table_class_updates` column to the `tables` catalog
+    /// table. It holds the times of a table's `TableClass` changes of the
+    /// last 30 days. After two changes in 30 days, UpdateTable refuses a
+    /// `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS`
+    /// with no other member (#2013).
+    TableClassUpdates = 15, "table_class_updates",
+        "add a nullable table_class_updates column to the tables catalog";
+    /// Gives the MongoDB `idempotency_tokens` collection a TTL index of 600 s
+    /// in place of migration 1's 540 s. A `TransactWriteItems` token is then
+    /// kept for 10 minutes, as on the service (#2485).
+    IdempotencyTokenTtl = 16, "idempotency_token_ttl",
+        "keep MongoDB TransactWriteItems tokens for 10 minutes: a TTL index of 600 s in place \
+         of 540 s";
+    /// Replaces the Cassandra catalog's `login_attempts` table with
+    /// `login_attempts_by_principal` and `login_attempts_by_source`, which
+    /// hold one row for each failed login: two failures in one millisecond
+    /// are two rows (#2089), and the count of a source address reads one
+    /// partition (#696). The rows of `login_attempts` are not copied: the
+    /// limiter counts the failures of the last 15 minutes only. TRUNCATE
+    /// empties `login_attempts` and keeps the table, which no release reads:
+    /// under `CassandraAuthorizer` the application role may not drop it. A
+    /// later migration must not give `login_attempts` a use on Cassandra:
+    /// `--reconverge` runs this TRUNCATE again.
+    LoginAttemptsBySource = 17, "login_attempts_by_source",
+        "replace the Cassandra login_attempts table with one row per failed login, keyed by \
+         principal and by source address; drops the recorded failures";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
 /// each backend pins their checksums, kinds and convergent flags, and
 /// `forget` refuses them. Each release PR raises it to the last id
 /// (CONTRIBUTING.md, "Adding a catalog migration", step 7).
-pub const RELEASED_THROUGH: u32 = 12;
+pub const RELEASED_THROUGH: u32 = 15;
 
 impl MigrationId {
     /// The highest id this binary carries.

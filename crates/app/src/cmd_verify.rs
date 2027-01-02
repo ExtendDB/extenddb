@@ -12,10 +12,8 @@
 //! the 1 of a failed check, and with that 1 before the 3 of pending
 //! migrations, which `migrate --yes` cannot apply while a check fails.
 //!
-//! This command uses raw `sqlx` queries intentionally. It is a diagnostic
-//! tool that runs outside the server process and needs direct database
-//! access to verify infrastructure health. Routing through the storage
-//! abstraction would defeat the purpose of an independent health check.
+//! It is a diagnostic tool that runs outside the server process. Its checks
+//! run through the backend's diagnostics store.
 
 use clap::Args;
 

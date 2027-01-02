@@ -40,6 +40,7 @@
 //! progress, so `read_restore_progress` and `sweep_restore_progress` keep
 //! their defaults.
 
+use crate::data::stored::StoredDoc;
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement};
 use extenddb_storage::backup_catalog::{
     JobClaim, JobStatus, RESTORE_MONGODB_AFTER_INSERT_MANY, RestoreTargetKey, restore_pause_point,
@@ -341,7 +342,7 @@ impl RestoreEngine for MongoEngine {
             // account's table.
             self.restore_target_doc(key).await?;
             self.data_db
-                .collection::<Document>(&data_collection_name(&key.table_id))
+                .collection::<StoredDoc>(&data_collection_name(&key.table_id))
                 .count_documents(doc! {})
                 .await
                 .map_err(internal)

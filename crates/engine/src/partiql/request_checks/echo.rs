@@ -4,11 +4,8 @@
 //! The echo of a statement list past its limit: the service prints its
 //! request objects with every field (measured 2026-11-02).
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use extenddb_core::map_order::hash_map_order;
 use serde_json::Value;
-
-use crate::java_hash_order::print_order;
 
 /// The longest echo of a statement list, in bytes. Every echo measured is
 /// shorter. A list can echo to about 13 times its size on the wire (a
@@ -129,7 +126,7 @@ fn write_flag(echo: &mut Echo, value: Option<&Value>) {
 fn write_binary(echo: &mut Echo, value: Option<&Value>) {
     match value
         .and_then(Value::as_str)
-        .map(|text| BASE64.decode(text))
+        .map(extenddb_core::types::decode_padded_base64)
     {
         Some(Ok(bytes)) => echo.push(&format!(
             "java.nio.HeapByteBuffer[pos=0 lim={0} cap={0}]",
@@ -160,7 +157,7 @@ fn write_list(echo: &mut Echo, value: Option<&Value>, write: impl Fn(&mut Echo, 
 }
 
 /// A map as `{name=value, ...}`, its members in the order the service prints
-/// them (see [`print_order`]). Writing stops at the first member past
+/// them (see [`hash_map_order`]). Writing stops at the first member past
 /// [`MAX_ECHO_BYTES`].
 fn write_map(echo: &mut Echo, value: Option<&Value>) {
     let Some(Value::Object(members)) = value else {
@@ -168,7 +165,7 @@ fn write_map(echo: &mut Echo, value: Option<&Value>) {
         return;
     };
     echo.push("{");
-    for (index, (name, member)) in print_order(members).into_iter().enumerate() {
+    for (index, (name, member)) in hash_map_order(members).into_iter().enumerate() {
         if echo.full() {
             return;
         }

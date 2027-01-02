@@ -4,8 +4,9 @@
 //! The catalog migrations against a live node: migration 1's definitions,
 //! the status of keyspaces that are not catalogs, the ledger, the migration
 //! lock's lease, the serving registration, CreateAccount's account
-//! migrations and the startup policy `serve` runs before it opens the
-//! catalog. Each test uses keyspaces of its own prefix and drops them.
+//! migrations, the startup policy `serve` runs before it opens the catalog,
+//! and CreateTable's schema changes on more than one node. Each test uses
+//! keyspaces of its own prefix and drops them.
 //! Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 //!
 //! With `EXTENDDB_BLESS_EXPECTED=1`,
@@ -22,6 +23,9 @@ mod lock;
 mod migrations_support;
 #[path = "migrations/startup.rs"]
 mod startup;
+
+#[path = "migrations/create_table.rs"]
+mod create_table;
 
 use std::sync::Arc;
 
@@ -1030,6 +1034,203 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
     );
 }
 
+/// Migration 17 applied as the application role `init` creates, on a
+/// catalog the admin role migrated through migration 16, as `migrate --yes`
+/// and `serve --migrate` apply it with the config file's role. Under
+/// `CassandraAuthorizer` that role has no DROP on the catalog keyspace, so
+/// the migration empties `login_attempts` with TRUNCATE and keeps it. A
+/// failed login that the role records afterwards counts once in each new
+/// table, and `login_attempts` stays empty. A node with
+/// `AllowAllAuthenticator` refuses a role with a password, so there the test
+/// returns early.
+#[tokio::test]
+async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_made() {
+    use cdrs_tokio::types::IntoRustByName;
+    use extenddb_storage::bootstrapper::Bootstrapper;
+    use extenddb_storage::management_store::RateLimitStore;
+    use extenddb_storage_cassandra::engine::CassandraEngine;
+    use extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let authenticator: String = session
+        .query("SELECT value FROM system_views.settings WHERE name = 'authenticator'")
+        .await
+        .expect("read system_views.settings")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| rows.first()?.get_r_by_name("value").ok())
+        .expect("the authenticator");
+    if authenticator.ends_with("AllowAllAuthenticator") {
+        eprintln!("skipping: the node runs {authenticator} and refuses a role with a password");
+        return;
+    }
+    let (prefix, _drops) = new_prefix("approle");
+    let catalog = format!("{prefix}_catalog");
+    let role = format!("{prefix}_app");
+    let bootstrapper = bootstrapper_as(&prefix, &role, "a-new-password").await;
+    bootstrapper
+        .ensure_app_user()
+        .await
+        .expect("the application role");
+    bootstrapper
+        .create_catalog_db()
+        .await
+        .expect("the catalog keyspace and the role's grants");
+    migrate_catalog_keyspace_through(
+        session.clone(),
+        &prefix,
+        "test",
+        TIMEOUT,
+        MigrationId::IdempotencyTokenTtl,
+    )
+    .await
+    .expect("migrations 1 to 16 as the admin role");
+    cql(
+        &session,
+        &format!(
+            "INSERT INTO {catalog}.login_attempts (principal, attempted_at, source_ip, success) \
+             VALUES ('user', toTimestamp(now()), '192.0.2.1', false)"
+        ),
+    )
+    .await;
+
+    let mut config = helpers::test_config();
+    config.username = Some(role.clone());
+    config.password = Some("a-new-password".to_owned());
+    let app = Arc::new(
+        CassandraEngine::create_session(&config)
+            .await
+            .expect("connect as the application role"),
+    );
+    let migrated = migrate_catalog_keyspace(app.clone(), &prefix, "test", TIMEOUT).await;
+    let store = CassandraCatalogStore::catalog_only(app, prefix.clone());
+    store.record_failed_login("user", Some("192.0.2.1")).await;
+    let counts = (
+        store
+            .count_principal_failures("user", "192.0.2.1", 900)
+            .await
+            .ok(),
+        store.count_ip_failures("192.0.2.1", 900).await.ok(),
+    );
+    let tables = helpers_tables(&session, &catalog).await;
+    let rows = session
+        .query(format!("SELECT principal FROM {catalog}.login_attempts"))
+        .await
+        .ok()
+        .map(|frame| {
+            frame
+                .response_body()
+                .expect("body")
+                .into_rows()
+                .unwrap_or_default()
+                .len()
+        });
+    let status = catalog_status(session.clone(), &prefix)
+        .await
+        .expect("status");
+    cql(&session, &format!("DROP ROLE IF EXISTS {role}")).await;
+
+    let report = migrated.expect("migration 17 as the application role");
+    let [step] = report.applied.as_slice() else {
+        panic!("one step: {:?}", report.applied);
+    };
+    assert_eq!(step.id, MigrationId::LoginAttemptsBySource.number());
+    assert!(
+        tables.iter().any(|t| t == "login_attempts"),
+        "login_attempts kept: {tables:?}"
+    );
+    assert_eq!(rows, Some(0), "the rows of login_attempts");
+    assert_eq!(
+        counts,
+        (Some(1), Some(1)),
+        "the failure in the two new tables"
+    );
+    assert_eq!(
+        status,
+        CatalogStatus::Current {
+            version: MigrationId::LATEST.number()
+        }
+    );
+}
+
+/// Whether the node that answers has run a TRUNCATE of `keyspace.table`.
+/// Each node records the TRUNCATEs it runs in `system.local`'s
+/// `truncated_at`, keyed by the table's id.
+async fn truncated(session: &CassandraSession, keyspace: &str, table: &str) -> bool {
+    use cdrs_tokio::types::IntoRustByName;
+    use cdrs_tokio::types::blob::Blob;
+
+    let id: uuid::Uuid = session
+        .query(format!(
+            "SELECT id FROM system_schema.tables WHERE keyspace_name = '{keyspace}' AND \
+             table_name = '{table}'"
+        ))
+        .await
+        .expect("read system_schema.tables")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| rows.first()?.get_r_by_name("id").ok())
+        .expect("the table's id");
+    session
+        .query(format!("SELECT truncated_at[{id}] AS at FROM system.local"))
+        .await
+        .expect("read system.local")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| IntoRustByName::<Blob>::get_by_name(rows.first()?, "at").ok())
+        .flatten()
+        .is_some()
+}
+
+/// `init` applies migration 17 without its TRUNCATE, which Cassandra runs
+/// only while every node of the cluster is up: the `login_attempts` that
+/// migration 1 creates in the same run is empty. A `--reconverge` of that
+/// catalog sends the TRUNCATE.
+#[tokio::test]
+async fn init_sends_no_truncate_and_a_reconverge_does() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("inittrunc");
+    let catalog = format!("{prefix}_catalog");
+    let migrations = CassandraCatalogMigrations;
+    let init = bootstrapper(&prefix).await;
+    let target = init.init_target();
+    init.create_catalog_db()
+        .await
+        .expect("the catalog keyspace");
+    let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
+    let created = run_locked(&migrations, &target, &lock, "test", RunKind::Create).await;
+    migrations.release(lock).await;
+    let after_init = truncated(&session, &catalog, "login_attempts").await;
+    let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
+    let reconverged = run_locked(&migrations, &target, &lock, "test", RunKind::Reconverge).await;
+    migrations.release(lock).await;
+    let after_reconverge = truncated(&session, &catalog, "login_attempts").await;
+
+    let report = created.expect("init's run");
+    assert!(
+        report
+            .applied
+            .iter()
+            .any(|step| step.id == MigrationId::LoginAttemptsBySource.number()),
+        "{:?}",
+        report.applied
+    );
+    assert!(!after_init, "init truncated login_attempts");
+    reconverged.expect("the reconverge");
+    assert!(after_reconverge, "the reconverge truncated login_attempts");
+}
+
 /// `init`'s bootstrapper for the deployment of `prefix`, connected as the
 /// test node's superuser, which is also the application role here, so the
 /// grants `init` sends name a role that exists.
@@ -1623,7 +1824,6 @@ async fn init_refuses_an_account_keyspace_at_simple_strategy_until_it_is_altered
     assert!(!admin.already_existed && !admin.from_env && admin.generated_password.is_some());
     assert_eq!(store.list_all_accounts().await.expect("list"), accounts);
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// An `init` killed after its default account, before its admin user,
@@ -1769,7 +1969,6 @@ async fn init_finishes_a_catalog_stopped_before_its_admin_user() {
         "{refused}"
     );
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// The stores that `CatalogMigrations::locked_stores` opens for the

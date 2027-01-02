@@ -33,8 +33,9 @@ mod restore_jobs;
 /// without busy-spinning.
 const CONTROL_PLANE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Retry pending TTL indexes and delete expired items every
-/// [`SCAN_INTERVAL`], until `shutdown` fires.
+/// Retry pending TTL indexes and delete expired items when the worker starts
+/// and then every [`SCAN_INTERVAL`], until `shutdown` fires. A new worker that
+/// the server starts after a lost registration sweeps at once (#2612).
 pub(crate) async fn ttl_cleanup_worker(
     storage: Arc<MongoEngine>,
     metrics: Arc<MetricsCollector>,
@@ -42,9 +43,12 @@ pub(crate) async fn ttl_cleanup_worker(
 ) {
     let region_arc: Arc<str> = Arc::from(storage.region.as_str());
 
-    while sleep_or_shutdown(&shutdown, SCAN_INTERVAL).await {
+    loop {
         retry_pending_indexes(&storage).await;
         sweep_expired_items(&storage, &metrics, &region_arc).await;
+        if !sleep_or_shutdown(&shutdown, SCAN_INTERVAL).await {
+            return;
+        }
     }
 }
 
@@ -191,7 +195,14 @@ async fn run_gsi_backfill_job(storage: &MongoEngine, job: &Document) -> Result<(
     // treated as an ordinary backfill job: scanning the still-empty target
     // collection would report completion and permanently activate an empty
     // index. The restore request sets this flag only after `$out` succeeds.
-    if mode == GsiBackfillMode::Restore && !restore_backfill_is_ready(storage, &table_id).await? {
+    if mode == GsiBackfillMode::Restore && !table_is_creating(storage, &table_id, true).await? {
+        return Ok(());
+    }
+    // A GSI that CreateTable created with its table is CREATING while the
+    // table is, has no build, and becomes ACTIVE with the table in
+    // `process_control_plane_transitions`. A backfill would report it ACTIVE
+    // first. UpdateTable adds an index only to an ACTIVE table.
+    if mode == GsiBackfillMode::Live && table_is_creating(storage, &table_id, false).await? {
         return Ok(());
     }
 
@@ -287,17 +298,21 @@ async fn drop_index_collection_if_catalog_entry_missing(
     Ok(())
 }
 
-async fn restore_backfill_is_ready(
+/// Whether the table of `table_id` is `CREATING` and, with `handed_over`, a
+/// restore target that its restore handed to this worker
+/// (`restore_backfill_pending`).
+async fn table_is_creating(
     storage: &MongoEngine,
     table_id: &str,
+    handed_over: bool,
 ) -> Result<bool, StorageError> {
+    let mut filter = doc! { "table_id": table_id, "table_status": "CREATING" };
+    if handed_over {
+        filter.insert("restore_backfill_pending", true);
+    }
     let tables_coll = storage.catalog_db.collection::<Document>("tables");
     let table = tables_coll
-        .find_one(doc! {
-            "table_id": table_id,
-            "table_status": "CREATING",
-            "restore_backfill_pending": true,
-        })
+        .find_one(filter)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
     Ok(table.is_some())

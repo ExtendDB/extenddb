@@ -8,6 +8,7 @@
 //! responses, and managing bucket lifecycle.
 
 use crate::leading_keys::{NumberForm, hash_attr, pk_from_map};
+use extenddb_core::error::DynamoDbError;
 use extenddb_core::throttle::ThrottleManager;
 use extenddb_core::types::{ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
@@ -103,6 +104,45 @@ fn extract_throughput_from_response(
     ))
 }
 
+/// Record the throttle events of a batch whose entries a backend throttled.
+///
+/// A backend throttle that leaves requests or keys unprocessed returns a 200
+/// that the server's own bucket never saw. CloudWatch counts the throttled
+/// entries of a batch as read or write throttle events (one per request of a
+/// `BatchWriteItem`; for a `BatchGetItem`, one per started 16 throttled keys
+/// of a table), and counts the batch in `ThrottledRequests` only when every
+/// entry was throttled, which answers the throttle error
+/// (`record_error_metrics` counts that one). So this records one data point
+/// per table in `throttled_tables` (`DispatchMetrics::throttled_tables` on a
+/// 200, what `extenddb_engine::dispatch_with_throttle_events` kept for the
+/// error), with the table's events as its value, and the account and the
+/// table as the dimensions the bucket's own records carry. The response's
+/// `UnprocessedItems` is no throttle count: it also holds requests deferred
+/// for a transient, conflict or connection failure.
+pub(crate) fn record_partial_batch_throttle(
+    metrics: &extenddb_core::metrics::MetricsCollector,
+    account_id: &str,
+    operation: &str,
+    throttled_tables: &std::collections::BTreeMap<String, u32>,
+) {
+    use extenddb_core::metrics::MetricName;
+    let event = match operation {
+        "BatchGetItem" => MetricName::ReadThrottleEvents,
+        "BatchWriteItem" => MetricName::WriteThrottleEvents,
+        _ => return,
+    };
+    for (table, entries) in throttled_tables {
+        metrics.record(
+            event,
+            f64::from(*entries),
+            Some(account_id),
+            Some(table),
+            None,
+            Some(operation),
+        );
+    }
+}
+
 /// Extract the partition key value from a request body for per-partition throttling.
 ///
 /// For item-level operations (`GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`),
@@ -151,4 +191,278 @@ pub(crate) fn extract_partition_value(
         hash_attr(&key_info.key_schema)?,
         NumberForm::Normalized,
     )
+}
+
+/// The throttle error the service sends for a refusal by `cause` on a table
+/// billed as the cause says, naming `table_arn` as the throttled resource.
+///
+/// Measured against the service (2026-10-20 and 2026-10-24, two Regions): a
+/// provisioned table's own capacity gives `ProvisionedThroughputExceededException`
+/// with `Table{Read|Write}ProvisionedThroughputExceeded` on every read and
+/// write operation; a hot partition key on an on-demand table gives
+/// `ThrottlingException` with `Table{Read|Write}KeyRangeThroughputExceeded`
+/// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
+/// (the reads measured 2026-12-05), and no reasons list on a `Query`. The
+/// server reads a key only from the `Key` or `Item` of `GetItem`, `PutItem`,
+/// `UpdateItem` and `DeleteItem`. It never checks a `Query` or `Scan` against
+/// a key's bucket, so a hot-key `Query` is not refused here. A hot key on a
+/// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
+/// the provisioned class, the table message and
+/// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
+/// documented grammar. Documented in the API Reference (ThrottlingReason,
+/// PutItem Errors; read 2026-10-20) and not produced by the probes: an
+/// on-demand table past its default ceiling and the account aggregate carry
+/// `Table{Read|Write}AccountLimitExceeded`, on `ThrottlingException` and
+/// `RequestLimitExceeded` respectively.
+pub(crate) fn throttle_error(
+    cause: extenddb_core::throttle::ThrottleCause,
+    read: bool,
+    table_arn: &str,
+) -> DynamoDbError {
+    use extenddb_core::error::{
+        PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
+    };
+    use extenddb_core::throttle::ThrottleCause;
+    let op = if read { "Read" } else { "Write" };
+    let reason = |limit: &str| {
+        vec![ThrottlingReason {
+            reason: format!("Table{op}{limit}"),
+            resource: table_arn.to_owned(),
+        }]
+    };
+    match cause {
+        ThrottleCause::Table { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("ProvisionedThroughputExceeded"),
+            )
+        }
+        ThrottleCause::Partition { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("KeyRangeThroughputExceeded"),
+            )
+        }
+        ThrottleCause::Partition { on_demand: true } => DynamoDbError::throttling(
+            THROTTLING_EXCEPTION_MESSAGE,
+            reason("KeyRangeThroughputExceeded"),
+        ),
+        ThrottleCause::Table { on_demand: true } => {
+            DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, reason("AccountLimitExceeded"))
+        }
+        ThrottleCause::Account => DynamoDbError::request_limit_exceeded(
+            REQUEST_LIMIT_EXCEEDED_MESSAGE,
+            reason("AccountLimitExceeded"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod throttle_error_tests {
+    use extenddb_core::error::{
+        DynamoDbError, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE,
+    };
+    use extenddb_core::throttle::ThrottleCause;
+
+    use super::throttle_error;
+
+    const ARN: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/T";
+
+    fn parts(err: &DynamoDbError) -> (&'static str, String, Vec<(String, String)>) {
+        let class = match err {
+            DynamoDbError::ProvisionedThroughputExceededException { .. } => "provisioned",
+            DynamoDbError::ThrottlingException { .. } => "throttling",
+            DynamoDbError::RequestLimitExceeded { .. } => "request-limit",
+            other => panic!("not a throttle error: {other:?}"),
+        };
+        let reasons = err
+            .throttling_reasons()
+            .expect("throttle error")
+            .iter()
+            .map(|r| (r.reason.clone(), r.resource.clone()))
+            .collect();
+        (class, err.message().to_owned(), reasons)
+    }
+
+    /// Every arm of `throttle_error`, both directions: the error class, the
+    /// message, the reason and the resource.
+    #[test]
+    fn maps_every_cause_and_direction() {
+        let table = |on_demand| ThrottleCause::Table { on_demand };
+        let one = |limit: &str| vec![(limit.to_owned(), ARN.to_owned())];
+        // (cause, read, class, message, reasons)
+        type Case = (
+            ThrottleCause,
+            bool,
+            &'static str,
+            &'static str,
+            Vec<(String, String)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                table(false),
+                true,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableReadProvisionedThroughputExceeded"),
+            ),
+            (
+                table(false),
+                false,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableWriteProvisionedThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: false },
+                true,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableReadKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: false },
+                false,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableWriteKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: true },
+                true,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableReadKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: true },
+                false,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableWriteKeyRangeThroughputExceeded"),
+            ),
+            (
+                table(true),
+                true,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableReadAccountLimitExceeded"),
+            ),
+            (
+                table(true),
+                false,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableWriteAccountLimitExceeded"),
+            ),
+            (
+                ThrottleCause::Account,
+                true,
+                "request-limit",
+                REQUEST_LIMIT_EXCEEDED_MESSAGE,
+                one("TableReadAccountLimitExceeded"),
+            ),
+            (
+                ThrottleCause::Account,
+                false,
+                "request-limit",
+                REQUEST_LIMIT_EXCEEDED_MESSAGE,
+                one("TableWriteAccountLimitExceeded"),
+            ),
+        ];
+        for (cause, read, class, message, reasons) in cases {
+            let err = throttle_error(cause, read, ARN);
+            assert_eq!(
+                parts(&err),
+                (class, message.to_owned(), reasons),
+                "{cause:?} read={read}"
+            );
+            assert_eq!(err.status_code(), 400);
+        }
+    }
+}
+
+/// The sum and the number of data points of `metric` for `account_id` and
+/// `table`, or for every table of the account with `None`.
+#[cfg(test)]
+pub(crate) fn points(
+    c: &extenddb_core::metrics::MetricsCollector,
+    account_id: &str,
+    metric: extenddb_core::metrics::MetricName,
+    table: Option<&str>,
+) -> (f64, u64) {
+    c.query(&extenddb_core::metrics::MetricsQuery {
+        account_id: Some(account_id.to_owned()),
+        table_name: table.map(str::to_owned),
+        metric: Some(metric),
+        window: Some(extenddb_core::metrics::TimeWindow::AllTime),
+        ..Default::default()
+    })
+    .iter()
+    .fold((0.0, 0), |(sum, count), s| (sum + s.sum, count + s.count))
+}
+
+#[cfg(test)]
+mod partial_batch_throttle_tests {
+    use std::collections::BTreeMap;
+
+    use extenddb_core::metrics::{MetricName, MetricsCollector};
+
+    use super::{points, record_partial_batch_throttle};
+
+    const ACCOUNT: &str = "111111111111";
+
+    /// A batch's throttle events are recorded as read or write throttle
+    /// events, and a partly served batch is left out of `ThrottledRequests`.
+    /// Each row: the operation, the throttle events per table, and the read
+    /// and write events expected per table as (sum, data points), one point
+    /// per table carrying its events.
+    #[test]
+    fn a_partial_batch_records_one_throttle_event_point_per_table() {
+        type Events<'a> = &'a [(&'a str, (f64, u64))];
+        type Row<'a> = (&'a str, &'a [(&'a str, u32)], Events<'a>, Events<'a>);
+        let rows: [Row; 4] = [
+            (
+                "BatchGetItem",
+                &[("T", 3), ("U", 1)],
+                &[("T", (3.0, 1)), ("U", (1.0, 1))],
+                &[],
+            ),
+            ("BatchWriteItem", &[("T", 25)], &[], &[("T", (25.0, 1))]),
+            ("BatchGetItem", &[], &[], &[]),
+            ("GetItem", &[("T", 1)], &[], &[]),
+        ];
+        for (operation, throttled, reads, writes) in rows {
+            let c = MetricsCollector::new();
+            let throttled: BTreeMap<String, u32> = throttled
+                .iter()
+                .map(|(t, n)| ((*t).to_owned(), *n))
+                .collect();
+            record_partial_batch_throttle(&c, ACCOUNT, operation, &throttled);
+            let row = format!("{operation} {throttled:?}");
+            assert_eq!(
+                points(&c, ACCOUNT, MetricName::ThrottledRequests, None),
+                (0.0, 0),
+                "{row}"
+            );
+            for (metric, expected) in [
+                (MetricName::ReadThrottleEvents, reads),
+                (MetricName::WriteThrottleEvents, writes),
+            ] {
+                let total = expected
+                    .iter()
+                    .fold((0.0, 0), |(sum, count), (_, (s, n))| (sum + s, count + n));
+                assert_eq!(points(&c, ACCOUNT, metric, None), total, "{row} {metric:?}");
+                for (table, sum_and_points) in expected {
+                    assert_eq!(
+                        points(&c, ACCOUNT, metric, Some(table)),
+                        *sum_and_points,
+                        "{row} {metric:?} {table}"
+                    );
+                }
+            }
+        }
+    }
 }
