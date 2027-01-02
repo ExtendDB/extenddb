@@ -62,8 +62,14 @@ ACCEPTED = {"+ setting control_plane_delay_seconds"}
 
 
 def cqlsh(container: str, statements: str) -> tuple[int, str]:
+    # Protocol v4: on a v5 connection the Python driver of the image's cqlsh
+    # (3.25.0) drops the bytes of a segment header that a read splits, and the
+    # connection then fails with "CRC mismatch on header" (#3250).
     done = subprocess.run(
-        ["docker", "exec", "-i", container, "cqlsh", "-u", ADMIN_USER, "-p", ADMIN_PASSWORD],
+        [
+            "docker", "exec", "-i", container, "cqlsh", "--protocol-version=4",
+            "-u", ADMIN_USER, "-p", ADMIN_PASSWORD,
+        ],
         input=statements,
         capture_output=True,
         text=True,
