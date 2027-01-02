@@ -1897,12 +1897,14 @@ mod write_lock_tests {
             .body
     }
 
-    /// A store whose first `put` waits `delay` before it starts, counting
-    /// the puts started: the job's second data file then comes after the
-    /// delay, while the test still holds the write lock.
+    /// A store whose first `put` waits until the test holds the write lock
+    /// (`locked`) and then `delay` before it starts, counting the puts
+    /// started: the job's second data file then comes `delay` into the
+    /// hold, while the test still holds the lock.
     struct SlowFirstPut {
         inner: Arc<dyn BackupStore>,
         delay: Duration,
+        locked: tokio::sync::Notify,
         puts_started: AtomicUsize,
     }
 
@@ -1914,6 +1916,7 @@ mod write_lock_tests {
         ) -> BoxFuture<'a, Result<ObjectMeta, StoreError>> {
             Box::pin(async move {
                 if self.puts_started.fetch_add(1, Ordering::AcqRel) == 0 {
+                    self.locked.notified().await;
                     tokio::time::sleep(self.delay).await;
                 }
                 self.inner.put(key, body).await
@@ -2147,11 +2150,14 @@ mod write_lock_tests {
 
     /// The maintainer's second-round case: a put that comes while the beat
     /// is parked on the lock. A data file per item (`data_file_target_bytes`
-    /// of one byte) and a store whose first put takes four periods: the
-    /// first data file's check passes on the claim's insert, the timer's
-    /// first beat parks on the lock the test took as the row appeared, and
-    /// the second data file's check comes four periods after the insert
-    /// with no beat confirmed since. The check passes on the beat in flight
+    /// of one byte) and a store whose first put starts four periods after
+    /// the test takes the lock: the first data file's check passes on the
+    /// claim's insert, the timer's next beat parks on the lock the test took
+    /// as the row appeared, and the second data file's check comes four
+    /// periods into the hold with no beat confirmed since the hold began.
+    /// When the test takes the lock late, after beats confirmed the claim,
+    /// that check still comes more than two periods after the last of them
+    /// (#3219). The check passes on the beat in flight
     /// (`confirms_the_claim`'s third clause), the second put starts under
     /// the hold, and once the lock is released the beat lands and the backup
     /// ends AVAILABLE with its three data files and its manifest. With the
@@ -2179,6 +2185,7 @@ mod write_lock_tests {
                 let wrapped = Arc::new(SlowFirstPut {
                     inner: store,
                     delay: 4 * period,
+                    locked: tokio::sync::Notify::new(),
                     puts_started: AtomicUsize::new(0),
                 });
                 *slow.lock().unwrap() = Some(Arc::clone(&wrapped));
@@ -2190,8 +2197,9 @@ mod write_lock_tests {
         let arn = f.create_backup().await;
         // The writer: the lock taken as the row exists, held until the
         // second data file's put has started, which needs the pre-put check
-        // to pass with the first beat parked behind this hold.
+        // to pass with a beat parked behind this hold.
         let held = f.engine.write_lock.lock().await;
+        slow.locked.notify_one();
         let at_the_hold = f
             .engine
             .read_backup_row(&arn)
