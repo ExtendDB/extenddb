@@ -14,6 +14,7 @@ pub mod context;
 pub mod document;
 pub mod evaluator;
 pub mod matcher;
+pub mod principal_arn;
 pub mod principal_id;
 pub mod variable_syntax;
 pub mod variables;
