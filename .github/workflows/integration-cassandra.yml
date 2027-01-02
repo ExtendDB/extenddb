@@ -366,7 +366,10 @@ jobs:
           # run-cassandra-tests initializes the server without [backup.store]:
           # the Rust backup tests restore the in-catalog create's backups.
           EXTENDDB_TEST_BACKUP_STORE: none
-        run: devtools/run-cassandra-tests -- --rust-integration
+        # This step takes 9 to 10 minutes. After 30 minutes timeout stops the
+        # suite and all its processes. The tests run one at a time, so the
+        # step's log then shows the test that was running (#3252).
+        run: timeout --kill-after=1m 30m devtools/run-cassandra-tests -- --rust-integration
 
   cassandra-production-build:
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
