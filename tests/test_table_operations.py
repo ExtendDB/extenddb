@@ -199,6 +199,31 @@ def test_date_member_has_at_most_three_decimal_places(date_member_answers, opera
     assert places <= 3, f"{operation} {'.'.join(path)} is {value}"
 
 
+# Date members that send the instant of another member, as (operation, path,
+# the operation and path of that member). Measured in us-east-1 on 2027-01-02:
+# DescribeBackup sends SourceTableDetails.TableCreationDateTime as the
+# CreationDateTime that DescribeTable sends for the backed-up table.
+SAME_INSTANT_MEMBERS = [
+    (
+        "DescribeBackup",
+        ("BackupDescription", "SourceTableDetails", "TableCreationDateTime"),
+        ("DescribeTable", ("Table", "CreationDateTime")),
+    ),
+]
+
+
+@pytest.mark.parametrize(("operation", "path", "source"), SAME_INSTANT_MEMBERS)
+def test_date_member_sends_the_instant_of_its_source(date_member_answers, operation, path, source):
+    def member(answer: str, names: tuple) -> Decimal:
+        value = date_member_answers[answer]
+        for name in names:
+            value = value[name]
+        return Decimal(value)
+
+    sent, expected = member(operation, path), member(*source)
+    assert sent == expected, f"{operation} {'.'.join(path)} is {sent}, {source} is {expected}"
+
+
 class TestListTables:
     """ListTables operation tests."""
 
