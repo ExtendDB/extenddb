@@ -869,8 +869,8 @@ mod a_delete_whose_caller_gives_up_releases_its_claim {
     // (tag, the table has a sort key, the caller gives up at the pause after
     // the claim instead of at the pause before the wait)
     cases!(super::a_delete_whose_caller_gives_up_releases_its_claim {
-        no_sort_key_in_the_wait("uir70", false, false);
-        sort_key_in_the_wait("uir71", true, false);
+        no_sort_key_before_the_wait("uir70", false, false);
+        sort_key_before_the_wait("uir71", true, false);
         no_sort_key_after_the_claim("uir72", false, true);
         sort_key_after_the_claim("uir73", true, true);
     });

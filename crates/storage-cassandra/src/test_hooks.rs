@@ -101,9 +101,9 @@
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
 //!   stopped rewrite leaves the row listed;
-//! * a pause in a put or update on a TTL table between its batch and the
-//!   release of its claim, so a test can drop the request there, as a client
-//!   that gives up does, and see the claim released;
+//! * a pause in a put, update or delete on a TTL table between its batch and
+//!   the release of its claim, so a test can drop the request there, as a
+//!   client that gives up does, and see the claim released;
 //! * a pause in one row's `rewrite_store` between the new root's status
 //!   entry and the lightweight transaction, so a test can delete or move
 //!   the row in that gap and see the transaction's conditions and the
