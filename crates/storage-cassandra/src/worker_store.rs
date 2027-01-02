@@ -28,8 +28,10 @@ impl CassandraEngine {
     /// Process pending control plane transitions (H-5).
     ///
     /// Tables in CREATING state whose `status_transition_at` has passed are
-    /// moved to ACTIVE. Tables in DELETING state whose transition time has
-    /// passed are removed (along with their indexes and tags).
+    /// moved to ACTIVE when their tables exist. A row that still lacks one of
+    /// its tables past its bound moves to DELETING. Tables in DELETING state
+    /// whose transition time has passed are removed (along with their indexes
+    /// and tags).
     ///
     /// Called by the background poller in `cmd_serve`. Also called at startup
     /// to recover in-flight operations from a previous server instance.
@@ -49,7 +51,8 @@ impl CassandraEngine {
         // CREATING → ACTIVE
         // Note: Cassandra requires ALLOW FILTERING for non-key columns in WHERE clause
         let query = format!(
-            "SELECT account_id, table_name, table_id FROM {catalog_keyspace}.tables \
+            "SELECT account_id, table_name, table_id, toUnixTimestamp(created_at) AS created_ms \
+             FROM {catalog_keyspace}.tables \
              WHERE table_status = 'CREATING' AND status_transition_at <= toTimestamp(now()) \
              ALLOW FILTERING"
         );
@@ -77,7 +80,7 @@ impl CassandraEngine {
             )
             .await
         {
-            tracing::warn!("Control plane: no CREATING table moves to ACTIVE in this round: {e}");
+            tracing::warn!("Control plane: no CREATING table moves in this round: {e}");
             rows.clear();
         }
 
@@ -92,17 +95,35 @@ impl CassandraEngine {
                 .get_r_by_name("table_id")
                 .map_err(|e| StorageError::Internal(format!("Failed to parse table_id: {e}")))?;
 
-            // A row is due 60 s past its deadline even while its CreateTable
-            // still runs its DDL, which has no timeout. A row without its
-            // data table or an index table stays CREATING (#1606).
-            if !self.tables_created(&account_id, &table_id).await? {
+            let created_ms: Option<i64> = row.get_by_name("created_ms").ok().flatten();
+            let age = created_ms.map(|created_ms| {
+                std::time::Duration::from_millis(
+                    u64::try_from(chrono::Utc::now().timestamp_millis() - created_ms).unwrap_or(0),
+                )
+            });
+
+            // A row without all its tables (#650) goes to DELETING, and the
+            // pass below removes it, once it is UNLOCKED_DDL_TIMEOUT old per
+            // CREATE TABLE of its CreateTable plus one, as it may run that long.
+            // A row whose created_at cannot be read has no age and stays CREATING.
+            let (created, indexes) = self.tables_created(&account_id, &table_id).await?;
+            let bound = crate::migrations::UNLOCKED_DDL_TIMEOUT
+                .saturating_mul(u32::try_from(indexes + 2).unwrap_or(u32::MAX));
+            let (set, transition) = if created {
+                (ACTIVATE, "CREATING → active")
+            } else if age.is_none_or(|age| age < bound) {
                 continue;
-            }
+            } else {
+                (
+                    "table_status = 'DELETING', status_transition_at = toTimestamp(now())",
+                    "CREATING → deleting (tables not created)",
+                )
+            };
             if self
-                .update_creating_row(&account_id, &table_name, &table_id, ACTIVATE, Vec::new())
+                .update_creating_row(&account_id, &table_name, &table_id, set, Vec::new())
                 .await?
             {
-                transitions.push((table_name, "CREATING → active"));
+                transitions.push((table_name, transition));
             }
         }
 

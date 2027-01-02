@@ -95,11 +95,13 @@ impl CassandraEngine {
 
         match caller {
             DeleteTableCaller::Client => {
-                // A DELETING row belongs to the deletion already under way
-                // (the removal of a restore target sets it on this backend). The
-                // service refuses a second DeleteTable in that window as a
-                // table still in use (measured 2026-10-24); checked before
-                // deletion protection, as the SQL backends order it.
+                // A DELETING row belongs to the deletion already under way.
+                // On this backend the removal of a restore target sets it. A
+                // control-plane round that removes a CREATING table whose
+                // tables were not created sets it too. The service refuses a second
+                // DeleteTable in that window as a table still in use
+                // (measured 2026-10-24); checked before deletion protection,
+                // as the SQL backends order it.
                 let status: String =
                     crate::cassandra_util::get_column(table_row, "table_status", "delete_table")?;
                 if status == "DELETING" {
