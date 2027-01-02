@@ -110,6 +110,10 @@ mod tests {
             ("pk > :a AND sk BETWEEN :b AND :c", 2),
             ("pk = :a AND sk = :b AND zz = :c", 3),
             ("pk = :a AND sk > :b AND yy = :c AND zz = :d", 4),
+            // Measured 2027-01-02: the count of three conditions, in a group
+            // and in a group inside a group.
+            ("pk = :a AND (sk = :b AND zz = :c)", 3),
+            ("pk = :a AND (sk = :b AND (zz = :c))", 3),
         ] {
             let kc = parse_key_condition(&tokenize(expr).unwrap()).unwrap();
             assert_eq!(kc.clause_count(), count, "{expr}");

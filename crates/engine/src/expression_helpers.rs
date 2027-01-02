@@ -458,8 +458,8 @@ pub fn parse_key_condition_expr(
         // NOT, an IN or an `attribute_exists`, `attribute_not_exists` or
         // `attribute_type` call first, it refuses it as an invalid operator
         // (measured 2026-12-19). The key condition parser gives the nested
-        // operation text when the size clause is the left operand of such an
-        // OR (#2583), `expected ')'` for another parenthesised OR (#2584),
+        // operation text when it meets the size clause before such an OR
+        // (#2583), `expected ')'` for another parenthesised OR (#2584),
         // and the nested operation text for `size(sk) IN (...)` (#2529). When
         // the condition grammar refuses the text in another way, the key
         // condition parser reports the error in its own words. A reserved word
