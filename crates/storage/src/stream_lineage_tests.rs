@@ -479,6 +479,51 @@ fn list_streams_orders_tables_descending_and_streams_newest_first() {
     }
 }
 
+/// A start label that is not 23 UTF-16 code units long is `Invalid StreamArn`,
+/// before the `TableName` check, unless it names a stream of the caller, as
+/// the 19-character label of a stream enabled up to v0.1.13 does. U+1F600
+/// counts as two units and U+00E9 as one, whatever their length in bytes.
+#[test]
+fn a_start_label_of_another_length_is_refused_unless_it_names_a_stream() {
+    let legacy = &OLD[..19];
+    let shards: Vec<ShardRow> = (0..4)
+        .map(|i| row(format!("shardId-{TID}-{i:016}"), None))
+        .collect();
+    let tables = vec![table(
+        Some(legacy),
+        Some(spec(true, Some(StreamViewType::KeysOnly))),
+    )];
+    let other_19 = &NEW[..19];
+    let fraction_4 = format!("{OLD}0");
+    // (TableName, start table, start label, served)
+    let rows = [
+        (None, "t482", legacy, true),
+        (Some("t482"), "t482", legacy, true),
+        (None, "t482", other_19, false),
+        (None, "t999", legacy, false),
+        (None, "t482", "x", false),
+        (Some("t999"), "t482", "x", false),
+        (None, "t482", fraction_4.as_str(), false),
+        (None, "t482", "2026-01-0xT00:00:00.000", true),
+        (None, "t482", "2026-01-01T00:00:00.00\u{e9}", true),
+        (None, "t482", "2026-01-01T00:00:00.0\u{e9}", false),
+        (None, "t482", "2026-01-01T00:00:00.00\u{1f600}", false),
+        (None, "t482", "2026-01-01T00:00:00.0\u{1f600}", true),
+    ];
+    let arn = |t: &str, l: &str| format!("{t}/{l}");
+    for (name, start_table, start_label, served) in rows {
+        let start = Some((start_table.to_owned(), start_label.to_owned()));
+        let what = format!("{name:?} {start_table} {start_label}");
+        match list_streams(&tables, &shards, name, 100, start, arn) {
+            Ok((page, _)) if served => assert!(page.is_empty(), "{what}"),
+            Err(StorageError::Validation(m)) if !served => {
+                assert_eq!(m, "Invalid StreamArn", "{what}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_disabled_create_table_specification_is_not_stored() {
     let make = |spec: Option<StreamSpecification>| extenddb_core::types::CreateTableInput {

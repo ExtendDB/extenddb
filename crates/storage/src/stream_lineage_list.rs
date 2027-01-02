@@ -8,6 +8,9 @@ use extenddb_core::types::StreamSummary;
 use super::{ShardRow, TableStreamRow, invalid_exclusive_start_stream_arn, table_streams};
 use crate::error::StorageError;
 
+/// The length in UTF-16 code units of a stream label, `YYYY-MM-DDThh:mm:ss.sss`.
+const LABEL_LEN: usize = 23;
+
 /// Build a `ListStreams` page from the account's tables and their shards.
 ///
 /// Every stream of every table is listed, disabled ones included, in the
@@ -20,6 +23,8 @@ use crate::error::StorageError;
 ///
 /// # Errors
 ///
+/// `Validation` with `Invalid StreamArn` when the label of `exclusive_start`
+/// is not 23 UTF-16 code units long and names no stream of these tables, and
 /// `Validation` when `exclusive_start` names a table other than `table_name`.
 pub fn list_streams(
     tables: &[TableStreamRow],
@@ -29,6 +34,22 @@ pub fn list_streams(
     exclusive_start: Option<(String, String)>,
     arn: impl Fn(&str, &str) -> String,
 ) -> Result<(Vec<StreamSummary>, Option<String>), StorageError> {
+    // The service refuses a start label that is not 23 UTF-16 code units long
+    // (measured 2027-01-02). A stream enabled up to v0.1.13 keeps a 19-character
+    // label and a page can end on it, so a label of a stream of the caller passes.
+    if let Some((start_table, start_label)) = &exclusive_start
+        && start_label.encode_utf16().count() != LABEL_LEN
+        && !tables.iter().any(|t| {
+            t.table_name == *start_table
+                && table_streams(t, shards)
+                    .iter()
+                    .any(|s| s.label == *start_label)
+        })
+    {
+        return Err(StorageError::Validation(
+            extenddb_core::error::INVALID_STREAM_ARN.to_owned(),
+        ));
+    }
     if let (Some(name), Some((start_table, start_label))) = (table_name, &exclusive_start)
         && start_table != name
     {
