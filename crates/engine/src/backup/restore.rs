@@ -331,8 +331,9 @@ where
                  {account_id}): a registration of this request is in flight; this request waits \
                  for its answer"
             );
-            let desc =
+            let mut desc =
                 await_registration(in_flight, &arn_text, target_table_name, account_id).await?;
+            index_overrides.answer_on_demand(&mut desc);
             let response = restore_response(desc, &source)?;
             return Ok((target_table_name.to_owned(), response));
         }
@@ -351,7 +352,7 @@ where
     };
     let (reply, answer) = oneshot::channel();
     runtime.spawn_job(start(Arc::clone(storage), env, permit, parts, reply));
-    let desc = match tokio::time::timeout(RESTORE_REGISTRATION_TIMEOUT, answer).await {
+    let mut desc = match tokio::time::timeout(RESTORE_REGISTRATION_TIMEOUT, answer).await {
         Ok(Ok(answer)) => answer?,
         Ok(Err(_)) => {
             tracing::error!(
@@ -374,6 +375,7 @@ where
             ));
         }
     };
+    index_overrides.answer_on_demand(&mut desc);
     let response = restore_response(desc, &source)?;
     Ok((target_table_name.to_owned(), response))
 }

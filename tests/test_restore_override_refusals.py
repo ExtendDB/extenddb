@@ -11,7 +11,9 @@ request holds two conflicts, the answer gives the order: an on-demand maximum
 is refused ahead of the provisioned throughput beside it, and ahead of a
 missing index throughput unless BillingModeOverride is PROVISIONED. A refused
 restore creates no table. An on-demand maximum that sets no member is
-accepted on a PROVISIONED backup restored without BillingModeOverride.
+accepted on a PROVISIONED backup restored without BillingModeOverride. On an
+on-demand backup with a maximum, the override is merged member by member with
+the backup's maximum.
 
 Requests are signed by hand, so that a throughput below 1 reaches the server
 and every SDK version sends the on-demand members.
@@ -177,6 +179,22 @@ ACCEPTED = [
         {**GSI1, "ProvisionedThroughput": _pt(1, 1), "OnDemandThroughput": {}}]},
 ]
 
+# Accepted on the on-demand backup with maxima (measured on 13 and 14 Nov 2026,
+# the first row again on 2 Jan 2027): the override is merged member by member
+# with the backup's maximum. (overrides, the table's OnDemandThroughput in the
+# restore answer, and once the table is ACTIVE.) DynamoDB merges the index entry
+# with the index's maximum in the same way; ExtendDB keeps no per-index
+# maximum (#716), so the index is not checked.
+CEILINGS = TABLES["ceilings"]["OnDemandThroughput"]
+MERGED = [
+    ({**READ_10, "GlobalSecondaryIndexOverride": [
+        {**GSI1, "OnDemandThroughput": {"MaxWriteRequestUnits": 9}}]},
+     READ_10["OnDemandThroughputOverride"], {**CEILINGS, "MaxReadRequestUnits": 10}),
+    ({"OnDemandThroughputOverride": {},
+      "GlobalSecondaryIndexOverride": [{**GSI1, "OnDemandThroughput": {}}]},
+     CEILINGS, CEILINGS),
+]
+
 
 @pytest.fixture(scope="module")
 def backups(dynamodb_client):
@@ -236,5 +254,26 @@ def test_an_on_demand_maximum_that_sets_no_member_restores_provisioned(
             throughput = described["ProvisionedThroughput"]
             assert {k: throughput[k] for k in _pt(1, 1)} == _pt(1, 1), described
         assert "OnDemandThroughput" not in table, table
+    finally:
+        _cleanup(dynamodb_client, None, target)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "answered", "restored"), MERGED, ids=["one-member", "empty"]
+)
+def test_an_on_demand_maximum_is_merged_with_the_backups(
+    dynamodb_client, backups, overrides, answered, restored
+):
+    target = f"restore-merged-{uuid.uuid4().hex[:10]}"
+    try:
+        resp = _signed(
+            "RestoreTableFromBackup",
+            {"TargetTableName": target, "BackupArn": backups["ceilings"], **overrides},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["TableDescription"]["OnDemandThroughput"] == answered, resp.text
+        wait_for_active(dynamodb_client, target, timeout=RESTORE_TIMEOUT_S)
+        table = _signed("DescribeTable", {"TableName": target}).json()["Table"]
+        assert table["OnDemandThroughput"] == restored, table
     finally:
         _cleanup(dynamodb_client, None, target)

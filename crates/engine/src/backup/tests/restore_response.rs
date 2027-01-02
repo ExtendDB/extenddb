@@ -183,6 +183,51 @@ async fn a_store_backed_restore_reports_the_targets_mode() {
     }
 }
 
+/// The table's `OnDemandThroughput` in the answer of an on-demand restore of
+/// a backup with the maximum 7 and 8, on the legacy path and on the
+/// store-backed path: the members the override names, or the backup's pair
+/// when it names none (measured on DynamoDB on 13 and 14 Nov 2026 and on
+/// 2 Jan 2027).
+#[tokio::test]
+async fn the_answer_lists_the_on_demand_members_the_override_names() {
+    let seven_eight = OnDemandThroughput {
+        max_read_request_units: Some(7),
+        max_write_request_units: Some(8),
+    };
+    for (given, listed) in [
+        (
+            json!({ "MaxReadRequestUnits": 10 }),
+            json!({ "MaxReadRequestUnits": 10 }),
+        ),
+        (
+            json!({}),
+            json!({ "MaxReadRequestUnits": 7, "MaxWriteRequestUnits": 8 }),
+        ),
+    ] {
+        let body = restore_body(json!({ "OnDemandThroughputOverride": given }));
+        let mut def = definition("PAY_PER_REQUEST");
+        def.on_demand_throughput = Some(seven_eight.clone());
+        let fake = Fake::with_source(source(Some(def)));
+        let legacy = restore(&fake, body.clone()).await.unwrap();
+
+        let mut table = on_demand_source_table();
+        table.on_demand_throughput = Some(seven_eight.clone());
+        let mem = Arc::new(MemStore::default());
+        let fake = Arc::new(Fake::default());
+        seed_manifest_backup(&fake, &mem, &arn(ACCOUNT), table, &[songs(2)], true);
+        let runtime = job_runtime(&mem);
+        let stored = restore_on(&fake, &runtime, &body).await.unwrap();
+        wait_for_jobs(&runtime).await;
+
+        for (path, out) in [("legacy", legacy), ("store", stored)] {
+            assert_eq!(
+                out["TableDescription"]["OnDemandThroughput"], listed,
+                "{path} {given}"
+            );
+        }
+    }
+}
+
 /// A retry that meets a registration in flight with another override is
 /// answered with the mode of the target the registration creates, not the
 /// mode its own override names.
