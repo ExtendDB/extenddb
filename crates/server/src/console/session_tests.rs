@@ -379,3 +379,31 @@ async fn unknown_token_is_invalid() {
     let catalog = FakeCatalog::default();
     assert!(is_invalid(&store, &catalog, "no-such-token").await);
 }
+
+/// `peek` gives the answer of `validate` but leaves the last-active time,
+/// so a check that is not followed by the request's work keeps a session
+/// idle.
+#[tokio::test]
+async fn a_peek_answers_as_validate_and_is_not_activity() {
+    let store = SessionStore::new();
+    let catalog = FakeCatalog::default();
+    let alice = admin_session(&store, &catalog, "alice", "hash-alice").await;
+    let then = backdate(&store, &alice, Duration::from_secs(30)).await;
+
+    assert!(matches!(
+        store.peek(&alice, &catalog).await,
+        SessionCheck::Valid { .. }
+    ));
+    assert_eq!(last_active(&store, &alice).await, then);
+    assert!(matches!(
+        store.peek("no-such-token", &catalog).await,
+        SessionCheck::Invalid
+    ));
+
+    catalog.set_admin("alice", "hash-alice-2");
+    assert!(matches!(
+        store.peek(&alice, &catalog).await,
+        SessionCheck::Invalid
+    ));
+    assert!(!store.sessions.lock().await.contains_key(&alice));
+}

@@ -178,12 +178,38 @@ impl SessionStore {
     /// cannot be read do not keep an idle session alive. The store lock is
     /// not held during the read.
     pub async fn validate(&self, token: &str, catalog: &dyn PasswordHashStore) -> SessionCheck {
+        self.check(token, catalog, true).await
+    }
+
+    /// [`validate`](Self::validate), except that a session that passes keeps
+    /// its last-active time. The console runs this check before it reads a
+    /// form, and [`validate`](Self::validate) once the form is read, so a
+    /// request whose form fails does not refresh the session.
+    ///
+    /// As with [`validate`](Self::validate), the check removes a session that
+    /// has been idle too long or outlived its lifetime, and a session whose
+    /// password hash has changed. A console form request with a session so
+    /// reads the principal's password hash twice, once here and once in
+    /// [`validate`](Self::validate); a request whose form fails reads it
+    /// once, where reading the form first made no read for it.
+    pub async fn peek(&self, token: &str, catalog: &dyn PasswordHashStore) -> SessionCheck {
+        self.check(token, catalog, false).await
+    }
+
+    async fn check(
+        &self,
+        token: &str,
+        catalog: &dyn PasswordHashStore,
+        touch: bool,
+    ) -> SessionCheck {
         let Some((identity, csrf_token, stamp)) = self.lookup(token).await else {
             return SessionCheck::Invalid;
         };
         match current_password_hash(catalog, &identity).await {
             Ok(Some(hash)) if CredentialStamp::of(&hash) == stamp => {
-                self.touch(token).await;
+                if touch {
+                    self.touch(token).await;
+                }
                 SessionCheck::Valid {
                     identity,
                     csrf_token,
