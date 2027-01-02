@@ -321,6 +321,14 @@ pub async fn handle_scan(
         None => None,
     };
 
+    // A map or list value over the item size limit follows the table and index
+    // lookups and the Select checks, and comes ahead of the ConsistentRead
+    // check (measured 2026-12-25).
+    extenddb_core::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        &ctx.limits,
+    )?;
+
     // ConsistentRead is not supported on GSI scans (tenet 1: fidelity).
     if input.consistent_read == Some(true)
         && let Some(ref idx) = index_info

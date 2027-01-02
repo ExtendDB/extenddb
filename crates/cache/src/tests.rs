@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
-use crate::swr::{Loader, SwrCache, SwrCacheConfig};
+use crate::swr::{Loader, SwrCache, SwrCacheConfig, SwrMetricsSnapshot};
 
 /// Wraps a `Fn` so we can build an `Arc<dyn Fn>` loader inline. The closure
 /// signature `(K) -> impl Future` is wrapped in `boxed()` to satisfy the
@@ -91,6 +91,35 @@ fn fast_config() -> SwrCacheConfig {
     }
 }
 
+/// `fast_config` with a hard TTL far past any test's run, so an entry past
+/// `soft_ttl` stays a stale hit. A refresh that a busy runner runs late then
+/// still finds the entry that it replaces, and does not drop its result.
+fn long_ttl_config() -> SwrCacheConfig {
+    SwrCacheConfig {
+        ttl: Duration::from_mins(1),
+        ..fast_config()
+    }
+}
+
+/// Waits until a spawned refresh has ended, counted as a success, a drop or
+/// a failure, and returns the metrics at that point. A busy runner can run
+/// the refresh task later than any fixed sleep. Fails the test if the
+/// refresh has not ended within 5s.
+async fn wait_for_refresh(cache: &SwrCache<String, String, &'static str>) -> SwrMetricsSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = cache.metrics().snapshot();
+        if m.refresh_success + m.refresh_dropped_epoch + m.refresh_failure >= 1 {
+            return m;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh did not end within 5s; got {m:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn second_call_returns_cached_value_without_loading() {
     let (loader, calls) = CountingLoader::new();
@@ -130,13 +159,13 @@ async fn entry_expires_at_hard_ttl() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_hit_serves_cached_and_spawns_refresh() {
     let (loader, calls) = CountingLoader::new();
-    let cache = SwrCache::new(loader.into_loader(), fast_config());
+    let cache = SwrCache::new(loader.into_loader(), long_ttl_config());
 
     // First load: miss + insert. n=1.
     let v1 = cache.get("k".into()).await.unwrap().unwrap();
     assert!(v1.contains("n=1"), "first value: {v1}");
 
-    // Wait past soft_ttl (50ms) but well before hard_ttl (200ms).
+    // Wait past soft_ttl (50ms).
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Stale hit: should return cached n=1 immediately and spawn a refresh.
@@ -146,11 +175,9 @@ async fn stale_hit_serves_cached_and_spawns_refresh() {
         "stale hit must return cached n=1, got {v2}"
     );
 
-    // The refresh task is spawned but hasn't yielded yet. Yield so it runs,
-    // and give moka's `insert` time to apply. We use a short sleep that's
-    // well below soft_ttl (50ms) so the next read is within the fresh
-    // window of the refreshed entry.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Wait until the refresh task has ended. The read below comes at once,
+    // within soft_ttl (50ms) of the refreshed entry's load.
+    wait_for_refresh(&cache).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
@@ -172,8 +199,32 @@ async fn stale_hit_serves_cached_and_spawns_refresh() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_stale_hits_spawn_only_one_refresh() {
-    let (loader, calls) = CountingLoader::with_delay(Duration::from_millis(50));
-    let cache = SwrCache::new(loader.into_loader(), fast_config());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls_for_loader = calls.clone();
+    let release_for_loader = release.clone();
+    let loader: Loader<String, String, &'static str> = make_loader(move |_k: String| {
+        let calls = calls_for_loader.clone();
+        let release = release_for_loader.clone();
+        async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            // Call 2 is the refresh. The test releases it after all 16 stale
+            // hits have returned, so each of them finds it in flight. If a
+            // stale hit waits for this call, the release never comes: after
+            // 5 s the assert ends the refresh with no count, and
+            // wait_for_refresh fails the test.
+            if n == 2 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(5), release.notified())
+                        .await
+                        .is_ok(),
+                    "a stale hit waited for the refresh"
+                );
+            }
+            Ok::<_, &'static str>(Some(format!("n={n}")))
+        }
+    });
+    let cache = SwrCache::new(loader, long_ttl_config());
 
     // Prime the cache.
     cache.get("k".into()).await.unwrap();
@@ -194,15 +245,15 @@ async fn concurrent_stale_hits_spawn_only_one_refresh() {
         let _ = h.await;
     }
 
-    // Give the refresh task time to complete.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Release the refresh and wait until it has ended.
+    release.notify_one();
+    let m = wait_for_refresh(&cache).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
         "16 concurrent stale-hits must trigger exactly one refresh"
     );
 
-    let m = cache.metrics().snapshot();
     assert_eq!(m.refresh_success, 1, "exactly one refresh succeeded");
     assert!(
         m.refresh_skipped_inflight >= 14,
@@ -335,7 +386,9 @@ async fn refresh_failure_does_not_evict_stale_entry() {
             }
         }
     });
-    let cache = SwrCache::new(loader, fast_config());
+    // A hard miss on the last read would load an error, so the hard TTL
+    // must outlast the test however late the refresh ends.
+    let cache = SwrCache::new(loader, long_ttl_config());
 
     let v1 = cache.get("k".into()).await.unwrap().unwrap();
     assert_eq!(v1, "v1");
@@ -347,16 +400,13 @@ async fn refresh_failure_does_not_evict_stale_entry() {
     let v2 = cache.get("k".into()).await.unwrap().unwrap();
     assert_eq!(v2, "v1", "stale-but-usable value still served");
 
-    // Give the refresh task time to complete.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let m = cache.metrics().snapshot();
+    // Wait until the refresh task has ended.
+    let m = wait_for_refresh(&cache).await;
     assert_eq!(m.refresh_failure, 1);
     assert_eq!(m.refresh_success, 0);
 
     // Another call before hard TTL still serves the stale value (the failed
-    // refresh did not evict it). However, since the refresh_in_flight flag was
-    // cleared, the next stale-hit will spawn another refresh attempt.
+    // refresh did not evict it).
     let v3 = cache.get("k".into()).await.unwrap().unwrap();
     assert_eq!(v3, "v1");
 }
@@ -528,9 +578,8 @@ async fn refresh_dropped_when_invalidate_races() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     cache.invalidate(&"k".to_owned()).await;
 
-    // Wait for the refresh to complete. Its result must be discarded.
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let m = cache.metrics().snapshot();
+    // Wait until the refresh has ended. Its result must be discarded.
+    let m = wait_for_refresh(&cache).await;
     assert_eq!(
         m.refresh_dropped_epoch, 1,
         "refresh that raced invalidate must drop its result"
@@ -575,7 +624,8 @@ async fn refresh_dropped_when_hard_miss_races() {
     //   t=250  Entry-A past hard_ttl → hard miss loads n=3 (Entry-B)
     //   t=380  refresh #2 finishes; identity guard sees the slot now holds
     //          Entry-B (Arc::ptr_eq != entry_for_clear) → drop the result
-    //   t=400  read v4: Entry-B still fresh, returns "n=3"
+    //   t=380+ the test sees the refresh counted, then reads v4: Entry-B is
+    //          past soft_ttl but within hard_ttl, a stale hit → "n=3"
     let cfg = SwrCacheConfig {
         ttl: Duration::from_millis(200),
         soft_ttl: Duration::from_millis(50),
@@ -615,14 +665,13 @@ async fn refresh_dropped_when_hard_miss_races() {
     let v3 = cache.get("k".into()).await.unwrap().unwrap();
     assert_eq!(v3, "n=3", "hard-miss path loads fresh value");
 
-    // 4–5. Wait for the slow refresh (n=2) to finish. Its result must be
-    // discarded by the identity guard, NOT inserted on top of n=3.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // 4 and 5. Wait for the slow refresh (n=2) to end. A busy runner can run it
+    // well past its 300ms sleep.
+    let m = wait_for_refresh(&cache).await;
 
-    // 6. Check metrics immediately after the slow refresh finishes, before any
-    // subsequent read. The slow refresh (n=2) must have been dropped by the
-    // identity guard, not written back.
-    let m = cache.metrics().snapshot();
+    // 6. The slow refresh (n=2) must have been dropped by the identity guard,
+    // not written back. The snapshot comes before the read of step 7, which
+    // starts a refresh of its own.
     assert_eq!(
         m.refresh_success, 0,
         "the slow refresh must NOT have written back; got {m:?}"
@@ -632,9 +681,10 @@ async fn refresh_dropped_when_hard_miss_races() {
         "the slow refresh must be counted as dropped; got {m:?}"
     );
 
-    // 7. Subsequent reads still see n=3. The post-hard-miss entry is ~150ms
-    // old now (well within the 200ms hard TTL). If the refresh had clobbered,
-    // we'd see n=2 here.
+    // 7. Subsequent reads still see n=3. The post-hard-miss entry is ~130ms
+    // old now: past soft_ttl, so this read is a stale hit, and within the
+    // 200ms hard TTL. If the refresh had clobbered, we'd see n=2 here; if it
+    // had evicted the entry, this read would load n=4.
     let v4 = cache.get("k".into()).await.unwrap().unwrap();
     assert_eq!(
         v4, "n=3",
@@ -668,13 +718,7 @@ async fn panicking_refresh_does_not_leak_inflight_flag() {
     // A hard TTL far past the test's run, so the entry stays stale and is
     // never hard-missed: a hard miss would reload through the miss path and
     // hide a leaked flag.
-    let cache = SwrCache::new(
-        loader,
-        SwrCacheConfig {
-            ttl: Duration::from_mins(1),
-            ..fast_config()
-        },
-    );
+    let cache = SwrCache::new(loader, long_ttl_config());
     // Bounds the waits below. A slow or busy runner may take far longer
     // than the soft TTL to schedule the spawned refresh, so the test waits
     // for each step instead of sleeping a fixed time.

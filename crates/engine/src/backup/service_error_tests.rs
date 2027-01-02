@@ -3,7 +3,10 @@
 //! The create-backup and restore mappings name a few table-state variants and
 //! delegate the rest to `backup_requests::storage_err_to_dynamo`, so a
 //! backend-classified error reaches the client through them as it does through
-//! that mapping (`service_error_log_tests`).
+//! that mapping (`service_error_log_tests`). The shared rows hold no
+//! `ResourceNotFoundException`, which the create-backup mapping changes to
+//! `TableNotFoundException`, its answer for a missing table
+//! (`create_backup_on_a_missing_or_creating_table_is_table_not_found`).
 
 use extenddb_storage::error::StorageError;
 

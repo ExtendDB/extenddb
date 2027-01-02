@@ -132,8 +132,9 @@ pub(crate) fn record_error_metrics(
     }
 }
 
-/// Record a request refused before dispatch, in the point-in-time recovery
-/// check or the authorization step: its error as [`record_error_metrics`]
+/// Record a request refused before dispatch, in the `UpdateContinuousBackups`
+/// member type check, the point-in-time recovery check or the authorization
+/// step: its error as [`record_error_metrics`]
 /// records it, with no table name, and its request count. A storage fault of
 /// the authorization step's key info lookup counts in `SystemErrors`, and a
 /// refusal in `UserErrors`.

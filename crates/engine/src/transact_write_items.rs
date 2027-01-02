@@ -28,7 +28,7 @@ use extenddb_core::types::{
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, validate_attribute_name_sizes,
-    validate_expression_attribute_name_sizes, validate_item_nesting_depth, validate_item_size,
+    validate_expression_attribute_name_sizes, validate_item_nesting_depth,
 };
 
 /// Handle a `TransactWriteItems` request.
@@ -127,13 +127,14 @@ pub(crate) async fn handle_compared_transact_write_items(
     //      Put's item nesting, the nesting of the item's
     //      ExpressionAttributeValues (with the same exception), expression
     //      grammar, the semantic walk, the operator count of each condition,
-    //      the UpdateExpression, unused names and values, the size of the
-    //      condition with its names and values, then for a Put the item size
-    //      (top-level ValidationException),
+    //      the UpdateExpression, unused names and values, and the size of the
+    //      condition with its names and values (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
-    //   3. the 4 MB request total (top-level ValidationException),
-    //   4. the key pass, per item in order: a key that does not fit the
-    //      schema, a key attribute named in an Update or a path into a key
+    //   3. the 4 MB request total, leaving out a Put item over the item size
+    //      limit (top-level ValidationException),
+    //   4. the key pass, per item in order: a map or list value over the item
+    //      size and a Put's item size (top-level ValidationException), a key
+    //      that does not fit the schema, a key attribute named in an Update or a path into a key
     //      attribute (TransactionCanceledException with a ValidationError
     //      reason on the first offending item and None on every other;
     //      conditions are not evaluated when any item fails here), with an
@@ -167,9 +168,19 @@ pub(crate) async fn handle_compared_transact_write_items(
     // The 4 MB request total comes after every table is looked up and before
     // the key schema and duplicate checks (measured: eleven 390 KB items plus
     // a mistyped key, a duplicate, or a false condition all report the size).
+    // A Put item over the item size limit is not counted: the key pass
+    // refuses it (measured 2026-12-31: ten 400,000 byte Puts and one Put over
+    // the limit answer the item size, in either order; eleven 390,000 byte
+    // Puts and one Put over the limit answer the total, and the size it
+    // names leaves the oversize Put out).
     let total_size: usize = prepared
         .iter()
-        .map(super::transact_write_helpers::PreparedOp::item_size)
+        .map(|op| (op, op.item_size()))
+        .filter(|&(op, size)| {
+            !matches!(op, super::transact_write_helpers::PreparedOp::Put { .. })
+                || size <= ctx.limits.max_item_size_bytes
+        })
+        .map(|(_, size)| size)
         .sum();
     if total_size > 4 * 1024 * 1024 {
         return Err(DynamoDbError::ValidationException(
@@ -688,9 +699,9 @@ fn parse_write_expressions(
     // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
     // in the condition also beat an UpdateExpression path of 33 elements and
     // an overlap (measured 2026-11-12, each request twice). The unused names
-    // and values come next. Then, for a Put, comes the item's size. Measured:
-    // an oversize Put with an unused value reports the value. An oversize item
-    // reports its size ahead of the next item's defects. An empty
+    // and values come next. The item's size of a Put is checked in the key
+    // pass (see `key_pass_failure`), after every item is parsed and every
+    // table is known (measured 2026-12-25). An empty
     // ConditionExpression is refused by the condition parse (see
     // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
@@ -742,9 +753,6 @@ fn parse_write_expressions(
             &HashSet::new(),
             &HashSet::new(),
         )?;
-    }
-    if let Some(put) = &twi.put {
-        validate_item_size(&put.item, limits.max_item_size_bytes)?;
     }
     Ok(ParsedExpressions {
         maps,

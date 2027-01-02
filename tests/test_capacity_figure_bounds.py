@@ -54,19 +54,20 @@ def index_name(action: str, name: str, constraint: str) -> str:
 SHORT = "have length greater than or equal to 3"
 
 
-def index(write) -> dict:
-    """An index created beside the table, at 5 read units and `write`."""
+def index(*writes, read=5) -> dict:
+    """Indexes `by-label`, `by-1`, ... created beside the table, at `read`
+    read units and each of `writes`."""
     return {
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
             {"AttributeName": "label", "AttributeType": "S"},
         ],
         "GlobalSecondaryIndexes": [{
-            "IndexName": "by-label",
+            "IndexName": "by-label" if n == 0 else f"by-{n}",
             "KeySchema": [{"AttributeName": "label", "KeyType": "HASH"}],
             "Projection": {"ProjectionType": "ALL"},
-            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": write},
-        }],
+            "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write},
+        } for n, write in enumerate(writes)],
     }
 
 
@@ -96,14 +97,41 @@ PER_TABLE = re.escape(
     "maximum for the account in {region}. Per table maximum: {write_max}. "
     + GUIDE
 )
-ACCOUNT = (
+
+
+def account(requested: int) -> str:
+    return (
+        re.escape(
+            "This request would have caused the WriteCapacityUnits limit to be "
+            "exceeded for the account in {region}. Current WriteCapacityUnits "
+            "reserved by the account: "
+        )
+        + r"\d+"
+        + re.escape(f". Limit: {{account_write_max}}. Requested: {requested}. " + GUIDE)
+    )
+
+
+ACCOUNT = account(1000000000006)
+
+
+# Any index over the maximum; the service names any one of them.
+PER_INDEX = (
+    re.escape("The requested WriteCapacityUnits for index ")
+    + r"by-[a-z0-9]+"
+    + re.escape(
+        f", {MAX}, is above the per index maximum for the account in {{region}}. "
+        "Per table maximum: {write_max}. " + GUIDE
+    )
+)
+# The figure the service names here is #2948.
+ACCOUNT_READ = (
     re.escape(
-        "This request would have caused the WriteCapacityUnits limit to be "
-        "exceeded for the account in {region}. Current WriteCapacityUnits "
+        "This request would have caused the ReadCapacityUnits limit to be "
+        "exceeded for the account in {region}. Current ReadCapacityUnits "
         "reserved by the account: "
     )
-    + r"\d+"
-    + re.escape(". Limit: {account_write_max}. Requested: 1000000000006. " + GUIDE)
+    + r"\d+\. Limit: \d+\. Requested: \d+\. "
+    + re.escape(GUIDE)
 )
 
 # (operation, table read, table write, members, error, text pattern). The
@@ -145,6 +173,14 @@ ROWS = [
      minimum(0, "globalSecondaryIndexes.1.member.provisionedThroughput")),
     ("CreateTable", 5, 10**12 + 1, TWO_HASH_KEYS, INVALID, bounds(10**12 + 1)),
     ("UpdateTable", MAX + 1, 0, None, INVALID, minimum(0)),
+    # Measured on 2026-12-25: the sum of the account's units, the table's and
+    # the indexes' wraps past MAX, so the account sentence names the wrapped
+    # sum, or the account check passes and the per-index check answers.
+    ("CreateTable", 5, 5, index(MAX), LIMIT, PER_INDEX),
+    ("CreateTable", 5, 5, index(MAX, MAX, MAX), LIMIT, PER_INDEX),
+    ("CreateTable", 5, 5, index(MAX, MAX, 80000), LIMIT, account(80003)),
+    # Measured on 2026-12-29 and 2026-12-31: read units do not wrap.
+    ("CreateTable", 5, 5, index(5, 5, 5, read=3200000000000000000), LIMIT, ACCOUNT_READ),
 ]
 
 
@@ -234,3 +270,113 @@ def test_capacity_figure(
         assert table["TableStatus"] == "ACTIVE"
         throughput = table["ProvisionedThroughput"]
         assert (throughput["ReadCapacityUnits"], throughput["WriteCapacityUnits"]) == (5, 7)
+
+
+def zero(unit: str = "write") -> str:
+    """DynamoDB's text for the minimum of 1, for a figure it read as 0."""
+    return re.escape(
+        f"1 validation error detected: Value '0' at "
+        f"'provisionedThroughput.{unit}CapacityUnits' failed to satisfy "
+        "constraint: Member must have value greater than or equal to 1"
+    )
+
+
+Z400 = "1" + "0" * 400
+
+
+def long_token(sign: str, zeros: int, length: int) -> str:
+    """A token of `length` characters with integer part 0 and `zeros` zeros
+    at the start of its fraction."""
+    head = f"{sign}0.{'0' * zeros}1"
+    return head + "0" * (length - len(head) - 4) + "e400"
+
+
+def long_int(head: str, length: int) -> str:
+    """A token of `length` characters, `head` padded with zeros, with the
+    exponent 2147483647."""
+    return head + "0" * (length - len(head) - 11) + "e2147483647"
+
+
+# (read token, write token, error, text pattern) for UpdateTable on a table
+# that does not exist, written as raw JSON because json.dumps cannot write a
+# number past the float range. Measured in us-east-1 on 2026-12-25 and
+# 2026-12-28, each request twice: past the float range the service reads the
+# largest figure of the token's sign, or 0 once the value's exponent reaches
+# 2147483647, and refuses a written exponent past 2147483647. Measured on
+# 2026-12-29: a token over 100 characters with integer part 0 and 23 zeros or
+# more at the start of its fraction reads as 0. Measured on 2026-12-30: a
+# token over 100 characters, counted as sent, with a nonzero integer part
+# reads 0 from 2147483648.
+RAW_ROWS = [
+    ("5", "1e400", INVALID, bounds(MAX)),
+    ("5", "1E400", INVALID, bounds(MAX)),
+    ("5", Z400, INVALID, bounds(MAX)),
+    ("5", Z400 + ".5", INVALID, bounds(MAX)),
+    ("5", "1.7976931348623158e308", INVALID, bounds(MAX)),
+    ("5", "0.1e2147483647", INVALID, bounds(MAX)),
+    ("5", "-1e400", INVALID, minimum(-MAX - 1)),
+    ("5", "-" + Z400, INVALID, minimum(-MAX - 1)),
+    ("5", "1e2147483647", INVALID, zero()),
+    ("5", "10e2147483646", INVALID, zero()),
+    ("10e2147483646", "5", INVALID, zero("read")),
+    ("1e400", "1e400", INVALID, bounds(MAX, "ReadCapacityUnits")),
+    ("5", long_token("", 23, 101), INVALID, zero()),
+    ("5", long_token("-", 23, 101), INVALID, zero()),
+    ("5", long_token("", 23, 100), INVALID, bounds(MAX)),
+    ("5", long_token("", 22, 101), INVALID, bounds(MAX)),
+    ("5", long_token("-", 23, 100), INVALID, minimum(-MAX - 1)),
+    # Leading zeros count toward the length.
+    ("5", long_token("-0", 23, 101), INVALID, zero()),
+    ("5", long_token("0", 23, 100), INVALID, bounds(MAX)),
+    # Over 100 characters a nonzero integer part reads 0 one exponent later.
+    ("5", long_int("1.", 101), INVALID, bounds(MAX)),
+    ("5", long_int("1.", 100), INVALID, zero()),
+    ("5", long_int("01.", 101), INVALID, bounds(MAX)),
+    # The service adds the message "Bad number format" (#2927).
+    ("5", "1e2147483648", "SerializationException", r"(Bad number format)?"),
+    ("5", "+1e400", "SerializationException", ""),
+]
+
+
+@pytest.mark.parametrize("read,write,error,text", RAW_ROWS)
+def test_capacity_figure_past_the_float_range(target, read, write, error, text):
+    post = target[0]
+    body = (
+        '{"TableName":"extenddb-test-missing-1564","ProvisionedThroughput":'
+        f'{{"ReadCapacityUnits":{read},"WriteCapacityUnits":{write}}}}}'
+    )
+    resp = post("UpdateTable", body.encode())
+    assert resp.status_code == 400, resp.text
+    answer = resp.json()
+    assert answer["__type"].endswith("#" + error), answer
+    message = answer.get("message", answer.get("Message", ""))
+    assert re.fullmatch(text, message), message
+
+
+# Bodies that repeat a member name beside a figure past the float range, as
+# (members after TableName). Measured in us-east-1 on 2026-12-29, each request
+# twice: the service refuses each with "Duplicate key found in payload" (#1844).
+PT = '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"WriteCapacityUnits":7}'
+REPEATS = [
+    '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"ReadCapacityUnits":6,"WriteCapacityUnits":7}',
+    '"ProvisionedThroughput":{"ReadCapacityUnits":6,"ReadCapacityUnits":1e400,"WriteCapacityUnits":7}',
+    '"ProvisionedThroughput":{"ReadCapacityUnits":1e400,"Read\\u0043apacityUnits":6,"WriteCapacityUnits":7}',
+    PT + "," + PT.replace("1e400", "6"),
+    PT + ',"StreamSpecification":{"StreamEnabled":false,"StreamEnabled":false}',
+]
+
+
+@pytest.mark.parametrize("members", REPEATS)
+def test_a_repeated_member_beside_a_figure_past_the_float_range_is_refused(
+    dynamodb_client, target, provisioned_table, members,
+):
+    post = target[0]
+    resp = post("UpdateTable", f'{{"TableName":"{provisioned_table}",{members}}}'.encode())
+    assert resp.status_code == 400, resp.text
+    answer = resp.json()
+    assert answer["__type"].endswith("#SerializationException"), answer
+    message = answer.get("message", answer.get("Message", ""))
+    assert re.fullmatch(r"(Duplicate key found in payload)?", message), message
+    table = dynamodb_client.describe_table(TableName=provisioned_table)["Table"]
+    throughput = table["ProvisionedThroughput"]
+    assert (throughput["ReadCapacityUnits"], throughput["WriteCapacityUnits"]) == (5, 7)

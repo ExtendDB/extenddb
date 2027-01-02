@@ -73,6 +73,31 @@ pub async fn migrate_catalog(
     .await
 }
 
+/// [`migrate_catalog`] of the test catalog that [`setup_engine`] and
+/// [`ensure_test_account`] share, one run at a time in this process. A run
+/// holds the catalog's migration lock until it ends, and another run waits
+/// at most 120 s for the lock. On a fresh node the first run applies every
+/// migration. On a slow node that run took longer than 120 s, and the tests
+/// that started beside it failed when their wait ran out (#3175). With the
+/// mutex, a test of this binary asks for the lock only after the run before
+/// it ends. The 120 s wait then applies only to a run of another process. A
+/// test waits for the mutex until every run that asked for it earlier ends.
+/// The runner bounds each run: each request has a timeout. A run that makes
+/// no progress for 30 s stops renewing its lease, and it stops when the
+/// lease ends.
+async fn migrate_test_catalog(
+    engine: &CassandraEngine,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
+    static RUNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serialized = RUNS.lock().await;
+    migrate_catalog(
+        engine.session_arc(),
+        &test_config().keyspace_prefix,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+}
+
 /// `migrate_account` of the account keyspace `keyspace` for a test's setup,
 /// through [`rerun_migration`].
 pub async fn migrate_account(
@@ -264,13 +289,9 @@ pub async fn ensure_test_account(
     }
     ensure_keyspace_rf(engine, catalog_keyspace).await?;
     // Always run the migrations: the runner applies only what is missing.
-    migrate_catalog(
-        engine.session_arc(),
-        "extenddb_ttl_test",
-        std::time::Duration::from_secs(120),
-    )
-    .await
-    .map_err(|e| format!("Failed to run catalog migrations: {e}"))?;
+    migrate_test_catalog(engine)
+        .await
+        .map_err(|e| format!("Failed to run catalog migrations: {e}"))?;
 
     if !engine.keyspace_exists(&account_keyspace).await? {
         engine.create_keyspace(&account_keyspace).await?;
@@ -821,13 +842,7 @@ pub async fn setup_engine() -> CassandraEngine {
         .await
         .unwrap();
     // Always run the migrations: the runner applies only what is missing.
-    migrate_catalog(
-        engine.session_arc(),
-        &config.keyspace_prefix,
-        std::time::Duration::from_secs(120),
-    )
-    .await
-    .unwrap();
+    migrate_test_catalog(&engine).await.unwrap();
 
     engine
 }

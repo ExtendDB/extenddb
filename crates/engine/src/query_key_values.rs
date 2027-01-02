@@ -288,7 +288,7 @@ pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
 
 /// Whether the service reads the string `text` as a boolean (see
 /// [`boolean_text`]).
-pub(crate) fn reads_as_boolean(text: &str) -> bool {
+pub fn reads_as_boolean(text: &str) -> bool {
     boolean_text(text).is_ok()
 }
 
@@ -585,6 +585,11 @@ fn set_fault<'a>(descriptor: &str, members: &[Value]) -> Option<Fault<'a>> {
         Err(DynamoDbError::ValidationException(msg)) => Some(Fault::Set(msg)),
         _ => None,
     }
+}
+
+/// Whether [`set_fault`] refuses a set of type `descriptor` with `members`.
+pub(crate) fn is_set_fault(descriptor: &str, members: &[Value]) -> bool {
+    set_fault(descriptor, members).is_some()
 }
 
 /// `text` against the number rules, with Unicode decimal digits folded for the

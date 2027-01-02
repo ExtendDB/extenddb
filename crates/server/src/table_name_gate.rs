@@ -25,6 +25,11 @@
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
+//!   TransactWriteItems lists the pattern clause first for each member, and
+//!   the faults of each member in request order, up to the first refused
+//!   table ARN (#1487). It skips an own-account ARN whose table segment has a
+//!   bad length, which the service lists as a third fault (measured
+//!   2026-11-18, 2026-12-28 and 2026-12-30).
 //!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
@@ -93,11 +98,13 @@
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
 //!   DescribeBackup or DeleteBackup `BackupArn` and a
-//!   DescribeContinuousBackups or UpdateContinuousBackups `TableName` that
-//!   is neither a string nor null: `SerializationException`, before every
-//!   check of a value (measured 2026-11-20 and 2026-11-21). On a restore
-//!   this answer comes before the checks of the target name and of the
-//!   overrides, and before the answer to a missing target. A member of
+//!   DescribeContinuousBackups `TableName` that is neither a string nor
+//!   null: `SerializationException`, before every check of a value
+//!   (measured 2026-11-20 and 2026-11-21). An UpdateContinuousBackups body
+//!   is checked before this gate, in written order and with the service's
+//!   text for each JSON type (`crate::continuous_backups_members`). On a
+//!   restore this answer comes before the checks of the target name and of
+//!   the overrides, and before the answer to a missing target. A member of
 //!   another JSON type written before it is answered first by the service,
 //!   which this check does not follow. The text is
 //!   `Start of structure or map found where not expected: ` and the
@@ -423,7 +430,11 @@ fn check_name(
         return Ok(());
     }
     let utf16 = UTF16_LENGTH.contains(&operation);
-    Err(bare_names_error(&[(name, location.to_owned())], utf16))
+    Err(bare_names_error(
+        &[(name, location.to_owned())],
+        utf16,
+        false,
+    ))
 }
 
 /// A member the service reads as a name (see the module docs): a value
@@ -445,12 +456,14 @@ fn check_name_member(value: Option<&Value>, location: &str) -> Result<(), Dynamo
 /// The service lists every failed constraint of a member in one message, the
 /// length clause before the pattern clause.
 fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
-    bare_names_error(&[(name, location.to_owned())], false)
+    bare_names_error(&[(name, location.to_owned())], false, false)
 }
 
 /// [`bare_name_error`] for several members, in the order given. A name inside
-/// the pattern contributes its length clause alone.
-fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
+/// the pattern contributes its length clause alone. With `pattern_first`, a
+/// name that fails both lists the pattern clause before the length clause, as
+/// TransactWriteItems does (measured 2026-11-18 and 2026-12-28).
+fn bare_names_error(names: &[(&str, String)], utf16: bool, pattern_first: bool) -> DynamoDbError {
     let pattern = pattern_clause();
     let mut faults: Vec<(&str, &str, &str)> = Vec::new();
     for (name, location) in names {
@@ -459,10 +472,14 @@ fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
         } else {
             length_clause(name, NAME_BOUNDS)
         };
+        let outside = name.is_empty() || !in_pattern(name);
+        if pattern_first && outside {
+            faults.push((name, location, &pattern));
+        }
         if let Some(clause) = length {
             faults.push((name, location, clause));
         }
-        if name.is_empty() || !in_pattern(name) {
+        if !pattern_first && outside {
             faults.push((name, location, &pattern));
         }
     }
@@ -594,7 +611,7 @@ fn check_transact_items(
                 }
                 if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
                     return Err(if outside {
-                        bare_names_error(&names, false)
+                        bare_names_error(&names, false, list_lengths)
                     } else {
                         e
                     });
@@ -611,7 +628,7 @@ fn check_transact_items(
         }
     }
     if outside {
-        return Err(bare_names_error(&names, false));
+        return Err(bare_names_error(&names, false, list_lengths));
     }
     Ok(())
 }
@@ -1770,6 +1787,110 @@ mod tests {
                 json!({ "TransactItems": [ { "Delete": { "TableName": "ok" } } ] })
             )
             .is_none()
+        );
+    }
+
+    /// A TransactWriteItems name that fails both constraints lists the pattern
+    /// clause first, in every action, and TransactWriteItems lists the faults
+    /// of all members in request order (measured 2026-11-18 and 2026-12-28,
+    /// with the members each action requires: without them the service
+    /// answers the null member constraints alone).
+    #[test]
+    fn transact_write_lists_the_pattern_clause_before_the_length_clause() {
+        const SHORT: &str = "Member must have length greater than or equal to 3";
+        const LONG: &str = "Member must have length less than or equal to 255";
+        let at = |v: &str, l: &str, c: &str| {
+            format!("Value '{v}' at '{l}' failed to satisfy constraint: {c}")
+        };
+        let key = json!({ "pk": { "S": "a" } });
+        let action = |sub: &str, name: &str| match sub {
+            "Put" => json!({ "Put": { "TableName": name, "Item": key } }),
+            "Delete" => json!({ "Delete": { "TableName": name, "Key": key } }),
+            "Update" => json!({ "Update": {
+                "TableName": name, "Key": key, "UpdateExpression": "SET v = :v" } }),
+            _ => json!({ "ConditionCheck": {
+                "TableName": name, "Key": key,
+                "ConditionExpression": "attribute_exists(pk)" } }),
+        };
+        let over = format!("{}\u{1F600}", "a".repeat(255));
+        let e256 = "\u{e9}".repeat(256);
+        for (sub, member) in [
+            ("Put", "put"),
+            ("Delete", "delete"),
+            ("Update", "update"),
+            ("ConditionCheck", "conditionCheck"),
+        ] {
+            let loc = format!("transactItems.1.member.{member}.tableName");
+            for (name, length) in [
+                ("a*", SHORT),
+                ("\u{1F600}", SHORT),
+                (over.as_str(), LONG),
+                (e256.as_str(), LONG),
+            ] {
+                let m = message(
+                    "TransactWriteItems",
+                    json!({ "TransactItems": [ action(sub, name) ] }),
+                )
+                .expect("refused");
+                assert_eq!(
+                    m,
+                    format!(
+                        "2 validation errors detected: {}; {}",
+                        at(name, &loc, PAT),
+                        at(name, &loc, length)
+                    ),
+                    "{sub} {name:?}"
+                );
+            }
+        }
+        // A name of a bad length alone before one that fails both.
+        let m = message(
+            "TransactWriteItems",
+            json!({ "TransactItems": [
+                action("Put", "ab"),
+                action("Delete", "a*"),
+                action("Put", "b*"),
+            ] }),
+        )
+        .expect("refused");
+        let loc = |i: u8, op: &str| format!("transactItems.{i}.member.{op}.tableName");
+        assert_eq!(
+            m,
+            format!(
+                "5 validation errors detected: {}; {}; {}; {}; {}",
+                at("ab", &loc(1, "put"), SHORT),
+                at("a*", &loc(2, "delete"), PAT),
+                at("a*", &loc(2, "delete"), SHORT),
+                at("b*", &loc(3, "put"), PAT),
+                at("b*", &loc(3, "put"), SHORT),
+            )
+        );
+        // A table ARN that the ARN rules refuse, after a name that fails both:
+        // the list ends there and keeps the pattern clause first. The service
+        // also lists the ARN's own fault, which this gate leaves out (#1487).
+        let arn = "arn:aws:dynamodb:us-east-1:12:table/abc";
+        let m = message(
+            "TransactWriteItems",
+            json!({ "TransactItems": [ action("Put", "a*"), action("Put", arn) ] }),
+        )
+        .expect("refused");
+        assert_eq!(
+            m,
+            format!(
+                "2 validation errors detected: {}; {}",
+                at("a*", &loc(1, "put"), PAT),
+                at("a*", &loc(1, "put"), SHORT),
+            )
+        );
+        // Every other operation keeps the length clause first.
+        let m = message("DescribeTable", json!({ "TableName": "a*" })).expect("refused");
+        assert_eq!(
+            m,
+            format!(
+                "2 validation errors detected: {}; {}",
+                at("a*", "tableName", SHORT),
+                at("a*", "tableName", PAT)
+            )
         );
     }
 

@@ -36,6 +36,7 @@
 //! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
 //! a valid name.
 
+use extenddb_core::validation::{IndexList, NullProjectionType, UNKNOWN_PROJECTION_TYPE_NULL};
 use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
@@ -195,7 +196,19 @@ pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), 
 ///
 /// `ValidationException` with the measured sentence (or the existing
 /// ExtendDB sentence where the service's was not measured).
+#[cfg(test)]
 pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    validate_gsi_updates_with(input, &[])
+}
+
+/// [`validate_gsi_updates`], where `null_projections` are the Creates whose
+/// `ProjectionType` the request sent as null or left out: each answers after
+/// its own key schema rules and before the next element's (measured
+/// 2026-12-25).
+pub(crate) fn validate_gsi_updates_with(
+    input: &UpdateTableInput,
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
     let Some(updates) = &input.global_secondary_index_updates else {
         return Ok(());
     };
@@ -245,7 +258,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     }
     let mut defined =
         crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
-    for update in updates {
+    for (position, update) in updates.iter().enumerate() {
         let actions = usize::from(update.create.is_some())
             + usize::from(update.update.is_some())
             + usize::from(update.delete.is_some());
@@ -275,6 +288,15 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
         }
         if let Some(create) = &update.create {
             crate::gsi_create_keys::validate_create_key_schema(create, &mut defined)?;
+            let at = NullProjectionType {
+                list: IndexList::Global,
+                position,
+            };
+            if null_projections.contains(&at) {
+                return Err(DynamoDbError::ValidationException(
+                    UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
+                ));
+            }
         }
     }
     Ok(())

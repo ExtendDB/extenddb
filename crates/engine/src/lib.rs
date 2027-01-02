@@ -152,7 +152,7 @@ use partiql::PartiqlExecutor;
 pub use batch_get_item::handle_batch_get_item;
 pub use batch_write_item::handle_batch_write_item;
 pub use create_table::handle_create_table;
-pub use create_table::storage_err_to_dynamo;
+pub use create_table::{is_missing_table, storage_err_to_dynamo};
 pub use delete_item::handle_delete_item;
 pub use delete_table::handle_delete_table;
 pub use describe_endpoints::handle_describe_endpoints;
@@ -175,7 +175,8 @@ pub use search_vectors_extended::{install_search_filter_settings, search_filter_
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
-    get_records_iterator_fault, list_streams_member_error, list_streams_start_arn_in_bounds,
+    check_get_records_member_types, get_records_iterator_fault, list_streams_member_error,
+    list_streams_start_arn_in_bounds,
 };
 pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
