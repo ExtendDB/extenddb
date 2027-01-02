@@ -93,7 +93,9 @@ mod tests {
             "created table missing from list_tables"
         );
 
-        // Test delete_table
+        // Test delete_table. DeleteTable refuses a table that is still
+        // CREATING, and these tests run no status poller.
+        crate::backup_engine::activate_tables(&engine).await;
         let delete_input = DeleteTableInput {
             table_name: table_name.to_string(),
         };
