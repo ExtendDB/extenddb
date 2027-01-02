@@ -354,6 +354,7 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
+        crate::lsi_index_actions::refuse_by_table_state(&input, &existing)?;
         // In this order: the WarmThroughput value rules; an index Update
         // without WarmThroughput that gets the PAY_PER_REQUEST sentence; an
         // index Update with WarmThroughput on an index the table does not
@@ -373,6 +374,7 @@ pub async fn handle_update_table(
         if touches_warm {
             crate::warm_throughput::validate_warm_throughput_updates(&input, &existing)?;
         }
+        crate::lsi_index_actions::refuse_actions_on_local_indexes(&input, &existing)?;
         let pay_per_request = crate::gsi_updates::pay_per_request_after(
             &input,
             existing.billing_mode_summary.as_ref(),
