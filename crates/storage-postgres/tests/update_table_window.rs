@@ -3,8 +3,8 @@
 
 //! The UPDATING window checks every backend runs
 //! (`extenddb_storage::update_window_conformance`): of capacity changes sent
-//! at the same moment one applies, and a value equal to the stored one opens
-//! no window.
+//! at the same moment one applies, and a ProvisionedThroughput equal to the
+//! stored units is refused and opens no window.
 //!
 //! Needs `EXTENDDB_TEST_PG_CONNECTION_STRING` (host-only, e.g.
 //! `postgres://user:pass@127.0.0.1:5432`); skips otherwise. The test builds

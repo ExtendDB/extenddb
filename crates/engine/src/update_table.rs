@@ -247,11 +247,53 @@ pub async fn handle_update_table(
     // is no companion (measured 2026-12-24). There DeletionProtection answers
     // ahead of an index WarmThroughput, and beside a BillingMode an index
     // sentence can answer first (`missing_table_index_sentence`, measured
-    // 2026-12-30).
-    if input.stream_specification.is_some() && input.table_class.is_some() {
+    // 2026-12-30). Beside a table ProvisionedThroughput the IOPS sentence
+    // answers ahead of TableClass, on a table and on a missing one (measured
+    // 2026-12-31, twice per row).
+    if input.stream_specification.is_some()
+        && input.table_class.is_some()
+        && input.provisioned_throughput.is_none()
+    {
         return Err(DynamoDbError::ValidationException(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
+    }
+    // SSESpecification, TableClass, DeletionProtectionEnabled and an
+    // OnDemandThroughput without BillingMode stand alone beside a table
+    // ProvisionedThroughput too, whether or not the units change and whether
+    // or not the table exists, in that order (measured 2026-12-31, twice per
+    // row). A stream change answers first, through `stream_change_companion`.
+    // An index Create or Delete answers ahead of each of these (measured
+    // 2026-12-31, twice per row); without one of them it is #1742.
+    if input.provisioned_throughput.is_some() && input.stream_specification.is_none() {
+        use extenddb_core::validation::{
+            DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, ON_DEMAND_THROUGHPUT_NEEDS_BILLING_MODE,
+            SSE_MUST_BE_ONLY_OPERATION, TABLE_CLASS_MUST_BE_ONLY_OPERATION,
+        };
+        let sentence = if input.sse_specification.is_some() {
+            Some(SSE_MUST_BE_ONLY_OPERATION)
+        } else if input.table_class.is_some() {
+            Some(TABLE_CLASS_MUST_BE_ONLY_OPERATION)
+        } else if input.deletion_protection_enabled.is_some() {
+            Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION)
+        } else if input.on_demand_throughput.is_some() && input.billing_mode.is_none() {
+            Some(ON_DEMAND_THROUGHPUT_NEEDS_BILLING_MODE)
+        } else {
+            None
+        };
+        if let Some(sentence) = sentence {
+            let index_change = input
+                .global_secondary_index_updates
+                .iter()
+                .flatten()
+                .any(|u| u.create.is_some() || u.delete.is_some());
+            let sentence = if index_change {
+                "One or more parameter values were invalid: You cannot create or delete index while updating table IOPS"
+            } else {
+                sentence
+            };
+            return Err(DynamoDbError::ValidationException(sentence.to_owned()));
+        }
     }
     let companion = stream_change_companion(&input, true);
     // The service answers the one online index limit after the stream rules,

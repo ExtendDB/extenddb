@@ -25,6 +25,7 @@ STREAM_VIEW_TYPE_REQUIRED = (
 NO_DEFINITION = "Invalid KeySchema: Some index key attribute have no definition"
 STREAM_NO_VIEW = {"StreamEnabled": True}
 WARM = {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000}
+UNITS = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}
 
 
 def _validation_message(exc_info) -> str:
@@ -52,6 +53,16 @@ def _definitions(*names: str) -> list[dict]:
 
 BY_G = _gsi_create("by-g", [("g", "HASH")], "ALL")
 IDX1_G = _gsi_create("idx1", [("g", "HASH")], "KEYS_ONLY")
+INDEX_CREATE = {
+    "AttributeDefinitions": _definitions("pk", "g"),
+    "GlobalSecondaryIndexUpdates": [
+        {"Create": {**BY_G[0]["Create"], "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}}
+    ],
+}
+INDEX_BESIDE_IOPS = (
+    "One or more parameter values were invalid: "
+    "You cannot create or delete index while updating table IOPS"
+)
 
 
 class TestStreamSpecification:
@@ -141,6 +152,54 @@ NEVER_CREATED_ROWS = [
         "One or more parameter values were invalid: "
         "ProvisionedThroughput must be specified when BillingMode is PROVISIONED",
         id="missing-throughput-before-the-view-type",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, "TableClass": "STANDARD_INFREQUENT_ACCESS"},
+        "One or more parameter values were invalid: "
+        "TableClass modification must be the only operation in the request",
+        id="table-class-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, "DeletionProtectionEnabled": True},
+        "One or more parameter values were invalid: "
+        "DeletionProtection modification must be the only operation in the request",
+        id="deletion-protection-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {
+            "ProvisionedThroughput": UNITS,
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "DeletionProtectionEnabled": True,
+        },
+        "One or more parameter values were invalid: "
+        "TableClass modification must be the only operation in the request",
+        id="table-class-before-deletion-protection-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, **INDEX_CREATE, "DeletionProtectionEnabled": True},
+        INDEX_BESIDE_IOPS,
+        id="index-create-before-deletion-protection-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {"ProvisionedThroughput": UNITS, **INDEX_CREATE, "SSESpecification": {"Enabled": False}},
+        INDEX_BESIDE_IOPS,
+        id="index-create-before-sse-beside-throughput",
+    ),
+    pytest.param(
+        "update_table",
+        {
+            "ProvisionedThroughput": UNITS,
+            "StreamSpecification": {"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"},
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+        },
+        "One or more parameter values were invalid: "
+        "You cannot modify stream status while updating table IOPS",
+        id="stream-before-table-class-beside-throughput",
     ),
     pytest.param(
         "update_table",

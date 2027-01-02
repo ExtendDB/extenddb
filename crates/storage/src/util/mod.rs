@@ -131,7 +131,8 @@ pub fn enters_updating(input: &UpdateTableInput, stored: &StoredCapacity<'_>) ->
 /// inside an `UPDATING` window, with the service's text (measured in us-east-1
 /// on 2026-11-13, 2026-11-14 and 2026-11-17). A backend decides it in the
 /// write that would open the window, so of capacity changes sent at the same
-/// moment one applies.
+/// moment one applies. Any `ProvisionedThroughput`, equal to the stored units
+/// or not, is refused inside a capacity window.
 #[must_use]
 pub fn capacity_change_in_window(table_name: &str) -> StorageError {
     StorageError::IndexesInUse(format!(

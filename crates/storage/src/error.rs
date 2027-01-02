@@ -146,6 +146,26 @@ pub enum StorageError {
     Service(extenddb_core::error::DynamoDbError),
 }
 
+impl StorageError {
+    /// The refusal of an `UpdateTable` whose provisioned units equal the
+    /// table's. Each side is (read units, write units). Measured on Amazon
+    /// DynamoDB 2026-12-24, with and without `BillingMode`.
+    #[must_use]
+    pub fn throughput_unchanged(current: (i64, i64), requested: (i64, i64)) -> Self {
+        Self::NoOpUpdate(format!(
+            "The provisioned throughput for the table will not change. \
+             The requested value equals the current value. \
+             Current ReadCapacityUnits provisioned for the table: {}. \
+             Requested ReadCapacityUnits: {}. \
+             Current WriteCapacityUnits provisioned for the table: {}. \
+             Requested WriteCapacityUnits: {}. \
+             Refer to the Amazon DynamoDB Developer Guide for current limits \
+             and how to request higher limits.",
+            current.0, requested.0, current.1, requested.1
+        ))
+    }
+}
+
 /// The error of a request that has already written: `Transient` becomes
 /// `Internal`, because the request can have applied. BatchWriteItem reports a
 /// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
