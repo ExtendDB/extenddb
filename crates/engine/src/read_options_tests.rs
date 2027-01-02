@@ -316,6 +316,87 @@ async fn lsi_query_and_scan_carry_the_clients_consistent_read() {
     }
 }
 
+/// A Query that reads the table item behind each entry of a `KEYS_ONLY`
+/// LSI (here for `Select` `ALL_ATTRIBUTES`) reads it with the Query's
+/// consistency.
+#[tokio::test]
+async fn lsi_query_table_item_reads_carry_the_clients_consistent_read() {
+    let s = |v: &str| extenddb_core::types::AttributeValue::S(v.to_owned());
+    let row: extenddb_core::types::Item = [("pk", "device-1"), ("sk", "e1"), ("created", "t1")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), s(v)))
+        .collect();
+    for (sent, expected) in SENT_AND_EXPECTED {
+        let storage = recording::storage();
+        storage
+            .read_pages
+            .lock()
+            .unwrap()
+            .push_back((vec![row.clone()], None));
+        let mut body = with_consistent_read(lsi_query_body(), sent);
+        body["Select"] = json!("ALL_ATTRIBUTES");
+        let _ = crate::query::handle_query(body, &context(&storage))
+            .await
+            .unwrap();
+        let reads: Vec<(&str, bool)> = storage
+            .reads()
+            .iter()
+            .map(|r| (r.op, r.opts.consistent_read))
+            .collect();
+        assert_eq!(
+            reads,
+            [("Query", expected), ("GetItem", expected)],
+            "ConsistentRead {sent:?}"
+        );
+    }
+}
+
+/// A Scan that reads the table item behind each entry of a `KEYS_ONLY` LSI
+/// reads it with the Scan's consistency. The double finds no item, so the
+/// entry is left out of the page and only the item read is charged.
+#[tokio::test]
+async fn lsi_scan_table_item_reads_carry_the_clients_consistent_read() {
+    let s = |v: &str| extenddb_core::types::AttributeValue::S(v.to_owned());
+    let row: extenddb_core::types::Item = [("pk", "device-1"), ("sk", "e1"), ("created", "t1")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), s(v)))
+        .collect();
+    for (sent, expected) in SENT_AND_EXPECTED {
+        let storage = recording::storage();
+        storage
+            .read_pages
+            .lock()
+            .unwrap()
+            .push_back((vec![row.clone()], None));
+        let mut body = with_consistent_read(lsi_scan_body(), sent);
+        body["Select"] = json!("ALL_ATTRIBUTES");
+        body["ReturnConsumedCapacity"] = json!("INDEXES");
+        let got = crate::scan::handle_scan(body, &context(&storage))
+            .await
+            .unwrap()
+            .body;
+        let reads: Vec<(&str, bool)> = storage
+            .reads()
+            .iter()
+            .map(|r| (r.op, r.opts.consistent_read))
+            .collect();
+        assert_eq!(
+            reads,
+            [("Scan", expected), ("GetItem", expected)],
+            "ConsistentRead {sent:?}"
+        );
+        assert_eq!(
+            (&got["Count"], &got["ScannedCount"], &got["Items"]),
+            (&json!(0), &json!(0), &json!([]))
+        );
+        let block = if expected { 1.0 } else { 0.5 };
+        assert_eq!(
+            got["ConsumedCapacity"]["Table"]["CapacityUnits"].as_f64(),
+            Some(block)
+        );
+    }
+}
+
 /// A temp directory removed when the test ends: on success, on an assertion
 /// failure and on a panic inside the handler.
 struct ExportRoot(PathBuf);

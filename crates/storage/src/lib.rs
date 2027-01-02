@@ -245,11 +245,12 @@ pub struct VectorSearch<'a> {
 /// on MongoDB, a streaming replica on PostgreSQL).
 ///
 /// The engine passes the client's `ConsistentRead` on `GetItem`, `Query`,
-/// `Scan`, each table's own on `BatchGetItem`, and on the base-table read
-/// under a PartiQL `SELECT` from a local secondary index that does not
-/// project a selected attribute; a read through a global secondary index gets
-/// `false`, because the engine refuses `ConsistentRead: true` on one before
-/// storage is called. It passes `true` on reads that must reflect
+/// `Scan`, each table's own on `BatchGetItem`, on the base-table read of
+/// each entry of a `Query` or `Scan` of a local secondary index that does
+/// not project a selected attribute, and on the base-table read under a
+/// PartiQL `SELECT` from such an index; a read through a global secondary
+/// index gets `false`, because the engine refuses `ConsistentRead: true` on
+/// one before storage is called. It passes `true` on reads that must reflect
 /// every acknowledged write: the export scan, the read that evaluates a
 /// PartiQL `UPDATE` whose value nests past the item limit, and the read that
 /// sizes the charge of a PartiQL batch write that failed at its item.

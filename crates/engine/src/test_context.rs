@@ -47,6 +47,15 @@ pub(crate) fn context_on(storage: Arc<dyn StorageEngine>, account_id: &str) -> O
 /// A context on a bootstrapped SQLite catalog in `dir`, where a table is
 /// created ACTIVE.
 pub(crate) async fn catalog_context(dir: &TempDir) -> OperationContext {
+    catalog_context_with(dir, &[]).await
+}
+
+/// [`catalog_context`] with the catalog `settings` set as well, for example
+/// `index_propagation_delay_ms` 0 so a write applies its GSI rows at once.
+pub(crate) async fn catalog_context_with(
+    dir: &TempDir,
+    settings: &[(&str, &str)],
+) -> OperationContext {
     let config = SqliteConfig {
         path: dir.path().join("catalog.sqlite").display().to_string(),
         pool_size: 2,
@@ -69,6 +78,13 @@ pub(crate) async fn catalog_context(dir: &TempDir) -> OperationContext {
         .set_setting("control_plane_delay_seconds", "0")
         .await
         .unwrap();
+    for (key, value) in settings {
+        components
+            .catalog_store
+            .set_setting(key, value)
+            .await
+            .unwrap();
+    }
     context_on(components.engine, &account_id)
 }
 
