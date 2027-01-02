@@ -15,7 +15,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{SortKeyValue, sk_column, sk_info};
 
 use super::index::db_error;
-use super::key_text::{parse_sk, pk_to_text};
+use super::key_text::{holds_nul_key, parse_sk, pk_to_text, read_no_row};
 use super::{data_table_name, item_to_json, json_to_item};
 
 /// Fetch a single item within an existing transaction.
@@ -25,6 +25,10 @@ pub(super) async fn fetch_item_in_tx(
     key: &Item,
 ) -> Result<Option<Item>, StorageError> {
     let ddb_table = data_table_name(&key_info.table_id);
+    if holds_nul_key(key, &key_info.key_schema) {
+        read_no_row(&ddb_table, &mut **tx).await?;
+        return Ok(None);
+    }
     let pk_name = &key_info.key_schema[0].attribute_name;
     let pk_value = key
         .get(pk_name)
@@ -63,6 +67,10 @@ pub(super) async fn fetch_item_for_update(
     key: &Item,
 ) -> Result<Option<Item>, StorageError> {
     let ddb_table = data_table_name(&key_info.table_id);
+    if holds_nul_key(key, &key_info.key_schema) {
+        read_no_row(&ddb_table, &mut **tx).await?;
+        return Ok(None);
+    }
     let pk_name = &key_info.key_schema[0].attribute_name;
     let pk_value = key
         .get(pk_name)

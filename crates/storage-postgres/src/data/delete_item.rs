@@ -9,7 +9,7 @@ use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{SortKeyValue, sk_column, sk_info};
 
-use super::key_text::{parse_sk, pk_to_text};
+use super::key_text::{holds_nul_key, parse_sk, pk_to_text, read_no_row};
 
 use super::gsi_build::fix_up_stale_write;
 use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
@@ -30,6 +30,12 @@ impl PostgresEngine {
         stream: Option<&StreamCapture>,
     ) -> Result<Option<Item>, StorageError> {
         let ddb_table = data_table_name(&key_info.table_id);
+        if holds_nul_key(key, &key_info.key_schema) {
+            // No row holds the key: the condition sees no item, and nothing
+            // is deleted.
+            read_no_row(&ddb_table, &self.data_pool).await?;
+            return check_condition(condition, &Item::new(), maps).map(|()| None);
+        }
 
         let pk_name = &key_info.key_schema[0].attribute_name;
         let pk_value = key
