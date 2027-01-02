@@ -218,7 +218,12 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
         "y = y NOT BETWEEN 1 AND 2",
     ] {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
-        assert_eq!(err(&sql), SET_ADD, "{later}");
+        // A bag the parse reads past leaves the call to the engine.
+        let refusal = match parse(&sql) {
+            Err(e) => e.message,
+            Ok(_) => set_call_refusal(&sql),
+        };
+        assert_eq!(refusal, SET_ADD, "{later}");
     }
     // Any other syntax error comes first, and so does a refusal written
     // before the call.

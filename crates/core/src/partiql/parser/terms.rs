@@ -423,15 +423,22 @@ fn token_text(kind: &TokenKind) -> String {
 }
 
 /// The Ion type name of a backtick literal's text, as the service names it
-/// when it refuses the literal (measured 2026-11-02 for an integer, INT).
+/// when it refuses the literal (measured 2026-11-02 for an integer, INT;
+/// 2026-12-29 for `0x1F` and `0b101`, INT, and `nan` and `+inf`, FLOAT).
 pub(super) fn ion_type_name(text: &str) -> &'static str {
     let t = text.trim();
     let numeric = |s: &str| {
         let s = s.strip_prefix('-').unwrap_or(s);
         !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '_')
     };
-    if numeric(t) {
+    let radix = |s: &str| {
+        let s = s.strip_prefix('-').unwrap_or(s);
+        s.len() > 2 && (s.starts_with("0x") || s.starts_with("0X") || s.starts_with("0b"))
+    };
+    if numeric(t) || radix(t) {
         "INT"
+    } else if matches!(t, "nan" | "+inf" | "-inf") {
+        "FLOAT"
     } else if t.starts_with("{{") {
         "BLOB"
     } else if t.starts_with('{') {

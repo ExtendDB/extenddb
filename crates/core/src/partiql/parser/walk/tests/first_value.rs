@@ -125,14 +125,16 @@ fn an_insert_call_is_refused_when_a_refusal_follows_an_empty_bag_in_its_argument
 }
 
 #[test]
-fn an_insert_call_whose_arguments_hold_no_bag_keeps_the_refusal_of_its_arguments() {
-    // Unmeasured on the service: these keep the text main gave.
-    for args in ["<<'a','a'>>", "<<1,'a'>>", "<<'a','a'>>, -0.0"] {
+fn an_insert_call_is_refused_by_name_when_its_arguments_are_refused() {
+    // Measured 2026-12-29: each is `Unsupported data type: size under key
+    // root`, and `list_append(l, [-b])` names the call too.
+    for args in ["<<'a','a'>>", "<<1,'a'>>", "<<'a','a'>>, -0.0", "{'k': -b}"] {
         let sql = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'i', 'v': size({args})}}");
-        let message = first_refusal(&sql);
-        assert!(
-            !message.starts_with("Unsupported data type: size"),
-            "{sql}: {message}"
+        let column = sql.find("size").unwrap() + 1;
+        assert_eq!(
+            first_refusal(&sql),
+            format!("Unsupported data type: size under key root at 1:{column}:4"),
+            "{sql}"
         );
     }
 }
@@ -165,9 +167,81 @@ fn a_number_rule_written_before_an_empty_bag_in_an_insert_keeps_the_later_refusa
         first_refusal(sql),
         "Unsupported data type: Parameter under key root[0] at 1:67:1"
     );
+    // Measured 2026-12-29: `{'v': 1e126, 'w': <<'a','a'>>}` gets the overflow.
     let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'x': 1E+200, 'y': <<>>, 'z': <<'a','a'>>}";
-    assert!(first_refusal(sql).contains("contains duplicates"), "{sql}");
+    assert!(first_refusal(sql).starts_with("Number overflow"), "{sql}");
     // Written the other way round, the bag is first.
     let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'y': <<>>, 'x': 1E+200, 'z': [?]}";
     assert_eq!(first_refusal(sql), EMPTY_BAG);
+}
+
+#[test]
+fn a_sign_before_a_bag_member_that_is_not_a_number_is_refused_at_the_sign() {
+    // Measured 2026-12-29: `<<-b>>` is the bag type text at the sign, a sign
+    // after a member names `Neg` or `Pos`, and a bag cut short after the
+    // sign is a syntax error.
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'v': <<-b>>}";
+    let column = sql.find("-b").unwrap() + 1;
+    assert_eq!(
+        first_refusal(sql),
+        format!(
+            "Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags at 1:{column}:1"
+        )
+    );
+    for (members, name) in [("1, -b", "Neg"), ("'a', +b", "Pos")] {
+        let sql = format!("INSERT INTO \"tbl\" VALUE {{'pk': 'i', 'v': <<{members}>>}}");
+        let column = sql.find(['-', '+']).unwrap() + 1;
+        assert_eq!(
+            first_refusal(&sql),
+            format!("Unsupported data type: {name} under key root at 1:{column}:1"),
+            "{sql}"
+        );
+    }
+    assert!(
+        first_refusal("INSERT INTO \"tbl\" VALUE {'pk': 'i', 'v': <<-)>>}")
+            .contains("Unexpected term")
+    );
+}
+
+#[test]
+fn arithmetic_on_a_literal_that_is_not_a_number_is_refused_by_the_parse() {
+    // Measured 2026-12-29: the operand type comes ahead of a sign written
+    // after it, and the parse reports it so that the caller's permissions
+    // are not checked first.
+    let operand =
+        "Incorrect operand type for operator or function; operator or function: +, operand type: S";
+    let key = "WHERE pk = 'h' AND sk = 's'";
+    for sql in [format!("UPDATE \"tbl\" SET a = 'x' + 1, w = -b {key}")] {
+        match parse(&sql) {
+            Err(e) => assert_eq!(e.message, operand, "{sql}"),
+            Ok(_) => panic!("{sql} parsed"),
+        }
+    }
+    // A bag refusal written after it, and a rule number, come first.
+    let sql = format!("UPDATE \"tbl\" SET a = 'x' + 1, w = <<'a','a'>> {key}");
+    assert!(first_refusal(&sql).contains("[a, a] contains duplicates"));
+}
+
+#[test]
+fn a_returning_clause_that_cannot_end_the_statement_comes_after_a_bag_refusal() {
+    let sql = "UPDATE \"tbl\" SET a = <<1,1>> WHERE pk = 'h' AND sk = 's' RETURNING ALL OLD a";
+    assert!(
+        first_refusal(sql).contains("contains duplicates"),
+        "{}",
+        first_refusal(sql)
+    );
+    let sql = "UPDATE \"tbl\" SET a = <<1,1>> RETURNING ALL OLD a";
+    assert!(
+        first_refusal(sql).contains("contains duplicates"),
+        "{}",
+        first_refusal(sql)
+    );
+}
+
+#[test]
+fn a_bag_the_parse_reads_past_does_not_reach_the_engine_as_an_empty_set() {
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'i', 'z': 1E+200, 'a': <<1, 1>>}";
+    let Ok(_) = parse(sql) else {
+        panic!("a number before the bag is left to the engine");
+    };
 }

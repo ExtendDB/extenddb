@@ -470,7 +470,13 @@ impl Parser {
             return Err(Self::returning_element());
         }
         let new = self.old_or_new()?;
-        self.eat(&TokenKind::Star);
+        // The service reads an expression in place of `*`, or another
+        // element after a comma, and refuses it after the values; a token
+        // after `*` is a syntax error (measured 2026-12-29: with `SET a =
+        // <<>>`, `RETURNING ALL OLD a` and `ALL OLD *, ALL NEW *` are the
+        // bag, `ALL OLD * x` is "Unexpected token after expression").
+        let star = self.eat(&TokenKind::Star);
+        self.returning_open = !star || matches!(self.peek().kind, TokenKind::Comma);
         Ok(Some(match (modified, new) {
             (false, false) => Returning::AllOld,
             (false, true) => Returning::AllNew,

@@ -244,6 +244,7 @@ fn parse_attempt_into(
         value_start: 0,
         open_operators: 0,
         operator_refusals: 0,
+        returning_open: false,
         brackets: Brackets::Refused,
         bracket_groups: None,
         number_sets: Vec::new(),
@@ -345,6 +346,9 @@ struct Parser {
     /// The operators of the WHERE condition refused so far (see
     /// [`Parser::refuse_condition_operator`]).
     operator_refusals: usize,
+    /// Whether a RETURNING clause goes on past what the parser reads: an
+    /// element without `*`, or a comma after it (see [`Parser::resolve`]).
+    returning_open: bool,
     /// How what brackets in a path hold is answered where the path being
     /// read is (see [`Brackets`]).
     brackets: Brackets,

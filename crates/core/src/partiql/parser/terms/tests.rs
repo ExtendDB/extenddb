@@ -440,4 +440,8 @@ fn ion_type_names() {
     assert_eq!(ion_type_name("{a: 1}"), "STRUCT");
     assert_eq!(ion_type_name("[1]"), "LIST");
     assert_eq!(ion_type_name("abc"), "SYMBOL");
+    assert_eq!(ion_type_name("0x1F"), "INT");
+    assert_eq!(ion_type_name("-0b101"), "INT");
+    assert_eq!(ion_type_name("nan"), "FLOAT");
+    assert_eq!(ion_type_name("+inf"), "FLOAT");
 }
