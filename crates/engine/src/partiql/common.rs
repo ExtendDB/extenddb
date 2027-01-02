@@ -94,7 +94,7 @@ pub(super) fn key_type_error(name: &str) -> DynamoDbError {
 /// match the table's key schema: a write member's partial key, or a key value
 /// of the wrong type in a read or a write member (measured 2026-11-02), or an
 /// empty key value in a read member (measured 2027-01-02).
-pub(crate) const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+pub(super) const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
 
 /// The reason an `INSERT` member of `ExecuteTransaction` reports when its key
 /// is already in the table.

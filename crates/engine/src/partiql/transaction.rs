@@ -32,10 +32,12 @@ use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection as ItemProjection;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Projection, Returning, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_request;
-use extenddb_core::types::CancellationReason;
+use extenddb_core::types::{CancellationReason, Item, TableKeyInfo};
+use extenddb_core::validation;
 
 use super::common;
 use super::expr_bridge::ExprBridge;
@@ -255,9 +257,9 @@ async fn run_read(
     rcc: Option<&str>,
 ) -> Result<DispatchResult, DynamoDbError> {
     // A member on a missing table reports ResourceNotFound and a member whose
-    // key value has the wrong type reports that the key does not match the
-    // schema, in one cancellation (measured 2026-11-05 with the two in either
-    // order); every other member reports `None`.
+    // key does not fit its table reports why (see `key_reason`), in one
+    // cancellation (measured 2026-11-05 and 2027-01-02, with the members in
+    // either order); every other member reports `None`.
     let mut transact_items: Vec<Value> = Vec::with_capacity(parsed.len());
     let mut projections: Vec<Option<ItemProjection>> = Vec::with_capacity(parsed.len());
     let mut reasons: Vec<CancellationReason> = Vec::with_capacity(parsed.len());
@@ -284,10 +286,7 @@ async fn run_read(
         let key = common::point_read_key(select, pk, sk, &req.parameters)?.ok_or_else(|| {
             DynamoDbError::InternalServerError("a read member has its full key".to_owned())
         })?;
-        reasons.push(match common::check_key_types(&key, &key_info) {
-            Ok(()) => CancellationReason::none(),
-            Err(_) => CancellationReason::validation_error(common::KEY_SCHEMA_MISMATCH),
-        });
+        reasons.push(key_reason(&key, &key_info, &ctx.limits));
         projections.push(member_projection(ctx, select)?);
         transact_items.push(json!({
             "Get": { "TableName": select.from.table, "Key": Value::Object(key) }
@@ -319,6 +318,28 @@ async fn run_read(
     // size counts the projected items, as it does for `TransactGetItems`
     // (measured 2026-12-13: `SELECT pk` of sixteen 256 KiB items is served).
     transact_get(tbody, ctx, &projections).await
+}
+
+/// The reason a read member reports for its key `key`, in wire form: that
+/// the key does not match the schema when a value has the wrong type or is
+/// empty, else the size refusal when a key attribute is over its size, else
+/// `None`. An empty value comes ahead of a key attribute over its size,
+/// whichever attribute holds which (measured 2027-01-02).
+fn key_reason(
+    key: &Map<String, Value>,
+    key_info: &TableKeyInfo,
+    limits: &LimitsConfig,
+) -> CancellationReason {
+    let (schema, definitions) = (&key_info.key_schema, &key_info.attribute_definitions);
+    match serde_json::from_value::<Item>(Value::Object(key.clone())) {
+        Ok(item) if validation::validate_batch_key_only(&item, schema, definitions).is_ok() => {
+            match validation::validate_key_size_limits(&item, schema, limits) {
+                Ok(()) => CancellationReason::none(),
+                Err(err) => CancellationReason::validation_error(err.to_string()),
+            }
+        }
+        _ => CancellationReason::validation_error(common::KEY_SCHEMA_MISMATCH),
+    }
 }
 
 /// The projection a read member's projection list makes, or `None` for

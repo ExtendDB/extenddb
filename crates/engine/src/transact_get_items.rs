@@ -123,30 +123,16 @@ pub(crate) async fn transact_get(
     // (measured 2026-10-14: items 1 and 3 mistyped report
     // [ValidationError, None, None]). An empty key value is a top-level
     // ValidationException at its item's turn (measured 2027-01-02). The
-    // PartiQL form, which passes a `select` entry per member, cancels for an
-    // empty key value with the reason that the key does not match the schema
-    // (#3218, measured 2027-01-02).
+    // PartiQL form checks the keys of its members before it calls this read
+    // (see `partiql::transaction`), so none of them fails here.
     let mut first_offender = None;
     for (i, (tgi, ki)) in input.transact_items.iter().zip(&key_infos).enumerate() {
-        let key = &tgi.get.key;
-        let key_check = if select.is_empty() {
-            validation::validate_transact_get_key(
-                key,
-                &ki.key_schema,
-                &ki.attribute_definitions,
-                &ctx.limits,
-            )?
-        } else {
-            let key_check =
-                validation::validate_batch_key_only(key, &ki.key_schema, &ki.attribute_definitions);
-            #[cfg(feature = "partiql")]
-            let key_check = key_check.map_err(|_| {
-                DynamoDbError::ValidationException(crate::partiql::KEY_SCHEMA_MISMATCH.to_owned())
-            });
-            key_check.and_then(|()| {
-                validation::validate_key_size_limits(key, &ki.key_schema, &ctx.limits)
-            })
-        };
+        let key_check = validation::validate_transact_get_key(
+            &tgi.get.key,
+            &ki.key_schema,
+            &ki.attribute_definitions,
+            &ctx.limits,
+        )?;
         // A projection path into a key attribute comes after the key
         // checks of its item (measured 2026-12-12).
         if let Err(err) =
