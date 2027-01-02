@@ -150,7 +150,7 @@ async fn a_description_read_across_the_activation_reports_one_status() {
     );
     assert_eq!(states(&engine, TABLE).await, creating);
 
-    let mut pause = crate::describe_pause::arm(TABLE);
+    let mut pause = crate::describe_pause::arm(&engine, TABLE);
     let reached = pause.take_reached();
     let activate = async {
         tokio::time::timeout(std::time::Duration::from_secs(30), reached)
