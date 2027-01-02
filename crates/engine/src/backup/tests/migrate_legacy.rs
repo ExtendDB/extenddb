@@ -744,6 +744,10 @@ async fn a_signal_or_a_lost_claim_stops_the_run_before_the_next_backup() {
     tokio::time::timeout(Duration::from_secs(10), lost.lost_signal().cancelled())
         .await
         .expect("a heartbeat recorded the loss");
+    assert_eq!(
+        lost.lost().as_deref(),
+        Some("the maintenance claim was lost (another holder took it over)")
+    );
     let command = Command {
         claim: lost,
         ..command
