@@ -159,9 +159,11 @@ def cassandra_rows(container: str, table: str, columns: str) -> list[list[str]]:
     import os
     import subprocess
 
+    # Protocol v4, for the reason devtools/check-cassandra-older-binary gives
+    # at its cqlsh helper (#3250).
     done = subprocess.run(
         [
-            "docker", "exec", "-i", container, "cqlsh",
+            "docker", "exec", "-i", container, "cqlsh", "--protocol-version=4",
             "-u", os.environ.get("CASSANDRA_ADMIN_USER", "cassandra"),
             "-p", os.environ.get("CASSANDRA_ADMIN_PASSWORD", "cassandra"),
         ],
