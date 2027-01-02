@@ -1015,7 +1015,7 @@ impl BackupCatalog for MongoEngine {
                 created.insert("$gte", epoch_secs_datetime(lower));
             }
             if let Some(upper) = bounds.upper {
-                created.insert("$lt", epoch_secs_datetime(upper));
+                created.insert("$lte", epoch_secs_datetime(upper));
             }
             if !created.is_empty() {
                 filter.insert("created_at", created);

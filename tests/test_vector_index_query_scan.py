@@ -55,14 +55,15 @@ CONSISTENT_READ_REFUSAL = (
 )
 
 
-def _signed_post(operation: str, body: dict) -> requests.Response:
+def _signed_post(operation: str, body: dict | bytes) -> requests.Response:
     """POST ``body`` under the DynamoDB JSON-1.0 protocol, SigV4-signed.
+    A ``bytes`` body is sent as written.
 
     Credentials come from the default boto3 chain, so the same call works
     against real DynamoDB (profile or env creds) and against extenddb (the
     provisioned test keys in the environment).
     """
-    body_bytes = json.dumps(body).encode("utf-8")
+    body_bytes = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
     headers = {
         "X-Amz-Target": f"DynamoDB_20120810.{operation}",
         "Content-Type": "application/x-amz-json-1.0",
