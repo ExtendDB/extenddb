@@ -26,14 +26,15 @@ use extenddb_core::validation::{
     validate_index_keys, validate_key_not_empty,
 };
 use extenddb_storage::TransactWriteOp;
-use hmac::{Hmac, Mac};
 use serde_json::Value;
-use sha2::Sha256;
 
 use crate::capacity_helpers;
 use crate::request_limits::{MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
 mod canonical;
+mod token_fingerprint;
+
+pub(crate) use token_fingerprint::{TokenFingerprints, transact_write_with_token};
 
 /// Pre-processed write operation with parsed expressions and resolved table info.
 pub(crate) enum PreparedOp {
@@ -631,9 +632,15 @@ pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token
 /// `ExpressionAttributeNames` or `ExpressionAttributeValues` map, a number
 /// spelt other than as stored, a `B` or `BS` value without its `=` padding,
 /// a set out of order and `ReturnValuesOnConditionCheckFailure` `NONE`. Any
-/// other member does not: a token that such a version stored for it answers
-/// `IdempotentParameterMismatchException` to an identical retry on this
-/// version, and the other way round.
+/// other member does not. A token that version 1.2.0 stored for it is
+/// compared with the 1.2.0 fingerprint of the retry as well (see
+/// `token_fingerprint`), so an identical retry on this version replays and a
+/// retry with another value answers `IdempotentParameterMismatchException`.
+/// A retry that writes the same members in another form replays when its
+/// fingerprint of this version equals the stored one, and otherwise answers
+/// `IdempotentParameterMismatchException`. A token that this version stored
+/// for it answers `IdempotentParameterMismatchException` to an identical
+/// retry on 1.2.0.
 ///
 /// Versions before this change hashed the items alone. A retry replays only
 /// when its fingerprint equals the stored one. A token stored before an
@@ -684,28 +691,12 @@ pub(crate) fn compute_fingerprint(
         }
     }
     sorted.sort_all_objects();
-    // serde_json::to_string on a Value is infallible — all Value variants
-    // are representable as JSON. Using unwrap_or_default as a defensive fallback.
-    let json = serde_json::to_string(&sorted).unwrap_or_default();
-    // HMAC-SHA256 accepts any key length — new_from_slice cannot fail.
-    // `InvalidLength` is impossible for HMAC per RFC 2104 (oversized keys are hashed).
-    #[allow(clippy::expect_used)]
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(json.as_bytes());
-    // The items JSON is a complete JSON value, so a suffix that is not JSON
-    // cannot coincide with the serialization of another items array.
-    match return_consumed_capacity {
-        ReturnConsumedCapacity::None => {}
-        ReturnConsumedCapacity::Total => mac.update(b"\nReturnConsumedCapacity=TOTAL"),
-        ReturnConsumedCapacity::Indexes => mac.update(b"\nReturnConsumedCapacity=INDEXES"),
-    }
-    match return_item_collection_metrics {
-        ReturnItemCollectionMetrics::None => {}
-        ReturnItemCollectionMetrics::Size => mac.update(b"\nReturnItemCollectionMetrics=SIZE"),
-    }
-    let result = mac.finalize().into_bytes();
-    hex::encode(&result[..8])
+    token_fingerprint::keyed_hash(
+        &sorted,
+        token,
+        return_consumed_capacity,
+        return_item_collection_metrics,
+    )
 }
 
 /// Validate that no update action targets a key attribute.
