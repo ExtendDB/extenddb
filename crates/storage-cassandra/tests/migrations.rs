@@ -1080,6 +1080,11 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
         .await
         .expect("the catalog keyspace and the role's grants");
     catalog_at_migration_16_with_a_failed_login(&session, &prefix).await;
+    assert_eq!(
+        login_attempts_rows(&session, &catalog).await,
+        Some(1),
+        "the failed login before migration 17"
+    );
 
     let mut config = helpers::test_config();
     config.username = Some(role.clone());
@@ -1241,6 +1246,11 @@ async fn init_sends_no_truncate_and_a_migrate_and_a_reconverge_do() {
     let behind_catalog = format!("{behind}_catalog");
     keyspace(&session, &behind_catalog).await;
     catalog_at_migration_16_with_a_failed_login(&session, &behind).await;
+    assert_eq!(
+        login_attempts_rows(&session, &behind_catalog).await,
+        Some(1),
+        "the failed login before migration 17"
+    );
     let target = target_of(&behind);
     let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
     let migrated = run_locked(&migrations, &target, &lock, "test", RunKind::Migrate).await;
