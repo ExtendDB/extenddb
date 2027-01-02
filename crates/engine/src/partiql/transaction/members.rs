@@ -3,10 +3,9 @@
 
 //! A write transaction's members: their TransactWriteItems form and their cancellation reasons.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{InsertStatement, SelectStatement, UpdateStatement, WhereExpr};
 use extenddb_core::types::{AttributeValue, CancellationReason, Item, TableKeyInfo};
@@ -15,23 +14,20 @@ use extenddb_core::validation::validate_item_keys;
 use super::not_found_reason;
 use crate::OperationContext;
 use crate::create_table::storage_err_to_dynamo;
-use crate::partiql::{SingleRequest, bare_expression_error, common, write};
+use crate::partiql::{SingleRequest, common, write};
 
 /// Translate one PartiQL write statement (at position `index`) into its
 /// `TransactWriteItems` member, returning the member and whether it is an
 /// `INSERT`.
 ///
-/// These refusals name the member's position and not the expression
-/// (measured 2026-12-18): a refusal of an UPDATE's translation (an
-/// arithmetic operand that is not a number, a `set_add` or `set_delete`
-/// argument that is not a set), and a refusal of the condition or the
-/// update expression the member is written with (see [`check_expressions`]),
-/// such as `list_append(l, 1)`, `begins_with(1, s)` and
-/// `b < attribute_exists(a)` in an UPDATE, a DELETE and an EXISTS member.
-/// The translation of an INSERT or a DELETE has no refusal that reaches
-/// this step: `member_reason` answers a fault of the member's key first, and
-/// the parse of the member refuses the rest. The refusals of an EXISTS
-/// member's form name it themselves.
+/// A refusal of an UPDATE's translation names the member's position and not
+/// the expression (measured 2026-12-18). The checks made when the member is
+/// read refuse such a value first, with the condition and the update
+/// expression the member is written with (see
+/// `write::check_member_expressions`). The translation of an INSERT or a
+/// DELETE has no refusal that reaches this step: `member_reason` answers a
+/// fault of the member's key first, and the parse of the member refuses the
+/// rest. The refusals of an EXISTS member's form name it themselves.
 ///
 /// # Errors
 ///
@@ -102,35 +98,7 @@ pub(super) async fn build_write_member(
             ));
         }
     };
-    check_expressions(&ctx.limits, &member).map_err(|err| refused(bare_expression_error(err)))?;
     Ok((member, insert))
-}
-
-/// Check the condition and the update expression of `member` as
-/// `TransactWriteItems` checks them, the condition first (see
-/// `transact_write_items::parse_write_expressions`). The service makes these
-/// checks while it reads the members, in their order: a member's refusal
-/// comes ahead of a later member's, and ahead of a missing table of a member
-/// before it (measured 2026-12-18).
-///
-/// # Errors
-///
-/// The refusal of the condition or the update expression, with the label
-/// that names the expression.
-fn check_expressions(limits: &LimitsConfig, member: &Value) -> Result<(), DynamoDbError> {
-    let Some(body) = member.as_object().and_then(|m| m.values().next()) else {
-        return Ok(());
-    };
-    let empty = Map::new();
-    let map = |field| body.get(field).and_then(Value::as_object).unwrap_or(&empty);
-    let text = |field| body.get(field).and_then(Value::as_str);
-    write::check_expressions(
-        limits,
-        text("ConditionExpression"),
-        text("UpdateExpression"),
-        map("ExpressionAttributeNames"),
-        map("ExpressionAttributeValues"),
-    )
 }
 
 /// The `ConditionCheck` member of an `EXISTS` statement at position
