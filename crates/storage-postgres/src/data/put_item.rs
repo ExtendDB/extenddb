@@ -9,7 +9,9 @@ use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{sk_column, sk_info};
 
-use super::key_text::{composite_pk_to_text, parse_sk, pk_to_text, refuse_nul_index_keys};
+use super::key_text::{
+    composite_pk_to_text, holds_nul_key, parse_sk, pk_to_text, read_no_row, refuse_nul_index_keys,
+};
 
 use super::gsi_build::fix_up_stale_write;
 use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
@@ -485,6 +487,10 @@ impl PostgresEngine {
         key: &Item,
     ) -> Result<Option<Item>, StorageError> {
         let ddb_table = data_table_name(&key_info.table_id);
+        if holds_nul_key(key, &key_info.key_schema) {
+            read_no_row(&ddb_table, &self.data_pool).await?;
+            return Ok(None);
+        }
 
         let pk_name = &key_info.key_schema[0].attribute_name;
         let pk_value = key
