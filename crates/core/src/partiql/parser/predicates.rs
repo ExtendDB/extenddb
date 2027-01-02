@@ -332,7 +332,7 @@ impl Parser {
         if negated {
             self.count_operator();
         }
-        let ty = self.type_name()?;
+        let ty = self.type_name(if negated { "is_not" } else { "is" })?;
         if matches!(
             left,
             Operand::Parameter(_) | Operand::Function(..) | Operand::Arith(..)
@@ -707,10 +707,11 @@ impl Parser {
             return Ok(false);
         }
         self.count_operator();
-        if self.eat_keyword("NOT") {
+        let negated = self.eat_keyword("NOT");
+        if negated {
             self.count_operator();
         }
-        self.type_name()?;
+        self.type_name(if negated { "is_not" } else { "is" })?;
         self.walk_operator(IS_LEFT_SIDE.to_owned());
         Ok(true)
     }

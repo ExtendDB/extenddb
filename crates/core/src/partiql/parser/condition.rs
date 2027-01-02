@@ -128,7 +128,9 @@ impl Parser {
     /// `(m) IS NOT MISSING` and `NOT (a) = 2` run, and `(a)` alone is
     /// refused as `a` alone is).
     fn predicate(&mut self) -> PResult<WhereExpr> {
-        if !matches!(self.peek().kind, TokenKind::LParen) {
+        if !matches!(self.peek().kind, TokenKind::LParen)
+            || (self.in_timestamp_arguments && self.select_ahead(1))
+        {
             return self.term_predicate();
         }
         let open = self.pos;
@@ -383,10 +385,57 @@ impl Parser {
         Ok(WhereExpr::Compare(left, op, right))
     }
 
+    /// Whether the token `ahead` of the current one is `SELECT`, in any case.
+    pub(super) fn select_ahead(&self, ahead: usize) -> bool {
+        matches!(
+            self.tokens.get(self.pos + ahead).map(|t| &t.kind),
+            Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT")
+        )
+    }
+
+    /// Inside the arguments of `IS TIMESTAMP(`, a subquery wherever an
+    /// operand starts: `(SELECT ...)` or `EXISTS(SELECT ...)` at the current
+    /// token. It is read with [`Parser::select`] and stands for a null; the
+    /// arguments are refused for their count afterwards (measured
+    /// 2026-12-15: the service reads a subquery in each position of the list).
+    /// Returns `None` when no subquery starts here.
+    pub(super) fn subquery_argument(&mut self) -> PResult<Option<Operand>> {
+        if !self.in_timestamp_arguments {
+            return Ok(None);
+        }
+        let skip = if self.peek().kind == TokenKind::LParen {
+            1
+        } else if self.is_keyword("EXISTS")
+            && self.tokens.get(self.pos + 1).map(|t| &t.kind) == Some(&TokenKind::LParen)
+        {
+            2
+        } else {
+            return Ok(None);
+        };
+        if !self.select_ahead(skip) {
+            return Ok(None);
+        }
+        for _ in 0..=skip {
+            self.bump();
+        }
+        // A subquery is not an argument list: its own operands are not read
+        // as arguments (unmeasured; main's answers are kept there).
+        let outer = std::mem::replace(&mut self.in_timestamp_arguments, false);
+        let select = self.select(false);
+        self.in_timestamp_arguments = outer;
+        select?;
+        if !self.eat(&TokenKind::RParen) {
+            return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+        }
+        Ok(Some(Operand::Literal(crate::types::AttributeValue::Null)))
+    }
+
     /// The type name after `IS` / `IS NOT`: one of the service's type keywords
     /// (`DOUBLE PRECISION` and `CHARACTER VARYING` are two words), else
     /// "Expected type name" (measured 2026-11-02).
-    pub(super) fn type_name(&mut self) -> PResult<TypeName> {
+    ///
+    /// `op` names the operator in a refusal of the arguments: `is` or `is_not`.
+    pub(super) fn type_name(&mut self, op: &str) -> PResult<TypeName> {
         let word = match &self.peek().kind {
             TokenKind::Ident(w) => w.to_ascii_lowercase(),
             _ => return Err(ParseError::well_formed("Expected type name")),
@@ -408,7 +457,40 @@ impl Parser {
         }
         // A length or precision in parentheses, and the time zone of a time,
         // are read and do not change the type (measured 2026-11-02:
-        // `IS VARCHAR(10)` and `IS TIME WITH TIME ZONE` parse).
+        // `IS VARCHAR(10)` and `IS TIME WITH TIME ZONE` parse). A timestamp
+        // takes neither: its `WITH` is left for `trailing_error`, and its
+        // parentheses are read as a list of expressions and then refused for
+        // their count (measured 2026-11-16, 2026-12-14).
+        if matches!(ty, TypeName::Timestamp) && self.eat(&TokenKind::LParen) {
+            loop {
+                // A subquery is read as an argument too; each argument counts
+                // toward the nesting caps so `IS TIMESTAMP(` repeated cannot
+                // overflow a small stack.
+                self.nested(Nest::Group, |p| {
+                    if p.select_ahead(0) {
+                        p.bump();
+                        let outer = std::mem::replace(&mut p.in_timestamp_arguments, false);
+                        let read = p.select(false).map(|_| ());
+                        p.in_timestamp_arguments = outer;
+                        read
+                    } else {
+                        let outer = std::mem::replace(&mut p.in_timestamp_arguments, true);
+                        let read = p.or_expr().map(|_| ());
+                        p.in_timestamp_arguments = outer;
+                        read
+                    }
+                })?;
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            if !self.eat(&TokenKind::RParen) {
+                return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+            }
+            return Err(ParseError::well_formed(&format!(
+                "{op} type argument timestamp must have arity of 0..0"
+            )));
+        }
         if self.eat(&TokenKind::LParen) {
             loop {
                 if !matches!(self.peek().kind, TokenKind::Number(_)) {
@@ -423,7 +505,7 @@ impl Parser {
                 return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
             }
         }
-        if matches!(ty, TypeName::Time | TypeName::Timestamp)
+        if matches!(ty, TypeName::Time)
             && self.eat_keyword("WITH")
             && !(self.eat_keyword("TIME") && self.eat_keyword("ZONE"))
         {

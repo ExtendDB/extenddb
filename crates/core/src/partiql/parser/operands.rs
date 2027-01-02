@@ -658,6 +658,9 @@ impl Parser {
     /// as a group and not as an operand: the service reads 1001 levels of
     /// them round a name, a string and a SET value (measured 2026-11-24).
     fn operand_in_parentheses(&mut self) -> PResult<Operand> {
+        if let Some(subquery) = self.subquery_argument()? {
+            return Ok(subquery);
+        }
         if self.list_in_parentheses_ahead() {
             let list = self.list_in_parentheses(LITERAL_ROOT)?;
             return Ok(Operand::Literal(AttributeValue::L(list)));
@@ -737,6 +740,9 @@ impl Parser {
             ))),
             TokenKind::LDoubleAngle => Ok(Operand::Literal(self.bag_literal(LITERAL_ROOT)?)),
             TokenKind::Ident(name) => {
+                if let Some(subquery) = self.subquery_argument()? {
+                    return Ok(subquery);
+                }
                 let lname = name.to_ascii_lowercase();
                 let literal = match lname.as_str() {
                     "true" => Some(AttributeValue::Bool(true)),
