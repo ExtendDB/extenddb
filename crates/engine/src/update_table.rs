@@ -808,16 +808,33 @@ fn refuse_past_the_gsi_limit(
 /// any key attribute, an LSI key included (measured 2026-12-15, #2300). A
 /// changed definition that the created index does not use is not refused
 /// here. The existing element has the key type of the table's key schema,
-/// else of the first LSI or GSI that holds the attribute (not measured for an
-/// attribute that two of them hold with different key types). A table that is
-/// not ACTIVE is left to the stores, as in `refuse_past_the_gsi_limit`.
+/// else of the first GSI, else of the first LSI that holds the attribute
+/// (measured 2027-01-02: an LSI's RANGE and a GSI's HASH give HASH). For an
+/// attribute that two GSIs hold with different key types, the measured table
+/// listed the HASH one first, so which of the two gives the key type is not
+/// measured. A table that is not ACTIVE, or one with an index that is not
+/// ACTIVE, is left to the stores, as in `refuse_past_the_gsi_limit`: while a
+/// GSI builds, the service answers the one online index limit first (measured
+/// 2027-01-02). So is a vector index `Create` on a table that stays
+/// PROVISIONED, which the service answers with the PAY_PER_REQUEST rule first
+/// (measured 2027-01-02).
 fn refuse_redefined_key_attributes(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,
 ) -> Result<(), DynamoDbError> {
-    use extenddb_core::types::{KeyType, ScalarAttributeType, TableStatus};
+    use extenddb_core::types::{IndexStatus, KeyType, ScalarAttributeType, TableStatus};
     use extenddb_core::validation::scalar_type_tag;
-    if existing.table_status != TableStatus::Active {
+    let building = existing
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .any(|g| g.index_status != "ACTIVE")
+        || existing
+            .vector_indexes
+            .iter()
+            .flatten()
+            .any(|v| v.index_status != IndexStatus::Active);
+    if existing.table_status != TableStatus::Active || building {
         return Ok(());
     }
     let key_type_tag = |k: KeyType| match k {
@@ -834,8 +851,8 @@ fn refuse_redefined_key_attributes(
         let lsis = existing.local_secondary_indexes.iter().flatten();
         let gsis = existing.global_secondary_indexes.iter().flatten();
         let key = std::iter::once(&existing.key_schema)
-            .chain(lsis.map(|l| &l.key_schema))
             .chain(gsis.map(|g| &g.key_schema))
+            .chain(lsis.map(|l| &l.key_schema))
             .flatten()
             .find(|k| k.attribute_name == name)?;
         Some((defined.attribute_type, key.key_type))
@@ -860,6 +877,9 @@ fn refuse_redefined_key_attributes(
                 ));
             }
         }
+    }
+    if !crate::gsi_updates::pay_per_request_after(input, existing.billing_mode_summary.as_ref()) {
+        return Ok(());
     }
     let vector_creates = input.vector_index_updates.iter().flatten();
     for create in vector_creates.filter_map(|u| u.create.as_ref()) {

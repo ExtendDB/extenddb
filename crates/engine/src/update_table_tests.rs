@@ -440,25 +440,36 @@ fn a_gsi_create_past_the_limit_is_refused() {
 fn an_index_create_that_redefines_a_key_attribute_is_refused() {
     use extenddb_core::types::{TableDescription, TableStatus};
     use serde_json::{from_value, json};
-    // Keyed on pk and sk, with the GSI gsi on g and gs and the LSI lsi on pk
-    // and l, every attribute S.
+    // PAY_PER_REQUEST, keyed on pk and sk, with the GSIs gsi on g and gs and
+    // by-ls on ls, and the LSIs lsi on pk and l and lsi2 on pk and ls, every
+    // attribute S.
     let existing = |status| TableDescription {
         table_status: status,
+        billing_mode_summary: Some(from_value(json!({"BillingMode": "PAY_PER_REQUEST"})).unwrap()),
         key_schema: from_value(json!([{"AttributeName": "pk", "KeyType": "HASH"},
                                       {"AttributeName": "sk", "KeyType": "RANGE"}]))
         .unwrap(),
-        attribute_definitions: ["pk", "sk", "g", "gs", "l"]
+        attribute_definitions: ["pk", "sk", "g", "gs", "l", "ls"]
             .map(|a| from_value(json!({"AttributeName": a, "AttributeType": "S"})).unwrap())
             .to_vec(),
         global_secondary_indexes: from_value(json!([{"IndexName": "gsi", "IndexStatus": "ACTIVE",
             "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"},
                           {"AttributeName": "gs", "KeyType": "RANGE"}],
             "Projection": {"ProjectionType": "KEYS_ONLY"},
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"},
+            {"IndexName": "by-ls", "IndexStatus": "ACTIVE",
+            "KeySchema": [{"AttributeName": "ls", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
             "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"}]))
         .unwrap(),
         local_secondary_indexes: from_value(json!([{"IndexName": "lsi",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
                           {"AttributeName": "l", "KeyType": "RANGE"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"},
+            {"IndexName": "lsi2",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                          {"AttributeName": "ls", "KeyType": "RANGE"}],
             "Projection": {"ProjectionType": "KEYS_ONLY"},
             "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn"}]))
         .unwrap(),
@@ -523,6 +534,7 @@ fn an_index_create_that_redefines_a_key_attribute_is_refused() {
         ["gsi", "sk", "sk:N", "sk:S:RANGE sk:N:HASH"],
         ["gsi", "g r", "g:N r:S", "g:S:HASH g:N:HASH"],
         ["gsi", "pk g", "pk:S g:N", "g:S:HASH g:N:RANGE"],
+        ["new", "ls", "ls:N", "ls:S:HASH ls:N:HASH"],
         ["gsi", "pk", "pk:S g:N", ""],
         ["gsi", "g", "g:S", ""],
         ["new", "x", "x:N", ""],
@@ -542,6 +554,7 @@ fn an_index_create_that_redefines_a_key_attribute_is_refused() {
         ["new", "g", "g:S:HASH"],
         ["new", "pk", "pk:S:HASH"],
         ["new", "l", "l:S:RANGE"],
+        ["new", "ls", "ls:S:HASH"],
         ["new", "emb", ""],
     ] {
         let new = format!("VectorIndexSchema:[VectorAttribute: key{{{attribute}:L:3}}]");
@@ -555,6 +568,16 @@ fn an_index_create_that_redefines_a_key_attribute_is_refused() {
     // A table that is not ACTIVE is left to the stores.
     assert_eq!(refusal(gsi("gsi", "g", "g:N"), TableStatus::Creating), None);
     assert_eq!(refusal(vector("gsi", "g"), TableStatus::Deleting), None);
+    // So is a table with a GSI that is building, and a vector index Create on
+    // a table that stays PROVISIONED.
+    let mut building = existing(TableStatus::Active);
+    building.global_secondary_indexes.as_mut().unwrap()[1].index_status = "CREATING".to_owned();
+    assert!(refuse_redefined_key_attributes(&gsi("new", "g", "g:N"), &building).is_ok());
+    assert!(refuse_redefined_key_attributes(&vector("new", "pk"), &building).is_ok());
+    let mut provisioned = existing(TableStatus::Active);
+    provisioned.billing_mode_summary = None;
+    assert!(refuse_redefined_key_attributes(&vector("new", "pk"), &provisioned).is_ok());
+    assert!(refuse_redefined_key_attributes(&gsi("new", "g", "g:N"), &provisioned).is_err());
 }
 
 /// On a `PAY_PER_REQUEST` table with 20 GSIs that project 100 attributes, an
