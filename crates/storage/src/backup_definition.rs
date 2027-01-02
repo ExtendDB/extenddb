@@ -202,6 +202,18 @@ pub struct BackupTableDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub stream_specification: Option<StreamSpecification>,
+    /// The source table's `CreationDateTime` at CreateBackup, as
+    /// DescribeTable reported it, which DescribeBackup reports as
+    /// `SourceTableDetails.TableCreationDateTime` after the table is deleted
+    /// too. For DescribeBackup only. Written by the SQLite backend, whose
+    /// backup row has no column for it; absent in definitions written before
+    /// this field and in the other backends', which keep the time elsewhere.
+    #[serde(
+        rename = "TableCreationDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub table_creation_date_time: Option<f64>,
 }
 
 impl BackupTableDefinition {
@@ -670,6 +682,7 @@ pub fn restore_input_from_manifest(
         vector_index_names: Vec::new(),
         time_to_live: None,
         stream_specification: None,
+        table_creation_date_time: None,
     };
     definition.apply_to(&mut input, overrides);
     input.vector_indexes = source.vector_indexes.clone().filter(|v| !v.is_empty());
@@ -741,6 +754,7 @@ mod tests {
             vector_index_names: Vec::new(),
             time_to_live: None,
             stream_specification: None,
+            table_creation_date_time: None,
         }
     }
 
@@ -1339,6 +1353,7 @@ mod tests {
                                             vector_index_names: Vec::new(),
                                             time_to_live: extras.then(|| ttl.clone()),
                                             stream_specification: extras.then(|| stream.clone()),
+                                            table_creation_date_time: None,
                                         });
                                         sources.push(source);
                                     }

@@ -5,8 +5,8 @@
 //!
 //! A backup snapshots every item's `item_data` into `backup_items` and the
 //! table's definition (secondary indexes, billing mode and throughput, table
-//! class, encryption, and for DescribeBackup only TTL and stream settings)
-//! into `backup_definitions`.
+//! class, encryption, and for DescribeBackup only TTL and stream settings and
+//! the table's creation time) into `backup_definitions`.
 //!
 //! RestoreTableFromBackup receives the target's `CreateTableInput` already
 //! resolved and validated by the engine. It creates the target CREATING and
@@ -89,7 +89,9 @@ use crate::data::{
     BoundValue, all_sort_key_info, data_table_name, index_table_name, insert_index_row_multi,
     item_fits_index, project_item_for_index, sk_bound,
 };
-use crate::sqlite_util::{format_epoch_seconds, timestamp_epoch_seconds as ts_to_epoch};
+use crate::sqlite_util::{
+    format_epoch_seconds, table_creation_epoch_seconds, timestamp_epoch_seconds as ts_to_epoch,
+};
 use crate::store::SqliteEngine;
 
 /// Upper limit on [`backup_server_slot_count`].
@@ -254,6 +256,18 @@ fn parse_json<T: serde::de::DeserializeOwned>(s: &str, what: &str) -> Result<T, 
     serde_json::from_str(s).map_err(|e| StorageError::Internal(format!("{what}: {e}")))
 }
 
+/// `SourceTableDetails.TableCreationDateTime` of a backup: the table's
+/// `CreationDateTime` as DescribeTable reported it at CreateBackup, which the
+/// definition records (`recorded`) and which DynamoDB keeps after the table
+/// is deleted. A backup whose definition does not record it, one taken by an
+/// earlier release, reports the time of the table's row (`table_row`) while
+/// the table exists, and the backup's own creation time once it is gone.
+fn source_table_creation(recorded: Option<f64>, table_row: Option<&str>, backup: f64) -> f64 {
+    recorded
+        .or_else(|| table_row.map(table_creation_epoch_seconds))
+        .unwrap_or(backup)
+}
+
 /// A secondary index of a restore target, as the copy needs it.
 struct RestoreIndex {
     table: String,
@@ -268,7 +282,7 @@ impl SqliteEngine {
         table_id: &str,
     ) -> Result<BackupTableDefinition, StorageError> {
         #[allow(clippy::type_complexity)]
-        let (billing_mode, pt, table_class, sse, on_demand, ttl_attribute, stream): (
+        let (billing_mode, pt, table_class, sse, on_demand, ttl_attribute, stream, created): (
             String,
             Option<String>,
             Option<String>,
@@ -276,9 +290,10 @@ impl SqliteEngine {
             Option<String>,
             Option<String>,
             Option<String>,
+            String,
         ) = sqlx::query_as(
             "SELECT billing_mode, provisioned_throughput, table_class, sse_specification, \
-             on_demand_throughput, ttl_attribute, stream_specification \
+             on_demand_throughput, ttl_attribute, stream_specification, creation_date_time \
              FROM tables WHERE table_id = ?",
         )
         .bind(table_id)
@@ -361,6 +376,7 @@ impl SqliteEngine {
                 .as_deref()
                 .map(|s| parse_json::<StreamSpecification>(s, "stream specification"))
                 .transpose()?,
+            table_creation_date_time: Some(table_creation_epoch_seconds(&created)),
         })
     }
 
@@ -1093,28 +1109,55 @@ impl LegacyBackupReader for SqliteEngine {
         let backup_arn = backup_arn.to_owned();
         Box::pin(async move {
             #[allow(clippy::type_complexity)]
-            let row: Option<(String, String, String, String, i64, i64, String, String, String, String)> =
-                sqlx::query_as(
-                    "SELECT b.backup_name, b.backup_status, b.table_id, b.table_name, \
-                     b.backup_size_bytes, b.item_count, b.key_schema, b.billing_mode, \
-                     COALESCE(t.table_arn, \
-                       'arn:aws:dynamodb:' || ? || ':' || b.account_id || ':table/' || b.table_name), \
-                     b.created_at \
-                     FROM backups b LEFT JOIN tables t ON t.table_id = b.table_id \
-                     WHERE b.backup_arn = ? AND b.account_id = ? \
-                     AND b.backup_status != 'DELETED'",
-                )
-                .bind(&self.region)
-                .bind(&backup_arn)
-                .bind(&account_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let row: Option<(
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                Option<f64>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT b.backup_name, b.backup_status, b.table_id, b.table_name, \
+                 b.backup_size_bytes, b.item_count, b.key_schema, b.billing_mode, \
+                 COALESCE(t.table_arn, \
+                   'arn:aws:dynamodb:' || ? || ':' || b.account_id || ':table/' || b.table_name), \
+                 b.created_at, \
+                 CAST(json_extract(d.definition, '$.TableCreationDateTime') AS REAL), \
+                 t.creation_date_time \
+                 FROM backups b LEFT JOIN tables t ON t.table_id = b.table_id \
+                 LEFT JOIN backup_definitions d ON d.backup_arn = b.backup_arn \
+                 WHERE b.backup_arn = ? AND b.account_id = ? \
+                 AND b.backup_status != 'DELETED'",
+            )
+            .bind(&self.region)
+            .bind(&backup_arn)
+            .bind(&account_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-            let (name, status, table_id, table_name, size, count, ks, billing, table_arn, created) =
-                row.ok_or_else(|| {
-                    StorageError::Validation(format!("Backup not found: {backup_arn}"))
-                })?;
+            let (
+                name,
+                status,
+                table_id,
+                table_name,
+                size,
+                count,
+                ks,
+                billing,
+                table_arn,
+                created,
+                recorded,
+                table_created,
+            ) = row.ok_or_else(|| {
+                StorageError::Validation(format!("Backup not found: {backup_arn}"))
+            })?;
 
             let key_schema: Vec<KeySchemaElement> =
                 serde_json::from_str(&ks).map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -1136,7 +1179,11 @@ impl LegacyBackupReader for SqliteEngine {
                     item_count: count,
                     table_size_bytes: size,
                     billing_mode: Some(billing),
-                    table_creation_date_time: ts_to_epoch(&created),
+                    table_creation_date_time: source_table_creation(
+                        recorded,
+                        table_created.as_deref(),
+                        ts_to_epoch(&created),
+                    ),
                     // Filled by the engine from backup_restore_source for an
                     // AVAILABLE backup.
                     ..SourceTableDetails::default()
@@ -1343,13 +1390,14 @@ impl LegacyBackupReader for SqliteEngine {
                 i64,
                 String,
                 Option<String>,
+                Option<String>,
             )> = sqlx::query_as(
                 "SELECT b.table_name, b.table_id, \
                  COALESCE(t.table_arn, \
                    'arn:aws:dynamodb:' || ? || ':' || b.account_id || ':table/' || b.table_name), \
                  b.key_schema, b.attribute_definitions, b.billing_mode, \
                  b.provisioned_throughput, b.item_count, b.backup_size_bytes, b.created_at, \
-                 d.definition \
+                 d.definition, t.creation_date_time \
                  FROM backups b \
                  LEFT JOIN tables t ON t.table_id = b.table_id \
                  LEFT JOIN backup_definitions d ON d.backup_arn = b.backup_arn \
@@ -1373,6 +1421,7 @@ impl LegacyBackupReader for SqliteEngine {
                 size,
                 created,
                 definition,
+                table_created,
             ) = row.ok_or_else(|| {
                 StorageError::Validation(format!("Backup not found: {backup_arn}"))
             })?;
@@ -1396,6 +1445,12 @@ impl LegacyBackupReader for SqliteEngine {
                 }
             };
             let created = ts_to_epoch(&created);
+            // As DescribeBackup reports it.
+            let table_creation_date_time = source_table_creation(
+                definition.as_ref().and_then(|d| d.table_creation_date_time),
+                table_created.as_deref(),
+                created,
+            );
             Ok(BackupRestoreSource {
                 backup_arn,
                 backup_creation_date_time: created,
@@ -1411,8 +1466,7 @@ impl LegacyBackupReader for SqliteEngine {
                 provisioned_throughput,
                 item_count,
                 table_size_bytes: size,
-                // As DescribeBackup reports it.
-                table_creation_date_time: created,
+                table_creation_date_time,
                 definition,
                 // This backend never recorded vector indexes outside the
                 // definition, so a pre-0.0.4 backup has none to report.
@@ -4288,6 +4342,102 @@ mod restore_tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// DescribeBackup and the restore source report the backed-up table's
+    /// CreationDateTime as DescribeTable reports it, and keep it once the
+    /// table is deleted, as DynamoDB does (measured in us-east-1 on
+    /// 2027-01-02). A backup whose definition does not record it, as an
+    /// earlier release's does not, reports the table's row while the table
+    /// exists and its own creation time after. On both create paths: the
+    /// in-memory engine's single connection and the file's WAL snapshot.
+    #[tokio::test]
+    async fn a_backup_reports_the_tables_creation_time() {
+        use extenddb_storage::TableEngine;
+        async fn reported(engine: &SqliteEngine, arn: &str) -> (f64, f64) {
+            let described = engine.describe(ACCOUNT, arn).await.expect("describe");
+            let source = engine.restore_source(ACCOUNT, arn).await.expect("source");
+            (
+                described.source_table_details.table_creation_date_time,
+                source.table_creation_date_time,
+            )
+        }
+        let (file, path) = file_engine().await;
+        for engine in [engine().await, file.clone()] {
+            let table_id = plain_table(&engine, "src").await.table_id;
+            // A stored time with milliseconds, long before the backup.
+            sqlx::query(
+                "UPDATE tables SET creation_date_time = '2026-11-14T10:00:00.250Z' \
+                 WHERE table_id = ?",
+            )
+            .bind(&table_id)
+            .execute(&engine.pool)
+            .await
+            .expect("creation time");
+            let table = engine
+                .describe_table(
+                    ACCOUNT,
+                    extenddb_core::types::DescribeTableInput {
+                        table_name: "src".to_owned(),
+                    },
+                )
+                .await
+                .expect("describe table");
+            let table_time = table.creation_date_time.expect("creation time");
+            assert_eq!(table_time, 1_794_650_400.0);
+            let recorded = engine
+                .create(ACCOUNT, "src", "recorded", JobPermit::detached())
+                .await
+                .expect("backup");
+            let earlier = engine
+                .create(ACCOUNT, "src", "earlier", JobPermit::detached())
+                .await
+                .expect("backup");
+            // What a backup an earlier release took holds: no recorded time.
+            sqlx::query(
+                "UPDATE backup_definitions \
+                 SET definition = json_remove(definition, '$.TableCreationDateTime') \
+                 WHERE backup_arn = ?",
+            )
+            .bind(&earlier.backup_arn)
+            .execute(&engine.pool)
+            .await
+            .expect("earlier definition");
+            for backup in [&recorded, &earlier] {
+                assert_eq!(
+                    reported(&engine, &backup.backup_arn).await,
+                    (table_time, table_time),
+                    "{}",
+                    backup.backup_name
+                );
+            }
+
+            engine
+                .delete_table(
+                    ACCOUNT,
+                    extenddb_core::types::DeleteTableInput {
+                        table_name: "src".to_owned(),
+                    },
+                )
+                .await
+                .expect("delete table");
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tables WHERE table_id = ?")
+                .bind(&table_id)
+                .fetch_one(&engine.pool)
+                .await
+                .expect("table row");
+            assert_eq!(rows, 0, "the table row is gone");
+            assert_eq!(
+                reported(&engine, &recorded.backup_arn).await,
+                (table_time, table_time)
+            );
+            let backup_time = earlier.backup_creation_date_time;
+            assert_eq!(
+                reported(&engine, &earlier.backup_arn).await,
+                (backup_time, backup_time)
+            );
+        }
+        close_file_engine(file, &path).await;
     }
 
     /// A configured pool_size the file backend raises is logged once, with
