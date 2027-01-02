@@ -36,7 +36,8 @@ pub async fn handle_get_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     crate::check_single_item_table_name("GetItem", &body, &ctx.limits)?;
-    let input: GetItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    let input: GetItemInput =
+        crate::read_body("GetItem", body).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks

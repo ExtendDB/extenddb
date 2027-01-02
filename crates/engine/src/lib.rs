@@ -371,11 +371,16 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
 }
 
 /// `serde_json::from_value` of a request body, in one
-/// [`extenddb_core::types::read_request`].
+/// [`extenddb_core::types::read_request`] and one
+/// [`extenddb_core::serde_helpers::read_with_value_levels`].
 pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
+    operation: &str,
     body: serde_json::Value,
 ) -> Result<T, serde_json::Error> {
-    extenddb_core::types::read_request(|| serde_json::from_value(body))
+    let levels = extenddb_core::serde_helpers::value_levels(&body, operation);
+    extenddb_core::serde_helpers::read_with_value_levels(levels, || {
+        extenddb_core::types::read_request(|| serde_json::from_value(body))
+    })
 }
 
 /// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
@@ -391,6 +396,7 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
 /// that message (#2576). Any other error of the read goes to
 /// [`deserialize_error`], then to [`write_read_prefix::WriteReadPrefix`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
+    operation: &str,
     body: serde_json::Value,
     items: &[&str],
 ) -> Result<T, DynamoDbError> {
@@ -406,7 +412,7 @@ pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
         Some(_) => None,
     };
     let prefix = write_read_prefix::WriteReadPrefix::of(&body, items);
-    read_body(body).map_err(|e| {
+    read_body(operation, body).map_err(|e| {
         let refusal = entries
             .filter(|_| operator_fault == Some(e.to_string()))
             .and_then(|n| {

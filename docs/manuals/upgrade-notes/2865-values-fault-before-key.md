@@ -1,0 +1,5 @@
+### A value content fault in ExpressionAttributeValues comes ahead of a malformed key
+
+**What changed** (#2865, #2184). `PutItem`, `UpdateItem`, `DeleteItem`, `Query` and the `Put`, `Update`, `Delete` and `ConditionCheck` actions of `TransactWriteItems` read each value of `ExpressionAttributeValues` before they check its keys, as Amazon DynamoDB does (measured 2026-12-24 and 2026-12-30). A request with a malformed key and a content fault in a value now gets the text of the content fault: a set with a duplicate member, an empty set, or a `NULL` of `false`. Before this change, ExtendDB sent `ExpressionAttributeValues contains invalid key: Syntax error` for it. A value with no datatype, several datatypes, an unknown datatype or a null anywhere in it keeps the key text first. So does a request with an attribute value at JSON level 128 or deeper, in `ExpressionAttributeValues` or in another member the operation reads, such as the `Item` of another `TransactWriteItems` action, as on DynamoDB.
+
+**Who is affected.** Clients and tests that expect the key text from a request with both faults. No catalog migration or configuration change is required.
