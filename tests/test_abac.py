@@ -36,6 +36,7 @@ from botocore.exceptions import ClientError
 from conftest import wait_for_active, wait_for_deleted
 from management_helpers import ManagementClient
 from test_backup_restore_fidelity import _delete_backup_when_available
+from test_console_integration import ConsoleClient
 def _require_auth_env() -> tuple[str, str, str]:
     endpoint = os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()
     admin_user = os.environ.get("EXTENDDB_ADMIN_USER", "").strip()
@@ -1098,9 +1099,25 @@ class TestTokenIssueTimeRoleSession(_TaggedTableBase):
 class TestUserIdRecreate(_TaggedTableBase):
     """aws:userid changes when a principal is deleted and recreated with
     the same name, so a policy pinned to the first incarnation's id denies the
-    second. Measured live against IAM/DynamoDB."""
+    second. Measured live against IAM/DynamoDB. Each test deletes through the
+    management API and through the console: both delete handlers drop the
+    cached creation time, an input to the id (#787)."""
 
-    def test_user_id_changes_on_recreate(self, table):
+    @pytest.fixture(params=["management", "console"])
+    def delete(self, request, auth_env, mgmt):
+        """Deletes a principal of the kind "user" or "role" by name."""
+        if request.param == "management":
+            return lambda kind, name: getattr(mgmt, f"delete_{kind}")(self.account_id, name)
+        console = ConsoleClient(auth_env[0])
+        assert console.login(auth_env[1], auth_env[2]).status_code == 303
+
+        def via_console(kind: str, name: str) -> None:
+            resp = console.post(f"/accounts/{self.account_id}/{kind}s/{name}/delete")
+            assert resp.status_code == 303, resp.text
+
+        return via_console
+
+    def test_user_id_changes_on_recreate(self, table, delete):
         name = f"uidrc-{uuid.uuid4().hex[:8]}"
         # First incarnation: pin a policy to its id, confirm it grants.
         ak, sk = _create_user_with_key(self.mgmt, self.account_id, name)
@@ -1118,7 +1135,7 @@ class TestUserIdRecreate(_TaggedTableBase):
         assert first == "ALLOW", "policy pinned to the first incarnation id should grant"
 
         # Delete and recreate with the same name: a new id.
-        self.mgmt.delete_user(self.account_id, name)
+        delete("user", name)
         ak2, sk2 = _create_user_with_key(self.mgmt, self.account_id, name)
         created2 = _user_created_at(self.mgmt, self.account_id, name)
         assert created2 != created1, "recreated user should have a new creation time"
@@ -1135,7 +1152,7 @@ class TestUserIdRecreate(_TaggedTableBase):
             self.mgmt.delete_user(self.account_id, name)
         assert second == "DENY", "recreated principal must not match the old id"
 
-    def test_role_id_changes_on_recreate(self, table):
+    def test_role_id_changes_on_recreate(self, table, delete):
         caller = f"ridrc-caller-{uuid.uuid4().hex[:8]}"
         role = f"ridrc-{uuid.uuid4().hex[:8]}"
         assert self.mgmt.create_user(self.account_id, caller, "TestPass123!").status_code == 201
@@ -1174,7 +1191,7 @@ class TestUserIdRecreate(_TaggedTableBase):
             assert assume_and_get(uid1) == "ALLOW", "role session should match the pinned id"
 
             # Recreate the role with the same name: a new role id.
-            self.mgmt.delete_role(self.account_id, role)
+            delete("role", role)
             assert self.mgmt.create_role(self.account_id, role, trust).status_code == 201
             created2 = _role_created_at(self.mgmt, self.account_id, role)
             assert created2 != created1, "recreated role should have a new creation time"

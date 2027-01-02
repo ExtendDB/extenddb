@@ -358,12 +358,14 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The paths in a `KeyConditionExpression`, read as the engine's key
-    /// condition parser reads it (`parse_key_condition_expr` in
-    /// `crates/engine/src/expression_helpers.rs`): under the size and token
+    /// The paths in a `KeyConditionExpression`, under the size and token
     /// limits, with the reserved-word check when `enforce_reserved_keywords`
-    /// is set, then `parse_key_condition`. A key condition the key condition
-    /// parser refuses gives none.
+    /// is set, then the map-less `parse_key_condition`, which accepts key
+    /// conditions the engine refuses for an undefined reference, a
+    /// `begins_with` operand type or a second condition on one key attribute.
+    /// A key condition `parse_key_condition` refuses gives none. So does one
+    /// with no equality clause, which the parser accepts and the engine
+    /// refuses once it knows the key schema.
     fn key_condition(&mut self, value: Option<&Value>) {
         let Some(text) = self.text(value) else {
             return;
@@ -380,7 +382,7 @@ impl<'a> Names<'a> {
             }
             parse_key_condition(&tokens)
         });
-        let Ok(condition) = parsed else {
+        let Some(condition) = parsed.ok().filter(|kc| !kc.pk_path.is_empty()) else {
             return;
         };
         self.path(&condition.pk_path);

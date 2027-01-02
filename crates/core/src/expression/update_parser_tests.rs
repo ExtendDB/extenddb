@@ -1,6 +1,8 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! The update-expression parser tests.
+
 use super::*;
 use crate::expression::ast::{ArithOp, Expr, PathElement, UpdateAction};
 use crate::expression::tokenizer::tokenize;
@@ -153,7 +155,7 @@ fn parse_list_index_in_set() {
 #[test]
 fn parse_empty_expression_rejected() {
     let tokens = tokenize("").unwrap();
-    // Empty tokens — parse_update should fail
+    // Empty tokens, so parse_update must fail.
     let err = parse_update(&tokens).unwrap_err();
     assert!(
         matches!(err, DynamoDbError::ValidationException(msg) if msg.contains("at least one action"))
@@ -162,8 +164,11 @@ fn parse_empty_expression_rejected() {
 
 #[test]
 fn parse_invalid_action_keyword_rejected() {
+    // A token where a section keyword is required is the service's syntax
+    // error; without a source the window joins the token texts.
     let err = parse("price = :v").unwrap_err();
-    assert!(matches!(err, DynamoDbError::ValidationException(msg) if msg.contains("expected SET")));
+    assert!(matches!(err, DynamoDbError::ValidationException(msg)
+        if msg == "Invalid UpdateExpression: Syntax error; token: \"price\", near: \"price =\""));
 }
 
 #[test]
@@ -195,11 +200,7 @@ fn single_parens_accepted() {
 fn unmatched_paren_rejected() {
     // Opening paren with no matching close must be a ValidationException,
     // not a panic or a silently-accepted expression.
-    let err = parse("SET c = (c - :v").unwrap_err();
-    assert!(
-        matches!(&err, DynamoDbError::ValidationException(msg) if msg.contains("closing")),
-        "Expected unmatched-paren error, got: {err:?}"
-    );
+    assert_eq!(upd_msg("SET c = (c - :v"), syntax("<EOF>", ":v"));
 }
 
 #[test]
@@ -210,4 +211,262 @@ fn unmatched_close_paren_rejected() {
         matches!(&err, DynamoDbError::ValidationException(_)),
         "Expected validation error for stray ')', got: {err:?}"
     );
+}
+
+// Syntax error wording measured 2026-10-25 (us-east-1) on UpdateItem.
+
+fn upd_msg(src: &str) -> String {
+    match parse_update_from(&tokenize(src).unwrap(), src, DEFAULT_MAX_DEPTH) {
+        Err(DynamoDbError::ValidationException(m)) => m,
+        other => panic!("expected ValidationException, got {other:?}"),
+    }
+}
+
+fn syntax(token: &str, near: &str) -> String {
+    format!("Invalid UpdateExpression: Syntax error; token: \"{token}\", near: \"{near}\"")
+}
+
+#[test]
+fn measured_update_syntax_errors() {
+    assert_eq!(upd_msg("SET #v = = :v"), syntax("=", "= = :v")); // [d24]
+    assert_eq!(upd_msg("SET #v = :v + + :v"), syntax("+", "+ + :v")); // [d25]
+    assert_eq!(upd_msg("SET #v = :v,"), syntax("<EOF>", ",")); // [d26]
+    assert_eq!(upd_msg("SET #v = :v + :v + :v"), syntax("+", ":v + :v")); // [b07]
+    assert_eq!(upd_msg("SET #v = :v +"), syntax("<EOF>", "+")); // [u08]
+    assert_eq!(upd_msg("SET #v = :v REMOVE"), syntax("<EOF>", "REMOVE")); // [u10]
+    assert_eq!(upd_msg("SET = :v"), syntax("=", "SET = :v")); // [u11]
+    assert_eq!(upd_msg("SET #v :v"), syntax(":v", "#v :v")); // [u12]
+}
+
+#[test]
+fn the_window_is_found_by_token_position() {
+    // [x26] measured 2026-11-19: the second `+` of the second action is the
+    // offending token. A search for the token's text would find the first
+    // `+` and quote "+ :b, #w".
+    assert_eq!(
+        upd_msg("SET #v = :a + :b, #w = :c + :d + :e"),
+        syntax("+", ":d + :e")
+    );
+}
+
+#[test]
+fn add_and_delete_values_answer_the_syntax_error() {
+    // Measured 2026-11-19 (us-east-1), probe cases in brackets: any token
+    // where the value is required, and the end of input.
+    let rows = [
+        ("x07", "ADD #v = :v", "=", "#v = :v"),
+        ("x08", "DELETE #v = :v", "=", "#v = :v"),
+        ("x09", "ADD #v", "<EOF>", "#v"),
+        ("x10", "DELETE #v", "<EOF>", "#v"),
+        ("x11", "ADD #v #w", "#w", "#v #w"),
+        ("x27", "ADD #v, #w", ",", "#v, #w"),
+        ("x29", "ADD #v (:v)", "(", "#v (:v"),
+        ("x30", "DELETE #v AND :v", "AND", "#v AND :v"),
+    ];
+    for (case, src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{case}");
+    }
+}
+
+#[test]
+fn a_group_in_a_function_operand_holds_one_operand() {
+    // Measured 2026-12-24 (us-east-1), twice each, probe rows first.
+    let rows = [
+        ("R1", "SET a = if_not_exists(a, (:n + :n))", "+", ":n + :n"),
+        ("R2", "SET a = if_not_exists(a, (:n - :n))", "-", ":n - :n"),
+        ("R3", "SET a = list_append(a, (:l + :l))", "+", ":l + :l"),
+        ("R4", "SET a = list_append((:l + :l), a)", "+", ":l + :l"),
+        (
+            "R10",
+            "SET a = if_not_exists(a, (:n + :n)), b = :n",
+            "+",
+            ":n + :n",
+        ),
+        ("R11", "SET a = foo(a, (:n + :n))", "+", ":n + :n"),
+        ("R12", "SET a = if_not_exists(a, (b + :n))", "+", "b + :n"),
+        ("R13", "SET a = if_not_exists(a, (#b + :n))", "+", "#b + :n"),
+        ("R15", "SET a = if_not_exists(a, (:n +))", "+", ":n +)"),
+        (
+            "R16",
+            "SET a = if_not_exists(a, (if_not_exists(b, (:n + :n))))",
+            "+",
+            ":n + :n",
+        ),
+        ("R17", "SET a = if_not_exists(a, (:n + :n", "+", ":n + :n"),
+        (
+            "R20",
+            "SET a = :n + if_not_exists(a, (:n + :n))",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R21",
+            "SET a = if_not_exists(a, (:n + :n + :n))",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R22",
+            "SET a = if_not_exists(a, (:n + :undef))",
+            "+",
+            ":n + :undef",
+        ),
+        (
+            "R23",
+            "SET a = if_not_exists(a, (:n + :n)) REMOVE c",
+            "+",
+            ":n + :n",
+        ),
+        (
+            "R24",
+            "SET a = if_not_exists(a, ( :n  +  :n ))",
+            "+",
+            ":n  +  :n",
+        ),
+        ("R27", "SET a = if_not_exists(a, (:n - b))", "-", ":n - b"),
+        (
+            "R28",
+            "SET a = list_append(if_not_exists(b, (:l + :l)), :l)",
+            "+",
+            ":l + :l",
+        ),
+        ("Z4", "SET a = if_not_exists(a, (:n :n))", ":n", ":n :n)"),
+        (
+            "U6",
+            "SET a = if_not_exists(a, (b.c[0] + :n))",
+            "+",
+            "] + :n",
+        ),
+        ("E2", "SET a = if_not_exists(a, ((:n) + :n))", "+", ") + :n"),
+        (
+            "E3",
+            "SET a = list_append(a, ((:l + :l) + :l))",
+            "+",
+            ":l + :l",
+        ),
+        (
+            "U11",
+            "SET b = :n, a = list_append((:l - :l), :l)",
+            "-",
+            ":l - :l",
+        ),
+        ("Z5", "SET a = if_not_exists(a, (:n", "<EOF>", ":n"),
+    ];
+    for (case, src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{case}");
+    }
+    for src in [
+        "SET a = if_not_exists(a, (:n))",
+        "SET a = if_not_exists(a, (if_not_exists(b, :n)))",
+        "SET a = (:n + :n)",
+        "SET a = list_append(a, (:l))",
+        "SET a = if_not_exists((a), :n)",
+        "SET a = if_not_exists(a, (:n)) + :n",
+        "SET a = list_append(a, (if_not_exists(b, :l)))",
+    ] {
+        assert!(parse(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn a_group_that_holds_a_sum_is_no_operand_of_a_sum() {
+    // Measured 2026-12-25 (us-east-1), twice each, probe rows first.
+    let rows = [
+        ("U1", "SET a = s + (z + :v)", "+", "z + :v"),
+        ("U2", "SET a = (z + :v) + s", "+", ") + s"),
+        ("U3", "SET a = (:v + :v) + :v", "+", ") + :v"),
+        ("U4", "SET a = :v - (:v + :v)", "+", ":v + :v"),
+        ("U5", "SET a = n - (:v - :v)", "-", ":v - :v"),
+        ("U6", "SET a = (n - :v) - :v", "-", ") - :v"),
+        ("U7", "SET a = (n + :v) - :v", "-", ") - :v"),
+        ("U8", "SET a = n + (:v - :v)", "-", ":v - :v"),
+        ("U9", "SET a = ((n) + :v) + :v", "+", ") + :v"),
+        ("U10", "SET a = (n) + ((:v) + :v)", "+", ") + :v"),
+        ("U11", "SET a = (n + :v) + (n + :v)", "+", ") + ("),
+        ("U12", "SET a = n + (:v + :v) + :v", "+", ":v + :v"),
+        ("U13", "SET a = (#n + :v) + :v", "+", ") + :v"),
+        (
+            "U14",
+            "SET a = if_not_exists(n, :v) + (n + :v)",
+            "+",
+            "n + :v",
+        ),
+        (
+            "U15",
+            "SET a = (if_not_exists(n, :v) + :v) + :v",
+            "+",
+            ") + :v",
+        ),
+        ("U17", "SET a = (n + :v) + :undef", "+", ") + :undef"),
+        ("U18", "SET a = (n + :v) + :v, b = :zz", "+", ") + :v"),
+        ("U19", "SET a = (out + :v) + :v", "+", ") + :v"),
+        ("U21", "SET a = n + (:v + :v) REMOVE b", "+", ":v + :v"),
+        ("U22", "SET b = :v, a = n + (:v + :v)", "+", ":v + :v"),
+        ("U25", "SET a = (n + :v) +", "+", ") +"),
+        ("U26", "SET a = (n + :v) + :v :v", "+", ") + :v"),
+        ("Dgr2", "SET a = (:v) + ((:v) + (:v))", "+", ") + ("),
+    ];
+    for (case, src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{case}");
+    }
+    for src in [
+        "SET a = (n - :v)",
+        "SET a = (n) + :v",
+        "SET a = n + (:v)",
+        "SET a = ((:v) + :v)",
+        "SET a = (:v) + (:v)",
+        "SET a = (if_not_exists(n, :v)) + :v",
+        "SET a = n + (if_not_exists(n, :v))",
+    ] {
+        assert!(parse(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn a_translated_update_keeps_a_sum_in_an_operand_group() {
+    // The service runs both in a PartiQL statement (measured 2026-12-25).
+    for src in ["SET #a = (#n + :v) + :v", "SET #a = #n + (:v + :v)"] {
+        let tokens = tokenize(src).unwrap();
+        assert!(
+            parse_translated_update(&tokens, src, DEFAULT_MAX_DEPTH).is_ok(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_translated_update_keeps_a_sum_in_a_function_operand_group() {
+    let src = "SET #a = if_not_exists(#q, ((#a + :v) + :v))";
+    let tokens = tokenize(src).unwrap();
+    assert!(parse_translated_update(&tokens, src, DEFAULT_MAX_DEPTH).is_ok());
+    assert_eq!(upd_msg(src), syntax("+", "#a + :v"));
+}
+
+#[test]
+fn every_update_grammar_fault_answers_the_syntax_error() {
+    // Measured 2026-12-24 (us-east-1), UpdateItem, each request twice.
+    let rows = [
+        ("SET #v #a = :v", "#a", "#v #a ="),
+        ("SET a, b = :v", ",", "a, b"),
+        ("SET , b = :v", ",", "SET , b"),
+        ("SET a = list_append(l, :v", "<EOF>", ":v"),
+        ("SET a = if_not_exists(b, :v + :v)", "+", ":v + :v"),
+        ("SET a = (:v = :v)", "=", ":v = :v"),
+        ("SET a = (:v", "<EOF>", ":v"),
+        ("SET a = :v + (:v", "<EOF>", ":v"),
+        ("SET a..b = :v", ".", "..b"),
+        ("SET a[] = :v", "]", "[] ="),
+        ("REMOVE l[-1]", "-", "[-1"),
+        ("SET a = 1", "1", "= 1"),
+        ("SET a = 1,", "1", "= 1,"),
+        ("SET a.1 = :v", "1", ".1 ="),
+        ("SET some-name = :v", "-", "some-name"),
+        ("SET a = :v,, b = :v", ",", ",, b"),
+        ("SET a = :v, , b = :v", ",", ", , b"),
+        ("SET a = list_append(), b = :v", ")", "(),"),
+        ("SET a = if_not_exists(b, :v).c", ".", ").c"),
+    ];
+    for (src, token, near) in rows {
+        assert_eq!(upd_msg(src), syntax(token, near), "{src}");
+    }
 }

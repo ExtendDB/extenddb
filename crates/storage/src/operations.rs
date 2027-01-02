@@ -38,14 +38,27 @@ pub trait OperationsEngine: Send + Sync {
     fn setting_default(&self, key: &str) -> Option<String>;
 }
 
-/// Parsed connection string components (backend-agnostic).
-#[derive(Debug, Clone)]
+/// Parsed connection string components (backend-agnostic). `Debug` prints no
+/// password.
+#[derive(Clone)]
 pub struct ConnectionParts {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub password: String,
     pub database: String,
+}
+
+impl std::fmt::Debug for ConnectionParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionParts")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("database", &self.database)
+            .finish()
+    }
 }
 
 /// Get the operations engine of the installed backend.

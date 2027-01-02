@@ -35,7 +35,6 @@ from query_key_size_support import (  # noqa: F401  (fixtures are used by name)
     S,
     index_table,
     refused,
-    refused_ending,
 )
 
 BIG = S(2049, "p")
@@ -173,11 +172,9 @@ def test_filter_operand_type_is_reported_first(dynamodb_client, index_table):
 def test_select_all_projected_attributes_on_a_base_table_is_reported_first(
     dynamodb_client, index_table
 ):
-    # The service prefixes this with `1 validation error detected: `; ExtendDB
-    # omits that label (a wording gap that exists without the size check).
-    refused_ending(
+    refused(
         dynamodb_client,
-        "ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName",
+        "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName",
         TableName=index_table,
         KeyConditionExpression="pk = :big",
         Select="ALL_PROJECTED_ATTRIBUTES",

@@ -62,7 +62,9 @@ Ordinary deletes without TTL go through the same `IF version = ?` fence as
 writes, so a delete and a concurrent write to one key commit in one order. A
 delete that loses the fence is retried from a fresh read, as a lost write is.
 A delete stores no version, and its index tombstones carry the deleted row's
-version plus one, with no clock reading. A row whose `version` is null or a
+version plus one, with no clock reading. ADR-0033 amends this for an
+unclaimed DeleteItem, whose tombstones carry the deleted row's version
+itself; the transactional Delete keeps the version plus one. A row whose `version` is null or a
 counter from before this change (below 10^15, which is 2001-09-09 in
 microseconds) keeps `max(previous + 1, now)`, because its index rows carry
 Cassandra's timestamps. The transactional Delete and the recovery of one
@@ -89,7 +91,11 @@ the ledger's image.
 - With timestamps that increase with the version, a later version's index
   mutation beats an earlier version's whatever order the batches arrive in, and
   a tie between a tombstone and a cell can only occur within one batch, which
-  the same-row rule removes.
+  the same-row rule removes. ADR-0033 amends this for an unclaimed
+  DeleteItem: its tombstones carry the version read, so across batches they
+  tie with the deleted image's own index rows, which carry that version and
+  which the tombstone removes, and with a create stamped exactly at that
+  version.
 - `max(previous + 1, now)` keeps the value strictly increasing across the row's
   history by construction and keeps it in the domain of the timestamps Cassandra
   assigns to writes that carry none (TTL expiration, rows written before this
@@ -152,7 +158,7 @@ the ledger's image.
   before. On one Cassandra 4.1 node that added 10 to 20 percent at the median,
   put the 99th percentile under 16 concurrent writers at about 1.5 to 2 times
   the plain DELETE's, and a delete on a hot key can now answer
-  `TransactionConflictException` after its nine attempts, where the plain DELETE
+  `TransactionConflictException` after its 21 attempts, where the plain DELETE
   never failed. Each Paxos round makes four round trips from the coordinator to
   a quorum, so on a multi-node cluster the cost grows with the distance between
   replicas. A delete of an absent item writes nothing and reads once more at
@@ -210,7 +216,7 @@ the ledger's image.
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

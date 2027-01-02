@@ -213,6 +213,8 @@ mod tests {
         let keys = KeyNames {
             partition: "g",
             sort: None,
+            table: None,
+            global: false,
         };
         let schema = [KeySchemaElement {
             attribute_name: "g".to_owned(),

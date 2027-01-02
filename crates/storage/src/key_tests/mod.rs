@@ -54,6 +54,17 @@ pub(crate) struct FakeCatalog {
     /// Deletes that report success and leave the row, as a Cassandra
     /// `DELETE` whose timestamp is below the row's own write time does.
     pub(crate) lossy_deletes: Mutex<bool>,
+    /// Like `lossy_deletes`, for `delete_setting` only: the secret tables
+    /// delete as they should and the settings rows stay.
+    pub(crate) lossy_setting_deletes: Mutex<bool>,
+    /// Settings keys whose `set_setting` and `replace_setting` fail with a
+    /// store error.
+    pub(crate) failing_setting_writes: Mutex<Vec<String>>,
+    /// The `delete_secrets` call, counted from 0, that deletes its rows and
+    /// then fails with a store error, as a delete that commits and fails
+    /// after it does.
+    pub(crate) failing_delete_call: Mutex<Option<usize>>,
+    pub(crate) delete_calls: Mutex<usize>,
     /// For each `replace_setting` in order, the text that another writer
     /// puts in its row first, between a command's read and its write.
     pub(crate) written_before_replace: Mutex<std::collections::VecDeque<Option<String>>>,
@@ -280,11 +291,19 @@ impl ManagementStore for FakeCatalog {
                 rows.remove(&(table, key.clone()));
             }
         }
+        let call = {
+            let mut calls = self.delete_calls.lock().unwrap();
+            *calls += 1;
+            *calls - 1
+        };
+        if *self.failing_delete_call.lock().unwrap() == Some(call) {
+            return Box::pin(async { Err(OpError::Internal("the delete failed".to_owned())) });
+        }
         Box::pin(async { Ok(()) })
     }
 
     fn delete_setting(&self, key: &str) -> BoxFuture<'_, OpResult<()>> {
-        if !*self.lossy_deletes.lock().unwrap() {
+        if !*self.lossy_deletes.lock().unwrap() && !*self.lossy_setting_deletes.lock().unwrap() {
             self.settings.lock().unwrap().remove(key);
         }
         Box::pin(async { Ok(()) })
@@ -310,6 +329,15 @@ impl SettingsStore for FakeCatalog {
     }
 
     fn set_setting(&self, key: &str, value: &str) -> BoxFuture<'_, OpResult<()>> {
+        if self
+            .failing_setting_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+        {
+            return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
+        }
         self.set(key, value);
         Box::pin(async { Ok(()) })
     }
@@ -320,6 +348,15 @@ impl SettingsStore for FakeCatalog {
         expected: &str,
         value: &str,
     ) -> BoxFuture<'_, OpResult<bool>> {
+        if self
+            .failing_setting_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+        {
+            return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
+        }
         if let Some(Some(other)) = self.written_before_replace.lock().unwrap().pop_front() {
             self.set(key, &other);
         }

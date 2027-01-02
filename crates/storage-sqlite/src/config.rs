@@ -36,6 +36,7 @@ use serde::Deserialize;
 /// of backups leaves at least half the pool to other requests; with 2 or 3
 /// the one admitted backup holds two of them.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct SqliteConfig {
     #[serde(default = "default_path")]
@@ -116,10 +117,7 @@ pub fn deserialize_config(table: &toml::Table) -> Result<Box<dyn StorageConfig>,
 /// Resolve a relative database file path to absolute, against the current
 /// working directory.
 ///
-/// This runs at config load — before `serve` daemonizes. Daemonization changes
-/// the process working directory, so a relative `path` would otherwise resolve
-/// differently (or fail to open) in the daemonized child. In-memory and URI
-/// paths are left untouched.
+/// This runs at config load. In-memory and URI paths are left untouched.
 fn resolve_path(path: String) -> String {
     if path.contains(":memory:") || path.starts_with("file:") || path.starts_with("sqlite:") {
         return path;

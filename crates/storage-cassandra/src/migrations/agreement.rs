@@ -16,7 +16,7 @@
 //! report down, and that does not answer the version read within the
 //! request timeout, is still in the topology the next statement is routed
 //! over, so its schema is unknown and the wait goes on; when the agreement
-//! timeout passes the error names it. cdrs-tokio 9.0.2 has no agreement wait
+//! timeout passes the error names it. cdrs-tokio 9.1.0 has no agreement wait
 //! of its own.
 
 use std::time::{Duration, Instant};
@@ -28,9 +28,12 @@ use cdrs_tokio::transport::CdrsTransport;
 use extenddb_storage::migrations::MigrationError;
 
 use super::connect::{REQUEST_TIMEOUT, column};
-use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::{CassandraSession, on_session};
 
-/// How long the runner waits for agreement before it fails the step.
+/// How long the runner waits for agreement before it fails the step, and
+/// CreateTable or a control-plane round before it leaves a new table
+/// CREATING. A wait can end past it, by the version reads of its last
+/// round, each within the request timeout.
 pub const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the versions are read again while they differ.
@@ -147,50 +150,103 @@ pub(crate) fn agree(versions: &[NodeVersion]) -> bool {
 /// node that cannot be reached, or does not answer, within the request
 /// timeout.
 async fn live_versions(session: &CassandraSession) -> Vec<NodeVersion> {
-    let metadata = session.cluster_metadata();
     let mut versions = Vec::new();
-    for node in metadata.nodes().values() {
-        if node.state() == NodeState::Down {
-            continue;
+    on_session!(session, session => {
+        for node in session.cluster_metadata().nodes().values() {
+            if node.state() == NodeState::Down {
+                continue;
+            }
+            let address = node.broadcast_rpc_address().to_string();
+            let read = async {
+                let connection = node.persistent_connection().await.ok()?;
+                let envelope = Envelope::new_req_query(
+                    "SELECT schema_version FROM system.local".to_owned(),
+                    Consistency::One,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Flags::empty(),
+                    Version::V4,
+                );
+                let answer = connection.write_envelope(&envelope, false).await.ok()?;
+                let row = answer
+                    .response_body()
+                    .ok()?
+                    .into_rows()?
+                    .into_iter()
+                    .next()?;
+                let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
+                Some(version.to_string())
+            };
+            let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
+                .await
+                .ok()
+                .flatten();
+            versions.push(NodeVersion {
+                node: address,
+                version,
+            });
         }
-        let address = node.broadcast_rpc_address().to_string();
-        let read = async {
-            let connection = node.persistent_connection().await.ok()?;
-            let envelope = Envelope::new_req_query(
-                "SELECT schema_version FROM system.local".to_owned(),
-                Consistency::One,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Flags::empty(),
-                Version::V4,
-            );
-            let answer = connection.write_envelope(&envelope, false).await.ok()?;
-            let row = answer
-                .response_body()
-                .ok()?
-                .into_rows()?
-                .into_iter()
-                .next()?;
-            let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
-            Some(version.to_string())
-        };
-        let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten();
-        versions.push(NodeVersion {
-            node: address,
-            version,
-        });
-    }
+    });
     versions.sort_by(|a, b| a.node.cmp(&b.node));
     versions
+}
+
+/// Whether every live node still lists `table` in `keyspace`. Each node is
+/// asked on its own connection, since a drop reaches the nodes one after
+/// another and a node that no longer lists the table is the one that answers
+/// "Unknown CF". A node that cannot be reached or does not answer counts as
+/// listing it, so the caller keeps its own error.
+pub(crate) async fn table_listed_on_every_node(
+    session: &CassandraSession,
+    keyspace: &str,
+    table: &str,
+) -> bool {
+    let query = format!(
+        "SELECT table_name FROM system_schema.tables WHERE keyspace_name = '{}' AND table_name = '{}'",
+        keyspace.replace('\'', "''"),
+        table.replace('\'', "''")
+    );
+    let mut answers = Vec::new();
+    on_session!(session, session => {
+        for node in session.cluster_metadata().nodes().values() {
+            if node.state() == NodeState::Down {
+                continue;
+            }
+            let read = async {
+                let connection = node.persistent_connection().await.ok()?;
+                let envelope = Envelope::new_req_query(
+                    query.clone(),
+                    Consistency::One,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Flags::empty(),
+                    Version::V4,
+                );
+                let answer = connection.write_envelope(&envelope, false).await.ok()?;
+                Some(!answer.response_body().ok()?.into_rows()?.is_empty())
+            };
+            answers.push(tokio::time::timeout(REQUEST_TIMEOUT, read).await.ok().flatten());
+        }
+    });
+    listed_on_every_node(&answers)
+}
+
+/// Whether no node answered that it does not list the table: `Some(listed)`
+/// per node that answered, `None` per node that did not.
+fn listed_on_every_node(answers: &[Option<bool>]) -> bool {
+    !answers.contains(&Some(false))
 }
 
 #[cfg(test)]
@@ -212,6 +268,20 @@ mod tests {
             node: node.to_owned(),
             version: None,
         }
+    }
+
+    /// A node that drops the table first is the one that fails statements
+    /// on it, so one such node is enough. A node that does not answer is not
+    /// taken as one, so an unrelated fault keeps its own error.
+    #[test]
+    fn a_table_is_gone_once_one_node_answers_that_it_is() {
+        use super::listed_on_every_node;
+        assert!(listed_on_every_node(&[]));
+        assert!(listed_on_every_node(&[Some(true), Some(true)]));
+        assert!(listed_on_every_node(&[None, Some(true)]));
+        assert!(listed_on_every_node(&[None]));
+        assert!(!listed_on_every_node(&[Some(true), Some(false)]));
+        assert!(!listed_on_every_node(&[None, Some(false)]));
     }
 
     #[test]

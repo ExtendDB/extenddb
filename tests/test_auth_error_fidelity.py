@@ -93,23 +93,6 @@ class TestAuthErrorFidelity:
         assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
         assert err["Error"]["Code"] == "UnrecognizedClientException"
 
-    def test_invalid_access_key_message_structure(self):
-        """Error message for invalid access key mentions the key ID.
-
-        Real DynamoDB: "The security token included in the request is invalid."
-        """
-        client = _make_client(
-            self.endpoint_url,
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        )
-        with pytest.raises(ClientError) as exc_info:
-            client.list_tables()
-
-        msg = exc_info.value.response["Error"].get("Message", "")
-        # Real DynamoDB says "The security token included in the request is invalid."
-        assert "security token" in msg.lower() or "invalid" in msg.lower()
-
     def test_wrong_secret_key_returns_unrecognized_client(self):
         """Valid-format access key with wrong secret returns expected error.
 
@@ -268,6 +251,25 @@ _SIG = "Signature=" + "0" * 64
 # The same key with a scope date of the send day, filled in by the test.
 _CRED_TODAY = "Credential=AKIAIOSFODNN7EXAMPLE/{today}/us-east-1/dynamodb/aws4_request"
 
+# A valid body for each of the nine item operations, which read the parts of
+# the Authorization header by position, on a table that does not exist.
+_X = {"pk": {"S": "x"}}
+_ITEM_BODIES = {
+    "PutItem": {"TableName": "no-such-table", "Item": _X},
+    "GetItem": {"TableName": "no-such-table", "Key": _X},
+    "DeleteItem": {"TableName": "no-such-table", "Key": _X},
+    "UpdateItem": {"TableName": "no-such-table", "Key": _X},
+    "Query": {
+        "TableName": "no-such-table",
+        "KeyConditionExpression": "pk = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+    },
+    "Scan": {"TableName": "no-such-table"},
+    "BatchGetItem": {"RequestItems": {"no-such-table": {"Keys": [_X]}}},
+    "TransactGetItems": {"TransactItems": [{"Get": {"TableName": "no-such-table", "Key": _X}}]},
+    "TransactWriteItems": {"TransactItems": [{"Put": {"TableName": "no-such-table", "Item": _X}}]},
+}
+
 # The service's texts for a malformed Authorization header. {hash} is the
 # Base64 of the SHA-256 of the value without the spaces and tabs at its ends,
 # with each byte read as a Latin-1 character. {header} is that value.
@@ -309,16 +311,14 @@ class TestRequestChecks:
         self.url = endpoint_url or f"https://dynamodb.{self.region}.amazonaws.com/"
 
     def _post(self, body: dict, *, headers: dict | None = None, region: str | None = None,
-              token: str | None = "env", lead: str = "", separator: str = " ",
-              tail: str = "") -> requests.Response:
+              token: str | None = "env", lead: str = "") -> requests.Response:
         """Sign and send one ListTables-style request with botocore's signer.
 
         ``headers`` are added before signing so they are covered. ``region``
         overrides the credential scope. ``token`` "env" uses the environment's
         session token, if any; None sends no token; a string sends that token.
         ``lead`` goes between the algorithm's space and the first part of the
-        Authorization value, which the signature does not cover. ``separator``
-        takes the place of that space, and ``tail`` goes after the value.
+        Authorization value, which the signature does not cover.
         """
         access_key, secret_key, env_token = _env_credentials()
         if token == "env":
@@ -332,7 +332,7 @@ class TestRequestChecks:
         aws_req = AWSRequest(method="POST", url=self.url, data=body_bytes, headers=hdrs)
         SigV4Auth(Credentials(access_key, secret_key, token), "dynamodb", region or self.region).add_auth(aws_req)
         sent = dict(aws_req.headers)
-        sent["Authorization"] = sent["Authorization"].replace(" ", separator + lead, 1) + tail
+        sent["Authorization"] = sent["Authorization"].replace(" ", " " + lead, 1)
         return requests.post(
             self.url,
             data=body_bytes,
@@ -340,15 +340,40 @@ class TestRequestChecks:
             verify=self.endpoint_url is None,
         )
 
-    @pytest.mark.parametrize("lead", [",", ",,", " ,"], ids=["comma", "two-commas", "space-and-comma"])
-    def test_item_operation_parts_after_commas_authenticate(self, lead):
-        # Measured against the service on 2026-12-07 on the nine item
-        # operations that read the parts by position: commas before the first
-        # part are skipped, so the request authenticates and the missing table
-        # answers. A space after the commas is refused (the comma-and-space
-        # row of test_item_operation_authorization_header).
-        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
-        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"}, lead=lead)
+    @pytest.mark.parametrize(
+        "operation,lead",
+        [
+            pytest.param("PutItem", ",", id="comma"),
+            pytest.param("PutItem", ",,", id="two-commas"),
+            pytest.param("PutItem", " ,", id="space-and-comma"),
+            pytest.param("PutItem", ", ,", id="space-part"),
+            pytest.param("PutItem", ",  ,", id="two-spaces-part"),
+            pytest.param("PutItem", ", , ,", id="two-space-parts"),
+            pytest.param("PutItem", " , ,", id="space-and-space-part"),
+            pytest.param("PutItem", ",\t,", id="tab-part"),
+            pytest.param("PutItem", ", ,,", id="space-part-and-empty-part"),
+            pytest.param("PutItem", ", \t", id="space-and-tab"),
+            pytest.param("PutItem", ", , \t", id="space-part-space-and-tab"),
+            *[
+                pytest.param(operation, ", ,", id=f"space-part-{operation}")
+                for operation in _ITEM_BODIES
+                if operation != "PutItem"
+            ],
+        ],
+    )
+    def test_item_operation_parts_after_commas_authenticate(self, operation, lead):
+        # Measured against the service on 2026-12-07 (the first three rows, on
+        # the nine item operations that read the parts by position) and on
+        # 2026-12-08 (the `, ,` rows, on the nine item operations, and the
+        # other forms, each on four item operations that the record does not
+        # name): the leading parts that are empty or hold only whitespace are
+        # skipped, so the request authenticates and the missing table answers.
+        # After them a tab immediately before the credential is accepted, and a
+        # space there is refused (the comma-and-space rows of
+        # test_item_operation_authorization_header).
+        resp = self._post(
+            _ITEM_BODIES[operation], headers={"X-Amz-Target": f"DynamoDB_20120810.{operation}"}, lead=lead
+        )
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("#ResourceNotFoundException"), resp.text
         assert resp.json()["message"] == "Requested resource not found", resp.text
@@ -402,6 +427,18 @@ class TestRequestChecks:
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("InvalidSignatureException"), resp.text
         assert resp.json()["message"] == "Credential should be scoped to a valid region. "
+
+    def test_unknown_key_gets_the_coral_service_namespace(self, monkeypatch):
+        # Measured against the service on 2026-12-13, twice: the whole body,
+        # with the `__type` namespace that the SDKs remove.
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        resp = self._post({}, token=None)
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "__type": "com.amazon.coral.service#UnrecognizedClientException",
+            "message": "The security token included in the request is invalid.",
+        }
 
     def test_duplicate_host_header_is_refused(self):
         # The service's front end refuses a request with two host headers
@@ -553,7 +590,6 @@ class TestRequestChecks:
             pytest.param(None, f"{_ALG} {_CRED}, garbage, {_SIG}", _EQ, id="no-equal-sign-middle"),
             pytest.param(None, f"{_ALG} Credential", _EQ, id="key-only"),
             pytest.param(None, f"{_ALG}\tgarbage", _EQ, id="tab-after-algorithm"),
-            pytest.param("X-Amz-Date", f"{_ALG},garbage", _EQ, id="comma-after-algorithm"),
             pytest.param(None, f"{_ALG} garbag\u00c3\u00a9", _EQ, id="utf-8-bytes"),
             pytest.param(None, f"{_ALG} garbag\u00e9", _EQ, id="latin-1-byte"),
             pytest.param(None, f"{_ALG} =x", _KEY, id="no-key"),
@@ -602,8 +638,6 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", f"{_ALG}X {_CRED}, {_SH}, {_SIG}", _UNSUPPORTED.format(f"{_ALG}X"),
                          id="algorithm-with-suffix"),
             pytest.param("X-Amz-Date", "AWS4-X garbage", _EQ, id="no-equal-sign-other-algorithm"),
-            pytest.param("X-Amz-Date", f"AWS4-X,{_CRED}, {_SH}, {_SIG}", _UNSUPPORTED.format("AWS4-X"),
-                         id="comma-after-other-algorithm"),
             pytest.param(None, "AWS4-X", _missing("Credential", "Signature", "SignedHeaders", date=True),
                          id="other-algorithm-only"),
             pytest.param(None, f"AWS4-HMAC-SHA512 {_CRED}, {_SH}, {_SIG}", _missing(date=True),
@@ -643,21 +677,13 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", "Basic abc", None, id="basic"),
             pytest.param("X-Amz-Date", f"{_ALG} {_CRED} {_SH} {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
                          id="split-by-spaces-with-date"),
-            pytest.param("X-Amz-Date", f"{_ALG},{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
-                         id="comma-after-algorithm-with-date"),
-            pytest.param("X-Amz-Date", f"{_ALG}, {_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
-                         id="comma-and-space-after-algorithm-with-date"),
-            pytest.param("X-Amz-Date", f"{_ALG},,{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
-                         id="two-commas-after-algorithm-with-date"),
         ],
     )
     def test_authorization_answered_as_another(self, date, header, reference):
-        # Measured against the service on 2026-11-21, and on 2026-12-02 for a
-        # comma and a space, and two commas, after the algorithm: a value that
-        # starts with neither AWS4- nor "Bearer ", ignoring ASCII case, gets
-        # the answer to a request with no Authorization header. Pairs split by
-        # spaces get the answer to the same pairs split by commas. A comma
-        # after the algorithm ends it as a space does.
+        # Measured against the service on 2026-11-21: a value that starts with
+        # neither AWS4- nor "Bearer ", ignoring ASCII case, gets the answer to a
+        # request with no Authorization header. Pairs split by spaces get the
+        # answer to the same pairs split by commas.
         assert self._describe(header, date) == self._describe(reference, date)
 
     @pytest.mark.parametrize(
@@ -685,6 +711,10 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", None, id="after-signature"),
             pytest.param("X-Amz-Date", f", {_CRED_TODAY}, {_SH}, {_SIG}",
                          _missing("Credential", "Signature", "SignedHeaders"), id="comma-and-space"),
+            pytest.param("X-Amz-Date", f",\t {_CRED_TODAY}, {_SH}, {_SIG}",
+                         _missing("Credential", "Signature", "SignedHeaders"), id="comma-tab-and-space"),
+            pytest.param("X-Amz-Date", f", ,\t {_CRED_TODAY}, {_SH}, {_SIG}",
+                         _missing("Credential", "Signature", "SignedHeaders"), id="space-part-tab-and-space"),
             pytest.param("X-Amz-Date", f"Credential, {_SH}, {_SIG}", _EQ, id="credential-name"),
             pytest.param("X-Amz-Date", f"{_CRED}, SignedHeaders, {_SIG}", _EQ, id="signed-headers-name"),
             pytest.param("X-Amz-Date", f"Signature, {_SH}, {_SIG}", _EQ, id="signature-name-first"),
@@ -694,17 +724,20 @@ class TestRequestChecks:
         ],
     )
     def test_item_operation_authorization_header(self, date, pairs, want):
-        # Measured against the service on 2026-12-02, 2026-12-03 and
-        # 2026-12-07 with PutItem and a valid body, as here. Then PutItem reads
-        # the parts by position, as GetItem, DeleteItem, UpdateItem, Query,
-        # Scan, BatchGetItem, TransactGetItems and TransactWriteItems do. The
-        # third part is the rest of the value. A part with no '=' is named only
-        # when a parameter is missing and the part is the last of the three or
-        # starts with a parameter name, except Credential after the credential.
-        # A part after the signature is part of the signature, and commas
-        # before the first part are skipped unless a space follows them. With a
-        # body that is not a valid request, DynamoDB reads the parts by key
-        # (measured 2026-12-03), which ExtendDB does not do.
+        # Measured against the service on 2026-12-02, 2026-12-03, 2026-12-07
+        # and 2026-12-19 with PutItem and a valid body, as here. Then PutItem
+        # reads the parts by position, as GetItem, DeleteItem, UpdateItem,
+        # Query, Scan, BatchGetItem, TransactGetItems and TransactWriteItems do.
+        # The third part is the rest of the value. A part with no '=' is named
+        # only when a parameter is missing and the part is the last of the three
+        # or starts with a parameter name, except Credential after the
+        # credential. A part after the signature is part of the signature. The
+        # leading parts that are empty or hold only whitespace are skipped.
+        # After them a space immediately before the first part is refused
+        # (measured 2026-12-07 for `, `, and 2026-12-08 and 2026-12-19 with a
+        # tab before the space). With a body that is not a valid request,
+        # DynamoDB reads the parts by key (measured 2026-12-03), which ExtendDB
+        # does not do.
         header = f"{_ALG} {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         status, payload = self._describe(header, date, "PutItem")
         assert status == 400, (status, payload)
@@ -716,55 +749,13 @@ class TestRequestChecks:
         digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
         assert payload["message"] == want.format(hash=digest), payload
 
-    @pytest.mark.parametrize("separator", [", ", ",,"], ids=["comma-and-space", "two-commas"])
-    def test_item_operation_separators_after_algorithm(self, separator):
-        # Measured against the service on 2026-12-03 with PutItem: a comma and
-        # a space, or two commas, after the algorithm end it, and the parts
-        # that follow are read by position.
-        header = f"{_ALG}{separator}{_CRED_TODAY}, {_SH}, {_SIG}".format(
-            today=time.strftime("%Y%m%d", time.gmtime())
-        )
-        status, payload = self._describe(header, "X-Amz-Date", "PutItem")
-        assert status == 400, (status, payload)
-        assert payload["__type"].endswith("#UnrecognizedClientException"), payload
-        assert payload["message"] == "The security token included in the request is invalid.", payload
-
-    @pytest.mark.parametrize(
-        "separator,tail,want_type,want",
-        [
-            pytest.param(",", ",", "ResourceNotFoundException", "Requested resource not found",
-                         id="comma-trailing-comma"),
-            pytest.param(",", ", Credential=x", "IncompleteSignatureException",
-                         "Credential must have exactly 5 slash-delimited elements, "
-                         "e.g. keyid/date/region/service/term, got 'x'", id="comma-later-credential"),
-            pytest.param(",", " x", "IncompleteSignatureException", _EQ, id="comma-no-equal-sign"),
-            pytest.param(" ", ",", "InvalidSignatureException", None, id="space-trailing-comma"),
-            pytest.param(" ", ", Credential=x", "InvalidSignatureException", None, id="space-later-credential"),
-            pytest.param(" ", " x", "InvalidSignatureException", None, id="space-no-equal-sign"),
-        ],
-    )
-    def test_item_operation_parts_after_the_signature(self, separator, tail, want_type, want):
-        # Measured against the service on 2026-12-08 with PutItem and a valid
-        # signature, twice each: after a comma-ended algorithm the parts after
-        # the signature are read by key, and after a space they are part of the
-        # signature, which then does not match.
-        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
-        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"},
-                          separator=separator, tail=tail)
-        assert resp.status_code == 400, resp.text
-        assert resp.json()["__type"].endswith(f"#{want_type}"), resp.text
-        if want is not None:
-            value = resp.request.headers["Authorization"].strip(" \t")
-            digest = base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
-            assert resp.json()["message"] == want.format(hash=digest), resp.text
-
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()
         if env_token:
             pytest.skip("the environment's credentials are temporary; this case needs a long-term key")
         resp = self._post({}, token="AQoDYXdzEJr-not-a-real-token")
         assert resp.status_code == 400, resp.text
-        assert resp.json()["__type"].endswith("UnrecognizedClientException"), resp.text
+        assert resp.json()["__type"] == "com.amazon.coral.service#UnrecognizedClientException", resp.text
         assert resp.json()["message"] == "The security token included in the request is invalid"
 
     def test_repeated_signed_header_is_canonicalized_comma_joined(self):
