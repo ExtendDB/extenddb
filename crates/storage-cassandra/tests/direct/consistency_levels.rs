@@ -465,8 +465,8 @@ mod tests {
             assert_eq!(level_in(&error), Consistency::LocalQuorum, "{helper}");
         }
 
-        // `execute` and `apply_lwt` return only "Database error", and log the
-        // driver's error. The level comes from the log line.
+        // `execute` and `apply_lwt` log the driver's error. The level comes
+        // from the log line.
         let (guard, lines) = log_capture::capture();
         cassandra_util::execute::<StorageError>(&session, &insert, none(), "execute")
             .await
