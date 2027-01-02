@@ -9,26 +9,26 @@
 //! into the name field, so the server's cleanup worker asks the store to
 //! delete every record older than the rate limiter's window. The check records two
 //! failures, waits [`WAIT`], records three more, and then sweeps twice: at
-//! [`SERVER_AGE_SECONDS`], the age the server passes, which keeps all five,
-//! and at [`AGE_SECONDS`], which deletes the first two. The counts the limiter
-//! reads, in the window and over a day, report the records that are left, so
-//! a swept record is gone from the store and a kept one still counts.
+//! [`SERVER_AGE_SECONDS`], the age the server passes, which keeps all five.
+//! The second sweep, at an age that puts the cutoff in the middle of the wait,
+//! deletes the first two. The counts the limiter reads, in the window and over
+//! a day, report the records that are left, so a swept record is gone from the
+//! store and a kept one still counts.
 //!
 //! The principal and the source are made up for the run, so records another
 //! test or an earlier run writes to the same catalog stay out of the counts.
 //! [`run`] returns the principal and the source, so a backend's test can read
 //! the rows of the source and check that none of them holds the text.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::management_store::RateLimitStore;
 
-/// The age the second sweep deletes past.
-pub const AGE_SECONDS: i64 = 2;
-
-/// The time between the first two records and the last three. A store may
-/// round its cutoff down to the second, so the first records are at least a
-/// second and a half past [`AGE_SECONDS`] when the sweep runs.
+/// The time between the first two records and the last three. The second
+/// sweep's cutoff falls in the second after the middle of the wait, as the
+/// sweep's age is whole seconds. A store that rounds its cutoff down to the
+/// second moves it less than a second earlier. So the cutoff stays after the
+/// first two records and before the last three.
 pub const WAIT: Duration = Duration::from_millis(3500);
 
 /// The age the server's cleanup worker passes: the limiter's window and a
@@ -67,6 +67,7 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     for _ in 0..2 {
         record(store, &principal, &source).await;
     }
+    let wait_start = Instant::now();
     tokio::time::sleep(WAIT).await;
     for _ in 0..3 {
         record(store, &principal, &source).await;
@@ -83,7 +84,12 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     )
     .await;
 
-    store.cleanup_old_attempts(AGE_SECONDS).await;
+    // Whole seconds since the wait started, less half of the wait (#3206).
+    // The wait is 3.5 s, so the age is at least 1.
+    let age = wait_start.elapsed().saturating_sub(WAIT / 2).as_secs();
+    store
+        .cleanup_old_attempts(i64::try_from(age).expect("an age in seconds"))
+        .await;
     assert_counts(
         store,
         &principal,
