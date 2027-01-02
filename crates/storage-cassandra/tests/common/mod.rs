@@ -1389,11 +1389,6 @@ pub async fn emptied_partition(
 /// Cassandra's read metrics of that table, such as the `count` of
 /// `local_scan_latency` or the `max` of `tombstones_per_read`. `None` before
 /// the table's first read.
-///
-/// Cassandra 4.1 answers a read of these views with a server error,
-/// `java.lang.AssertionError: Unknown keyspace <name>`, when another
-/// keyspace is dropped while the read runs, so the read is sent again on
-/// that error, up to five sends.
 pub async fn data_table_metric<T>(
     engine: &CassandraEngine,
     table: &TestTable,
@@ -1403,11 +1398,32 @@ pub async fn data_table_metric<T>(
 where
     cdrs_tokio::types::rows::Row: cdrs_tokio::types::IntoRustByName<T>,
 {
+    let keyspace = engine.account_keyspace(&table.key_info.account_id);
+    let name = format!("items_{}", table.key_info.table_id.replace('-', "_"));
+    table_metric(engine, &keyspace, &name, view, column).await
+}
+
+/// `column` of `system_views.<view>` for table `name` of `keyspace`, as
+/// [`data_table_metric`] reads it for a data table. `None` before the
+/// table's first read.
+///
+/// Cassandra 4.1 answers a read of these views with a server error,
+/// `java.lang.AssertionError: Unknown keyspace <name>`, when another
+/// keyspace is dropped while the read runs, so the read is sent again on
+/// that error, up to five sends.
+pub async fn table_metric<T>(
+    engine: &CassandraEngine,
+    keyspace: &str,
+    name: &str,
+    view: &str,
+    column: &str,
+) -> Option<T>
+where
+    cdrs_tokio::types::rows::Row: cdrs_tokio::types::IntoRustByName<T>,
+{
     use cdrs_tokio::frame::message_error::ErrorType;
     use cdrs_tokio::types::IntoRustByName;
 
-    let keyspace = engine.account_keyspace(&table.key_info.account_id);
-    let name = format!("items_{}", table.key_info.table_id.replace('-', "_"));
     let session = engine.session_arc();
     let mut send = 1;
     let answer = loop {
@@ -1417,7 +1433,7 @@ where
                     "SELECT {column} FROM system_views.{view} \
                      WHERE keyspace_name = ? AND table_name = ?"
                 ),
-                cdrs_tokio::query_values!(keyspace.as_str(), name.as_str()),
+                cdrs_tokio::query_values!(keyspace, name),
             )
             .await
         {
