@@ -306,18 +306,13 @@ pub async fn handle_update_table(
         .iter()
         .flatten()
         .any(|u| u.create.is_some());
+    let mut gsis_before = Vec::new();
     // A created vector index's attribute is checked against the table's key
     // attributes (`refuse_redefined_key_attributes`), so it needs the table.
-    let creates_vector_index = input
-        .vector_index_updates
-        .iter()
-        .flatten()
-        .any(|u| u.create.is_some());
-    let mut gsis_before = Vec::new();
     if companion.is_some()
         || index_limit.is_err()
         || creates_gsi
-        || creates_vector_index
+        || has_vector_updates
         || touches_warm
         || bare_update
         || switches_to_on_demand
@@ -823,7 +818,7 @@ fn refuse_redefined_key_attributes(
     existing: &extenddb_core::types::TableDescription,
 ) -> Result<(), DynamoDbError> {
     use extenddb_core::types::{IndexStatus, KeyType, ScalarAttributeType, TableStatus};
-    use extenddb_core::validation::scalar_type_tag;
+    use extenddb_core::validation::{key_type_tag, scalar_type_tag};
     let building = existing
         .global_secondary_indexes
         .iter()
@@ -837,10 +832,6 @@ fn refuse_redefined_key_attributes(
     if existing.table_status != TableStatus::Active || building {
         return Ok(());
     }
-    let key_type_tag = |k: KeyType| match k {
-        KeyType::Hash => "HASH",
-        KeyType::Range => "RANGE",
-    };
     // The type the table defines for `name`, and the key type of the first
     // key schema that holds it.
     let held = |name: &str| -> Option<(ScalarAttributeType, KeyType)> {

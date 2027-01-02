@@ -1444,10 +1444,7 @@ pub fn format_key_schema_value(ks: &[KeySchemaElement]) -> String {
     let elements: Vec<String> = ks
         .iter()
         .map(|e| {
-            let kt = match e.key_type {
-                KeyType::Hash => "HASH",
-                KeyType::Range => "RANGE",
-            };
+            let kt = key_type_tag(e.key_type);
             format!(
                 "KeySchemaElement(attributeName={}, keyType={})",
                 e.attribute_name, kt
@@ -2567,6 +2564,15 @@ pub fn scalar_type_tag(t: ScalarAttributeType) -> &'static str {
         ScalarAttributeType::S => "S",
         ScalarAttributeType::N => "N",
         ScalarAttributeType::B => "B",
+    }
+}
+
+/// The key type tag (`HASH` or `RANGE`) for a key schema element.
+#[must_use]
+pub fn key_type_tag(k: KeyType) -> &'static str {
+    match k {
+        KeyType::Hash => "HASH",
+        KeyType::Range => "RANGE",
     }
 }
 
