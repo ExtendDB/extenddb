@@ -96,16 +96,16 @@ def _reread(streams, arn: str, shards: list[str]) -> dict:
 def _closed_shard_page_ends(page: dict) -> None:
     """The page that reaches the end of a closed shard omits NextShardIterator.
 
-    That is PR #372's rule (a closed and drained shard ends the iterator);
-    until it lands ExtendDB keeps answering an iterator, so on ExtendDB this
-    one assertion is an expected failure. Every other assertion of the row
-    stays unconditional.
+    MongoDB and Cassandra keep it, because a closed shard may still grow there.
     """
-    if "NextShardIterator" not in page["response"]:
+    if os.environ.get("EXTENDDB_TEST_BACKEND", "").strip() in ("mongodb", "cassandra"):
+        assert "NextShardIterator" in page["response"], (
+            f"NextShardIterator missing on a closed shard that may still grow: {page}"
+        )
         return
-    if os.environ.get("DYNAMODB_ENDPOINT", "").strip():
-        pytest.xfail("closed shard terminal GetRecords page: PR #372")
-    raise AssertionError(f"NextShardIterator present on a closed shard's final page: {page}")
+    assert "NextShardIterator" not in page["response"], (
+        f"NextShardIterator present on a closed shard's final page: {page}"
+    )
 
 
 def _iterate(streams, arn: str, shard: str, kind: str, seq: str | None = None):

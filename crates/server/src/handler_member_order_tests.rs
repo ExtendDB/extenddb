@@ -15,7 +15,9 @@ use serde_json::Value;
 /// in its build keeps the members in the order the client wrote them, and the
 /// typed input of `dispatch` stops at the first member that fails. So a body
 /// with two type faults answers the fault of the member written first, as the
-/// service does (measured 2026-11-12). The texts are serde_json's. The test
+/// service does (measured 2026-11-12). The texts are serde_json's, except that
+/// a `Limit` of another JSON type gets the text of `int32_member::read`, as the
+/// service answers it (`tests/test_request_member_order.py`). The test
 /// parses the body itself and so checks the feature and `dispatch`, not
 /// `handle_request`: `tests/test_request_member_order.py` sends the bodies
 /// through the handler. In a build of the whole workspace `bson` and the
@@ -43,31 +45,32 @@ async fn two_type_faults_answer_the_member_written_first() {
         item_authorizer: None,
     };
     let query = r#""TableName":"t","KeyConditionExpression":"pk = :p""#;
-    for (operation, body, fault) in [
+    let serde = |fault: &str| {
+        format!("Start of structure or map found where not expected: invalid type: {fault}")
+    };
+    for (operation, body, want) in [
         (
             "Query",
             format!(r#"{{{query},"Limit":"0","ConsistentRead":"x"}}"#),
-            r#"string "0", expected i64"#,
+            "STRING_VALUE cannot be converted to Integer".to_owned(),
         ),
         (
             "Query",
             format!(r#"{{{query},"ConsistentRead":"x","Limit":"0"}}"#),
-            r#"string "x", expected a boolean"#,
+            serde(r#"string "x", expected a boolean"#),
         ),
         (
             "TransactWriteItems",
             r#"{"TransactItems":[{"Put":{"TableName":5,"Item":"x"}}]}"#.to_owned(),
-            "integer `5`, expected a string",
+            serde("integer `5`, expected a string"),
         ),
         (
             "TransactWriteItems",
             r#"{"TransactItems":[{"Put":{"Item":"x","TableName":5}}]}"#.to_owned(),
-            r#"string "x", expected a map"#,
+            serde(r#"string "x", expected a map"#),
         ),
     ] {
         let input: Value = serde_json::from_slice(body.as_bytes()).expect("the body is JSON");
-        let want =
-            format!("Start of structure or map found where not expected: invalid type: {fault}");
         match extenddb_engine::dispatch(operation, input, &ctx, "").await {
             Err(DynamoDbError::SerializationException(message)) => {
                 assert_eq!(message, want, "{body}");

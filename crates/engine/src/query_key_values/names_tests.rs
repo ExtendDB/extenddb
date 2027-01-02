@@ -3,6 +3,7 @@
 //! Tests for the place of the `ExpressionAttributeNames` checks among the
 //! request-time `Query` checks.
 
+use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use serde_json::{Map, Value, json};
 
 use super::tests::{
@@ -134,7 +135,7 @@ fn the_names_checks_take_the_service_order() {
 
 /// The service reads a null name as an empty name and reports it last, in the
 /// order it uses beside a value it cannot read as one type (see
-/// `unreadable_value_checks`). Each row holds the members besides a null name
+/// `older_form_checks`). Each row holds the members besides a null name
 /// `{"#a": null}`, with `:p` for the key condition, and the answer. Select,
 /// ReturnConsumedCapacity and Limit are reported together, then the parameter
 /// mix, the names keys, the values (numbers and sets in the wrapped form),
@@ -405,12 +406,16 @@ fn empty_names_without_a_null_keep_the_plain_check() {
 /// by the reviewers of #1617: `:a` with a duplicate `NS` beside `:b` with
 /// `{"N": "bob"}` names `:b`, 2026-12-08; `:a` with `{"N": "bob"}` beside `:b`
 /// with `{"NS": ["1", "1"]}` names `:b`, 4 of 4 in both value orders,
-/// 2026-12-09). Without a null name, the placeholder order stays.
+/// 2026-12-09). Without a null name, the numbers of every value come ahead of
+/// the sets here. The last row, with `:z` set to `{"S": "a", "X": "1"}`,
+/// names `:b` on the service (measured 2027-01-02, us-east-1, each body
+/// twice). With the values of `:a` and `:b` swapped, the service names the
+/// set of `:b`, where this order names `:a` (#1013).
 #[test]
 fn a_null_name_visits_the_readable_values_in_the_order_of_the_service_map() {
     let bob = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :b");
-    let ns_dup = format!("{INVALID_VALUE}{} for key :a", super::NUMBER_SET_DUPLICATES);
-    let ns_dup_b = format!("{INVALID_VALUE}{} for key :b", super::NUMBER_SET_DUPLICATES);
+    let ns_dup = format!("{INVALID_VALUE}{NUMBER_SET_DUPLICATES} for key :a");
+    let ns_dup_b = format!("{INVALID_VALUE}{NUMBER_SET_DUPLICATES} for key :b");
     let rows = [
         (
             json!({":a": {"N": "bob"}, ":b": {"NS": ["1", "1"]}}),
@@ -440,17 +445,17 @@ fn a_null_name_visits_the_readable_values_in_the_order_of_the_service_map() {
         (
             json!({":a": {"NS": ["1", "1"]}, ":b": {"L": [{"N": "bob"}]}}),
             true,
-            bob,
+            bob.clone(),
         ),
         (
             json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "5"}}),
             true,
-            ns_dup.clone(),
+            ns_dup,
         ),
         (
             json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}),
             false,
-            ns_dup,
+            bob,
         ),
     ];
     assert_answers(rows.iter().map(|(members, null_name, expected)| {

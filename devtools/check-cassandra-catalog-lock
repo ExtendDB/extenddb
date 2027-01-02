@@ -90,8 +90,13 @@ ADMIN_PASSWORD = os.environ.get("CASSANDRA_ADMIN_PASSWORD", "cassandra")
 
 def cqlsh(container: str, statements: str) -> tuple[int, str]:
     """Run CQL statements in the node's cqlsh as the admin role."""
+    # Protocol v4, for the reason devtools/check-cassandra-older-binary gives
+    # at its cqlsh helper (#3250).
     done = subprocess.run(
-        ["docker", "exec", "-i", container, "cqlsh", "-u", ADMIN_USER, "-p", ADMIN_PASSWORD],
+        [
+            "docker", "exec", "-i", container, "cqlsh", "--protocol-version=4",
+            "-u", ADMIN_USER, "-p", ADMIN_PASSWORD,
+        ],
         input=statements,
         capture_output=True,
         text=True,

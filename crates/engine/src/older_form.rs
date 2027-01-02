@@ -28,6 +28,14 @@ use serde_json::{Map, Value};
 use crate::query_key_values::reads_as_boolean;
 use crate::request_limits::Found;
 
+mod attribute_updates;
+mod expressions;
+mod key;
+
+pub use attribute_updates::check_older_form_attribute_updates;
+pub use expressions::check_older_form_expressions;
+pub use key::check_older_form_key;
+
 /// A member that the older form checks, or the members of the entries of a
 /// map member.
 #[derive(Clone, Copy)]
@@ -153,8 +161,8 @@ pub(crate) enum Walk {
 /// When every member passes, it checks a `TableName` of more than 1024 UTF-16
 /// code units, and then a `TableName` that is not a table ARN against the
 /// name bounds, counted in UTF-16 code units, and the name pattern. A request
-/// with a fault here and a value of the wrong JSON type gets the
-/// `SerializationException` of [`type_fault`] instead. Measured in us-east-1
+/// with a value of the wrong JSON type gets the `SerializationException` of
+/// [`type_fault`] instead, with or without a fault here. Measured in us-east-1
 /// on 2026-12-17, each request twice, on table names that no table carries.
 ///
 /// # Errors
@@ -243,19 +251,22 @@ pub fn check_older_form_members(
         }
         found.into_result()
     });
-    if answer.is_err() {
-        let fault = match operation {
-            "PutItem" => {
-                type_fault::<PutItemInput>(body, "Item", Walk::Conditions, decode_padded_base64)
-            }
-            "UpdateItem" => {
-                type_fault::<UpdateItemInput>(body, "Key", Walk::Updates, decode_padded_base64)
-            }
-            _ => type_fault::<DeleteItemInput>(body, "Key", Walk::Conditions, decode_padded_base64),
-        };
-        if let Some(fault) = fault {
-            return Err(fault);
+    // The service reads the whole body before any member check, so a value
+    // of the wrong JSON type answers first, beside a member fault or not
+    // (measured 2026-12-31, us-east-1, each request twice on an existing and
+    // a missing table: an `Item` of 63 maps beside `ConditionExpression: 5`
+    // or `ReturnValues: 5` and valid `ExpressionAttributeValues`).
+    let fault = match operation {
+        "PutItem" => {
+            type_fault::<PutItemInput>(body, "Item", Walk::Conditions, decode_padded_base64)
         }
+        "UpdateItem" => {
+            type_fault::<UpdateItemInput>(body, "Key", Walk::Updates, decode_padded_base64)
+        }
+        _ => type_fault::<DeleteItemInput>(body, "Key", Walk::Conditions, decode_padded_base64),
+    };
+    if let Some(fault) = fault {
+        return Err(fault);
     }
     answer
 }
@@ -487,6 +498,39 @@ mod tests {
                 panic!("{answer:?}");
             };
             assert_eq!(message, refusal);
+        }
+    }
+
+    #[test]
+    fn a_type_fault_beside_well_typed_members_is_the_answer() {
+        // No member fault: the service still answers `SerializationException`
+        // (measured 2026-12-31, us-east-1, each request twice).
+        let values = json!({":s": {"S": "s"}});
+        for (op, mut body) in [
+            (
+                "PutItem",
+                json!({"ConditionExpression": 5, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "PutItem",
+                json!({"ReturnValues": 5, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "UpdateItem",
+                json!({"UpdateExpression": {}, "ExpressionAttributeValues": values}),
+            ),
+            (
+                "DeleteItem",
+                json!({"Expected": "x", "ExpressionAttributeValues": values}),
+            ),
+        ] {
+            body["TableName"] = json!("tbl");
+            body[if op == "PutItem" { "Item" } else { "Key" }] = json!({"pk": {"S": "a"}});
+            let answer = check_older_form_members(op, &body, &LimitsConfig::default());
+            assert!(
+                matches!(answer, Err(DynamoDbError::SerializationException(_))),
+                "{op} {body}: {answer:?}"
+            );
         }
     }
 

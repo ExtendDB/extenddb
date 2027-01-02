@@ -45,7 +45,8 @@ pub(crate) fn apply_update(
         == 1;
     // DynamoDB resolves each list index against the list as it was before the
     // update. A SET or ADD at an index past the end of that list appends its
-    // value after the other actions, in index order (measured 2026-12-23).
+    // value after the other actions, in index order (measured 2026-12-12 for
+    // SET and 2026-12-23 for ADD).
     let mut appends = Vec::new();
     for (position, action) in actions.iter().enumerate() {
         if let UpdateAction::Set { path, .. } | UpdateAction::Add { path, .. } = action
@@ -54,8 +55,11 @@ pub(crate) fn apply_update(
             appends.push((idx, position));
         }
     }
-    // shortcut: an expression without an ADD keeps the written order, which
-    // #2106 changes to index order; drop this guard once that lands.
+    // Without an ADD, the SET loop below reads the value of a SET past the end
+    // at its written position (`SET k[5] = zz, k[2].x = :v`, measured
+    // 2027-01-01). With an ADD, the code keeps the order of #2696, where an
+    // ADD path comes before that value (`update_add_parent_tests.rs`). #3200
+    // tracks the requests with an ADD where the service reads the value first.
     let has_add = actions
         .iter()
         .any(|a| matches!(a, UpdateAction::Add { .. }));
@@ -69,16 +73,18 @@ pub(crate) fn apply_update(
         && actions
             .iter()
             .any(|a| matches!(a, UpdateAction::Delete { path, .. } if ends_in_index(path)));
-    if !has_add || refuse {
+    if refuse {
         appends.clear();
     }
     appends.sort_by_key(|&(idx, _)| idx);
     let is_append = |position: usize| appends.iter().any(|&(_, p)| p == position);
     for (position, action) in actions.iter().enumerate() {
-        if let UpdateAction::Set { .. } = action
-            && !is_append(position)
-        {
-            apply_set(action, &snapshot, item, maps, each_first)?;
+        if let UpdateAction::Set { value, .. } = action {
+            if !is_append(position) {
+                apply_set(action, &snapshot, item, maps, each_first)?;
+            } else if !has_add {
+                evaluate_set_value(value, &snapshot, maps, each_first)?;
+            }
         }
     }
     // The service checks the path of every ADD before it reads the operand of
@@ -153,7 +159,14 @@ fn apply_set(
     let UpdateAction::Set { path, value } = action else {
         return Ok(());
     };
-    remove::refuse_parent_added_by_set(path, snapshot, item, maps)?;
+    // A path through a list index past the end of the list in `snapshot` is
+    // refused before its value is read, also when another SET appends there:
+    // `SET k[5] = :m, k[2].x = zz` on `k = [4, 5]` (measured 2027-01-01).
+    for len in 1..path.len() {
+        if index_past_the_end(&path[..len], snapshot, maps)?.is_some() {
+            return Err(add_path_invalid());
+        }
+    }
     let resolved_value = evaluate_set_value(value, snapshot, maps, each_first)?;
     set_path(item, path, resolved_value, maps)
 }

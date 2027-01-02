@@ -1897,12 +1897,14 @@ mod write_lock_tests {
             .body
     }
 
-    /// A store whose first `put` waits `delay` before it starts, counting
-    /// the puts started: the job's second data file then comes after the
-    /// delay, while the test still holds the write lock.
+    /// A store whose first `put` waits until the test holds the write lock
+    /// (`locked`) and then `delay` before it starts, counting the puts
+    /// started: the job's steps after its first data file then come at
+    /// least `delay` into the hold.
     struct SlowFirstPut {
         inner: Arc<dyn BackupStore>,
         delay: Duration,
+        locked: tokio::sync::Notify,
         puts_started: AtomicUsize,
     }
 
@@ -1914,6 +1916,7 @@ mod write_lock_tests {
         ) -> BoxFuture<'a, Result<ObjectMeta, StoreError>> {
             Box::pin(async move {
                 if self.puts_started.fetch_add(1, Ordering::AcqRel) == 0 {
+                    self.locked.notified().await;
                     tokio::time::sleep(self.delay).await;
                 }
                 self.inner.put(key, body).await
@@ -2043,6 +2046,27 @@ mod write_lock_tests {
         }
     }
 
+    /// `fixture` with its store in a `SlowFirstPut` of `delay`, and that
+    /// store, so the test can release the first put once it holds the lock.
+    async fn slow_first_put_fixture(
+        settings: JobSettings,
+        delay: Duration,
+    ) -> (Fixture, Arc<SlowFirstPut>) {
+        let mut slow = None;
+        let f = fixture(settings, |store| {
+            let wrapped = Arc::new(SlowFirstPut {
+                inner: store,
+                delay,
+                locked: tokio::sync::Notify::new(),
+                puts_started: AtomicUsize::new(0),
+            });
+            slow = Some(Arc::clone(&wrapped));
+            wrapped
+        })
+        .await;
+        (f, slow.expect("the wrapped store"))
+    }
+
     impl Fixture {
         /// CreateBackup of `Music`, answered CREATING; the backup's ARN.
         async fn create_backup(&self) -> BackupArn {
@@ -2084,32 +2108,47 @@ mod write_lock_tests {
 
     /// With a heartbeat period of 1 s, the test takes the engine write
     /// lock the moment CreateBackup answers CREATING and holds it for three
-    /// periods. The timer's first beat and the job's re-check before the
-    /// manifest queue behind it; their bound starts once they hold the lock
-    /// (`heartbeat_within`), so both confirm when the lock is released and
-    /// the backup ends AVAILABLE with its manifest in the store. With the
-    /// bound over the whole call the re-check, first in the lock's queue,
-    /// ends the job as a lost claim during the hold ("the heartbeat did not
-    /// return within 1 s"), before the test's check that the job waits on
-    /// the lock. After the release each `UPDATE` must still return within
-    /// one period on the wall clock, so an `UPDATE` slower than a period
-    /// there, as under a hold of the test process, also ends the job as a
-    /// lost claim; with a period of 300 ms a loaded host did that (#2931).
+    /// periods. The store's first put waits for the hold, so the job's
+    /// re-check before the manifest, which comes after its data file,
+    /// cannot land before the test takes the lock. A re-check that landed
+    /// first would leave the job parked on its AVAILABLE write; the job
+    /// would then end after the release and drop the timer's beat parked
+    /// behind it, and no `UPDATE` would follow the release. The timer's
+    /// first beat and the re-check queue behind the hold; their bound
+    /// starts once they hold the lock
+    /// (`heartbeat_within`), so both confirm when the lock is released, the
+    /// row's `heartbeat_at` moves past the one read under the hold, and the
+    /// backup ends AVAILABLE with its manifest in the store. With the bound
+    /// over the whole call, the re-check or the timer's first beat,
+    /// whichever parked on the lock first, runs out of its bound during the
+    /// hold, and the job stops as a lost claim ("the heartbeat did not
+    /// return within 1 s") with the row left CREATING. After the release
+    /// each `UPDATE` must still return within one period on the wall clock,
+    /// so an `UPDATE` slower than a period there, as under a hold of the
+    /// test process, also ends the job as a lost claim; with a period of
+    /// 300 ms a loaded host did that (#2931).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_writer_holding_the_lock_past_two_periods_delays_the_beat_and_ends_no_job() {
         let period = Duration::from_secs(1);
-        let f = fixture(
+        let (f, slow) = slow_first_put_fixture(
             JobSettings {
                 heartbeat_interval: period,
                 ..JobSettings::default()
             },
-            |store| store,
+            Duration::ZERO,
         )
         .await;
         let arn = f.create_backup().await;
         // The writer: the lock taken as the row exists, held for three
         // periods, past the first beat's tick and its whole-call bound.
         let held = f.engine.write_lock.lock().await;
+        slow.locked.notify_one();
+        let at_the_hold = f
+            .engine
+            .read_backup_row(&arn)
+            .await
+            .expect("read the row")
+            .expect("the row exists");
         tokio::time::sleep(3 * period).await;
         assert_eq!(f.runtime.running_jobs(), 1, "the job waits on the lock");
         drop(held);
@@ -2129,21 +2168,24 @@ mod write_lock_tests {
             "the manifest is in the store"
         );
         assert!(
-            row.heartbeat_at > row.created_at,
-            "a beat landed after the insert ({} > {})",
+            row.heartbeat_at > at_the_hold.heartbeat_at,
+            "a beat landed once the lock was released ({} > {})",
             row.heartbeat_at,
-            row.created_at
+            at_the_hold.heartbeat_at
         );
         f.engine.pool.close().await;
     }
 
     /// The maintainer's second-round case: a put that comes while the beat
     /// is parked on the lock. A data file per item (`data_file_target_bytes`
-    /// of one byte) and a store whose first put takes four periods: the
-    /// first data file's check passes on the claim's insert, the timer's
-    /// first beat parks on the lock the test took as the row appeared, and
-    /// the second data file's check comes four periods after the insert
-    /// with no beat confirmed since. The check passes on the beat in flight
+    /// of one byte) and a store whose first put starts four periods after
+    /// the test takes the lock: the first data file's check passes on the
+    /// claim's insert, the timer's next beat parks on the lock the test took
+    /// as the row appeared, and the second data file's check comes four
+    /// periods into the hold with no beat confirmed since the hold began.
+    /// When the test takes the lock late, after beats confirmed the claim,
+    /// that check still comes more than two periods after the last of them
+    /// (#3219). The check passes on the beat in flight
     /// (`confirms_the_claim`'s third clause), the second put starts under
     /// the hold, and once the lock is released the beat lands and the backup
     /// ends AVAILABLE with its three data files and its manifest. With the
@@ -2160,30 +2202,21 @@ mod write_lock_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_put_during_a_writers_hold_passes_on_the_beat_parked_behind_it() {
         let period = Duration::from_secs(1);
-        let slow = Arc::new(std::sync::Mutex::new(None::<Arc<SlowFirstPut>>));
-        let f = fixture(
+        let (f, slow) = slow_first_put_fixture(
             JobSettings {
                 heartbeat_interval: period,
                 data_file_target_bytes: 1,
                 ..JobSettings::default()
             },
-            |store| {
-                let wrapped = Arc::new(SlowFirstPut {
-                    inner: store,
-                    delay: 4 * period,
-                    puts_started: AtomicUsize::new(0),
-                });
-                *slow.lock().unwrap() = Some(Arc::clone(&wrapped));
-                wrapped
-            },
+            4 * period,
         )
         .await;
-        let slow = slow.lock().unwrap().take().expect("the wrapped store");
         let arn = f.create_backup().await;
         // The writer: the lock taken as the row exists, held until the
         // second data file's put has started, which needs the pre-put check
-        // to pass with the first beat parked behind this hold.
+        // to pass with a beat parked behind this hold.
         let held = f.engine.write_lock.lock().await;
+        slow.locked.notify_one();
         let at_the_hold = f
             .engine
             .read_backup_row(&arn)
@@ -2193,11 +2226,12 @@ mod write_lock_tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while slow.puts_started.load(Ordering::Acquire) < 2 {
             if std::time::Instant::now() >= deadline || f.runtime.running_jobs() == 0 {
-                drop(held);
-                let row = f.ended_row(&arn).await;
+                let row = f.engine.read_backup_row(&arn).await.expect("read the row");
                 panic!(
-                    "the second data file was not put under the hold: {} put(s) started, row {row:?}",
-                    slow.puts_started.load(Ordering::Acquire)
+                    "the second data file was not put under the hold: {} put(s) started, \
+                     {} job(s) running, row {row:?}",
+                    slow.puts_started.load(Ordering::Acquire),
+                    f.runtime.running_jobs()
                 );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

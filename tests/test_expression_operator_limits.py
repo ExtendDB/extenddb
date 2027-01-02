@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import _is_real_dynamodb
 from expression_fault_helpers import (
     NAMES, VALUES, _after_prefix, _error, _validation, chain, put, query, scan, syntax, table,
 )
@@ -520,19 +519,15 @@ class TestChecksAheadOfTheCount:
             assert _after_prefix(_validation(request)) == f"Invalid {kind}Expression: {want}", case
 
 
-# The range texts: the service's, then ExtendDB's. ExtendDB sends the
-# service's Limit text and keeps its own wording for TotalSegments.
+# The range texts, which the service and ExtendDB send alike.
 RANGE_TEXTS = {
     "Limit": (
         "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
-        "Member must have value greater than or equal to 1",
-        "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
-        "Member must have value greater than or equal to 1",
+        "Member must have value greater than or equal to 1"
     ),
     "TotalSegments": (
         "1 validation error detected: Value at 'TotalSegments' failed to satisfy constraint: "
-        "Member must have value greater than or equal to 1",
-        "The parameter TotalSegments should be greater than or equal to 1",
+        "Member must have value greater than or equal to 1"
     ),
 }
 
@@ -565,7 +560,7 @@ class TestScanRangesAheadOfTheCount:
                 **extra,
             )
         )
-        assert msg == RANGE_TEXTS[field][0 if _is_real_dynamodb() else 1], (case, msg)
+        assert msg == RANGE_TEXTS[field], (case, msg)
 
     def test_segment_pairing_comes_after_the_count(self, dynamodb_client_no_validation, table):
         # [s27] a Segment without TotalSegments beside 151 terms.

@@ -1049,7 +1049,6 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
     use extenddb_storage::bootstrapper::Bootstrapper;
     use extenddb_storage::management_store::RateLimitStore;
     use extenddb_storage_cassandra::engine::CassandraEngine;
-    use extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through;
 
     if helpers::skip_without_cassandra() {
         return;
@@ -1080,23 +1079,7 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
         .create_catalog_db()
         .await
         .expect("the catalog keyspace and the role's grants");
-    migrate_catalog_keyspace_through(
-        session.clone(),
-        &prefix,
-        "test",
-        TIMEOUT,
-        MigrationId::IdempotencyTokenTtl,
-    )
-    .await
-    .expect("migrations 1 to 16 as the admin role");
-    cql(
-        &session,
-        &format!(
-            "INSERT INTO {catalog}.login_attempts (principal, attempted_at, source_ip, success) \
-             VALUES ('user', toTimestamp(now()), '192.0.2.1', false)"
-        ),
-    )
-    .await;
+    catalog_at_migration_16_with_a_failed_login(&session, &prefix).await;
 
     let mut config = helpers::test_config();
     config.username = Some(role.clone());
@@ -1117,18 +1100,7 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
         store.count_ip_failures("192.0.2.1", 900).await.ok(),
     );
     let tables = helpers_tables(&session, &catalog).await;
-    let rows = session
-        .query(format!("SELECT principal FROM {catalog}.login_attempts"))
-        .await
-        .ok()
-        .map(|frame| {
-            frame
-                .response_body()
-                .expect("body")
-                .into_rows()
-                .unwrap_or_default()
-                .len()
-        });
+    let rows = login_attempts_rows(&session, &catalog).await;
     let status = catalog_status(session.clone(), &prefix)
         .await
         .expect("status");
@@ -1155,6 +1127,53 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
             version: MigrationId::LATEST.number()
         }
     );
+}
+
+/// Migrations 1 to 16 on the catalog keyspace of `prefix`, which exists, as
+/// the role of `session`, and one failed login in its `login_attempts`,
+/// where a release before migration 17 records failed logins.
+async fn catalog_at_migration_16_with_a_failed_login(
+    session: &Arc<CassandraSession>,
+    prefix: &str,
+) {
+    use extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through;
+
+    helpers::rerun_migration(|| {
+        migrate_catalog_keyspace_through(
+            session.clone(),
+            prefix,
+            "test",
+            TIMEOUT,
+            MigrationId::IdempotencyTokenTtl,
+        )
+    })
+    .await
+    .expect("migrations 1 to 16");
+    cql(
+        session,
+        &format!(
+            "INSERT INTO {prefix}_catalog.login_attempts (principal, attempted_at, source_ip, \
+             success) VALUES ('user', toTimestamp(now()), '192.0.2.1', false)"
+        ),
+    )
+    .await;
+}
+
+/// The number of rows in `keyspace.login_attempts`, or `None` when the read
+/// fails.
+async fn login_attempts_rows(session: &CassandraSession, keyspace: &str) -> Option<usize> {
+    session
+        .query(format!("SELECT principal FROM {keyspace}.login_attempts"))
+        .await
+        .ok()
+        .map(|frame| {
+            frame
+                .response_body()
+                .expect("body")
+                .into_rows()
+                .unwrap_or_default()
+                .len()
+        })
 }
 
 /// Whether the node that answers has run a TRUNCATE of `keyspace.table`.
@@ -1191,9 +1210,11 @@ async fn truncated(session: &CassandraSession, keyspace: &str, table: &str) -> b
 /// `init` applies migration 17 without its TRUNCATE, which Cassandra runs
 /// only while every node of the cluster is up: the `login_attempts` that
 /// migration 1 creates in the same run is empty. A `--reconverge` of that
-/// catalog sends the TRUNCATE.
+/// catalog sends the TRUNCATE. So does `migrate --yes` of a catalog at
+/// migration 16 whose `login_attempts` holds a failed login, and the table
+/// is empty after it.
 #[tokio::test]
-async fn init_sends_no_truncate_and_a_reconverge_does() {
+async fn init_sends_no_truncate_and_a_migrate_and_a_reconverge_do() {
     use extenddb_storage::bootstrapper::Bootstrapper;
 
     if helpers::skip_without_cassandra() {
@@ -1216,6 +1237,16 @@ async fn init_sends_no_truncate_and_a_reconverge_does() {
     let reconverged = run_locked(&migrations, &target, &lock, "test", RunKind::Reconverge).await;
     migrations.release(lock).await;
     let after_reconverge = truncated(&session, &catalog, "login_attempts").await;
+    let (behind, _behind_drops) = new_prefix("migtrunc");
+    let behind_catalog = format!("{behind}_catalog");
+    keyspace(&session, &behind_catalog).await;
+    catalog_at_migration_16_with_a_failed_login(&session, &behind).await;
+    let target = target_of(&behind);
+    let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
+    let migrated = run_locked(&migrations, &target, &lock, "test", RunKind::Migrate).await;
+    migrations.release(lock).await;
+    let after_migrate = truncated(&session, &behind_catalog, "login_attempts").await;
+    let rows = login_attempts_rows(&session, &behind_catalog).await;
 
     let report = created.expect("init's run");
     assert!(
@@ -1229,6 +1260,9 @@ async fn init_sends_no_truncate_and_a_reconverge_does() {
     assert!(!after_init, "init truncated login_attempts");
     reconverged.expect("the reconverge");
     assert!(after_reconverge, "the reconverge truncated login_attempts");
+    migrated.expect("migrate --yes");
+    assert!(after_migrate, "migrate --yes truncated login_attempts");
+    assert_eq!(rows, Some(0), "the rows of login_attempts");
 }
 
 /// `init`'s bootstrapper for the deployment of `prefix`, connected as the

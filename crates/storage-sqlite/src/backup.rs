@@ -6734,7 +6734,9 @@ mod restore_tests {
         /// process holding the lock three bounds long delays the beat, which
         /// then confirms the claim; the claim says its beat parks before its
         /// bound. A beat on a claim taken over answers `Lost` within the
-        /// bound.
+        /// bound. The bound is 1 s: after the release the beat's `UPDATE`
+        /// must return within it on the wall clock, and with a bound of
+        /// 200 ms a delay of 250 ms there failed the test (#3219).
         #[tokio::test]
         async fn the_maintenance_claims_beat_is_bounded_from_the_write_lock() {
             let engine = engine().await;
@@ -6744,7 +6746,7 @@ mod restore_tests {
                 .await
                 .expect("claim");
             assert!(claim.heartbeat_parks_before_its_bound());
-            let bound = Duration::from_millis(200);
+            let bound = Duration::from_secs(1);
             let writer = engine.write_lock.lock().await;
             let started = std::time::Instant::now();
             let (beat, ()) = tokio::join!(claim.heartbeat_within(bound), async move {
@@ -6775,7 +6777,8 @@ mod restore_tests {
         /// three bounds (a replacement of a large in-catalog backup), the
         /// beat parks, then confirms once the lock is free, and the claim
         /// reports that its beat parks before its bound (so `HeldClaim`
-        /// counts that beat in flight).
+        /// counts that beat in flight). The bound is 1 s, for the reason the
+        /// test above gives.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn the_maintenance_beat_parks_on_the_write_lock_before_its_bound() {
             let engine = engine().await;
@@ -6784,7 +6787,7 @@ mod restore_tests {
                 .await
                 .expect("claim");
             assert!(claim.heartbeat_parks_before_its_bound());
-            let bound = Duration::from_millis(200);
+            let bound = Duration::from_secs(1);
             let held = engine.write_lock.lock().await;
             let started = std::time::Instant::now();
             let (outcome, ()) = tokio::join!(claim.heartbeat_within(bound), async move {

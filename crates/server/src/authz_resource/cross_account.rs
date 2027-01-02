@@ -341,8 +341,9 @@ fn answer(
 ///
 /// A batch or transaction outside its count limits gets the refusal of
 /// `check_request_item_counts` first: the count, the `SerializationException`
-/// of a batch that `check_batch_counts` refuses (an empty `RequestItems`, too
-/// many tables, or a table with no request or key or too many) and that holds
+/// of a batch that `check_batch_counts` or `check_batch_get_tables` refuses
+/// (an empty `RequestItems`, too many tables, a table with no request or key
+/// or too many, or a `BatchGetItem` table value with no `Keys`) and that holds
 /// a value of another JSON type or a `B` text that DynamoDB does not decode,
 /// or for a batch over its total the first fault
 /// of its body. The ARN shape checks run as [`answer`] describes.

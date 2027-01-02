@@ -92,7 +92,10 @@ pub(crate) fn check_request(
 ) -> Result<(BatchGetItemInput, TableProjections), DynamoDbError> {
     // The table and key counts: RequestItems not empty, at most 100 tables,
     // at most 100 keys per table, at least one key per table, and the total,
-    // which comes last, below. The server runs them before authorization.
+    // which comes last, below. The server runs them before authorization. A
+    // table value with no Keys list is named in the same refusal as the count
+    // faults, and the total is not checked then, so every table below has a
+    // Keys list and the reads of `keys` below never take their empty default.
     let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
     // Outside the counts, the answer of the server's check before
     // authorization, so a build without that check (developer mode, the
@@ -212,8 +215,9 @@ pub(crate) fn check_request(
         }
 
         // Reject duplicate keys (pre-existence on Amazon DynamoDB).
-        let mut seen_keys: HashSet<Vec<u8>> = HashSet::with_capacity(ka.keys.len());
-        for key in &ka.keys {
+        let keys = ka.keys.as_deref().unwrap_or_default();
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::with_capacity(keys.len());
+        for key in keys {
             if !seen_keys.insert(serialize_key_for_dedup(key)) {
                 return Err(DynamoDbError::ValidationException(
                     "Provided list of item keys contains duplicates".to_owned(),
@@ -253,7 +257,10 @@ pub(crate) fn check_request(
     let mut table_names: Vec<&String> = input.request_items.keys().collect();
     table_names.sort();
     for table_name in &table_names {
-        let keys = &input.request_items[*table_name].keys;
+        let keys = input.request_items[*table_name]
+            .keys
+            .as_deref()
+            .unwrap_or_default();
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
 
@@ -292,7 +299,11 @@ pub(crate) async fn batch_get_item(
 ) -> Result<DispatchResult, DynamoDbError> {
     let (input, table_projections) = check_request(Cow::Owned(body), &ctx.limits)?;
     // The partial-success boundary below compares against the whole request.
-    let total_keys: usize = input.request_items.values().map(|ka| ka.keys.len()).sum();
+    let total_keys: usize = input
+        .request_items
+        .values()
+        .map(|ka| ka.keys.as_deref().map_or(0, <[_]>::len))
+        .sum();
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     // Keys a backend throttled, grouped by table. The service serves the rest
@@ -334,7 +345,7 @@ pub(crate) async fn batch_get_item(
         // A projection path into a key attribute comes ahead of the key
         // checks (measured 2026-12-12).
         refuse_read_path_into_key(roots, key_info, false)?;
-        for key in &ka.keys {
+        for key in ka.keys.iter().flatten() {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
         }
@@ -345,18 +356,23 @@ pub(crate) async fn batch_get_item(
     let mut tables: Vec<_> = input.request_items.iter().zip(&key_infos).collect();
     tables.sort_by_key(|((table_name, _), _)| *table_name);
     let mut table_bytes: HashMap<&String, usize> = HashMap::new();
-    let longest = input.request_items.values().map(|ka| ka.keys.len()).max();
+    let longest = input
+        .request_items
+        .values()
+        .map(|ka| ka.keys.as_deref().map_or(0, <[_]>::len))
+        .max();
     for index in 0..longest.unwrap_or(0) {
         for &((table_name, ka), key_info) in &tables {
-            let Some(key) = ka.keys.get(index) else {
+            let keys = ka.keys.as_deref().unwrap_or_default();
+            let Some(key) = keys.get(index) else {
                 continue;
             };
             // Each table carries its own ConsistentRead; one derivation serves both
             // the read that reaches storage and the capacity it is charged.
             let strongly_consistent = ka.consistent_read == Some(true);
             // The first key is always read, so a call makes progress.
-            let table_cut = table_bytes.get(table_name).copied().unwrap_or(0)
-                >= table_bytes_budget(ka.keys.len());
+            let table_cut =
+                table_bytes.get(table_name).copied().unwrap_or(0) >= table_bytes_budget(keys.len());
             // shortcut: a request of one table is cut by its own budget alone, as
             // 40 keys came back 17 on the service; the total cuts 16. Requests
             // of several tables with long key lists (4 tables of 10 keys, 17
@@ -367,13 +383,14 @@ pub(crate) async fn batch_get_item(
                 unprocessed_keys
                     .entry(table_name.clone())
                     .or_insert_with(|| KeysAndAttributes {
-                        keys: Vec::new(),
+                        keys: Some(Vec::new()),
                         consistent_read: ka.consistent_read,
                         projection_expression: ka.projection_expression.clone(),
                         expression_attribute_names: ka.expression_attribute_names.clone(),
                         attributes_to_get: ka.attributes_to_get.clone(),
                     })
                     .keys
+                    .get_or_insert_default()
                     .push(key.clone());
                 // Measured 2026-12-16: a key left by the table's own budget
                 // costs one minimum read (strong 673.0 for 7 read and 1 left,
@@ -400,13 +417,14 @@ pub(crate) async fn batch_get_item(
                     unprocessed_keys
                         .entry(table_name.clone())
                         .or_insert_with(|| KeysAndAttributes {
-                            keys: Vec::new(),
+                            keys: Some(Vec::new()),
                             consistent_read: ka.consistent_read,
                             projection_expression: ka.projection_expression.clone(),
                             expression_attribute_names: ka.expression_attribute_names.clone(),
                             attributes_to_get: ka.attributes_to_get.clone(),
                         })
                         .keys
+                        .get_or_insert_default()
                         .push(key.clone());
                     *throttled_per_table.entry(&key_info.table_name).or_default() += 1;
                     throttled_keys += 1;

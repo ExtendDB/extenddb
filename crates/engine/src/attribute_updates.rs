@@ -11,6 +11,38 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::attribute_type_code;
 use extenddb_core::types::{AttributeValue, AttributeValueUpdate};
 
+/// Refuse an `Action` outside its value set, ahead of the nesting and type
+/// checks of the values (measured 2026-12-18), with the service's text.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` for the first offending entry
+/// in attribute name order.
+pub(crate) fn validate_actions(
+    updates: &HashMap<String, AttributeValueUpdate>,
+) -> Result<(), DynamoDbError> {
+    let mut names: Vec<&String> = updates.keys().collect();
+    names.sort();
+    match names.into_iter().find(|name| {
+        !matches!(
+            updates[*name].action.to_uppercase().as_str(),
+            "PUT" | "DELETE" | "ADD"
+        )
+    }) {
+        Some(name) => Err(action_refusal(name, &updates[name].action.to_uppercase())),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of `action` on attribute `name`, outside the value set.
+pub(crate) fn action_refusal(name: &str, action: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "1 validation error detected: Value '{action}' at 'attributeUpdates.{name}.member.action' \
+         failed to satisfy constraint: {}",
+        crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
+    ))
+}
+
 /// Refuse an `ADD` whose value is not a number or a set, and a `DELETE` with a
 /// value that is not a set, with the service's text (measured 2026-10-27):
 /// `1 validation error detected: One or more parameter values were invalid:

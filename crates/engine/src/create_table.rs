@@ -377,7 +377,10 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             // answers TransactionConflictException to a single-item write only
             // while a TransactWriteItems holds the item. The MongoDB backend
             // reports a write that lost to other single-item writers as
-            // Transient (503); Cassandra reports it as TransactionConflict.
+            // Transient (503). Cassandra does so for a PutItem that loses its
+            // version check, and reports a lost UpdateItem or DeleteItem, and a
+            // PutItem on a TTL table that loses its claim (#2695), as
+            // TransactionConflict.
             // Never InternalServerError.
             DynamoDbError::TransactionConflictException(msg)
         }

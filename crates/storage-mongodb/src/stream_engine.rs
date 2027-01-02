@@ -198,6 +198,10 @@ impl MongoEngine {
 }
 
 impl StreamEngine for MongoEngine {
+    fn closed_shard_stops_growing(&self) -> bool {
+        false
+    }
+
     /// Superseded by `MongoEngine::write_stream_inline_in_session` which
     /// writes the stream record inside the same session as the data
     /// write (D-C2 / RFC-0003 §3.2). The trait method has no callers

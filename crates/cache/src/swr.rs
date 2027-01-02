@@ -195,11 +195,16 @@ where
     config: Arc<SwrCacheConfig>,
     metrics: Arc<SwrMetrics>,
     /// Monotonic counter incremented on every explicit invalidation
-    /// (`invalidate`, `invalidate_if`, `invalidate_all`). The hard-miss and
-    /// background-refresh paths capture the epoch BEFORE running the loader
-    /// and only `insert` if the epoch hasn't moved. Closes the
-    /// refresh-races-invalidation race.
+    /// (`invalidate`, `invalidate_if`, `invalidate_if_value`,
+    /// `invalidate_all`). The hard-miss and background-refresh paths capture
+    /// it BEFORE running the loader, read it again after their insert, and
+    /// remove the key's entry if it moved.
     epoch: Arc<AtomicU64>,
+    /// Test-only pause in the refresh task, between its identity guard and
+    /// its insert: the task notifies the first `Notify`, then waits on the
+    /// second. `None` unless a test sets it.
+    #[cfg(test)]
+    pub(crate) refresh_insert_pause: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl<K, V, E> Clone for SwrCache<K, V, E>
@@ -215,6 +220,8 @@ where
             config: self.config.clone(),
             metrics: self.metrics.clone(),
             epoch: self.epoch.clone(),
+            #[cfg(test)]
+            refresh_insert_pause: self.refresh_insert_pause.clone(),
         }
     }
 }
@@ -255,6 +262,8 @@ where
             config: Arc::new(config),
             metrics: Arc::new(SwrMetrics::default()),
             epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            refresh_insert_pause: None,
         })
     }
 
@@ -287,6 +296,8 @@ where
             config: Arc::new(config),
             metrics: Arc::new(SwrMetrics::default()),
             epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            refresh_insert_pause: None,
         })
     }
 
@@ -455,7 +466,9 @@ where
     /// The refresh task captures the cache's `epoch` BEFORE running the
     /// loader and only inserts on success if the epoch hasn't moved.
     /// Otherwise the result is discarded (closes the refresh-races-
-    /// invalidate / refresh-races-fresh-write data hazards).
+    /// invalidate / refresh-races-fresh-write data hazards). It reads the
+    /// epoch again after the insert and removes the entry if the epoch moved
+    /// since the task captured it.
     #[allow(
         clippy::disallowed_methods,
         reason = "called from SwrCache::get; in the wasm build the only SwrCache is \
@@ -485,6 +498,8 @@ where
         let entry_for_clear = entry.clone();
         let name = self.config.name;
         let epoch_before = epoch.load(Ordering::Acquire);
+        #[cfg(test)]
+        let pause = self.refresh_insert_pause.clone();
 
         tokio::spawn(async move {
             // Panic-safe: clear `refresh_in_flight` on any exit, including
@@ -519,8 +534,22 @@ where
                         SwrMetrics::incr(&metrics.refresh_dropped_epoch);
                         return;
                     }
+                    #[cfg(test)]
+                    if let Some((passed_guards, release)) = pause.as_deref() {
+                        passed_guards.notify_one();
+                        release.notified().await;
+                    }
                     let new_entry = Entry::new(value);
-                    cache.insert(key, new_entry).await;
+                    cache.insert(key.clone(), new_entry).await;
+                    // Epoch guard again, as in `load_single_flight`. An
+                    // invalidate whose moka step ran before this insert does
+                    // not cover the value that the insert wrote. It bumped
+                    // the epoch before that step, so this read sees it.
+                    if epoch.load(Ordering::Acquire) != epoch_before {
+                        cache.invalidate(&key).await;
+                        SwrMetrics::incr(&metrics.refresh_dropped_epoch);
+                        return;
+                    }
                     SwrMetrics::incr(&metrics.refresh_success);
                 }
                 Err(e) => {
