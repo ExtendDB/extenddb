@@ -4,7 +4,8 @@
 //! Direct integration test for the login attempt records of RateLimitStore
 //! on a catalog keyspace that has run every migration:
 //! `extenddb_storage::login_attempts_conformance`, the form of the principal
-//! in the rows, and the reads of the limiter's counts.
+//! in the rows, the rows of a failure without a source address, and the
+//! reads of the limiter's counts.
 
 #[cfg(test)]
 mod tests {
@@ -72,6 +73,48 @@ mod tests {
             }
             assert_eq!(of_source, 3, "{table}");
         }
+    }
+
+    /// A failure without a source address is a row of
+    /// `login_attempts_by_principal` with no `source_ip`, and no row of
+    /// `login_attempts_by_source`. The catalog is the test's own, so no
+    /// other test writes its tables.
+    #[tokio::test]
+    async fn a_failure_without_a_source_is_a_row_of_the_principal_table_only() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = isolated_engine("login_nosource").await;
+        let engine = &isolated.engine;
+        let keyspace = engine.catalog_keyspace();
+        let store = create_catalog_store(engine, &isolated.config);
+        store.record_failed_login("no-source", None).await;
+
+        let of_principal = rows(
+            engine,
+            format!("SELECT principal, source_ip FROM {keyspace}.login_attempts_by_principal"),
+        )
+        .await;
+        let [row] = of_principal.as_slice() else {
+            panic!(
+                "one row of login_attempts_by_principal, found {}",
+                of_principal.len()
+            );
+        };
+        let principal: String = row.get_r_by_name("principal").expect("a principal");
+        let source: Option<String> = row.get_by_name("source_ip").expect("a source");
+        assert_eq!(principal, stored_principal(None, "no-source"));
+        assert_eq!(source, None);
+        let of_source = rows(
+            engine,
+            format!("SELECT source_ip FROM {keyspace}.login_attempts_by_source"),
+        )
+        .await;
+        assert!(
+            of_source.is_empty(),
+            "rows of login_attempts_by_source: {}",
+            of_source.len()
+        );
     }
 
     /// The range reads this node coordinated on the tables of failed logins
