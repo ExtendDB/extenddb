@@ -169,10 +169,7 @@ fn key_info_for_authz(
 ) -> Result<Option<extenddb_core::types::TableKeyInfo>, DynamoDbError> {
     match result {
         Ok(info) => Ok(Some(info)),
-        Err(
-            StorageError::TableNotFound(_)
-            | StorageError::Service(DynamoDbError::ResourceNotFoundException(_)),
-        ) => Ok(None),
+        Err(e) if extenddb_engine::is_missing_table(&e) => Ok(None),
         Err(e) => Err(extenddb_engine::storage_err_to_dynamo(e)),
     }
 }
@@ -206,6 +203,13 @@ pub(crate) async fn authorize_request(
     // here, before the key info and resource tag lookups below and before the
     // developer-mode return, the cross-account refusal and the ARN shape
     // checks (see `table_name_gate`).
+    //
+    // A GetRecords member of the wrong JSON type is answered before all of
+    // them, the iterator's stream and account included, as the service reads
+    // the body first (#1578).
+    if operation == "GetRecords" {
+        extenddb_engine::check_get_records_member_types(input)?;
+    }
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
@@ -296,7 +300,9 @@ pub(crate) async fn authorize_request(
     // only the request body.
     match operation {
         "Query" => extenddb_engine::query_key_values::validate_query_request_body(input)?,
-        "Scan" => extenddb_engine::scan_request::validate_scan_request_body(input)?,
+        "Scan" => {
+            extenddb_engine::scan_request::validate_scan_request_body(input, &state.limits)?;
+        }
         _ => {}
     }
 

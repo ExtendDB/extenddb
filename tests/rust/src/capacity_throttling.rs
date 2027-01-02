@@ -459,7 +459,9 @@ async fn a_key_that_does_not_match_the_schema_is_refused_on_a_busy_partition() {
     let table = format!("ThrottlePkBadKey_{}", ts());
     create_on_demand_table(&table).await;
     let busy = big_writes(&table, |_| "7".to_owned(), |i| format!("a{i}"));
-    let throttled = count_throttled("PutItem", busy.into_iter().take(5)).await;
+    // All ten writes: with five, the partition refills between them on a slow
+    // runner, and none is throttled.
+    let throttled = count_throttled("PutItem", busy.into_iter()).await;
 
     let refused = [
         (

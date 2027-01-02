@@ -177,11 +177,8 @@ pub(super) async fn write_stream_record_in_tx(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<(), StorageError> {
-    let event_name = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        (None, None) => return Ok(()),
+    let Some(event_name) = StreamEventName::of_write(old_item, new_item) else {
+        return Ok(());
     };
     let source = new_item.or(old_item).expect("one image present");
 

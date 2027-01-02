@@ -91,7 +91,7 @@ pub(crate) async fn put(
 }
 
 /// Puts `item` on the table `name` with a `view` capture.
-async fn put_item(
+pub(crate) async fn put_item(
     engine: &CassandraEngine,
     account: &str,
     name: &str,

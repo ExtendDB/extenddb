@@ -23,6 +23,12 @@ const MAX_TAG_KEY_UNITS: usize = 128;
 /// 2026-11-20).
 const MAX_TAG_VALUE_UNITS: usize = 256;
 
+/// Most tags one resource carries. TagResource refuses a request that would
+/// leave a table with more, and CreateTable refuses more in `Tags`. The count
+/// is of distinct keys: a key the table holds only changes its value
+/// (measured 2026-11-20, 2026-12-10 and 2026-12-24).
+const MAX_TAGS: usize = 50;
+
 /// Whether `c` is admissible in a tag key or value.
 ///
 /// The grammar is `[\p{L}\p{Z}\p{N}_.:/=+\-@]`: any Unicode Letter (Lu, Ll,
@@ -126,6 +132,36 @@ pub fn validate_tags(tags: &[Tag]) -> Result<(), DynamoDbError> {
                 tag.key
             )));
         }
+    }
+    validate_tag_count(&[], tags)
+}
+
+/// Refuse a request that leaves a resource with more than 50 distinct tag
+/// keys: the keys in `stored` plus the keys in `new`. The service checks this
+/// after the key and value grammar, the `aws:` prefix and a repeated key, and
+/// ahead of the table lookup, the `U+017F` prefix fold and CreateTable's other
+/// checks (measured 2026-12-24 and 2026-12-31). CreateTable's `TableName`
+/// faults (missing, too short, too long, outside the pattern) come before it.
+/// A table name fault in a TagResource ARN comes after it. The service counts
+/// the request's keys ahead of authorization and the stored keys after it.
+///
+/// shortcut: for an ARN with a valid table name the engine runs the request
+/// count after authorization, like the key checks; revisit with #2801. The
+/// ARN gate runs it ahead of authorization when the table name is bad.
+///
+/// # Errors
+///
+/// Returns `ValidationException`.
+pub fn validate_tag_count(stored: &[Tag], new: &[Tag]) -> Result<(), DynamoDbError> {
+    let keys: std::collections::HashSet<&str> = stored
+        .iter()
+        .chain(new)
+        .map(|tag| tag.key.as_str())
+        .collect();
+    if keys.len() > MAX_TAGS {
+        return Err(DynamoDbError::ValidationException(
+            "Number of Tags exceed the current limit for the provided ResourceArn".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -301,8 +337,8 @@ mod empty_list_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        validate_folded_tag_prefix, validate_tag_key, validate_tag_keys, validate_tag_value,
-        validate_tags, validate_tags_member,
+        validate_folded_tag_prefix, validate_tag_count, validate_tag_key, validate_tag_keys,
+        validate_tag_value, validate_tags, validate_tags_member,
     };
     use crate::error::DynamoDbError;
     use crate::types::Tag;
@@ -603,5 +639,33 @@ mod tests {
         // A member that is not a tag list is left to the request's deserialization.
         assert!(validate_tags_member(&serde_json::json!({"Tags": "x"})).is_ok());
         assert!(validate_tags_member(&serde_json::json!({})).is_ok());
+    }
+
+    #[test]
+    fn more_than_50_distinct_keys_are_refused() {
+        let many = |prefix: &str, n: usize| -> Vec<Tag> {
+            (0..n).map(|i| tag(&format!("{prefix}{i}"), "v")).collect()
+        };
+        let limit = "Number of Tags exceed the current limit for the provided ResourceArn";
+        assert!(validate_tags(&many("k", 50)).is_ok());
+        assert_eq!(
+            message(validate_tags(&many("k", 51)).expect_err("51")),
+            limit
+        );
+        // A key the table holds counts once; a 51st key does not fit.
+        assert!(validate_tag_count(&many("k", 50), &many("k", 3)).is_ok());
+        assert_eq!(
+            message(validate_tag_count(&many("k", 50), &many("n", 1)).expect_err("51")),
+            limit
+        );
+        assert!(validate_tag_count(&many("k", 30), &many("k", 10)).is_ok());
+        assert!(validate_tag_count(&many("k", 30), &many("n", 20)).is_ok());
+        // A bad key is reported ahead of the count.
+        let mut bad = many("k", 50);
+        bad.push(tag("k!", "v"));
+        assert_eq!(
+            message(validate_tags(&bad).expect_err("bad")),
+            "The Tag Key provided is invalid, Key: k!"
+        );
     }
 }

@@ -373,8 +373,9 @@ pub(crate) fn check_backup_arn(arn: &str) -> Result<(), DynamoDbError> {
 /// for `TagResource`; `UntagResource` and `ListTagsOfResource` the same), a
 /// stream ARN with a bad table segment or U+0000 in the label is
 /// `Invalid StreamArn`. An index or backup ARN keeps the shape check's verdict.
-/// `check_tags` checks the request's tag keys and values, which the service
-/// reports before a bad table segment and after a bad stream ARN (measured
+/// `check_tags` checks the request's tag keys and values, a repeated key and
+/// the count of more than 50 keys, which the service reports before a bad
+/// table segment and after a bad stream ARN (measured
 /// 2026-11-20 for `TagResource` and `UntagResource`).
 pub(crate) fn check_tag_resource_arn(
     arn: &str,

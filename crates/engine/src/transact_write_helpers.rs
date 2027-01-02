@@ -369,6 +369,41 @@ impl PreparedOp {
         }
     }
 
+    /// A map or list value over the item size limit, as the top-level
+    /// `ValidationException` the service answers ahead of every key check of
+    /// the same item. An item with no condition or update expression has no
+    /// expression, and its values are not checked (measured 2026-12-13).
+    fn check_value_item_sizes(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        let (maps, has_expression) = match self {
+            Self::Put {
+                maps, condition, ..
+            }
+            | Self::Delete {
+                maps, condition, ..
+            } => (maps, condition.is_some()),
+            Self::Update { maps, .. } => (maps, true),
+            Self::ConditionCheck { maps, .. } => (maps, true),
+        };
+        if !has_expression {
+            return Ok(());
+        }
+        extenddb_core::expression::check_expression_value_item_sizes(
+            maps.values.iter().map(|(k, v)| (format!(":{k}"), v)),
+            limits,
+        )
+    }
+
+    /// The size of a `Put`'s item, as the top-level `ValidationException` the
+    /// service answers.
+    fn check_put_item_size(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        match self {
+            Self::Put { item, .. } => {
+                extenddb_core::validation::validate_item_size(item, limits.max_item_size_bytes)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// An empty string or binary key value, as the top-level
     /// `ValidationException` the service answers.
     fn validate_key_value_not_empty(&self) -> Result<(), DynamoDbError> {
@@ -406,6 +441,13 @@ pub(crate) fn key_pass_failure(
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
+        // The value of the item, then the size of a Put's item, come ahead of
+        // the item's key faults, and behind an earlier item's index key or
+        // vector fault, which a later pass reports (measured 2026-12-25).
+        if check_paths {
+            op.check_value_item_sizes(limits)?;
+            op.check_put_item_size(limits)?;
+        }
         let raw_index_key = op.supplies_bad_index_key();
         let raw_vector =
             crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
@@ -449,6 +491,33 @@ pub(crate) fn key_pass_failure(
     Ok(None)
 }
 
+/// The service's text for a write that stores a value nested as deep as an
+/// item may not hold: the reason of a `TransactWriteItems` `Update` (measured
+/// 2026-10-27), the item check of a `PartiQL` write (measured 2026-11-02) and
+/// the refusal of an `UpdateItem` `SET` (measured 2026-12-19).
+pub(crate) const STORED_VALUE_NESTING_MESSAGE: &str =
+    "Nesting Levels have exceeded supported limits";
+
+/// Whether the `SET` actions of an update name an `ExpressionAttributeValues`
+/// value nested as deep as an item may not hold. Such a value passes the
+/// check of the values themselves, which allows one level more, and breaks
+/// the item limit once stored.
+pub(crate) fn set_values_past_the_item_limit(
+    actions: &[UpdateAction],
+    maps: &ExpressionMaps,
+) -> bool {
+    let mut placeholders: Vec<String> = Vec::new();
+    for action in actions {
+        if let UpdateAction::Set { value, .. } = action {
+            collect_value_placeholders(value, &mut placeholders);
+        }
+    }
+    validate_attribute_values_nesting_depth(
+        placeholders.iter().filter_map(|name| maps.values.get(name)),
+    )
+    .is_err()
+}
+
 /// The cancellation reasons for `Update` items that store a value nested as
 /// deep as an item may not hold, or `None` when no item does.
 ///
@@ -467,16 +536,7 @@ pub(crate) fn stored_value_nesting_reasons(
         let PreparedOp::Update { actions, maps, .. } = op else {
             return false;
         };
-        let mut placeholders: Vec<String> = Vec::new();
-        for action in actions {
-            if let UpdateAction::Set { value, .. } = action {
-                collect_value_placeholders(value, &mut placeholders);
-            }
-        }
-        validate_attribute_values_nesting_depth(
-            placeholders.iter().filter_map(|name| maps.values.get(name)),
-        )
-        .is_err()
+        set_values_past_the_item_limit(actions, maps)
     };
     let flags: Vec<bool> = prepared.iter().map(offends).collect();
     flags.iter().any(|&f| f).then(|| {
@@ -484,9 +544,7 @@ pub(crate) fn stored_value_nesting_reasons(
             .into_iter()
             .map(|f| {
                 if f {
-                    CancellationReason::validation_error(
-                        "Nesting Levels have exceeded supported limits".to_owned(),
-                    )
+                    CancellationReason::validation_error(STORED_VALUE_NESTING_MESSAGE.to_owned())
                 } else {
                     CancellationReason::none()
                 }

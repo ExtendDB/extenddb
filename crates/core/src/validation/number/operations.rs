@@ -130,11 +130,9 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
-/// value nested as deep as an item may not, whether or not an expression
-/// reads the value. The handlers run this after a condition path into a key
-/// attribute: beside such a path, a value of 32 wrappers answers the path
-/// (measured 2026-12-14).
+/// Refuse values nested as deep as an item may not, with the prefix of the
+/// single-item writes. `UpdateItem` runs this on its `AttributeUpdates`
+/// values.
 ///
 /// # Errors
 ///
