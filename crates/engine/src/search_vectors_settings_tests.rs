@@ -6,7 +6,7 @@
 //! fault answered as a retryable error.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::search_filter::EnabledAccounts;
@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 use super::{
     READ_TIMEOUT, REFRESH, SERVERS, Settings, enabled_accounts, install_search_filter_settings,
-    same, search_filter_settings_changed,
+    search_filter_settings_changed,
 };
 
 /// How a read of the store answers.

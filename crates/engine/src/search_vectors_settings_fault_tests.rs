@@ -25,39 +25,49 @@ fn poison<T: Send>(lock: &Mutex<T>) {
 #[tokio::test]
 async fn a_poisoned_lock_leaves_the_setting_readable() {
     let storage = storage().await;
+    // tokio's clock is paused from here, so no kept read expires
+    tokio::time::pause();
     let store = Store::value("all");
     install_search_filter_settings(&storage, store.clone());
-    let settings = SERVERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|(engine, _)| same(engine, &storage))
-        .map(|(_, settings)| Arc::clone(settings))
-        .expect("the server is installed");
     poison(&SERVERS);
-    poison(&settings.kept);
-    poison(&settings.changes);
-    poison(&settings.last);
     assert_eq!(
         enabled_accounts(&storage).await.unwrap(),
         EnabledAccounts::All
     );
-    assert_eq!(
-        enabled_accounts(&storage).await.unwrap(),
-        EnabledAccounts::All
-    );
-    assert_eq!(store.reads(), 1, "the kept read is used");
     store.set(Answer::Value(Some("off".to_owned())));
     search_filter_settings_changed();
     assert_eq!(
         enabled_accounts(&storage).await.unwrap(),
         EnabledAccounts::Off
     );
+    // a server's kept read, change count and last value read, on settings
+    // outside the server list, so a search_filter_settings_changed() call
+    // from another test does not drop the kept read
+    let store = Store::value("all");
+    let settings = Settings::new(store.clone());
+    poison(&settings.kept);
+    poison(&settings.changes);
+    poison(&settings.last);
+    assert_eq!(
+        settings.enabled_accounts().await.unwrap(),
+        EnabledAccounts::All
+    );
+    assert_eq!(
+        settings.enabled_accounts().await.unwrap(),
+        EnabledAccounts::All
+    );
+    assert_eq!(store.reads(), 1, "the kept read is used");
+    store.set(Answer::Value(Some("off".to_owned())));
+    settings.changed();
+    assert_eq!(
+        settings.enabled_accounts().await.unwrap(),
+        EnabledAccounts::Off
+    );
     assert_eq!(store.reads(), 2);
     store.set(Answer::Fail);
-    search_filter_settings_changed();
+    settings.changed();
     assert_eq!(
-        enabled_accounts(&storage).await.unwrap(),
+        settings.enabled_accounts().await.unwrap(),
         EnabledAccounts::Off,
         "a failed read answers the last value read"
     );
