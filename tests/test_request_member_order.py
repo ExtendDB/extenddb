@@ -292,7 +292,7 @@ ROWS = [
         marks=LIMIT_AFTER_VALUE,
     ),
     # Two validation faults in two members: one answer in both orders. The
-    # service reads a Limit of 0.0 as 0.
+    # service reads a Limit of 0.0 as 0, and so does ExtendDB.
     pytest.param(
         "Query",
         lambda t: _query(t, {"Limit": 0.0}, EAV_EMPTY),

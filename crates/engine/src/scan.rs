@@ -245,27 +245,7 @@ pub async fn handle_scan(
     // 2026-10-27: an undefined filter value is reported ahead of a Segment
     // with no TotalSegments, which is reported ahead of a missing table).
     // DynamoDB returns a different message per direction.
-    match (input.segment, input.total_segments) {
-        (Some(_), None) => {
-            return Err(DynamoDbError::ValidationException(
-                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
-                    .to_owned(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(DynamoDbError::ValidationException(
-                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
-                    .to_owned(),
-            ));
-        }
-        (Some(seg), Some(total)) if seg >= total => {
-            return Err(DynamoDbError::ValidationException(format!(
-                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
-                 Segment: {seg} is not less than TotalSegments: {total}"
-            )));
-        }
-        _ => {}
-    }
+    crate::scan_request::validate_segment_pairing(input.segment, input.total_segments)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
