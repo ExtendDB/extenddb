@@ -591,6 +591,246 @@ fn a_type_descriptor_with_a_null_payload_counts_as_absent() {
 }
 
 #[test]
+fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_usage_text() {
+    // Measured 2026-12-24 (each request twice).
+    let usage = "ExpressionAttributeValues can only be specified when using expressions: \
+                 FilterExpression and KeyConditionExpression are null";
+    let key_conditions =
+        json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    for extra in [
+        json!({"ExpressionAttributeValues": {":v": {}}}),
+        json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "ExclusiveStartKey": {"pk": {}}}),
+        json!({"ExpressionAttributeValues": {":v": {"S": "x"}},
+               "QueryFilter": {"a": {"ComparisonOperator": "EQ",
+                                     "AttributeValueList": [{"S": "x", "N": "1"}]}}}),
+    ] {
+        let mut body = json!({"TableName": "tbl", "KeyConditions": key_conditions});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(usage),
+            "{body}"
+        );
+    }
+    // A KeyConditionExpression reads the values: the text of the value stays.
+    let body = json!({"TableName": "tbl", "KeyConditionExpression": "pk = :v",
+                      "ExpressionAttributeValues": {":v": {}}});
+    assert!(
+        message(validate_query_request_body(&body))
+            .unwrap()
+            .contains("contains invalid value")
+    );
+}
+
+#[test]
+fn a_query_does_not_read_the_values_of_a_scan_filter() {
+    // Measured 2026-12-24 (each request twice): the service answers the
+    // usage text with no suffix, which these checks leave to the handler.
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+        "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+    assert_eq!(message(validate_query_request_body(&body)), None);
+}
+
+#[test]
+fn a_query_checks_the_parameter_mix_ahead_of_the_unused_maps() {
+    // Measured 2026-12-24 (each request twice).
+    let body = json!({"TableName": "tbl",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExpressionAttributeValues": {":v": {}}, "ProjectionExpression": "a",
+        "AttributesToGet": ["a"]});
+    assert!(
+        message(validate_query_request_body(&body))
+            .unwrap()
+            .starts_with("Can not use both expression and non-expression")
+    );
+}
+
+#[test]
+fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
+    // Measured 2026-12-24 and 2026-12-31 (each request twice): these members
+    // answer their own text where a value the service cannot read beside an
+    // unused map answers the usage text. Each request keeps the answer it had.
+    let empty_value = "ExpressionAttributeValues contains invalid value: Supplied AttributeValue \
+                       is empty, must contain exactly one of the supported datatypes for key :v";
+    let key_conditions =
+        json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}});
+    let members = [
+        ("ConditionalOperator", json!("XOR")),
+        ("AttributesToGet", json!([])),
+        (
+            "QueryFilter",
+            json!({"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}),
+        ),
+        ("QueryFilter", json!({"a": {"AttributeValueList": [{}]}})),
+        ("TableName", json!("ab")),
+        ("TableName", json!("t".repeat(256))),
+        ("TableName", Value::Null),
+    ];
+    let with = |mut body: Value, member: &str, value: &Value| {
+        let map = body.as_object_mut().unwrap();
+        if value.is_null() {
+            map.remove(member);
+        } else {
+            map.insert(member.to_owned(), value.clone());
+        }
+        body
+    };
+    for (member, value) in members {
+        let body = with(
+            json!({"TableName": "tbl", "KeyConditions": key_conditions,
+                   "ExpressionAttributeValues": {":v": {"S": "x"}},
+                   "ExclusiveStartKey": {"pk": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(message(validate_query_request_body(&body)), None, "{body}");
+        // A missing TableName with a fault found here is a shape fault, as on
+        // main.
+        if member == "TableName" && value.is_null() {
+            continue;
+        }
+        let body = with(body, "Limit", &json!(0));
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(super::LIMIT_BELOW_ONE),
+            "{body}"
+        );
+        let body = with(
+            json!({"TableName": "tbl", "KeyConditions": key_conditions,
+                   "ExpressionAttributeValues": {":v": {}}}),
+            member,
+            &value,
+        );
+        // main counts an invalid ConditionalOperator here.
+        let expected = if member == "ConditionalOperator" {
+            one_error(OPERATOR_BAD)
+        } else {
+            empty_value.to_owned()
+        };
+        assert_eq!(
+            message(validate_query_request_body(&body)),
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_value_in_the_values_is_named_ahead_of_the_usage_text() {
+    // Measured 2026-12-31 (each request twice): beside a refused start key and
+    // no expression, the value's own text comes first.
+    for (value, text) in [
+        (
+            json!({"NULL": false}),
+            "Null attribute value types must have the value of true",
+        ),
+        (json!({"BS": []}), "Binary sets should not be empty"),
+        (
+            json!({"L": [{"NULL": false}]}),
+            "Null attribute value types must have the value of true",
+        ),
+        (json!({"NS": ["1", "1"]}), "contains duplicates."),
+    ] {
+        let body = json!({"TableName": "tbl",
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": value}});
+        let message = message(validate_query_request_body(&body)).unwrap();
+        assert!(message.contains(text), "{body}: {message}");
+    }
+}
+
+#[test]
+fn a_refused_value_leaves_the_operator_enums_to_the_usage_text() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}` and `{":v": {"S": "p0"}}`.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    let condition = |field: &str, condition: Value| json!({field: {"a": condition}});
+    let rows = [
+        (json!({"ConditionalOperator": "XOR"}), usage),
+        (
+            condition(
+                "QueryFilter",
+                json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]}),
+            ),
+            usage,
+        ),
+        (
+            condition(
+                "KeyConditions",
+                json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]}),
+            ),
+            usage,
+        ),
+        (
+            condition("QueryFilter", json!({"AttributeValueList": [{"S": "p0"}]})),
+            "",
+        ),
+        (json!({"AttributesToGet": []}), ""),
+        (json!({"TableName": "ab"}), ""),
+    ];
+    for (extra, text) in rows {
+        let mut body = json!({"TableName": "tbl",
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p0"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": {"S": "p0"}}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let got = message(validate_query_request_body(&body));
+        // An empty text marks a member that a later check refuses with its
+        // own text, as the service does.
+        if text.is_empty() {
+            assert_eq!(got, None, "{body}");
+        } else {
+            let got = got.unwrap_or_default();
+            assert!(got.contains(text), "{body}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_table_arn_is_bound_by_its_table_name_beside_a_refused_value() {
+    // Measured 2026-12-31 (each request twice): a table ARN longer than 255
+    // characters with a table name of 3 to 255 answers the usage text.
+    let arn = |table: &str| format!("arn:aws:dynamodb:us-east-1:111122223333:table/{table}");
+    let body = |name: String| {
+        json!({"TableName": name,
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+            "ExclusiveStartKey": {"pk": {"NULL": false}},
+            "ExpressionAttributeValues": {":v": {"S": "x"}}})
+    };
+    let usage = message(validate_query_request_body(&body(arn(&"o".repeat(240))))).unwrap();
+    assert!(
+        usage.starts_with("ExpressionAttributeValues can only be specified"),
+        "{usage}"
+    );
+    let long = message(validate_query_request_body(&body(arn(&"o".repeat(256))))).unwrap();
+    assert!(
+        !long.starts_with("ExpressionAttributeValues can only"),
+        "{long}"
+    );
+}
+
+#[test]
+fn a_null_start_key_value_is_a_validation_fault_beside_a_limit_of_zero() {
+    // Measured 2026-12-24 and 2026-12-31 (each request twice): with no unused
+    // map the service answers a ValidationException for the Limit, worded
+    // `Value '0' at 'limit'`. ExtendDB keeps the Limit text it gives on main.
+    let body = json!({"TableName": "tbl", "Limit": 0,
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}},
+        "ExclusiveStartKey": {"pk": null}});
+    assert_eq!(
+        message(validate_query_request_body(&body)).as_deref(),
+        Some(super::LIMIT_BELOW_ONE)
+    );
+}
+
+#[test]
 fn a_fraction_or_a_number_outside_64_bits_is_saturated_beside_a_value_the_service_cannot_read() {
     // Measured 2026-12-30 on DynamoDB in us-east-1, each request twice.
     let limit = |value: &str| {

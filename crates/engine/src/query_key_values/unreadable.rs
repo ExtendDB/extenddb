@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `ExpressionAttributeValues` entries the service cannot read as one type: a
-//! null, no type descriptor it knows, more than one, one it does not know
-//! beside one it does, or one with a null payload, in the value or in any
-//! value an `L` or `M` holds. A `Query` with such an entry takes its own order
-//! of checks (see [`unreadable_value_checks`]), and the shape fault check reads
-//! the entry with those parts replaced (see [`readable_for_shape_check`]). A
-//! null name in `ExpressionAttributeNames` takes the same order: the service
+//! AttributeValues the service cannot read as one type: a null, no type
+//! descriptor it knows, more than one, one it does not know beside one it
+//! does, or one with a null payload, in the value or in any value an `L` or `M`
+//! holds. A `Scan` or `Query` with such a value in `ExpressionAttributeValues`,
+//! or in `ExclusiveStartKey` or a legacy `AttributeValueList` beside a map no
+//! expression reads, takes its own order of checks (see
+//! [`unreadable_value_checks`]), and the shape fault check reads the request
+//! with those parts replaced (see [`readable_for_shape_check`]). A null name in
+//! `ExpressionAttributeNames` takes the same order on `Query`: the service
 //! reads it as an empty name and reports it last (see [`empty_name_fault`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
 use extenddb_core::map_order::hash_map_order;
-use extenddb_core::types::{QueryInput, saturated_int32};
+use extenddb_core::types::{AttributeValue, QueryInput, saturated_int32};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
+    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, present, sorted_entries,
     validate_name_keys, validate_names,
 };
 
@@ -54,24 +59,285 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// `body` for the shape fault check. When its `ExpressionAttributeValues`
 /// holds a value the service cannot read as one type, each part the service
 /// cannot read is replaced (see [`make_readable`]) and the rest of the value
-/// stays, so the deserializer still reports a JSON-type fault in it. Measured
+/// stays, so the deserializer still reports a JSON-type fault in it. The
+/// values of `ExclusiveStartKey` and of the legacy lists of `members` are
+/// replaced too when the request takes the order of
+/// [`unreadable_value_checks`] for them (see [`elsewhere_order`]); otherwise a
+/// missing `ComparisonOperator` or `TableName` would read as a shape fault
+/// where `main` answered a `ValidationException`. Measured
 /// 2026-11-11: `{"L": [null, "x"]}`, `{"L": [{"X": "1"}, {"N": 5}]}` and
 /// `{"L": [null, {"B": "!!"}]}`, and `{"S": 5, "X": "1"}` and `{"S": 5, "N":
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
-pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
-    match body
-        .get("ExpressionAttributeValues")
-        .and_then(Value::as_object)
-    {
-        Some(values) if values.values().any(unreadable) => {
-            let mut body = body.clone();
-            if let Some(Value::Object(values)) = body.get_mut("ExpressionAttributeValues") {
-                values.values_mut().for_each(make_readable);
-            }
-            Cow::Owned(body)
-        }
-        _ => Cow::Borrowed(body),
+pub(crate) fn readable_for_shape_check<'a>(body: &'a Value, members: &Members) -> Cow<'a, Value> {
+    let in_values = unreadable_in_values(body);
+    let elsewhere =
+        unreadable_elsewhere(body, members) && !constraint_fault_first(body, members, false);
+    if !in_values && !elsewhere {
+        return Cow::Borrowed(body);
     }
+    let mut body = body.clone();
+    if let Some(Value::Object(values)) = body.get_mut("ExpressionAttributeValues") {
+        values.values_mut().for_each(make_readable);
+    }
+    if !elsewhere {
+        return Cow::Owned(body);
+    }
+    if let Some(Value::Object(key)) = body.get_mut("ExclusiveStartKey") {
+        key.values_mut().for_each(make_readable);
+    }
+    for field in members.conditions {
+        if let Some(Value::Object(conditions)) = body.get_mut(*field) {
+            conditions
+                .values_mut()
+                .filter_map(|condition| condition.get_mut("AttributeValueList"))
+                .filter_map(Value::as_array_mut)
+                .flatten()
+                .for_each(make_readable);
+        }
+    }
+    Cow::Owned(body)
+}
+
+/// What an operation reads: the expressions that can carry a `:value`, and the
+/// legacy members with an `AttributeValueList` it has.
+pub(crate) struct Members {
+    pub(crate) value_expressions: &'static [ExpressionKind],
+    pub(crate) conditions: &'static [&'static str],
+}
+
+/// The members of `Scan`.
+pub(crate) const SCAN: Members = Members {
+    value_expressions: &[ExpressionKind::Filter],
+    conditions: &["ScanFilter"],
+};
+
+/// The members of `Query`.
+pub(crate) const QUERY: Members = Members {
+    value_expressions: &[ExpressionKind::Filter, ExpressionKind::KeyCondition],
+    conditions: &["QueryFilter", "KeyConditions"],
+};
+
+/// The values of `ExclusiveStartKey` and of the `AttributeValueList` of each
+/// legacy condition of `members`.
+fn values_elsewhere<'a>(body: &'a Value, members: &Members) -> impl Iterator<Item = &'a Value> {
+    let key = body
+        .get("ExclusiveStartKey")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values);
+    let lists = members
+        .conditions
+        .iter()
+        .filter_map(|field| body.get(*field).and_then(Value::as_object))
+        .flat_map(Map::values)
+        .filter_map(|condition| condition.get("AttributeValueList")?.as_array())
+        .flatten();
+    key.chain(lists)
+}
+
+/// Whether `ExclusiveStartKey` or the `AttributeValueList` of a legacy filter
+/// or key condition holds a value the service cannot read as one type (see
+/// [`unreadable`]).
+fn unreadable_elsewhere(body: &Value, members: &Members) -> bool {
+    values_elsewhere(body, members).any(unreadable)
+}
+
+/// Whether a value in `ExclusiveStartKey` or a legacy list that the service
+/// reads as one type is refused by the `AttributeValue` deserializer, as a
+/// `NULL` of false, an empty set or a set with a duplicate member is.
+fn refused_elsewhere(body: &Value, members: &Members) -> bool {
+    values_elsewhere(body, members).any(|value| {
+        !unreadable(value)
+            && matches!(
+                AttributeValue::deserialize(value).map_err(crate::deserialize_error),
+                Err(DynamoDbError::ValidationException(_))
+            )
+    })
+}
+
+/// Whether a member that the service checks ahead of the maps no expression
+/// reads is invalid: a missing `TableName` or one outside 3 to 255
+/// characters, an empty `AttributesToGet`, a `ConditionalOperator` outside
+/// `[AND, OR]`, or a legacy condition with no `ComparisonOperator` or one
+/// outside the operators (measured 2026-12-24 and 2026-12-31, each request
+/// twice: these answer their own text where a value the service cannot read
+/// and an unused map answer the usage text). Such a request keeps its older
+/// answer.
+///
+/// A table ARN counts only for a table name over 255 characters: one under 3
+/// goes on to the later checks, which answer `Table name of ARN must have
+/// length greater than or equal to 3` (measured 2026-12-31, each request
+/// twice, beside a null or `{"NULL": false}` start key or list value). With
+/// `refused`, for a value the deserializer refuses (see
+/// [`refused_elsewhere`]), the two operator enums do not count: beside a start
+/// key `{"NULL": false}`, a `ConditionalOperator` `XOR` or a
+/// `ComparisonOperator` `FOO` answers the usage text (measured 2026-12-31,
+/// each request twice).
+fn constraint_fault_first(body: &Value, members: &Members, refused: bool) -> bool {
+    let bad_table = body.get("TableName").is_none_or(|name| {
+        name.as_str().is_some_and(|name| {
+            // A table ARN is bounded by its table name, not by its whole text.
+            let table = extenddb_core::arn::fields(name)
+                .and_then(|arn| arn.resource.strip_prefix("table/"))
+                .filter(|table| !table.contains('/'));
+            match table {
+                Some(table) => table.len() > 255,
+                None => !(3..=255).contains(&name.chars().count()),
+            }
+        })
+    });
+    let empty_list = body
+        .get("AttributesToGet")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let bad_conditional = !refused
+        && body
+            .get("ConditionalOperator")
+            .and_then(Value::as_str)
+            .is_some_and(|operator| !matches!(operator, "AND" | "OR"));
+    let bad_comparison = members
+        .conditions
+        .iter()
+        .filter_map(|field| body.get(*field).and_then(Value::as_object))
+        .flat_map(Map::values)
+        .filter_map(Value::as_object)
+        .any(|condition| match condition.get("ComparisonOperator") {
+            None | Some(Value::Null) => true,
+            Some(operator) => {
+                !refused
+                    && operator.as_str().is_some_and(|operator| {
+                        !crate::older_form::COMPARISON_OPERATORS.contains(&operator)
+                    })
+            }
+        });
+    bad_table || empty_list || bad_conditional || bad_comparison
+}
+
+/// Whether `ExpressionAttributeValues` holds a value the service cannot read
+/// as one type.
+fn unreadable_in_values(body: &Value) -> bool {
+    body.get("ExpressionAttributeValues")
+        .and_then(Value::as_object)
+        .is_some_and(|values| values.values().any(unreadable))
+}
+
+/// Whether a value the service cannot read as one type in `ExclusiveStartKey`
+/// or a legacy list sends the request to the order of
+/// [`unreadable_value_checks`]: beside a map no expression reads (see
+/// [`unused_maps_fault`]) and no member that the service checks first (see
+/// [`constraint_fault_first`]). The maps are looked at first, so a request
+/// without one does not read every value.
+fn elsewhere_order(body: &Value, members: &Members) -> bool {
+    unused_maps_fault(body, members).is_some()
+        && unreadable_elsewhere(body, members)
+        && !constraint_fault_first(body, members, false)
+}
+
+/// Whether the request takes the order of [`unreadable_value_checks`]: a value
+/// in `ExpressionAttributeValues` that the service cannot read as one type, or
+/// one elsewhere (see [`elsewhere_order`]).
+pub(crate) fn takes_unreadable_order(body: &Value, members: &Members) -> bool {
+    unreadable_in_values(body) || elsewhere_order(body, members)
+}
+
+/// The refusal of a map no expression reads beside a value in
+/// `ExclusiveStartKey` or a legacy list that the deserializer refuses for its
+/// content (see [`refused_elsewhere`]). Such a request keeps the operation's
+/// usual order, and the service answers this ahead of `Select` and after the
+/// names and values checks (measured 2026-12-31, each request twice, with a
+/// start key `pk` of `{"NULL": false}` on `Scan` and `Query`: an empty
+/// `ExpressionAttributeValues` or `ExpressionAttributeNames` answers `... must
+/// not be empty`, a names key `a` the invalid key text, a `Limit` of 0 the
+/// `Limit` text and an invalid `ReturnConsumedCapacity` its own text, while
+/// `{":v": {"S": "p0"}}` beside an invalid `Select` answers the usage text).
+/// An empty `ExpressionAttributeValues` that no expression reads answers
+/// `ExpressionAttributeValues must not be empty` here, ahead of the value.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the usage text.
+pub(crate) fn refused_value_usage_check(
+    body: &Value,
+    members: &Members,
+) -> Result<(), DynamoDbError> {
+    let values = body.get("ExpressionAttributeValues");
+    if (!present(body, "ExpressionAttributeNames") && values.is_none_or(Value::is_null))
+        || !refused_elsewhere(body, members)
+        || constraint_fault_first(body, members, true)
+    {
+        return Ok(());
+    }
+    if let Some(fault) = unused_maps_fault(body, members) {
+        // A value in the values that the deserializer refuses is named ahead of
+        // the usage text, as on `Scan` (measured 2026-12-31, each request twice).
+        if let Some(values) = values.and_then(Value::as_object) {
+            crate::scan_request::validate_sets(values)?;
+        }
+        return Err(fault);
+    }
+    // An empty values map no expression reads answers its own text ahead of
+    // the value (measured 2026-12-31, each request twice).
+    let reads_value = members
+        .value_expressions
+        .iter()
+        .any(|kind| present(body, kind.as_str()));
+    match values.and_then(Value::as_object) {
+        Some(values) if values.is_empty() && !reads_value => {
+            Err(DynamoDbError::ValidationException(
+                "ExpressionAttributeValues must not be empty".to_owned(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The refusal of a map no expression reads, as the service answers it when
+/// the request holds a value it cannot read as one type (measured 2026-12-24,
+/// each request twice): `ExpressionAttributeNames` without an expression that
+/// can carry a `#name`, else `ExpressionAttributeValues` without one that can
+/// carry a `:value`, with the suffix `: <expression> is null` or `: <a> and
+/// <b> are null` that the service gives when it cannot read a value. A value
+/// that the deserializer refuses for its content (see [`refused_elsewhere`])
+/// gets no suffix, and beside it an empty map is left to its own text. Beside
+/// a value the service cannot read, an empty map counts as a map. An
+/// expression written as an empty string counts as present, so the empty
+/// expression refusal and the fault of the value keep their answers.
+fn unused_maps_fault(body: &Value, members: &Members) -> Option<DynamoDbError> {
+    let has_names = present(body, "ExpressionAttributeNames");
+    let has_values = present(body, "ExpressionAttributeValues");
+    if !has_names && !has_values {
+        return None;
+    }
+    let reads_value = members
+        .value_expressions
+        .iter()
+        .any(|kind| present(body, kind.as_str()));
+    let reads_name = reads_value || present(body, ExpressionKind::Projection.as_str());
+    let unreadable_anywhere = unreadable_in_values(body) || unreadable_elsewhere(body, members);
+    let counts = |field: &str, present: bool| {
+        present
+            && (unreadable_anywhere
+                || body
+                    .get(field)
+                    .and_then(Value::as_object)
+                    .is_none_or(|map| !map.is_empty()))
+    };
+    let names = counts("ExpressionAttributeNames", has_names)
+        .then(|| HashMap::from([(String::new(), String::new())]));
+    let values = counts("ExpressionAttributeValues", has_values)
+        .then(|| HashMap::from([(String::new(), AttributeValue::Null)]));
+    extenddb_core::expression::validate_expression_param_usage(
+        names.as_ref(),
+        reads_name,
+        values.as_ref(),
+        reads_value,
+        if unreadable_anywhere {
+            members.value_expressions
+        } else {
+            &[]
+        },
+    )
+    .err()
 }
 
 /// Replace each part of `value` the service cannot read as one type, in the
@@ -129,8 +395,9 @@ pub(crate) fn null_value() -> Value {
 const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 
 /// The checks for a request whose `ExpressionAttributeValues` holds a value
-/// the service cannot read as one type. Measured 2026-11-11, the service then
-/// answers in this order:
+/// the service cannot read as one type, or that takes this order for such a
+/// value in `ExclusiveStartKey` or a legacy list (see [`elsewhere_order`]).
+/// Measured 2026-11-11, the service then answers in this order:
 ///
 /// 1. an invalid `Select`, an invalid `ReturnConsumedCapacity`, an invalid
 ///    `ConditionalOperator` and a `Limit` below 1, reported together in that
@@ -146,7 +413,12 @@ const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 ///    each request twice);
 /// 2. the expression and non-expression parameter mix, which
 ///    `validate_parameter_mix` checks with the operation's members;
-/// 3. the `ExpressionAttributeNames` key checks: an invalid key, a key over
+/// 3. the maps no expression reads (see [`unused_maps_fault`]; a `TableName`
+///    under 3 characters, an empty `AttributesToGet` and an invalid
+///    `ConditionalOperator` or `ComparisonOperator` come ahead of it on the
+///    service, and this order does not report them: see
+///    [`constraint_fault_first`]), then the
+///    `ExpressionAttributeNames` key checks: an invalid key, a key over
 ///    255 bytes and an empty map (measured 2026-11-19: an invalid names key
 ///    beside `{"X": "1"}`, `{}` or `{"N": "1", "S": "x"}` answers the names
 ///    text, in either member order, and beside such a value a `Limit` of 0,
@@ -199,6 +471,7 @@ const CONDITIONAL_OPERATOR: &[&str] = &["OR", "AND"];
 pub(crate) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
+    members: &Members,
     validate_parameter_mix: fn(&Value) -> Result<(), DynamoDbError>,
     scan: bool,
 ) -> Result<(), DynamoDbError> {
@@ -251,6 +524,19 @@ pub(crate) fn unreadable_value_checks(
     }
 
     validate_parameter_mix(body)?;
+    // A map no expression reads is refused ahead of the key checks and the
+    // value's own fault (measured 2026-12-24: a bad key in
+    // `ExpressionAttributeNames` beside `{"X": "1"}` and no expression
+    // answers the names usage text, and with a `FilterExpression` the key
+    // text). It applies to a value the service cannot read in this request.
+    if let Some(fault) = unused_maps_fault(body, members)
+        && (values.values().any(unreadable)
+            || unreadable_elsewhere(body, members)
+            || refused_elsewhere(body, members))
+        && !constraint_fault_first(body, members, false)
+    {
+        return Err(fault);
+    }
     validate_name_keys(body)?;
 
     // The values the service cannot read first, in the order it walks the map

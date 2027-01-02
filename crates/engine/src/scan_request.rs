@@ -55,9 +55,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::query_key_values::{
-    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SELECT, non_empty, present,
-    readable_for_shape_check, shape_fault_first, sorted_entries, unreadable,
-    unreadable_value_checks, validate_expression_attribute_value_numbers, validate_names,
+    LIMIT_BELOW_ONE, RETURN_CONSUMED_CAPACITY, SCAN, SELECT, non_empty, present,
+    readable_for_shape_check, refused_value_usage_check, shape_fault_first, sorted_entries,
+    takes_unreadable_order, unreadable_value_checks, validate_expression_attribute_value_numbers,
+    validate_names,
 };
 
 /// The `Scan` checks that run on the raw request body, in the order the
@@ -80,8 +81,9 @@ use crate::query_key_values::{
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
 pub fn validate_scan_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    scan_request_checks(body)
-        .map_err(|check| shape_fault_first::<ScanInput>(&readable_for_shape_check(body), check))
+    scan_request_checks(body).map_err(|check| {
+        shape_fault_first::<ScanInput>(&readable_for_shape_check(body, &SCAN), check)
+    })
 }
 
 /// The `Scan` checks in the service's order; see
@@ -90,10 +92,14 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix, true);
+    if takes_unreadable_order(body, &SCAN) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            &SCAN,
+            validate_table_arn_and_parameter_mix,
+            true,
+        );
     }
 
     validate_ranges(body)?;
@@ -115,6 +121,7 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_expression_attribute_value_numbers(values)?;
         validate_sets(values)?;
     }
+    refused_value_usage_check(body, &SCAN)?;
 
     // An empty FilterExpression is reported ahead of `Select`, after the
     // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
@@ -182,7 +189,7 @@ fn validate_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
 /// either value between two identical requests (measured 2026-11-19), and
 /// this check comes after the numbers. A value of the wrong JSON type is left
 /// to the shape fault check.
-fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn validate_sets(values: &Map<String, Value>) -> Result<(), DynamoDbError> {
     match sorted_entries(values).into_iter().find_map(|(_, value)| {
         match AttributeValue::deserialize(value).map_err(crate::deserialize_error) {
             Err(fault @ DynamoDbError::ValidationException(_)) => Some(fault),

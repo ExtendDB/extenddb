@@ -12,6 +12,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
 use super::validate_scan_request_body;
+use crate::query_key_values::LIMIT_BELOW_ONE;
 
 const NUMERIC_BOB: &str = "The parameter cannot be converted to a numeric value: bob";
 const LIMIT_RANGE: &str = "Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
@@ -672,5 +673,266 @@ fn unicode_decimal_digits_pass_the_number_check() {
             Some(format!("The parameter cannot be converted to a numeric value: {raw}").as_str()),
             "{raw:?}"
         );
+    }
+}
+
+#[test]
+fn a_value_the_service_cannot_read_beside_maps_no_expression_reads_answers_the_usage_text() {
+    // Measured 2026-12-24 (each request twice): the value sits in
+    // ExpressionAttributeValues or in ExclusiveStartKey or a ScanFilter list.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions: \
+                 FilterExpression is null";
+    let names = "ExpressionAttributeNames can only be specified when using expressions";
+    for body in [
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {}}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x", "Z": "1"}}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ExclusiveStartKey": {"pk": {}}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ExclusiveStartKey": {"pk": null}}),
+        json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+               "ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [null]}}}),
+        json!({"TableName": "tbl", "ProjectionExpression": "a",
+               "ExpressionAttributeValues": {":v": {}}}),
+    ] {
+        assert_eq!(check(&body).as_deref(), Some(usage), "{body}");
+    }
+    // The names text first, for an empty map and a bad key too.
+    for map in [json!({}), json!({"a": "b"}), json!({"#a": "a"})] {
+        let body = json!({"TableName": "tbl", "ExpressionAttributeNames": map,
+                          "ExpressionAttributeValues": {":v": {}}});
+        assert_eq!(check(&body).as_deref(), Some(names), "{body}");
+    }
+    // A FilterExpression, even an empty one, reads the values: the text of
+    // the value stays.
+    for filter in ["a = :v", ""] {
+        let body = json!({"TableName": "tbl", "FilterExpression": filter,
+                          "ExpressionAttributeValues": {":v": {}}});
+        let text = check(&body).unwrap_or_default();
+        assert!(text.contains("contains invalid value"), "{filter}: {text}");
+    }
+    // An unreadable start key beside no maps keeps its own answer.
+    assert_eq!(
+        check(&json!({"TableName": "tbl", "ExclusiveStartKey": {"pk": {}}})),
+        None
+    );
+}
+
+/// Members the service checks ahead of the unused maps (measured 2026-12-24
+/// and 2026-12-31, each request twice: these answer their own text where a
+/// value it cannot read beside an unused map answers the usage text). Each
+/// request keeps the answer it had.
+fn members_checked_first() -> Vec<(&'static str, Value)> {
+    let missing_operator = json!({"a": {"AttributeValueList": [{}]}});
+    vec![
+        ("ConditionalOperator", json!("XOR")),
+        ("AttributesToGet", json!([])),
+        (
+            "ScanFilter",
+            json!({"a": {"ComparisonOperator": "eq", "AttributeValueList": [{"S": "x"}]}}),
+        ),
+        ("ScanFilter", missing_operator),
+        ("TableName", json!("ab")),
+        ("TableName", json!("t".repeat(256))),
+        ("TableName", Value::Null),
+    ]
+}
+
+/// `body` with `member` set to `value`, or removed for a null.
+fn with_member(mut body: Value, member: &str, value: &Value) -> Value {
+    let map = body.as_object_mut().unwrap();
+    if value.is_null() {
+        map.remove(member);
+    } else {
+        map.insert(member.to_owned(), value.clone());
+    }
+    body
+}
+
+#[test]
+fn a_member_the_service_checks_ahead_of_the_unused_maps_keeps_its_older_answer() {
+    let operator_bad = "1 validation error detected: Value 'XOR' at 'conditionalOperator' \
+                        failed to satisfy constraint: Member must satisfy enum value set: [OR, AND]";
+    let empty_value = "ExpressionAttributeValues contains invalid value: Supplied AttributeValue \
+                       is empty, must contain exactly one of the supported datatypes for key :v";
+    for (member, value) in members_checked_first() {
+        // A bad start key: the checks pass and the handler answers the key.
+        let body = with_member(
+            json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                   "ExclusiveStartKey": {"pk": {}}}),
+            member,
+            &value,
+        );
+        assert_eq!(check(&body), None, "{body}");
+        // A missing TableName with a fault found here is a shape fault, as on
+        // main.
+        if member == "TableName" && value.is_null() {
+            continue;
+        }
+        // With a Limit of 0, the usual Limit text.
+        let body = with_member(body, "Limit", &json!(0));
+        assert_eq!(check(&body).as_deref(), Some(LIMIT_BELOW_ONE), "{body}");
+        // A value in ExpressionAttributeValues: the text of the value, or
+        // the counted operator clause main gives for XOR.
+        let body = with_member(
+            json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {}}}),
+            member,
+            &value,
+        );
+        let expected = if member == "ConditionalOperator" {
+            operator_bad
+        } else {
+            empty_value
+        };
+        assert_eq!(check(&body).as_deref(), Some(expected), "{body}");
+    }
+}
+
+#[test]
+fn a_filter_with_no_operator_beside_a_value_it_cannot_read_is_not_a_shape_fault() {
+    let body = json!({"TableName": "tbl", "Limit": 0,
+                      "ScanFilter": {"a": {"AttributeValueList": [{}]}}});
+    assert_eq!(check(&body).as_deref(), Some(LIMIT_BELOW_ONE));
+}
+
+#[test]
+fn a_value_the_deserializer_refuses_keeps_the_usual_order() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}`.
+    let key = json!({"pk": {"NULL": false}});
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    let base = |extra: Value| {
+        let mut body = json!({"TableName": "tbl", "ExclusiveStartKey": key});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let rows = [
+        (
+            json!({"ExpressionAttributeValues": {}}),
+            Some("ExpressionAttributeValues must not be empty"),
+        ),
+        (
+            json!({"ExpressionAttributeNames": {}}),
+            Some("ExpressionAttributeNames must not be empty"),
+        ),
+        (
+            json!({"ExpressionAttributeNames": {"a": "b"}, "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+            Some("ExpressionAttributeNames contains invalid key: Syntax error; key: \"a\""),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Limit": 0}),
+            Some(LIMIT_BELOW_ONE),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Select": "NOPE",
+                   "ReturnConsumedCapacity": "NOPE"}),
+            Some(RCC_ENUM),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":v": {"S": "x"}}, "Select": "NOPE"}),
+            Some(usage),
+        ),
+    ];
+    for (extra, expected) in rows {
+        let body = base(extra);
+        assert_eq!(check(&body).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_scan_does_not_read_the_values_of_a_query_filter_or_key_conditions() {
+    // Measured 2026-12-24 (each request twice): the service answers the
+    // usage text with no suffix, which these checks leave to the handler.
+    for member in ["QueryFilter", "KeyConditions"] {
+        let body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                          member: {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{}]}}});
+        assert_eq!(check(&body), None, "{member}");
+    }
+}
+
+#[test]
+fn a_value_the_deserializer_refuses_in_a_start_key_answers_the_text_without_the_suffix() {
+    // Measured 2026-12-24 (each request twice).
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    for value in [
+        json!({"NULL": false}),
+        json!({"NS": []}),
+        json!({"SS": ["a", "a"]}),
+    ] {
+        let body = json!({"TableName": "tbl", "ExpressionAttributeValues": {":v": {"S": "x"}},
+                          "ExclusiveStartKey": {"pk": value}});
+        assert_eq!(check(&body).as_deref(), Some(usage), "{value}");
+    }
+}
+
+#[test]
+fn a_refused_value_leaves_the_operator_enums_to_the_usage_text() {
+    // Measured 2026-12-31 (each request twice) with a start key `pk` of
+    // `{"NULL": false}` and `{":v": {"S": "p0"}}`: the operator enums answer
+    // the usage text, and the members before them their own text.
+    let usage = "ExpressionAttributeValues can only be specified when using expressions";
+    let condition = |condition: Value| json!({"ScanFilter": {"a": condition}});
+    let rows = [
+        (json!({"ConditionalOperator": "XOR"}), usage),
+        (
+            condition(json!({"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "p0"}]})),
+            usage,
+        ),
+        (condition(json!({"AttributeValueList": [{"S": "p0"}]})), ""),
+        (json!({"AttributesToGet": []}), ""),
+        (json!({"TableName": "ab"}), ""),
+        (
+            json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/ab"}),
+            "Table name of ARN must have length greater than or equal to 3",
+        ),
+    ];
+    for (extra, text) in rows {
+        let mut body = json!({"TableName": "tbl", "ExclusiveStartKey": {"pk": {"NULL": false}},
+                              "ExpressionAttributeValues": {":v": {"S": "p0"}}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let got = check(&body);
+        // An empty text marks a member that a later check refuses with its
+        // own text, as the service does.
+        if text.is_empty() {
+            assert_eq!(got, None, "{body}");
+        } else {
+            let got = got.unwrap_or_default();
+            assert!(got.contains(text), "{body}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_short_table_name_in_an_arn_beside_a_null_value_answers_the_arn_text() {
+    // Measured 2026-12-31 (each request twice): a null in the start key or a
+    // `ScanFilter` list beside an unused map, with an ARN table name of 0 to 2
+    // characters, answers the ARN length text, not a shape fault.
+    let list =
+        |value: Value| json!({"a": {"ComparisonOperator": "EQ", "AttributeValueList": [value]}});
+    for table in ["", "a", "ab"] {
+        for (member, value) in [
+            ("ExclusiveStartKey", json!({"pk": null})),
+            ("ScanFilter", list(Value::Null)),
+            ("ScanFilter", list(json!({"S": null}))),
+        ] {
+            for (map, unused) in [
+                ("ExpressionAttributeValues", json!({":v": {"S": "p0"}})),
+                ("ExpressionAttributeNames", json!({"#a": "a"})),
+            ] {
+                let body = json!({
+                    "TableName": format!("arn:aws:dynamodb:us-east-1:111122223333:table/{table}"),
+                    member: value, map: unused});
+                let message = check(&body).unwrap();
+                assert!(
+                    message
+                        .ends_with("Table name of ARN must have length greater than or equal to 3"),
+                    "{body}: {message}"
+                );
+            }
+        }
     }
 }
