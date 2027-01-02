@@ -82,6 +82,7 @@ pub use search_condition::{
 };
 pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
+pub use syntax_error::syntax_error_after_call;
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{

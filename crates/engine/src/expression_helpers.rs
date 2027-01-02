@@ -11,7 +11,7 @@ use extenddb_core::expression::{
     UpdateAction, check_expression_size, check_expression_size_with, check_redundant_parens,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
     parse_key_condition_with_maps, parse_projection_from, parse_translated_update,
-    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
+    parse_update_sections_reserved, syntax_error_after_call, tokenize_for, tokenize_with_limit,
     validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
     validate_update_semantics,
 };
@@ -125,23 +125,50 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-/// Tokenize, parse, and reserved-word check a required `ConditionExpression`,
+/// The answer to a call refused by its name where it crosses the depth
+/// limit: a syntax error anywhere, then a reserved word written up to the end
+/// of the call, then the refusal (measured 2026-12-31: `NOT` x150 `foo(a) =
+/// :w AND name = :w AND` answers the syntax error, `NOT` x150 `foo(name) =
+/// :w` the reserved word, and `NOT` x150 `foo(pk) = :w AND name = :w` as a
+/// key condition the function name).
+fn call_at_depth(
+    fault: ConditionFault,
+    tokens: &[Token],
+    expr: &str,
+    limits: &LimitsConfig,
+) -> DynamoDbError {
+    let ConditionFault::CallAtDepth { err, start, end } = fault else {
+        return fault.into();
+    };
+    if let Some(syntax) = syntax_error_after_call(tokens, expr, start, limits.max_expression_depth)
+    {
+        return syntax;
+    }
+    if limits.enforce_reserved_keywords
+        && let Err(reserved) = validate_no_reserved_words(&tokens[..end])
+    {
+        return reserved;
+    }
+    err
+}
+
+fn is_redundant_parentheses(err: &DynamoDbError) -> bool {
+    matches!(err, DynamoDbError::ValidationException(msg) if msg.contains("redundant parentheses"))
+}
+
+/// Tokenize and parse a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
 /// `check_expression_size_with`). Also returns the first list index of the
 /// expression above 2147483647, which the semantic pass refuses.
 ///
-/// A syntax error and redundant parentheses come ahead of a reserved word,
-/// and a reserved word ahead of the parser's other refusals (measured
-/// 2026-12-24: `status` answers token "<EOF>", near "status"; `((status =
-/// :v))` answers the redundant parentheses; `status = :v` answers the
-/// reserved word).
+/// A reserved word is a fault of the semantic walk, after every syntax error
+/// (see `validate_condition_semantics`).
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
-/// reserved-word errors.
+/// Returns `DynamoDbError::ValidationException` for over-size and syntax errors.
 pub fn parse_condition_expr_with(
     expr: &str,
     limits: &LimitsConfig,
@@ -150,12 +177,24 @@ pub fn parse_condition_expr_with(
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
     tokenize_with_limit(expr, limits.max_expression_tokens)
         .and_then(|tokens| {
-            let parsed = parse_condition_classified(&tokens, expr, limits.max_expression_depth);
-            if let Err(ConditionFault::Syntax(err)) = parsed {
-                return Err(err);
-            }
-            check_reserved_words(&tokens, limits)?;
-            let parsed = parsed.map_err(DynamoDbError::from)?;
+            let parsed =
+                match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
+                    Ok(parsed) => parsed,
+                    Err(fault @ ConditionFault::CallAtDepth { .. }) => {
+                        return Err(call_at_depth(fault, &tokens, expr, limits));
+                    }
+                    // The service words a syntax error itself, and it refuses
+                    // redundant parentheses while it parses. Any other parser text
+                    // is ExtendDB's own, and the service has no depth limit, so a
+                    // reserved word anywhere comes first (as on main).
+                    Err(ConditionFault::Other(err))
+                        if limits.enforce_reserved_keywords && !is_redundant_parentheses(&err) =>
+                    {
+                        validate_no_reserved_words(&tokens)?;
+                        return Err(err);
+                    }
+                    Err(fault) => return Err(fault.into()),
+                };
             Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
         })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
@@ -245,8 +284,9 @@ pub fn parse_update_expr_checked(
 /// Size-check, tokenize, parse, and semantically validate a condition-grammar
 /// expression (`ConditionExpression` or `FilterExpression`) against the
 /// request's expression maps. Syntax errors come first, then the service's
-/// ordered walk: undefined references, function names, operand counts and
-/// types, and functions in the wrong position. See
+/// ordered walk: reserved words, undefined references, function names,
+/// operand counts and types, and functions in the wrong position, each where
+/// it is written. See
 /// `extenddb_core::expression::validate_condition_semantics`.
 ///
 /// `kind` labels the messages; `include_length` decides the size-error suffix
@@ -271,7 +311,7 @@ pub fn parse_condition_checked(
         maps,
         kind,
         limits.condition_function_operands,
-        false,
+        limits.enforce_reserved_keywords,
     )?;
     Ok(parsed)
 }
@@ -483,6 +523,9 @@ pub fn parse_key_condition_expr(
                 count?;
             }
             Err(ConditionFault::Syntax(err)) => return Err(err),
+            Err(fault @ ConditionFault::CallAtDepth { .. }) => {
+                return Err(call_at_depth(fault, &tokens, expr, limits));
+            }
             // The redundant parentheses refusal comes ahead of a reserved
             // word (measured 2026-12-24: `((pk = :p)) AND name = :s`), and
             // the key condition parser makes it first.
@@ -777,6 +820,12 @@ mod tests {
         }
     }
 
+    const REDUNDANT: &str = "The expression has redundant parentheses;";
+    const RESERVED_NAME: &str = "Attribute name is a reserved keyword; reserved keyword: name";
+    const EMPTY_CALL: &str = r#"Syntax error; token: ")", near: "()""#;
+    const ZERO_ONE: &str = r#"Syntax error; token: "1", near: "01]""#;
+    const EOF_AND: &str = r#"Syntax error; token: "<EOF>", near: "AND""#;
+
     /// Size and token limits raised so only the depth limit refuses the
     /// expressions below.
     fn raised() -> LimitsConfig {
@@ -806,6 +855,216 @@ mod tests {
                 std::panic::resume_unwind(worker.join().expect_err("no answer and no panic"))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} ran for 10 s"),
+        }
+    }
+
+    /// A reserved word is a fault of the walk: a syntax error written after it
+    /// comes first, and so does the redundant parentheses refusal. The service
+    /// has no depth limit, so a reserved word beside a too deep chain of NOTs
+    /// is the answer. Rows measured twice in us-east-1 on 2026-12-25, and the
+    /// syntax error rows and the rows that end after a deep call on
+    /// 2026-12-31.
+    #[test]
+    fn a_reserved_word_follows_the_grammar_and_precedes_the_depth_refusal() {
+        let limits = raised();
+        let maps = build_expression_maps(
+            None,
+            Some(&HashMap::from([(
+                ":w".to_owned(),
+                AttributeValue::S("w".to_owned()),
+            )])),
+        );
+        let deep = "NOT ".repeat(limits.max_expression_depth + 1);
+        let at_limit = "NOT ".repeat(limits.max_expression_depth);
+        let paren = format!("{}a = :w{}", "(".repeat(100), ")".repeat(100));
+        let rows = [
+            ("name = :w", RESERVED_NAME),
+            ("name = :w AND #u = :w", RESERVED_NAME),
+            (
+                "#u = :w AND name = :w",
+                "An expression attribute name used in the document path is not defined; attribute name: #u",
+            ),
+            (
+                "name = :w AND",
+                "Syntax error; token: \"<EOF>\", near: \"AND\"",
+            ),
+            (&format!("name = :w AND {paren}"), REDUNDANT),
+            (&format!("{paren} AND name = :w"), REDUNDANT),
+            (&format!("{deep}a = :w AND name = :w"), RESERVED_NAME),
+            (&format!("name = :w AND {deep}a = :w"), RESERVED_NAME),
+            (
+                &format!("{deep}a = :w"),
+                "expression nesting depth exceeded",
+            ),
+            // A syntax error comes first, wherever it is written.
+            (
+                "a = :w AND name",
+                r#"Syntax error; token: "<EOF>", near: "name""#,
+            ),
+            ("NOT name", r#"Syntax error; token: "<EOF>", near: "name""#),
+            ("(name)", r#"Syntax error; token: "<EOF>", near: ")""#),
+            (
+                "name BETWEEN :w",
+                r#"Syntax error; token: "<EOF>", near: ":w""#,
+            ),
+            (
+                "attribute_exists(name",
+                r#"Syntax error; token: "<EOF>", near: "name""#,
+            ),
+            ("name = :w AND foo()", EMPTY_CALL),
+            ("name = :w AND size()", EMPTY_CALL),
+            ("attribute_exists(name) AND attribute_exists()", EMPTY_CALL),
+            ("name = :w AND l[01] = :w", ZERO_ONE),
+            ("l[01] = :w AND name = :w", ZERO_ONE),
+            ("name[01] = :w", ZERO_ONE),
+            (
+                "a = :w AND name[00] = :w",
+                r#"Syntax error; token: "0", near: "00]""#,
+            ),
+            (
+                "name = :w AND l[012] = :w",
+                r#"Syntax error; token: "12", near: "012]""#,
+            ),
+            // The parser's own text for a shape the service accepts: main's
+            // answer, the reserved word.
+            ("(name) = :w", RESERVED_NAME),
+            ("a = (name)", RESERVED_NAME),
+            ("(a) = :w AND name = :w", RESERVED_NAME),
+            ("contains((name), :w)", RESERVED_NAME),
+            ("a BETWEEN (name) AND :w", RESERVED_NAME),
+            // A call refused by its name where the depth limit is crossed:
+            // a reserved word up to the end of the call comes first.
+            (
+                &format!("name = :w AND {at_limit}foo(a) = :w"),
+                RESERVED_NAME,
+            ),
+            (&format!("{at_limit}foo(name) = :w"), RESERVED_NAME),
+            (
+                &format!("{at_limit}attribute_exists(a) = :w AND name = :w"),
+                "The function is not allowed to be used this way in an expression; function: attribute_exists",
+            ),
+            (
+                &format!("{at_limit}foo(a) = :w AND name = :w"),
+                "Invalid function name; function: foo",
+            ),
+            // A syntax error after that call comes first.
+            (&format!("{at_limit}foo(a) = :w AND name = :w AND"), EOF_AND),
+            (&format!("{at_limit}foo(name) = :w AND"), EOF_AND),
+            (&format!("name = :w AND {at_limit}foo(a) = :w AND"), EOF_AND),
+            (&format!("{at_limit}foo(a) = :w AND a = :w AND"), EOF_AND),
+            (
+                &format!("{at_limit}attribute_exists(a) = :w AND name = :w AND"),
+                EOF_AND,
+            ),
+            (
+                &format!("{at_limit}foo(a) = :w AND name = :w OR"),
+                r#"Syntax error; token: "<EOF>", near: "OR""#,
+            ),
+            (
+                &format!("{at_limit}foo(a) = :w AND (name = :w"),
+                r#"Syntax error; token: "<EOF>", near: ":w""#,
+            ),
+        ];
+        for (expr, want) in rows {
+            for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
+                let err = on_small_stack("deep condition", {
+                    let (expr, maps, limits) = (expr.to_owned(), maps.clone(), raised());
+                    move || parse_condition_checked(&expr, &maps, &limits, true, kind).map(drop)
+                })
+                .unwrap_err();
+                let DynamoDbError::ValidationException(msg) = err else {
+                    panic!("{expr}: {err:?}");
+                };
+                assert_eq!(msg, format!("Invalid {}: {want}", kind.as_str()), "{expr}");
+            }
+        }
+    }
+
+    /// A key condition answers a call refused at the depth limit as a
+    /// condition does (rows measured twice in us-east-1 on 2026-12-31).
+    #[test]
+    fn a_key_condition_call_at_the_depth_limit_is_answered_in_written_order() {
+        let at_limit = "NOT ".repeat(raised().max_expression_depth);
+        let rows = [
+            (
+                format!("{at_limit}foo(pk) = :w AND name = :w"),
+                "Invalid function name; function: foo",
+            ),
+            (format!("{at_limit}foo(name) = :w"), RESERVED_NAME),
+            (format!("{at_limit}foo(pk) = :w AND name = :w AND"), EOF_AND),
+        ];
+        for (expr, want) in rows {
+            let err = on_small_stack("deep key condition", {
+                let expr = expr.clone();
+                move || {
+                    let maps = build_expression_maps(
+                        None,
+                        Some(&HashMap::from([(
+                            ":w".to_owned(),
+                            AttributeValue::S("w".to_owned()),
+                        )])),
+                    );
+                    parse_key_condition_expr(&expr, &maps, &raised()).map(drop)
+                }
+            })
+            .unwrap_err();
+            let DynamoDbError::ValidationException(msg) = err else {
+                panic!("{expr}: {err:?}");
+            };
+            assert_eq!(
+                msg,
+                format!("Invalid KeyConditionExpression: {want}"),
+                "{expr}"
+            );
+        }
+    }
+
+    /// With `enforce_reserved_keywords` off, no path of a condition or a
+    /// filter is refused as a reserved word, beside the depth refusal too.
+    #[test]
+    fn a_reserved_word_is_accepted_when_the_limit_is_off() {
+        let limits = LimitsConfig {
+            enforce_reserved_keywords: false,
+            ..raised()
+        };
+        let maps = build_expression_maps(
+            None,
+            Some(&HashMap::from([(
+                ":w".to_owned(),
+                AttributeValue::S("w".to_owned()),
+            )])),
+        );
+        let deep = "NOT ".repeat(limits.max_expression_depth + 1);
+        let at_limit = "NOT ".repeat(limits.max_expression_depth);
+        let rows = [
+            ("name = :w".to_owned(), None),
+            (
+                format!("{at_limit}foo(name) = :w"),
+                Some("Invalid function name; function: foo"),
+            ),
+            (
+                "foo(a) AND name = :w".to_owned(),
+                Some("Invalid function name; function: foo"),
+            ),
+            (
+                format!("{deep}a = :w AND name = :w"),
+                Some("expression nesting depth exceeded"),
+            ),
+        ];
+        for (expr, want) in rows {
+            for kind in [ExpressionKind::Condition, ExpressionKind::Filter] {
+                let result = on_small_stack("deep condition", {
+                    let (expr, maps, limits) = (expr.clone(), maps.clone(), limits.clone());
+                    move || parse_condition_checked(&expr, &maps, &limits, true, kind).map(drop)
+                });
+                match (result, want) {
+                    (Ok(()), None) => {}
+                    (Err(DynamoDbError::ValidationException(msg)), Some(want)) => {
+                        assert_eq!(msg, format!("Invalid {}: {want}", kind.as_str()), "{expr}");
+                    }
+                    (other, _) => panic!("{expr}: {other:?}"),
+                }
+            }
         }
     }
 
