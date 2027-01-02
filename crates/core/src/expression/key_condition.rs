@@ -18,7 +18,7 @@ use super::kind::ExpressionKind;
 use super::parser_common;
 use super::resolver::{ExpressionMaps, check_begins_with_operand};
 use super::semantics::validate_condition_semantics;
-use super::syntax_error::{is_operator_or_keyword, syntax_error};
+use super::syntax_error::{is_number, is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
@@ -876,6 +876,10 @@ const NE_UNSUPPORTED: &str =
 const EXPECTED_COMPARISON_OPERATOR: &str =
     "Invalid KeyConditionExpression: expected comparison operator";
 
+// The three number guards below are a second layer: the engine runs the
+// condition grammar over a key condition first (`parse_key_condition_expr`),
+// which gives the same answer on the wire. They keep this parser right when
+// it is called alone.
 fn parse_key_operand(
     tokens: &[Token],
     src: &Source<'_>,
@@ -886,6 +890,7 @@ fn parse_key_operand(
     }
 
     match &tokens[*pos] {
+        token if is_number(token) => Err(src.syntax_error(*pos)),
         Token::Ident(_) | Token::NameRef(_) => {
             let path = parser_common::parse_path(ExpressionKind::KeyCondition, tokens, "", pos)?;
             Ok(KeyOperand::Path(path))
@@ -915,6 +920,7 @@ fn parse_key_operand_path(
     }
 
     match &tokens[*pos] {
+        token if is_number(token) => Err(src.syntax_error(*pos)),
         Token::Ident(_) | Token::NameRef(_) => {
             parser_common::parse_path(ExpressionKind::KeyCondition, tokens, "", pos)
         }
@@ -940,9 +946,10 @@ fn parse_key_value(
             *pos += 1;
             Ok(expr)
         }
-        // An operator or keyword where a value is required (`pk = = :v`,
-        // measured 2026-10-25: token "=", near "= = :v").
-        token if is_operator_or_keyword(token) => Err(src.syntax_error(*pos)),
+        // An operator, a keyword or a number where a value is required
+        // (`pk = = :v`, measured 2026-10-25: token "=", near "= = :v"; `pk = 1`,
+        // measured 2026-11-24).
+        token if is_number(token) || is_operator_or_keyword(token) => Err(src.syntax_error(*pos)),
         _ => Err(validation_err(
             "Invalid KeyConditionExpression: key condition values must be expression attribute value placeholders",
         )),
