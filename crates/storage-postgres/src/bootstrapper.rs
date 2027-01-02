@@ -30,6 +30,9 @@ use tokio::sync::OnceCell;
 pub struct PostgresBootstrapper {
     config: BootstrapConfig,
     admin_pool: OnceCell<PgPool>,
+    /// The host or port came from the connection string's query after a
+    /// password key, so messages name them without their values.
+    endpoint_hidden: crate::connect_options::AfterPassword,
 }
 
 impl PostgresBootstrapper {
@@ -40,6 +43,7 @@ impl PostgresBootstrapper {
         Self {
             config,
             admin_pool: OnceCell::new(),
+            endpoint_hidden: crate::connect_options::AfterPassword::default(),
         }
     }
 
@@ -60,7 +64,7 @@ impl PostgresBootstrapper {
                     .max_connections(1)
                     .connect_with(admin_connect_options(&self.config))
                     .await
-                    .map_err(|e| OpError::Internal(admin_connect_error(&self.config, &e)))
+                    .map_err(|e| OpError::Internal(admin_connect_error(self, &e)))
             })
             .await
     }
@@ -412,7 +416,7 @@ impl Bootstrapper for PostgresBootstrapper {
     }
 
     fn endpoint_info(&self) -> String {
-        format!("{}:{}", self.config.host, self.config.port)
+        shown_endpoint(self)
     }
 
     fn catalog_connection_url(&self) -> String {
@@ -493,6 +497,7 @@ impl PostgresBootstrapper {
         let extenddb_user = extract_arg(cli_args, "--extenddb-user");
         let extenddb_pass = extract_arg(cli_args, "--extenddb-pass");
 
+        let mut endpoint_hidden = crate::connect_options::AfterPassword::default();
         // Load config file if it exists
         let (host, port, user, password, catalog_db_name) = if std::path::Path::new(config_path)
             .exists()
@@ -523,8 +528,17 @@ impl PostgresBootstrapper {
                 .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
 
             // Check for conflicts between CLI args and config values
-            check_conflict(pg_host.as_ref(), &parts.host, "--pg-host")?;
-            check_conflict(pg_port.as_ref(), &parts.port, "--pg-port")?;
+            endpoint_hidden = crate::connect_options::endpoint_after_password(conn_str);
+            if endpoint_hidden.host {
+                check_conflict_redacted(pg_host.as_ref(), &parts.host, "--pg-host")?;
+            } else {
+                check_conflict(pg_host.as_ref(), &parts.host, "--pg-host")?;
+            }
+            if endpoint_hidden.port {
+                check_conflict_redacted(pg_port.as_ref(), &parts.port, "--pg-port")?;
+            } else {
+                check_conflict(pg_port.as_ref(), &parts.port, "--pg-port")?;
+            }
             check_conflict(extenddb_user.as_ref(), &parts.user, "--extenddb-user")?;
             check_conflict_redacted(extenddb_pass.as_ref(), &parts.password, "--extenddb-pass")?;
 
@@ -556,6 +570,9 @@ impl PostgresBootstrapper {
         };
 
         // CLI args override config (or use config values if no CLI arg provided)
+        // A value given on the command line is the one used, and is shown.
+        endpoint_hidden.host &= pg_host.is_none();
+        endpoint_hidden.port &= pg_port.is_none();
         let resolved_host = pg_host.unwrap_or(host);
         let resolved_port = pg_port.unwrap_or(port);
         let resolved_admin_user = pg_user
@@ -587,7 +604,10 @@ impl PostgresBootstrapper {
             | OpError::Internal(m)
             | OpError::Database { message: m, .. } => m,
         };
-        let mut store = Self::connect(config)
+        let mut store = Self::new(config);
+        store.endpoint_hidden = endpoint_hidden;
+        store
+            .admin_pool()
             .await
             .map_err(|e| StorageError::Internal(op_message(e)))?;
         // An existing catalog knows its data database: `init` stores the name
@@ -644,13 +664,36 @@ fn admin_connect_options(config: &BootstrapConfig) -> PgConnectOptions {
 /// One line naming the role and server the admin connection tried, and what
 /// to pass instead. When `--pg-user` is absent the role defaults to `$USER`,
 /// which is rarely a PostgreSQL role with a password, so the hint matters.
-fn admin_connect_error(config: &BootstrapConfig, e: &sqlx::Error) -> String {
+fn admin_connect_error(store: &PostgresBootstrapper, e: &sqlx::Error) -> String {
     format!(
-        "Cannot connect to PostgreSQL at {}:{} as admin user \"{}\": {e}. Pass the admin role \
+        "Cannot connect to PostgreSQL at {} as admin user \"{}\": {e}. Pass the admin role \
          with --pg-user <role> and its password in the EXTENDDB_PG_PASSWORD environment \
          variable.",
-        config.host, config.port, config.admin_user
+        shown_endpoint(store),
+        store.config.admin_user
     )
+}
+
+/// `host:port`, with words in place of a part that may be part of a
+/// password.
+fn shown_endpoint(store: &PostgresBootstrapper) -> String {
+    const WHY: &str = "not shown, since the query of the connection string gives";
+    let (host, port) = (&store.config.host, store.config.port);
+    match (store.endpoint_hidden.host, store.endpoint_hidden.port) {
+        (false, false) => format!("{host}:{port}"),
+        (true, true) => format!(
+            "the host and port of the connection string ({WHY} them after the password \
+             parameter)"
+        ),
+        (true, false) => format!(
+            "the host of the connection string ({WHY} it after the password parameter) and \
+             port {port}"
+        ),
+        (false, true) => format!(
+            "host {host} and the port of the connection string ({WHY} it after the password \
+             parameter)"
+        ),
+    }
 }
 
 /// `host` is an IPv6 address in brackets, as the URL parser hands it over.

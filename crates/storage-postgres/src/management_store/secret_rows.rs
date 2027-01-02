@@ -11,7 +11,6 @@ use extenddb_storage::management_store::{
     OpError, OpResult, SecretPage, SecretWrite, StoredSecretRow,
 };
 use extenddb_storage::secret_keys::{CATALOG_ID_SETTING, DATA_CONNECTION_SETTING, SecretTable};
-use sqlx::postgres::PgConnectOptions;
 use time::OffsetDateTime;
 
 use super::database_error;
@@ -192,10 +191,9 @@ impl PostgresCatalogStore {
             connection_string,
             crate::unread_parameters::STORED_DATA,
         );
-        connection_string.parse::<PgConnectOptions>().map_err(|e| {
+        crate::connect_options::parse(connection_string).map_err(|e| {
             OpError::Validation(format!(
-                "the data database connection string is not a PostgreSQL connection \
-                     string: {e}"
+                "the data database connection string cannot be read: {e}"
             ))
         })?;
         let mut tx = self

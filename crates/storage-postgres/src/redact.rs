@@ -18,8 +18,9 @@
 //!   that holds a raw `/`, `?` or `#`, which the `url` crate reads as the
 //!   path or the query, so everything from the earlier of the two to the
 //!   last `@` is hidden.
-//! - A `password` or `sslpassword` query parameter is hidden from its `=` to
-//!   the end of the string, since an unencoded value may hold `&`.
+//! - A `password` or `sslpassword` query parameter, in any case and with or
+//!   without `-` and `_` (`connect_options::is_password_key`), is hidden from
+//!   its `=` to the end of the string, since an unencoded value may hold `&`.
 //! - A string that is not a `scheme://` URL is not shown at all: nothing
 //!   tells which part of it is secret. sqlx refuses most such strings,
 //!   libpq's `key=value` form included.
@@ -27,11 +28,35 @@
 /// What replaces a hidden password, and a string that cannot be read.
 pub(crate) const HIDDEN: &str = "***";
 
-/// The query keys whose values are secret.
-const SECRET_KEYS: [&str; 2] = ["password", "sslpassword"];
-
-/// The longest raw form of a secret key: every byte percent-encoded.
+/// The most bytes a raw secret key holds besides `-`, `_` and their
+/// percent-encoded forms: `sslpassword` with every byte percent-encoded.
 const LONGEST_SECRET_KEY: usize = 3 * "sslpassword".len();
+
+/// Whether `raw` holds at most [`LONGEST_SECRET_KEY`] bytes other than `-`,
+/// `_`, `%2D` and `%5F`. It stops at the first byte over the bound, so a key
+/// with many `?` in it costs a bounded scan at each of them.
+fn may_be_secret_key(raw: &[u8]) -> bool {
+    let mut counted = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        let encoded_separator = raw[i] == b'%'
+            && raw.get(i + 1..i + 3).is_some_and(|hex| {
+                hex.eq_ignore_ascii_case(b"2d") || hex.eq_ignore_ascii_case(b"5f")
+            });
+        if encoded_separator {
+            i += 3;
+            continue;
+        }
+        if !matches!(raw[i], b'-' | b'_') {
+            counted += 1;
+            if counted > LONGEST_SECRET_KEY {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
 
 /// The schemes for which the `url` crate also ends the authority at `\`.
 const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"];
@@ -162,12 +187,13 @@ fn hide_from_secret_key(text: &str) -> String {
 }
 
 /// The end of the first secret query key in `rest`: a `?` or `&` followed by
-/// `password` or `sslpassword` (percent-encoding and case aside), up to its
-/// `=` or the next `&`. A secret key anywhere wins over the user
+/// `password` or `sslpassword` (percent-encoding, case, `-` and `_` aside),
+/// up to its `=` or the next `&`. A secret key anywhere wins over the user
 /// information, since a raw `@` can stand in a query value as well as in
 /// the password. Each byte is scanned once: the end of a key is the first
 /// `=` or `&` after its start, so that position only moves forward, and a
-/// key longer than [`LONGEST_SECRET_KEY`] is not decoded.
+/// key with more than [`LONGEST_SECRET_KEY`] bytes besides separators is not
+/// decoded.
 fn secret_key_end(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut stop = 0;
@@ -182,12 +208,12 @@ fn secret_key_end(rest: &str) -> Option<usize> {
                 .map_or(rest.len(), |j| start + j);
         }
         let raw_key = &rest[start..stop];
-        if raw_key.len() > LONGEST_SECRET_KEY {
+        if !may_be_secret_key(raw_key.as_bytes()) {
             continue;
         }
         let key =
             urlencoding::decode(raw_key).map_or_else(|_| raw_key.to_owned(), |k| k.into_owned());
-        if SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+        if crate::connect_options::is_password_key(&key) {
             return Some(stop);
         }
     }
@@ -317,6 +343,14 @@ mod tests {
             "postgres://?host=h&Password=***"
         );
         assert_eq!(redact("postgres:///d"), "postgres:///d");
+        assert_eq!(
+            redact("postgresql://u@h/d?ssl_password=SEC&options=RET"),
+            "postgresql://u@h/d?ssl_password=***"
+        );
+        assert_eq!(
+            redact("postgresql://u@h/d?SSL-Pass%77ord=SEC&options=RET"),
+            "postgresql://u@h/d?SSL-Pass%77ord=***"
+        );
         assert_eq!(
             redact("postgresql://u@h/d?sslpassword=SECRET&sslmode=require"),
             "postgresql://u@h/d?sslpassword=***"
@@ -479,6 +513,41 @@ mod tests {
             "p g://u:SECRET@h/d",
         ] {
             assert_eq!(redact(input), "***", "{input:?}");
+        }
+    }
+
+    /// A query key made of many `?` starts a key at each of them; each is
+    /// looked at up to the bound, so the work grows with the length, not
+    /// its square. With no bound, 60 000 of them take minutes in a debug
+    /// build; with it, well under a second.
+    #[test]
+    fn a_long_key_of_question_marks_is_read_in_bounded_work() {
+        let many = "?".repeat(60_000);
+        let s = format!("postgresql://u@h/d?x{many}=1&password=SEC&RET");
+        let started = std::time::Instant::now();
+        let shown = redact(&s);
+        let took = started.elapsed();
+        assert!(
+            shown.ends_with("&password=***"),
+            "{}",
+            &shown[shown.len() - 40..]
+        );
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The bound leaves out `-`, `_` and their percent-encoded forms, so a
+    /// password key with many of them is still hidden.
+    #[test]
+    fn a_password_key_with_many_separators_is_hidden() {
+        let dashes = "-".repeat(500);
+        let encoded = "%2D%5f".repeat(100);
+        for key in [
+            format!("ssl{dashes}password"),
+            format!("Pass{encoded}word"),
+            format!("_{dashes}PASSWORD_"),
+        ] {
+            let shown = redact(&format!("postgresql://u@h/d?{key}=SEC&options=RET"));
+            assert_eq!(shown, format!("postgresql://u@h/d?{key}=***"));
         }
     }
 }

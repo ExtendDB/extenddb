@@ -379,8 +379,16 @@ async fn set_data_connection(write: &Write) -> Result<(), Failure> {
         std::io::stdin().lock(),
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
     )?;
-    extenddb_storage::operations::parse_connection_string(&connection).map_err(|_| {
-        Failure::new("standard input does not parse as a PostgreSQL connection string")
+    // The parser's message names the part it refused and quotes none of
+    // the string.
+    extenddb_storage::operations::parse_connection_string(&connection).map_err(|e| {
+        let reason = match e {
+            extenddb_storage::error::StorageError::Internal(reason) => reason,
+            other => other.to_string(),
+        };
+        Failure::new(format!(
+            "standard input does not parse as a PostgreSQL connection string: {reason}"
+        ))
     })?;
     // The store reads the ring with `SELECT ... FOR SHARE` and writes the
     // row in one transaction, so a ring write of `rotate` waits for it.

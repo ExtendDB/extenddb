@@ -33,7 +33,7 @@ pg_ctl -D ~/pgdata status          # check if running
 pg_ctl -D ~/pgdata -l ~/pgdata/server.log start  # start it
 ```
 
-### `Failed to connect to postgres: Connection error: error with configuration: empty host`
+### `the catalog connection string cannot be read: it is not a URL (empty host)`
 
 **Cause:** The connection string in `extenddb.toml` has an invalid format, typically from using a Unix socket path with `--pg-host` during `extenddb init` in version tagged 0.1.
 
@@ -54,6 +54,23 @@ psql extenddb_catalog -c "UPDATE settings SET value='postgresql://extenddb:***@%
 For a catalog with a key ring the row is encrypted under the data encryption key, so write it with `extenddb encryption-key set-data-connection --config extenddb.toml --yes < conn.txt`, where `conn.txt` holds the corrected string and was written under `umask 077` (the admin guide's [Encryption Key](manuals/05-admin-guide.md#set-data-connection) section). The command needs the KEK file and may run beside the server, which reads the row at its next start.
 
 **Prevention:** This issue is fixed in versions after 0.1, which automatically encode Unix socket paths correctly.
+
+### `the user parameter comes after the password parameter, where it can be the end of a password that holds a raw &`
+
+The same message names `dbname`, `options` or `options[...]` in place of `user`.
+
+**Cause:** On PostgreSQL, the query of the connection string gives that parameter after a `password` or `sslpassword` parameter (in any case, with or without `-` and `_`). The driver ends a password at a raw `&` and reads the rest as the next parameter, and the server quotes a user name, database name or option it refuses, so a split password would be printed. ExtendDB refuses such a string for the catalog connection string and for the `data_database_connection_string` row the catalog holds.
+
+**Fix:** Give the parameter before the password parameter, or give the user name before the `@` and the database name as the path of the URL, and write each `&` in a password as `%26`:
+```toml
+# Before (refused):
+connection_string = "postgresql://127.0.0.1:5432/extenddb_catalog?password=***&user=extenddb"
+
+# After:
+connection_string = "postgresql://extenddb@127.0.0.1:5432/extenddb_catalog?password=***"
+```
+
+For the `data_database_connection_string` row, correct it as the previous entry shows: with `psql` for a catalog without a key ring, and with `extenddb encryption-key set-data-connection` for a catalog with one.
 
 ### `password authentication failed for user "extenddb"`
 
