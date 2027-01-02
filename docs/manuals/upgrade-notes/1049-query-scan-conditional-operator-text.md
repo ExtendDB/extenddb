@@ -1,0 +1,5 @@
+### Query and Scan send the ConditionalOperator value set refusal without the prefix
+
+**What changed** (fixes #1049). `Query` and `Scan` refuse a `ConditionalOperator` outside `[AND, OR]` with the value set clause alone, as Amazon DynamoDB does (measured 2026-11-13, 2026-11-14 and 2026-11-17). For `XOR` the text is `Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member must satisfy enum value set: [AND, OR]`. Earlier versions sent this text after the prefix `1 validation error detected: `. The answer is still an HTTP 400 `ValidationException`. `PutItem`, `UpdateItem` and `DeleteItem` keep the prefix, as DynamoDB does. Beside some other faults, DynamoDB sends the clause in a counted message with the set as `[OR, AND]` (measured 2026-11-24). An empty AttributeValue in the legacy filter is one such fault. ExtendDB does not send that message (#978).
+
+**Who is affected.** Clients and tests that expect the prefix on this `Query` or `Scan` refusal. No catalog migration or configuration change is required.
