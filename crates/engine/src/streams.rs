@@ -8,7 +8,7 @@ use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
     ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
-    stream_record_size_bytes,
+    saturated_int32, stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -715,6 +715,7 @@ pub async fn handle_get_records(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    check_get_records_member_types(&body)?;
     // Before the typed parse and the Limit checks, so a Limit of any JSON
     // number gets the iterator's answer (measured 2026-12-18 and 2026-12-23).
     if body
@@ -766,7 +767,10 @@ pub async fn handle_get_records(
         return Err(no_stream_arn_error(&it));
     };
 
-    let limit = get_records_limit(input.limit, shard_iterator)?;
+    let limit = get_records_limit(
+        input.limit.as_ref().map(|n| i64::from(saturated_int32(n))),
+        shard_iterator,
+    )?;
 
     // All iterator types are resolved to AFTER_SEQUENCE_NUMBER at
     // GetShardIterator time. Empty seq means "read from beginning".
@@ -981,7 +985,7 @@ pub(crate) fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 
 mod describe_filter;
 mod get_records_iterator;
-pub use get_records_iterator::get_records_iterator_fault;
+pub use get_records_iterator::{check_get_records_member_types, get_records_iterator_fault};
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]

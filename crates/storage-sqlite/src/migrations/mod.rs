@@ -364,6 +364,15 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
                 m0015_table_class_updates::SOURCE,
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "SQLite stores tokens in a table with no TTL: the token check reads a token older \
+             than 10 minutes as absent and replaces it, and a worker deletes such tokens",
+        ),
+        MigrationId::LoginAttemptsBySource => Migration::NotApplicable(
+            "the tables it creates belong to the Cassandra backend, and the SQLite \
+             login_attempts table declares no unique key, so each failed login is a row of its \
+             own",
+        ),
     }
 }
 

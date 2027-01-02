@@ -32,8 +32,10 @@
 //! authentication. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
 //! tree. Besides the body, which the caller holds, it holds at most about six
-//! copies of it, however many raw values are nested in each other. The retry
-//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
+//! copies of it, however many raw values are nested in each other, and a
+//! capacity figure past the float range adds a copy of up to about 1.8 times
+//! the body that grows by doubling ([`number_range`]). The retry on a body
+//! whose numbers [`rewrite_numbers`] rewrites copies the body
 //! ([`read_json`]), a string with escapes fills the parser's scratch buffer
 //! up to the length of the string, and the text of a raw value key is copied
 //! out of that buffer. The retry's copy and the scratch buffer each grow by
@@ -55,6 +57,8 @@ use extenddb_core::error::DynamoDbError;
 
 use crate::request_syntax::{first_token, number_byte};
 use crate::request_utf8::{invalid_utf8_refusal, string_content_fault};
+
+mod number_range;
 
 /// Largest structural nesting (`{`/`[` openers on one path) the request parser
 /// accepts; `serde_json`'s own default is 128.
@@ -408,13 +412,15 @@ fn parse_json_value(body: &[u8], end: bool) -> serde_json::Result<Value> {
 
 /// The members of an `ExecuteStatement` whose JSON type the engine checks in
 /// written order (see `extenddb_engine`'s `check_member_types`) and that a
-/// number can be written for.
-const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
+/// number can be written for, and the `ShardIterator` of a `GetRecords` (see
+/// `extenddb_engine::check_get_records_member_types`).
+const NUMBER_CHECKED_MEMBERS: [&str; 6] = [
     "Statement",
     "NextToken",
     "ConsistentRead",
     "ReturnConsumedCapacity",
     "ReturnValuesOnConditionCheckFailure",
+    "ShardIterator",
 ];
 
 /// The members of a `CreateBackup` whose JSON type the engine checks
@@ -422,7 +428,7 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupName"];
 
 /// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
-/// parsed `ExecuteStatement` `value` (of
+/// parsed `ExecuteStatement` or `GetRecords` `value` (of
 /// `CREATE_BACKUP_NUMBER_CHECKED_MEMBERS` for a `CreateBackup`, and of no
 /// member for another `operation`) that `serde_json` reads as an `f64` but
 /// the service reads as an integer: `-0` and an integer past `u64` or below
@@ -440,7 +446,7 @@ const CREATE_BACKUP_NUMBER_CHECKED_MEMBERS: [&str; 2] = ["TableName", "BackupNam
 /// written as an `f64`. Its value is never used.
 pub(crate) fn mark_integer_members(operation: &str, body: &[u8], value: &mut Value) {
     let checked: &[&str] = match operation {
-        "ExecuteStatement" => &NUMBER_CHECKED_MEMBERS,
+        "ExecuteStatement" | "GetRecords" => &NUMBER_CHECKED_MEMBERS,
         "CreateBackup" => &CREATE_BACKUP_NUMBER_CHECKED_MEMBERS,
         _ => return,
     };
@@ -574,9 +580,10 @@ pub(crate) fn check_before_authentication_for_operation(
 /// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, and
 /// passes a body it refuses for the content of a string only to
 /// [`check_request_syntax`]. It builds no tree. Besides the body, which the caller holds, it holds at most
-/// about six copies of it, however many raw values are nested in each other:
-/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
-/// body, a string with escapes fills the scratch buffer up to its length, and
+/// about six copies of it, however many raw values are nested in each other,
+/// and a capacity figure past the float range adds a copy of up to about 1.8
+/// times the body that grows by doubling: the retry for a body whose numbers
+/// [`rewrite_numbers`] rewrites copies the body, a string with escapes fills the scratch buffer up to its length, and
 /// the text of a raw value key is copied out of that buffer. The retry's copy
 /// and the scratch buffer each grow by doubling, so each can hold up to twice
 /// its length. That text is read after the text that holds it has been read
@@ -774,8 +781,9 @@ impl serde::de::Visitor<'_> for RawText {
 }
 
 /// Run `read` on `body`. When it fails and [`rewrite_numbers`] rewrites a
-/// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), run
-/// it again on the rewritten body. A body that `read` accepts takes one pass,
+/// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), or
+/// [`number_range::saturate_capacity_figures`] a capacity figure past the
+/// range of a 64-bit float, run it again on the rewritten body. A body that `read` accepts takes one pass,
 /// as before. A refused body gives the refusal and the error of the last
 /// read.
 fn read_json<T>(
@@ -792,7 +800,11 @@ fn read_json<T>(
     } else {
         None
     };
-    let fault = match rewrite_numbers(body, false).map(|rewritten| read(&rewritten)) {
+    // The capacity pass reads the tokens as sent: the service counts their
+    // leading zeros toward its length rule.
+    let saturated = number_range::saturate_capacity_figures(body);
+    let rewritten = rewrite_numbers(saturated.as_deref().unwrap_or(body), false);
+    let fault = match rewritten.or(saturated).map(|retry| read(&retry)) {
         Some(Ok(value)) => return Ok(value),
         Some(Err(fault)) => fault,
         None => fault,
@@ -1051,7 +1063,7 @@ mod tests {
                 .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
                 .collect::<Vec<_>>()
         };
-        for member in ["NextToken", "ConsistentRead", "Statement"] {
+        for member in ["NextToken", "ConsistentRead", "Statement", "ShardIterator"] {
             for (token, decimal) in [
                 ("1.", true),
                 ("-1.", true),

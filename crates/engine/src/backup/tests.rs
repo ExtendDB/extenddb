@@ -153,6 +153,8 @@ pub(crate) struct Fake {
     snapshots: Mutex<HashMap<String, SnapshotFixture>>,
     /// When set, `open_table_snapshot` fails with it (once).
     snapshot_error: Mutex<Option<StorageError>>,
+    /// When set, `describe_table` fails with it (once).
+    pub(crate) describe_error: Mutex<Option<StorageError>>,
     /// Snapshots opened, by table name.
     snapshots_opened: Mutex<Vec<String>>,
     /// What `describe_ttl` answers; disabled when unset.
@@ -3755,6 +3757,9 @@ impl TableEngine for Fake {
             .lock()
             .unwrap()
             .push(input.table_name.clone());
+        if let Some(e) = self.describe_error.lock().unwrap().take() {
+            return Box::pin(async move { Err(e) });
+        }
         let found = self.tables.lock().unwrap().get(&input.table_name).cloned();
         Box::pin(async move {
             found.ok_or_else(|| {
@@ -7103,6 +7108,10 @@ fn create_backup_on_a_missing_or_creating_table_is_table_not_found() {
         StorageError::TableNotFound("Table not found: Music".to_owned()),
         StorageError::TableNotFound("Music".to_owned()),
         StorageError::TableNotActive("Music".to_owned()),
+        // A backend's own not-found.
+        StorageError::Service(DynamoDbError::ResourceNotFoundException(
+            "Requested resource not found: Table: Music not found".to_owned(),
+        )),
     ] {
         let what = format!("{storage:?}");
         let err = create_backup_storage_err_to_dynamo(storage, "Music");
@@ -8959,24 +8968,31 @@ async fn restore_checks_the_target_name_after_the_backup_and_before_the_permit()
         );
     }
 
-    // A free name: the check passes and the restore reaches the backend.
-    let runtime = BackupRuntime::new(1);
-    let fake = restorable();
-    restore_table_from_backup(
-        &fake,
-        &runtime,
-        ACCOUNT,
-        REGION,
-        &LimitsConfig::default(),
-        &restore_body(json!({})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        fake.table_reads.lock().unwrap().as_slice(),
-        ["MusicRestored"]
-    );
-    assert_eq!(fake.restores().len(), 1);
+    // A free name: the check passes and the restore reaches the backend, also
+    // when the backend answers its own not-found for the name.
+    let backend_not_found = StorageError::Service(DynamoDbError::ResourceNotFoundException(
+        "Requested resource not found".to_owned(),
+    ));
+    for read_error in [None, Some(backend_not_found)] {
+        let runtime = BackupRuntime::new(1);
+        let fake = restorable();
+        *fake.describe_error.lock().unwrap() = read_error.clone();
+        restore_table_from_backup(
+            &fake,
+            &runtime,
+            ACCOUNT,
+            REGION,
+            &LimitsConfig::default(),
+            &restore_body(json!({})),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{read_error:?}: {e:?}"));
+        assert_eq!(
+            fake.table_reads.lock().unwrap().as_slice(),
+            ["MusicRestored"]
+        );
+        assert_eq!(fake.restores().len(), 1);
+    }
 }
 
 /// A request over `max_concurrent_jobs` waits for a slot up to the runtime's
@@ -12717,21 +12733,38 @@ async fn pass(gate: Option<&tokio::sync::Semaphore>) {
     }
 }
 
-/// The settings the job tests run with: small files, a short heartbeat.
+/// The settings the job tests run with: the configuration's defaults. A job
+/// stops as a lost claim, with no catalog write, when its last confirmed
+/// beat is more than two heartbeat periods old at a check: in a backup,
+/// before each put; in a restore, before each download attempt, before each
+/// file's load, at each load chunk, before each count and before the DONE
+/// write. With a 50 ms period, a test whose thread a loaded host holds for
+/// more than 100 ms can stop its job that way (#2707, #2822); with the
+/// default 15 s period the rule is at 30 s, the bound of [`wait_for_jobs`].
+/// The tests that need beats within their run take [`beat_settings`] or a
+/// period of their own.
 fn job_settings() -> JobSettings {
+    JobSettings::default()
+}
+
+/// [`job_settings`] with a 50 ms heartbeat, for the tests that need beats
+/// within their run: a beat's answer or count, the metric a beat records, a
+/// stopped timer.
+fn beat_settings() -> JobSettings {
     JobSettings {
-        data_file_target_bytes: 64 * 1024 * 1024,
         heartbeat_interval: Duration::from_millis(50),
-        stale_job_after: Duration::from_secs(300),
-        failed_row_retention: Duration::from_secs(7 * 24 * 3600),
+        ..job_settings()
     }
 }
 
-/// A healthy runtime on `mem` with the job settings above and a collector.
+/// A healthy runtime on `mem` with the default job settings and a collector.
 fn job_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
-    runtime_on(mem, store())
-        .with_job_settings(job_settings())
-        .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+    runtime_on(mem, store()).with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
+}
+
+/// [`job_runtime`] with [`beat_settings`].
+fn beat_runtime(mem: &Arc<MemStore>) -> BackupRuntime {
+    job_runtime(mem).with_job_settings(beat_settings())
 }
 
 /// CreateBackup of `Music` through `runtime`.
@@ -12752,24 +12785,36 @@ async fn create_music_backup(
     .await
 }
 
-/// Wait until no job task of `runtime` runs, failing after 30 s: a hang
-/// guard for jobs that take well under a second alone. A test whose job
-/// takes seconds calls [`wait_for_jobs_within`] with a bound at least ten
-/// times its time alone on an idle core, so a loaded host cannot reach it.
+/// Wait until no job task of `runtime` runs, failing after 30 s of wall
+/// time: a hang guard for jobs that take well under a second alone. A test
+/// whose job takes seconds calls [`wait_for_jobs_within`] with a bound at
+/// least ten times its time alone on an idle core, so a loaded host cannot
+/// reach it.
 async fn wait_for_jobs(runtime: &BackupRuntime) {
     wait_for_jobs_within(runtime, Duration::from_secs(30)).await;
 }
 
-/// Wait until no job task of `runtime` runs, failing after `bound`.
+/// Wait until no job task of `runtime` runs, failing after `bound` of wall
+/// time. A thread of its own keeps the bound: on tokio's paused clock a
+/// blocking task that waits (the backup's encoder, the restore's decoder)
+/// stops auto-advance, and then no tokio timer fires, this loop's sleep
+/// included.
 async fn wait_for_jobs_within(runtime: &BackupRuntime, bound: Duration) {
-    let deadline = tokio::time::Instant::now() + bound;
+    let (expired, mut expiry) = tokio::sync::oneshot::channel::<()>();
+    // Dropped when the wait ends, which ends the thread before the bound.
+    let (ended, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(bound) {
+            let _ = expired.send(());
+        }
+    });
     while runtime.running_jobs() > 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a job did not end within {bound:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            _ = &mut expiry => panic!("a job did not end within {bound:?}"),
+        }
     }
+    drop(ended);
 }
 
 /// The objects under the backup's prefix, by key.
@@ -12825,8 +12870,10 @@ fn job_outcomes(runtime: &BackupRuntime) -> Vec<(String, f64)> {
 /// response's time and the manifest's `backup_creation_date_time` are one
 /// instant; the data file decodes back to the items; the slot is freed; the
 /// metrics name the outcome, and `BackupSnapshotAge` was recorded by the
-/// beats the job's three periods inside the stream gave it.
-#[tokio::test]
+/// beat the job's three periods inside the stream gave it. The clock is
+/// tokio's paused clock, so a hold of the test process moves no time
+/// between the job's beats and its checks.
+#[tokio::test(start_paused = true)]
 async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() {
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
@@ -12875,7 +12922,7 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
     );
     drop(_held);
 
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let details = create_music_backup(&fake, &runtime).await.unwrap();
     assert_eq!(details.backup_status, "CREATING");
     assert_eq!(details.backup_type, "USER");
@@ -12906,8 +12953,10 @@ async fn a_store_backed_create_answers_creating_and_its_job_writes_the_backup() 
     );
 
     // Three heartbeat periods inside the stream, so the timer beats before
-    // the job ends.
-    tokio::time::sleep(3 * job_settings().heartbeat_interval).await;
+    // the job ends. The encoder waits for the stream's first item on the
+    // blocking pool, and a blocking task stops the paused clock's
+    // auto-advance, so the test moves the clock.
+    tokio::time::advance(3 * beat_settings().heartbeat_interval).await;
     gate.add_permits(items.len());
     wait_for_jobs(&runtime).await;
     assert_eq!(runtime.free_slots(), 4, "the job freed its slot");
@@ -13550,7 +13599,7 @@ async fn a_lost_or_stalled_heartbeat_stops_the_job_with_no_put() {
         let fake = Arc::new(Fake::default());
         let gate = closed_gate();
         snapshot_fixture(&fake, &music_table(), songs(3), true, Some(gate));
-        let runtime = job_runtime(&mem);
+        let runtime = beat_runtime(&mem);
         let details = create_music_backup(&fake, &runtime).await.unwrap();
         // The job waits on its stream (the encoder is a blocking task, so
         // the clock runs: a paused clock would not advance behind it); the
@@ -13710,15 +13759,13 @@ async fn a_second_create_over_the_job_bound_is_limit_exceeded() {
         Some(Arc::clone(&gate)),
     );
     mem.insert(STORE_IDENTITY_KEY, &identity_file("store-1", "catalog-1"));
-    let runtime = BackupRuntime::new(1)
-        .with_store(ConfiguredStore::new(
-            store().store_kind,
-            store().store_root,
-            Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
-            None,
-            Ok(store()),
-        ))
-        .with_job_settings(job_settings());
+    let runtime = BackupRuntime::new(1).with_store(ConfiguredStore::new(
+        store().store_kind,
+        store().store_root,
+        Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
+        None,
+        Ok(store()),
+    ));
     create_music_backup(&fake, &runtime).await.unwrap();
     let err = create_music_backup(&fake, &runtime).await.unwrap_err();
     assert!(
@@ -14280,8 +14327,9 @@ async fn a_stopped_heartbeat_timer_starts_no_put() {
 /// 100 ms, `stale_job_after` of 300 ms (the floor's ratio) and a check of
 /// 400 ms, the request takes at least the check, the row is inserted after
 /// it (its heartbeat the insert's, within two periods of the first put), and
-/// the backup completes AVAILABLE.
-#[tokio::test]
+/// the backup completes AVAILABLE. On tokio's paused clock, so a hold of the
+/// test process does not age the claim.
+#[tokio::test(start_paused = true)]
 async fn a_slow_maintenance_check_delays_the_request_and_not_the_first_put() {
     let period = Duration::from_millis(100);
     let settings = JobSettings {
@@ -15174,7 +15222,7 @@ fn songs_from(from: usize, n: usize) -> Vec<Item> {
 }
 
 /// A healthy runtime on `mem` with a spool at `spool` (an S3 store's shape),
-/// the job settings at a 1 s heartbeat, and a collector.
+/// the default job settings, and a collector.
 fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntime {
     runtime()
         .with_store(
@@ -15194,16 +15242,6 @@ fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntim
             )
             .with_manifest_names("bucket".to_owned(), "prefix/".to_owned()),
         )
-        // A 1 s heartbeat, not the 50 ms of `job_settings`: the claim window is
-        // two periods, and a spooled job's first claim check comes after its
-        // first beat (a resume's is the takeover's return inside the reconciler
-        // cycle), the spool entry's open, its fsynced document writes and the
-        // test's own steps, which a loaded host can stretch past 100 ms and end
-        // the job as a lost claim before its first download.
-        .with_job_settings(JobSettings {
-            heartbeat_interval: Duration::from_secs(1),
-            ..job_settings()
-        })
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
 }
 
@@ -16075,7 +16113,7 @@ async fn a_download_exhausting_the_retry_bound_fails_the_restore() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, usize::MAX);
     restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
@@ -16398,8 +16436,9 @@ async fn a_failed_write_that_does_not_match_removes_no_target_and_an_unknown_one
 /// A lost heartbeat ends the job with no catalog write and no table access:
 /// the job is held inside the first `bulk_load`, the claim is reported lost
 /// at the next beat, and the job stops; the record stays RUNNING under its
-/// generation, nothing is removed, the outcome is `failed`.
-#[tokio::test]
+/// generation, nothing is removed, the outcome is `failed`. On tokio's
+/// paused clock, so a hold of the test process does not age the claim.
+#[tokio::test(start_paused = true)]
 async fn a_lost_heartbeat_stops_the_restore_with_no_catalog_write_and_no_table_access() {
     let (lines, _guard) = LogLines::capture();
     let mem = Arc::new(MemStore::default());
@@ -16412,7 +16451,7 @@ async fn a_lost_heartbeat_stops_the_restore_with_no_catalog_write_and_no_table_a
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -16448,8 +16487,9 @@ async fn a_lost_heartbeat_stops_the_restore_with_no_catalog_write_and_no_table_a
 
 /// A loss the timer raised while the job was inside a step (here the count)
 /// is named by the next check between steps: the pre-flip check's stop line
-/// carries the timer's reason, not the two-period clause.
-#[tokio::test]
+/// carries the timer's reason, not the two-period clause. On tokio's paused
+/// clock, so a hold of the test process does not age the claim.
+#[tokio::test(start_paused = true)]
 async fn a_loss_raised_inside_a_step_is_named_by_the_next_check() {
     let (lines, _guard) = LogLines::capture();
     let mem = Arc::new(MemStore::default());
@@ -16462,7 +16502,7 @@ async fn a_loss_raised_inside_a_step_is_named_by_the_next_check() {
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let count_gate = closed_gate();
     *fake.count_gate.lock().unwrap() = Some(Arc::clone(&count_gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17071,8 +17111,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
     // The store unhealthy: the cycle's own check, which runs first, finds
     // the store down.
     mem.set_down(true);
-    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()))
-        .with_job_settings(job_settings());
+    let unhealthy = runtime_unhealthy(&mem, StoreProblem::Transport("down".to_owned()));
     let report = cycle_on(&fake, &unhealthy).await;
     assert_eq!(report.restores_skipped_store_unhealthy, ["MusicRestored"]);
     assert_eq!(report.store_healthy, Some(false));
@@ -17132,8 +17171,7 @@ async fn the_reconciler_skips_or_fails_a_dead_manifest_restore_it_cannot_resume(
             store_id: "store-2".to_owned(),
             ..store()
         },
-    )
-    .with_job_settings(job_settings());
+    );
     let report = cycle_on(&fake, &other).await;
     assert_eq!(
         report.manifest_restores_failed,
@@ -17388,7 +17426,6 @@ async fn the_reconciler_takes_nothing_over_once_the_shutdown_began() {
             ..store()
         },
     )
-    .with_job_settings(job_settings())
     .with_shutdown(shutdown.clone());
     let report = cycle_on(&fake, &other).await;
     assert!(report.manifest_restores_failed.is_empty(), "{report:?}");
@@ -17654,7 +17691,10 @@ async fn a_backend_that_cannot_list_restore_records_skips_the_sweeps() {
 /// returned, not the instant before it: a registration that takes four
 /// periods answers CREATING to a job that runs to DONE, where a clock taken
 /// before the registration would end it at its first check as a lost claim.
-#[tokio::test]
+/// On tokio's paused clock, so a hold of the test process does not age the
+/// claim; the registration's delay is a tokio sleep, which moves that clock
+/// by the four periods.
+#[tokio::test(start_paused = true)]
 async fn a_slow_registration_does_not_end_the_job_at_its_first_check() {
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
@@ -17666,9 +17706,9 @@ async fn a_slow_registration_does_not_end_the_job_at_its_first_check() {
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.claim_restore_delay.lock().unwrap() = Some(4 * period);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap();
@@ -17704,9 +17744,9 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         &[songs(2)],
         true,
     );
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     *fake.registration_heartbeat_age.lock().unwrap() = Some(3.0 * period.as_secs_f64() + 10.0);
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let response = restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -17741,7 +17781,7 @@ async fn the_jobs_first_beat_refreshes_the_registrations_heartbeat_before_the_re
         true,
     );
     *fake.heartbeat_answer.lock().unwrap() = HeartbeatAnswer::Lost;
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     let err = restore_on(&fake, &runtime, &restore_body(json!({})))
         .await
         .unwrap_err();
@@ -17824,21 +17864,26 @@ async fn the_request_stops_waiting_at_the_registration_bound_and_the_task_goes_o
 }
 
 /// The pre-write check's second clause on the restore: with the job held
-/// inside a `bulk_load` and its heartbeat timer ended without raising the
-/// loss, the next check (before the next file, before the count, before the
-/// DONE write) finds the last confirmed beat more than two periods old and
-/// ends the job as a lost claim naming what it was about to do, with no
-/// further `bulk_load`, no count, no `finish_restore` and no status write.
-#[tokio::test]
+/// inside a `bulk_load` or the count and its heartbeat timer ended without
+/// raising the loss, the next check (before the next file, before the
+/// count, before the count's second attempt after a failed first, before
+/// the DONE write) finds the last confirmed beat more than two periods old
+/// and ends the job as a lost claim naming what it was about to do, with no
+/// further `bulk_load`, no further count, no `finish_restore` and no status
+/// write. On tokio's paused clock, so a hold of the test process does not
+/// age the claim before the timer is ended.
+#[tokio::test(start_paused = true)]
 async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
-    // (the target's name, the bulk_load the job is held in, the reason the
-    // next check names, the bulk_loads and counts made)
-    let cells: [(&str, usize, &str, usize, usize); 3] = [
+    let period = beat_settings().heartbeat_interval;
+    // (the target's name, the bulk_load the job is held in (0: the count),
+    // the count's failures, the reason the next check names, the bulk_loads
+    // and counts made)
+    let cells: [(&str, usize, u32, &str, usize, usize); 4] = [
         (
             "TimerStoppedBeforeFile",
             1,
+            0,
             "no heartbeat confirmed the claim recently enough to load data/000002.json.gz",
             1,
             0,
@@ -17846,19 +17891,29 @@ async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
         (
             "TimerStoppedBeforeCount",
             2,
+            0,
             "no heartbeat confirmed the claim recently enough to count the target",
             2,
             0,
         ),
         (
+            "TimerStoppedBeforeSecondCount",
+            0,
+            1,
+            "no heartbeat confirmed the claim recently enough to count the target again",
+            2,
+            1,
+        ),
+        (
             "TimerStoppedBeforeFlip",
+            0,
             0,
             "no heartbeat confirmed the claim recently enough for the DONE write",
             2,
             1,
         ),
     ];
-    for (table, held_in, reason, loads, counts) in cells {
+    for (table, held_in, count_errors, reason, loads, counts) in cells {
         let mem = Arc::new(MemStore::default());
         let fake = Arc::new(Fake::default());
         seed_manifest_backup(
@@ -17869,7 +17924,9 @@ async fn a_stopped_heartbeat_timer_stops_the_restore_before_its_next_write() {
             &[songs_from(0, 2), songs_from(2, 2)],
             true,
         );
-        let runtime = job_runtime(&mem);
+        fake.count_errors
+            .store(count_errors, std::sync::atomic::Ordering::Release);
+        let runtime = beat_runtime(&mem);
         let gate = Arc::new(tokio::sync::Semaphore::new(held_in.saturating_sub(1)));
         let count_gate = closed_gate();
         if held_in > 0 {
@@ -18011,7 +18068,12 @@ async fn a_done_write_that_matches_no_record_removes_no_target_and_keeps_the_ent
 /// A job that learnt the record is another's leaves its spool entry in
 /// place for the sweep: one whose claim is lost while it is held inside a
 /// `bulk_load`, and one whose FAILED write matches no record (the
-/// generation moved under it). Both end with no table access.
+/// generation moved under it). Both end with no table access. The first
+/// learns of the loss at its next beat, so the runtime takes a 1 s period,
+/// where the default would hold the test 15 s. It is not the 50 ms of
+/// [`beat_settings`]: the spool entry's open and its fsynced document
+/// writes come before the job's first check, and a loaded host can stretch
+/// them past two such periods.
 #[tokio::test]
 async fn a_job_that_learnt_the_record_is_anothers_leaves_its_spool_entry() {
     for lost_claim in [true, false] {
@@ -18034,7 +18096,10 @@ async fn a_job_that_learnt_the_record_is_anothers_leaves_its_spool_entry() {
             .store = s3_identity();
         let gate = closed_gate();
         *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
-        let runtime = spooled_runtime(&mem, scratch.path());
+        let runtime = spooled_runtime(&mem, scratch.path()).with_job_settings(JobSettings {
+            heartbeat_interval: Duration::from_secs(1),
+            ..job_settings()
+        });
         restore_on(&fake, &runtime, &restore_body(json!({})))
             .await
             .unwrap();
@@ -18224,7 +18289,7 @@ async fn the_download_retry_bound_is_the_jobs_not_each_files() {
 #[tokio::test(start_paused = true)]
 async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() {
     let (lines, _guard) = LogLines::capture();
-    let period = job_settings().heartbeat_interval;
+    let period = beat_settings().heartbeat_interval;
     let mem = Arc::new(MemStore::default());
     let fake = Arc::new(Fake::default());
     seed_manifest_backup(
@@ -18235,7 +18300,7 @@ async fn a_stopped_heartbeat_timer_stops_the_download_before_its_next_attempt() 
         &[songs(2)],
         true,
     );
-    let runtime = job_runtime(&mem);
+    let runtime = beat_runtime(&mem);
     mem.fail_gets_with(GetFailure::Transport, 1);
     restore_on(
         &fake,
@@ -18641,12 +18706,6 @@ fn same_length_replacement(original: &[u8], from: usize, n: usize, bytes: usize)
 /// check then fails the file on its sha256, since the load's second read is
 /// hashed again, the restore is FAILED naming the file and the target is
 /// removed.
-///
-/// The job runs at a 1 s heartbeat, not the 50 ms of `job_settings`: the
-/// hashing pass over both files runs before the first load's claim check,
-/// on this test's one runtime thread with the heartbeat's timer, and under
-/// a loaded host it can outlast two 50 ms periods, which ends the job as a
-/// lost claim before any load.
 #[tokio::test]
 async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let mem = Arc::new(MemStore::default());
@@ -18671,10 +18730,7 @@ async fn a_file_replaced_between_the_two_passes_fails_in_the_load() {
     let original = mem.objects.lock().unwrap()[&key].clone();
     let replacement = same_length_replacement(&original, 2, 2500, blob);
     assert_eq!(replacement.len(), original.len());
-    let runtime = job_runtime(&mem).with_job_settings(JobSettings {
-        heartbeat_interval: Duration::from_secs(1),
-        ..job_settings()
-    });
+    let runtime = job_runtime(&mem);
     let gate = closed_gate();
     *fake.bulk_load_gate.lock().unwrap() = Some(Arc::clone(&gate));
     restore_on(&fake, &runtime, &restore_body(json!({})))
@@ -18820,7 +18876,9 @@ async fn wait_for_items_seen(fake: &Fake, n: usize) {
 /// decoder ends the stream at the close of a later chunk with the
 /// claim-lost reason: a whole number of chunks (two to five of six) reach
 /// the backend, then the `Err` item, and the job stops with no catalog
-/// write.
+/// write. The job runs with the default period, so a hold of the test
+/// process before the timer is ended does not age the claim past two
+/// periods.
 #[tokio::test]
 async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason() {
     let (lines, _guard) = LogLines::capture();
@@ -18849,7 +18907,11 @@ async fn a_feeder_whose_timer_stopped_ends_the_stream_with_the_claim_lost_reason
     .unwrap();
     wait_for_items_seen(&fake, per_chunk + 1).await;
     restore::test_support::stop_timer("tid-FeederTimerStopped");
-    tokio::time::sleep(3 * period).await;
+    // Three periods pass on tokio's clock, paused from here: the decoder
+    // waits on the blocking pool, where a blocking task stops the paused
+    // clock's auto-advance, so the test moves the clock.
+    tokio::time::pause();
+    tokio::time::advance(3 * period).await;
     item_gate.add_permits(total + 10);
     wait_for_jobs(&runtime).await;
     let loads = fake.bulk_loads.lock().unwrap().clone();
@@ -18935,7 +18997,6 @@ async fn an_unhealthy_or_unchecked_store_with_a_known_identity_skips_the_resume(
             Arc::clone(&mem) as Arc<dyn extenddb_backup_store::BackupStore>,
             None,
         ))
-        .with_job_settings(job_settings())
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()));
     *fake.catalog_id_error.lock().unwrap() = true;
     let report = cycle_on(&fake, &checking).await;
@@ -19270,8 +19331,8 @@ async fn a_resumes_first_beat_is_the_takeovers_return() {
         fake.bulk_loads.lock().unwrap().clear();
         mem.gets.lock().unwrap().clear();
         *fake.read_restore_job_delay.lock().unwrap() =
-            Some(job_settings().heartbeat_interval * periods);
-        let runtime = job_runtime(&mem);
+            Some(beat_settings().heartbeat_interval * periods);
+        let runtime = beat_runtime(&mem);
         let report = cycle_on(&fake, &runtime).await;
         assert_eq!(report.manifest_restores_resumed, ["MusicRestored"]);
         wait_for_jobs(&runtime).await;
@@ -19964,7 +20025,9 @@ async fn the_document_reads_are_bounded() {
 
 // --- `backup remove-target` (`maintenance::remove_target`) ------------------------
 
-/// The request `remove_target` runs with, against the `Fake`.
+/// The request `remove_target` runs with, against the `Fake`, with the
+/// default period the command passes: its claim is read lost 30 s after
+/// the last confirmed beat, and no test of this request needs a beat.
 fn remove_target_request(table: &str, owner_window: Duration) -> maintenance::RemoveTarget {
     maintenance::RemoveTarget {
         account_id: ACCOUNT.to_owned(),
@@ -19972,7 +20035,7 @@ fn remove_target_request(table: &str, owner_window: Duration) -> maintenance::Re
         holder: "extenddb backup remove-target on host-a (pid 1)".to_owned(),
         stale_after: Duration::from_secs(300),
         owner_window,
-        heartbeat_interval: Duration::from_millis(20),
+        heartbeat_interval: job_settings().heartbeat_interval,
     }
 }
 
@@ -23146,8 +23209,10 @@ async fn the_startup_sync_of_an_in_memory_catalog_serves_the_previous_starts_bac
 /// The server's own call of the startup sync (before it serves, a
 /// filesystem store whose check passed) runs it once; a run abandoned at
 /// the server's bound (its future dropped while the store does not answer)
-/// leaves it pending for the reconciler.
-#[tokio::test]
+/// leaves it pending for the reconciler. On tokio's paused clock, so the
+/// 50 ms bound ends only once the run waits on the stalled store, and a
+/// hold of the test process does not end it earlier.
+#[tokio::test(start_paused = true)]
 async fn a_startup_sync_abandoned_at_its_bound_stays_pending() {
     let mem = Arc::new(MemStore::default());
     put_backup(&mem, &sync_arn(1));

@@ -40,11 +40,10 @@
 
 # These keys sit at the top level and must appear before the first [section]
 # header of the file. A top-level key placed after a header lands inside that
-# section. Every section except [storage] and the sections of the other
-# backends then refuses to start the server with "unknown field" and the key
-# named. [storage] reads only `backend` and the section of the binary's own
-# backend, and drops any other key without an error. A binary does not read
-# the sections of the other backends.
+# section. Every section except the sections of the other backends then
+# refuses to start the server with "unknown field" and the key named; [storage]
+# refuses it with "unknown key". A binary does not read the sections of the
+# other backends.
 
 # Path to the rendered documentation directory (HTML and PDF files) produced
 # by `python3 docs/build-docs.py`. When set, the web console serves the
@@ -203,9 +202,12 @@
 [storage]
 # Each ExtendDB binary contains exactly one storage backend and reads the
 # [storage.<backend>] section with that backend's name. The other
-# [storage.*] sections are ignored, so one file can carry all four. ExtendDB
-# owns the collections, tables and indexes of its catalog and data databases.
-# A change to them, such as an added index, is not supported and can make a
+# [storage.*] sections are ignored, so one file can carry all four. Any key
+# or table under [storage] other than `backend` and the four backend
+# sections, such as [storage.tls] written for [storage.cassandra.tls], is
+# refused with "unknown key" and the key named. ExtendDB owns the
+# collections, tables and indexes of its catalog and data databases. A
+# change to them, such as an added index, is not supported and can make a
 # later migration fail.
 
 # Name of the storage backend this file is written for: "postgres",

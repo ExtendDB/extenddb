@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::attribute_value::AttributeValue;
-use super::item::item_size_bytes;
+use super::item::{Item, item_size_bytes};
 use super::table::StreamViewType;
 
 /// Event type for a stream record.
@@ -18,6 +18,22 @@ pub enum StreamEventName {
     Insert,
     Modify,
     Remove,
+}
+
+impl StreamEventName {
+    /// The event a write records, from the item before and after it. `None`
+    /// when the write records nothing: it deleted no item, or it left the
+    /// item as it was. Numbers arrive normalized, so `1.0` over `1` is equal.
+    #[must_use]
+    pub fn of_write(old_item: Option<&Item>, new_item: Option<&Item>) -> Option<Self> {
+        match (old_item, new_item) {
+            (None, Some(_)) => Some(Self::Insert),
+            (Some(old), Some(new)) if old == new => None,
+            (Some(_), Some(_)) => Some(Self::Modify),
+            (Some(_), None) => Some(Self::Remove),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Shard iterator type for `GetShardIterator`.
@@ -252,8 +268,10 @@ pub struct GetRecordsInput {
     /// an array body still needs both elements.
     #[serde(rename = "ShardIterator")]
     pub shard_iterator: Option<String>,
+    /// Any JSON number: the service reads it as an int32
+    /// ([`crate::types::saturated_int32`]), so `5.5` and `1e2` are served.
     #[serde(rename = "Limit", default)]
-    pub limit: Option<i64>,
+    pub limit: Option<serde_json::Number>,
 }
 
 /// `GetRecords` response.
@@ -329,6 +347,23 @@ mod tests {
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("userIdentity").is_none());
+    }
+
+    #[test]
+    fn a_write_that_leaves_the_item_as_it_was_records_nothing() {
+        let item = |v: &str| {
+            BTreeMap::from([
+                ("pk".to_owned(), AttributeValue::S("a".to_owned())),
+                ("v".to_owned(), AttributeValue::N(v.to_owned())),
+            ])
+        };
+        let (one, two) = (item("1"), item("2"));
+        let of = StreamEventName::of_write;
+        assert_eq!(of(None, Some(&one)), Some(StreamEventName::Insert));
+        assert_eq!(of(Some(&one), Some(&two)), Some(StreamEventName::Modify));
+        assert_eq!(of(Some(&one), None), Some(StreamEventName::Remove));
+        assert_eq!(of(Some(&one), Some(&item("1"))), None);
+        assert_eq!(of(None, None), None);
     }
 
     #[test]

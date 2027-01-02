@@ -371,6 +371,23 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
                 "0015_table_class_updates.cql"
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "Cassandra stores a token with no expiry, so there is no TTL index to change",
+        ),
+        // Breaking: a binary without it records and counts failed logins in
+        // login_attempts, which it empties and this release no longer reads.
+        // Convergent: run again, the creates find their tables, and the
+        // TRUNCATE empties login_attempts again. `init` sends no TRUNCATE:
+        // the table it creates is empty (`CassandraStores::run_file`).
+        MigrationId::LoginAttemptsBySource => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0017_login_attempts_by_source.cql"
+            )],
+        },
     }
 }
 

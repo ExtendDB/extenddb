@@ -180,7 +180,7 @@ pub async fn handle_update_table(
     // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
-    crate::gsi_updates::validate_gsi_updates(&input)?;
+    crate::gsi_updates::validate_gsi_updates_with(&input, enum_faults.null_projections())?;
 
     // A switch to PROVISIONED beside a vector index Create or Delete gets the
     // text the stores give for a table with vector indexes, before the table
@@ -199,9 +199,13 @@ pub async fn handle_update_table(
     // ProjectionType and projection count rules, element by element, after the
     // billing, throughput and index update rules above and before the stream
     // rules below (measured 2026-12-15 and 2026-12-17).
-    extenddb_core::validation::validate_vector_index_updates(
+    // A null or missing ProjectionType of a Create answers after that
+    // element's other rules and before the next element (measured
+    // 2026-12-28).
+    extenddb_core::validation::validate_vector_index_updates_with(
         input.vector_index_updates.as_ref(),
         input.attribute_definitions.as_deref().unwrap_or_default(),
+        enum_faults.null_projections(),
     )?;
 
     validate_stream_specification(&input)?;
@@ -457,7 +461,9 @@ pub async fn handle_update_table(
 /// `DELETING`, the other GSIs unchanged. The entry has only `IndexArn`,
 /// `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and a
 /// `ProvisionedThroughput` with the index's `ReadCapacityUnits` and
-/// `WriteCapacityUnits`, `NumberOfDecreasesToday` 0 and no change times. It
+/// `WriteCapacityUnits` (0 and 0 when the answer's table is
+/// PAY_PER_REQUEST, measured in us-east-1 on 2026-12-28 on a table switched
+/// from PROVISIONED), `NumberOfDecreasesToday` 0 and no change times. It
 /// has no `OnDemandThroughput`, `WarmThroughput` or `Backfilling` member,
 /// also when the index had one (measured in us-east-1 on 2026-12-18).
 /// `DescribeTable` lists the index `DELETING` too until it is gone, less than
@@ -468,11 +474,13 @@ fn list_deleting_indexes(
     before: &[extenddb_core::types::GsiDescription],
     deleted: &[String],
 ) {
+    let on_demand = out.pointer("/TableDescription/BillingModeSummary/BillingMode")
+        == Some(&Value::from("PAY_PER_REQUEST"));
     for (place, gsi) in before.iter().enumerate() {
         if !deleted.contains(&gsi.index_name) {
             continue;
         }
-        let pt = gsi.provisioned_throughput.as_ref();
+        let pt = gsi.provisioned_throughput.as_ref().filter(|_| !on_demand);
         let entry = serde_json::json!({
             "IndexName": gsi.index_name,
             "IndexArn": gsi.index_arn,

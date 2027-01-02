@@ -82,13 +82,15 @@ pub(crate) fn tag_condition_keys(
     }
 }
 
-/// The tag keys and values of a `TagResource` or `UntagResource` request,
-/// checked with the engine's rules. A `Tags` or `TagKeys` member that does not
+/// The tag keys, values, repeated keys and key count of a `TagResource`
+/// request, and the tag keys of an `UntagResource` request, checked with the
+/// engine's rules. A `Tags` or `TagKeys` member that does not
 /// parse is left to the engine, which reports it after authorization.
 ///
 /// # Errors
 ///
-/// `ValidationException` for the first key or value outside the grammar.
+/// `ValidationException` for the first key or value outside the grammar, a
+/// repeated key, or more than 50 keys.
 pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
     refuse_empty_tag_list(operation, input)?;
     validate_tag_contents(operation, input)

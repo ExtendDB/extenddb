@@ -30,7 +30,7 @@ pub use restorable_item::{
 };
 pub use tag::{
     empty_tag_list, null_tag_list, tag_list_is_empty, tag_list_is_null, validate_folded_tag_prefix,
-    validate_tag_keys, validate_tags, validate_tags_member,
+    validate_tag_count, validate_tag_keys, validate_tags, validate_tags_member,
 };
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,
@@ -239,7 +239,22 @@ pub fn validate_create_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_with(input, limits, false)
+    validate_create_table_with(input, limits, false, &[])
+}
+
+/// [`validate_create_table`] for a request whose `null_projections` the
+/// typed read holds with another `ProjectionType` (see
+/// [`validate_create_table_definition`]). ImportTable calls this.
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed check.
+pub fn validate_create_table_with_null_projections(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, false, null_projections)
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
@@ -266,17 +281,18 @@ pub fn validate_recorded_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_with(input, limits, true)
+    validate_create_table_with(input, limits, true, &[])
 }
 
 fn validate_create_table_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     recorded: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
     validate_create_table_constraints(input)?;
-    validate_create_table_definition_with(input, limits, recorded)
+    validate_create_table_definition_with(input, limits, recorded, null_projections)
 }
 
 /// The `CreateTable` checks the service makes before a tag key that reads
@@ -319,15 +335,39 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
 /// and 4 RANGE key schema elements (preview extension). GSIs always allow multi-part
 /// keys regardless of this flag.
 ///
+/// `null_projections` are the indexes whose `ProjectionType` the request
+/// sent as null or left out. The typed read holds another value for them.
+///
 /// # Errors
 ///
 /// `ValidationException` for the first failed check.
 pub fn validate_create_table_definition(
     input: &CreateTableInput,
     limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_definition_with(input, limits, false)
+    validate_create_table_definition_with(input, limits, false, null_projections)
 }
+
+/// An index whose `ProjectionType` a request sent as null or left out, by
+/// its list and its position in the list, from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NullProjectionType {
+    pub list: IndexList,
+    pub position: usize,
+}
+
+/// The index lists of a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexList {
+    Local,
+    Global,
+    Vector,
+}
+
+/// The service's answer to a [`NullProjectionType`].
+pub const UNKNOWN_PROJECTION_TYPE_NULL: &str =
+    "One or more parameter values were invalid: Unknown ProjectionType: null";
 
 /// [`validate_create_table_definition`] for a request, or for a recorded
 /// table, which skips the rules [`validate_recorded_table`] names.
@@ -335,6 +375,7 @@ fn validate_create_table_definition_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     recorded: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     // The keySchema length, then the table's key schema against the
     // definitions and a name defined twice, all before the key schema shape
@@ -381,17 +422,16 @@ fn validate_create_table_definition_with(
     // definition checks, as measured on 2026-12-05 (2 of 2). Main always
     // checked the definitions first; this branch moves the billing check ahead.
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
-    validate_index_lists_not_empty(input, limits, !recorded)?;
-    gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
-    validate_lsi_rule_before_gsis(input, limits, !recorded)?;
-    validate_gsi_key_schemas(input, limits, !recorded)?;
-    validate_lsi_key_schemas(input, limits, !recorded)?;
+    validate_index_lists_not_empty(input, limits, !recorded, null_projections)?;
+    gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded, null_projections)?;
+    validate_lsi_rule_before_gsis(input, limits, !recorded, null_projections)?;
+    validate_gsi_key_schemas(input, limits, !recorded, null_projections)?;
+    validate_lsi_key_schemas(input, limits, !recorded, null_projections)?;
     validate_gsi_provisioned_throughput(input, usize::MAX)?;
-    validate_attribute_definitions(input, recorded)?;
+    validate_attribute_definitions(input, recorded, limits, null_projections)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    validate_unique_index_names(input)?;
-    validate_index_projections(input)?;
+    validate_index_names_and_projections(input, null_projections, None)?;
     // The service answers the faults of the vector indexes, then the budget
     // of projected attributes, then an unused definition (measured
     // 2026-12-17). A recorded table (`validate_recorded_table`) skips the
@@ -459,6 +499,7 @@ fn validate_index_lists_not_empty(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     let member = match empty_index_list(input) {
         Some(member @ "LocalSecondaryIndexes") => {
@@ -466,7 +507,12 @@ fn validate_index_lists_not_empty(
             member
         }
         Some(member) => {
-            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            validate_local_index_faults(
+                input,
+                limits,
+                refuse_repeated_key_attribute,
+                null_projections,
+            )?;
             validate_unique_index_names(input)?;
             member
         }
@@ -502,30 +548,44 @@ mod empty_index_list_tests;
 #[cfg(test)]
 mod hash_and_range_tests;
 #[cfg(test)]
+mod index_projection_order_tests;
+#[cfg(test)]
 mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
 /// indexes in the order the service reports them before a provisioned GSI
 /// with no throughput (`gsi_throughput`): their key schema, their count, a
-/// table without a range key, an undefined key, and their projection. The
-/// service also reports the count, the range key, an undefined key and the
-/// projection before an empty `GlobalSecondaryIndexes` list.
+/// table without a range key, then each LSI in turn, its undefined key and
+/// its projection. The service also reports the count, the range key and
+/// each LSI in turn before an empty `GlobalSecondaryIndexes` list.
 fn validate_local_index_faults(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     validate_table_key_definitions(input)?;
     let recorded = !refuse_repeated_key_attribute;
-    validate_lsi_key_schemas(input, limits, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(
+        input,
+        limits,
+        refuse_repeated_key_attribute,
+        null_projections,
+    )?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
-    for lsi in lsis {
-        validate_index_key_definitions(&lsi.key_schema, &input.attribute_definitions, recorded)?;
-    }
-    lsis.iter()
-        .try_for_each(|lsi| check_projection(&lsi.projection))
+    // The projection of an earlier LSI, its null ProjectionType first,
+    // answers before an undefined key of a later one (measured 2026-12-28
+    // and 2026-12-31 beside an empty `GlobalSecondaryIndexes` list and
+    // beside a GSI with no throughput).
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    key_definitions::validate_earlier_indexes(
+        input,
+        IndexList::Local,
+        null_projections,
+        recorded,
+        lsis.map(|l| (&l.key_schema, &l.projection)),
+    )
 }
 
 /// Most attributes a table may project across all of its indexes: the
@@ -1137,6 +1197,20 @@ pub fn validate_vector_index_updates(
     updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
+    validate_vector_index_updates_with(updates, attribute_definitions, &[])
+}
+
+/// [`validate_vector_index_updates`], where `null_projections` are the
+/// Creates whose `ProjectionType` the request sent as null or left out.
+///
+/// # Errors
+///
+/// As [`validate_vector_index_updates`].
+pub fn validate_vector_index_updates_with(
+    updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+    attribute_definitions: &[AttributeDefinition],
+    null_projections: &[NullProjectionType],
+) -> Result<(), DynamoDbError> {
     let Some(updates) = updates else {
         return Ok(());
     };
@@ -1166,6 +1240,7 @@ pub fn validate_vector_index_updates(
                     &format!("vectorIndexUpdates.{}.member.create", position + 1),
                 )?;
                 validate_vector_index_attribute_definitions(create, attribute_definitions)?;
+                null_fault(null_projections, IndexList::Vector, position)?;
                 // The projection type, then the count, after the attribute
                 // definitions (measured 2026-12-15).
                 if let Some(projection) = &create.projection {
@@ -1257,43 +1332,85 @@ fn check_projection(projection: &crate::types::Projection) -> Result<(), DynamoD
     Ok(())
 }
 
-/// Validate that INCLUDE-projection secondary indexes specify `NonKeyAttributes`.
-///
-/// Real `DynamoDB` rejects a GSI or LSI whose `ProjectionType` is `INCLUDE`
-/// without a non-empty `NonKeyAttributes` list, and conversely rejects a
-/// `KEYS_ONLY` or `ALL` projection that carries `NonKeyAttributes`.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` for any such index.
-fn validate_index_projections(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
-            check_projection(&gsi.projection)?;
-        }
+/// A repeated index name, then the projection, of each LSI, then of each GSI,
+/// then of each vector index (measured 2026-12-25: an LSI's projection fault
+/// answers before a GSI's, and a GSI's repeated name before its own null
+/// `ProjectionType`). A null or missing `ProjectionType` is the first fault
+/// of its projection.
+fn validate_index_names_and_projections(
+    input: &CreateTableInput,
+    null_projections: &[NullProjectionType],
+    before: Option<(IndexList, usize)>,
+) -> Result<(), DynamoDbError> {
+    // The member constraints of the vector indexes come before any null
+    // `ProjectionType` (measured 2026-12-28: `Dimensions` 0 beside an LSI or
+    // GSI with a null `ProjectionType` answers the dimensions clause).
+    if !null_projections.is_empty() {
+        vector_members::validate_vector_index_member_constraints(input)?;
     }
-    if let Some(lsis) = &input.local_secondary_indexes {
-        for lsi in lsis {
-            check_projection(&lsi.projection)?;
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    let gsis = input.global_secondary_indexes.iter().flatten();
+    let vectors = input.vector_indexes.iter().flatten();
+    let indexes = lsis
+        .map(|lsi| {
+            (
+                IndexList::Local,
+                &lsi.index_name,
+                Some(&lsi.projection),
+                None,
+            )
+        })
+        .enumerate()
+        .chain(
+            gsis.map(|gsi| {
+                (
+                    IndexList::Global,
+                    &gsi.index_name,
+                    Some(&gsi.projection),
+                    None,
+                )
+            })
+            .enumerate(),
+        )
+        .chain(
+            vectors
+                .map(|vi| {
+                    (
+                        IndexList::Vector,
+                        &vi.index_name,
+                        vi.projection.as_ref(),
+                        Some(vi),
+                    )
+                })
+                .enumerate(),
+        );
+    let mut names = std::collections::HashSet::new();
+    for (position, (list, name, projection, vector)) in indexes {
+        if before == Some((list, position)) {
+            break;
         }
-    }
-    // Vector indexes were omitted from this function, so a vector index could
-    // declare ProjectionType INCLUDE with no NonKeyAttributes and be accepted,
-    // where the service refuses it with the message `check` already produces.
-    // The rules are not vector-specific, so the fix is to iterate them here
-    // rather than to restate the rules somewhere else.
-    //
-    // `projection` is optional on a vector index specification and its absence is
-    // a separate fault reported by `validate_one_vector_index`, so it is skipped
-    // here rather than being reported twice with different wording.
-    if let Some(vis) = &input.vector_indexes {
-        for vi in vis {
-            if let Some(projection) = &vi.projection {
-                check_projection(projection)?;
+        if !names.insert(name) {
+            return Err(duplicate_index_name(name));
+        }
+        if null_projections.contains(&NullProjectionType { list, position }) {
+            // A vector index answers its own dimensions range first
+            // (measured 2026-12-28 with `Dimensions` 100000).
+            if let Some(vi) = vector {
+                validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
             }
+        }
+        null_fault(null_projections, list, position)?;
+        if let Some(projection) = projection {
+            check_projection(projection)?;
         }
     }
     Ok(())
+}
+
+fn duplicate_index_name(name: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: Duplicate index name: {name}"
+    ))
 }
 
 /// Validate the `StreamSpecification`: a disabled stream must not also specify a
@@ -1460,6 +1577,7 @@ fn validate_lsi_rule_before_gsis(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     let repeats = input
         .local_secondary_indexes
@@ -1467,7 +1585,7 @@ fn validate_lsi_rule_before_gsis(
         .flatten()
         .any(|lsi| validate_hash_and_range_differ(&lsi.key_schema).is_err());
     if refuse_repeated_key_attribute && repeats {
-        validate_lsi_key_schemas(input, limits, true)?;
+        validate_lsi_key_schemas(input, limits, true, null_projections)?;
     }
     Ok(())
 }
@@ -1478,6 +1596,7 @@ fn validate_gsi_key_schemas(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     validate_gsi_key_schema_list(
         input,
@@ -1487,6 +1606,7 @@ fn validate_gsi_key_schemas(
             .as_deref()
             .unwrap_or_default(),
         refuse_repeated_key_attribute,
+        null_projections,
     )
 }
 
@@ -1496,6 +1616,7 @@ fn validate_gsi_key_schema_list(
     limits: &LimitsConfig,
     gsis: &[crate::types::GsiInput],
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     for (position, gsi) in gsis.iter().enumerate() {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
@@ -1506,15 +1627,24 @@ fn validate_gsi_key_schema_list(
         }
         // A HASH and a RANGE on one name answers after the faults of the
         // LSIs, the GSI billing checks, and the key definitions and
-        // projection of each earlier GSI (measured 2026-12-24).
+        // projection of each earlier GSI (measured 2026-12-24), a null
+        // ProjectionType too (measured 2026-12-31).
         if refuse_repeated_key_attribute
             && let Err(refusal) = validate_hash_and_range_differ(&gsi.key_schema)
         {
-            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            validate_local_index_faults(
+                input,
+                limits,
+                refuse_repeated_key_attribute,
+                null_projections,
+            )?;
             key_definitions::validate_unique_lsi_names(input)?;
             validate_gsi_provisioned_throughput(input, position + 1)?;
             key_definitions::validate_earlier_indexes(
                 input,
+                IndexList::Global,
+                null_projections,
+                false,
                 gsis[..position]
                     .iter()
                     .map(|g| (&g.key_schema, &g.projection)),
@@ -1545,6 +1675,7 @@ fn validate_lsi_key_schemas(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
@@ -1557,7 +1688,8 @@ fn validate_lsi_key_schemas(
         }
         // A HASH and a RANGE on one name answers after the LSI count, a
         // table with no range key, and the key definitions and projection of
-        // each earlier LSI (measured 2026-12-24).
+        // each earlier LSI (measured 2026-12-24), a null ProjectionType too
+        // (measured 2026-12-31).
         if refuse_repeated_key_attribute
             && let Err(refusal) = validate_hash_and_range_differ(&lsi.key_schema)
         {
@@ -1566,6 +1698,9 @@ fn validate_lsi_key_schemas(
             validate_lsi_requires_range_key(input)?;
             key_definitions::validate_earlier_indexes(
                 input,
+                IndexList::Local,
+                null_projections,
+                false,
                 lsis[..position]
                     .iter()
                     .map(|l| (&l.key_schema, &l.projection)),
@@ -1637,26 +1772,54 @@ fn validate_index_key_definitions(
 fn validate_attribute_definitions(
     input: &CreateTableInput,
     recorded: bool,
+    limits: &LimitsConfig,
+    null_projections: &[NullProjectionType],
 ) -> Result<(), DynamoDbError> {
     // Every key attribute must have a definition: the table's key schema, then
     // each LSI's, then each GSI's (measured order, see key_definitions.rs). The
     // table's definition count came first, in
     // `validate_create_table_definition_with`.
     validate_table_key_definitions(input)?;
-    let index_schemas = input
-        .local_secondary_indexes
-        .iter()
-        .flatten()
-        .map(|lsi| &lsi.key_schema)
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    let gsis = input.global_secondary_indexes.iter().flatten();
+    let index_schemas = lsis
+        .map(|lsi| (IndexList::Local, &lsi.key_schema))
+        .enumerate()
         .chain(
-            input
-                .global_secondary_indexes
-                .iter()
-                .flatten()
-                .map(|gsi| &gsi.key_schema),
+            gsis.map(|gsi| (IndexList::Global, &gsi.key_schema))
+                .enumerate(),
         );
-    for schema in index_schemas {
-        validate_index_key_definitions(schema, &input.attribute_definitions, recorded)?;
+    for (position, (list, schema)) in index_schemas {
+        let Err(fault) =
+            validate_index_key_definitions(schema, &input.attribute_definitions, recorded)
+        else {
+            continue;
+        };
+        // The service walks each index in turn, its key definitions, then its
+        // name and projection: a null ProjectionType of an earlier index
+        // answers before an undefined key of a later one (measured
+        // 2026-12-28). The LSI count and range key come first.
+        if !null_projections.is_empty() {
+            validate_lsi_count(input, limits)?;
+            validate_lsi_requires_range_key(input)?;
+            validate_index_names_and_projections(input, null_projections, Some((list, position)))?;
+        }
+        return Err(fault);
+    }
+    Ok(())
+}
+
+/// The answer to an index whose `ProjectionType` the request sent as null or
+/// left out.
+fn null_fault(
+    null_projections: &[NullProjectionType],
+    list: IndexList,
+    position: usize,
+) -> Result<(), DynamoDbError> {
+    if null_projections.contains(&NullProjectionType { list, position }) {
+        return Err(DynamoDbError::ValidationException(
+            UNKNOWN_PROJECTION_TYPE_NULL.to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1792,11 +1955,15 @@ fn validate_lsi_count(
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` for invalid input.
+///
+/// `item_size_before_key_sizes` is set for a PartiQL `INSERT`, which answers
+/// the item size ahead of the key sizes.
 pub fn validate_put_item(
     input: &PutItemInput,
     limits: &LimitsConfig,
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
+    item_size_before_key_sizes: bool,
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
 
@@ -1813,17 +1980,24 @@ pub fn validate_put_item(
     // The attribute-name size check is not here: the service reports it
     // ahead of the table lookup, so the handler runs it before this.
     validate_item_keys(&input.item, key_schema, attr_defs)?;
-
-    let size = item_size_bytes(&input.item);
-    if size > limits.max_item_size_bytes {
-        return Err(DynamoDbError::ValidationException(
-            "Item size has exceeded the maximum allowed size".to_owned(),
-        ));
+    // A PartiQL INSERT answers the item size ahead of the key sizes
+    // (measured 2026-12-31: ExecuteStatement and BatchExecuteStatement with a
+    // key of 2049 bytes and an item over the limit answer the item size).
+    if item_size_before_key_sizes {
+        validate_item_size(&input.item, limits.max_item_size_bytes)?;
     }
-
     validate_key_sizes(&input.item, key_schema, limits)?;
 
-    Ok(())
+    // A map or list value over the item size limit comes after the key
+    // checks and ahead of the item's own size (measured 2026-12-25: a key of
+    // 2049 bytes beside an item over the limit answers the key; a value over
+    // the limit beside an item over the limit answers the value).
+    crate::expression::check_expression_value_item_sizes(
+        input.expression_attribute_values.iter().flatten(),
+        limits,
+    )?;
+
+    validate_item_size(&input.item, limits.max_item_size_bytes)
 }
 
 /// Validate a `GetItem` request.
@@ -3760,7 +3934,7 @@ mod tests {
             non_key_attributes: None,
         });
         input.vector_indexes = Some(vec![spec]);
-        let err = validate_index_projections(&input)
+        let err = validate_index_names_and_projections(&input, &[], None)
             .expect_err("INCLUDE without NonKeyAttributes must be refused");
         assert_eq!(
             format!("{err}"),
@@ -3773,7 +3947,7 @@ mod tests {
         let mut spec = vi_spec("vidx");
         spec.projection = None;
         input.vector_indexes = Some(vec![spec]);
-        validate_index_projections(&input)
+        validate_index_names_and_projections(&input, &[], None)
             .expect("an absent projection is validate_one_vector_index's fault to report");
     }
 
