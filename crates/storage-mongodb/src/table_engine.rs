@@ -1541,7 +1541,7 @@ impl MongoEngine {
         let mut desc = self
             .describe_table_impl(account_id, &input.table_name)
             .await?;
-        answer_status(&mut desc, opens_window);
+        answer_status(&mut desc, &input, opens_window);
         Ok(desc)
     }
 

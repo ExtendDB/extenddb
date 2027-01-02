@@ -9,10 +9,13 @@ change, a switch of BillingMode either way, a TableClass change and a stream
 enable answer UPDATING, and a DescribeTable sent right after reports UPDATING
 too; a DeletionProtectionEnabled, an OnDemandThroughput or a WarmThroughput
 change alone answers ACTIVE. The table reports ACTIVE again once the change
-applies. While a capacity change applies the service refuses another capacity
-change with ResourceInUseException, answers a DeletionProtectionEnabled change
-with ACTIVE while its DescribeTable still says UPDATING, and serves
-CreateBackup, UpdateContinuousBackups, UpdateTimeToLive and PutItem.
+applies. A TableClass of STANDARD, sent to a table created with no TableClass,
+answers UPDATING, and a DescribeTable sent right after reports ACTIVE (16 Dec
+2026 and 2 Jan 2027).
+While a capacity change applies the service refuses another capacity change
+with ResourceInUseException, answers a DeletionProtectionEnabled change with
+ACTIVE while its DescribeTable still says UPDATING, and serves CreateBackup,
+UpdateContinuousBackups, UpdateTimeToLive and PutItem.
 
 Runs against ExtendDB (DYNAMODB_ENDPOINT) and against the service. On ExtendDB
 the window lasts control_plane_delay_seconds (0.05 s in the test runs), so a
@@ -57,7 +60,8 @@ def _stream(view_type: str) -> dict:
 
 
 # The table before the request, the UpdateTable members, and the TableStatus
-# the service answered, which its DescribeTable right after reported too.
+# the service answered, which its DescribeTable right after reported too
+# except in the rows of DESCRIBED.
 ROWS = {
     "throughput": (
         PROVISIONED_5,
@@ -67,6 +71,7 @@ ROWS = {
     "on_demand": (PROVISIONED_5, {"BillingMode": "PAY_PER_REQUEST"}, "UPDATING"),
     "provisioned": (ON_DEMAND, PROVISIONED_5, "UPDATING"),
     "table_class": (ON_DEMAND, {"TableClass": "STANDARD_INFREQUENT_ACCESS"}, "UPDATING"),
+    "table_class_in_force": (ON_DEMAND, {"TableClass": "STANDARD"}, "UPDATING"),
     "stream_keys_only": (ON_DEMAND, _stream("KEYS_ONLY"), "UPDATING"),
     "stream_new_image": (ON_DEMAND, _stream("NEW_IMAGE"), "UPDATING"),
     "stream_old_image": (ON_DEMAND, _stream("OLD_IMAGE"), "UPDATING"),
@@ -83,6 +88,8 @@ ROWS = {
         "ACTIVE",
     ),
 }
+# The TableStatus of the DescribeTable right after, where it differed.
+DESCRIBED = {"table_class_in_force": "ACTIVE"}
 
 # Inside a capacity change's window: the requests the service refused with the
 # IOPS sentence, and the ones it served.
@@ -205,12 +212,14 @@ def test_the_response_reports_the_measured_status(run, row, is_extenddb):
     update = run[row]["update"]
     assert update["status"] == 200, update
     desc = update["response"]["TableDescription"]
-    _assert_opened_status(desc["TableStatus"], is_extenddb, update["took"], expected)
+    # A row of DESCRIBED opens no window, so its answer does not depend on how long the call took.
+    took = 0 if row in DESCRIBED else update["took"]
+    _assert_opened_status(desc["TableStatus"], is_extenddb, took, expected)
 
 
 @pytest.mark.parametrize("row", list(ROWS))
-def test_describe_table_right_after_reports_the_same_status(run, row, is_extenddb):
-    expected = ROWS[row][2]
+def test_describe_table_right_after_reports_the_measured_status(run, row, is_extenddb):
+    expected = DESCRIBED.get(row, ROWS[row][2])
     describe = run[row]["describe"]
     assert describe["status"] == 200, describe
     _assert_opened_status(

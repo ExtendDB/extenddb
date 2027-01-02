@@ -113,10 +113,12 @@ pub fn changes_capacity(input: &UpdateTableInput, stored: &StoredCapacity<'_>) -
 /// `WarmThroughput` change alone (measured in us-east-1 on 2026-11-13,
 /// 2026-11-14 and 2026-11-17, the stream disable on 2026-10-24). A member
 /// equal to the stored value opens no window, as before windows existed: the
-/// service refuses units equal to the table's own (#1199), and its answer to
-/// the other two is not measured. Storage keeps the table `ACTIVE` and writes
-/// the window's end to `status_transition_at`; [`reported_status`] reads it
-/// back.
+/// service refuses units equal to the table's own (#1199), reports `ACTIVE`
+/// in a `DescribeTable` sent right after a `TableClass` of `STANDARD` equal
+/// to the class in force ([`answer_status`]), and its answer to a
+/// `BillingMode` equal to the stored one is not measured. Storage keeps the
+/// table `ACTIVE` and writes the window's end to `status_transition_at`;
+/// [`reported_status`] reads it back.
 #[must_use]
 pub fn enters_updating(input: &UpdateTableInput, stored: &StoredCapacity<'_>) -> bool {
     changes_capacity(input, stored)
@@ -179,13 +181,23 @@ pub fn refuse_unless_active(
 }
 
 /// The UpdateTable response's status: `UPDATING` only when the request opened
-/// the window. A request that opens none answers `ACTIVE` inside another
-/// request's window, as the service answers a `DeletionProtectionEnabled`
-/// change there (measured in us-east-1 on 2026-11-14).
-pub fn answer_status(desc: &mut TableDescription, opened_window: bool) {
-    if !opened_window && desc.table_status == TableStatus::Updating {
-        desc.table_status = TableStatus::Active;
+/// the window, or names a `TableClass` of an `ACTIVE` table and opened none.
+/// The service answers `UPDATING` to a `TableClass` of `STANDARD` on a table
+/// created with no `TableClass`, and a `DescribeTable` sent right after
+/// reports `ACTIVE` (measured in us-east-1 on 2026-12-16 and 2027-01-02); its
+/// answer for another class in force is not measured. A request that opens
+/// none answers `ACTIVE` inside another request's window, as the service
+/// answers a `DeletionProtectionEnabled` change there (measured in us-east-1
+/// on 2026-11-14).
+pub fn answer_status(desc: &mut TableDescription, input: &UpdateTableInput, opened_window: bool) {
+    if opened_window {
+        return;
     }
+    desc.table_status = match desc.table_status {
+        TableStatus::Active if input.table_class.is_some() => TableStatus::Updating,
+        TableStatus::Updating => TableStatus::Active,
+        status => status,
+    };
 }
 
 /// The status a description reports for a table stored as `stored` whose
@@ -205,7 +217,10 @@ pub fn reported_status<T: PartialOrd>(
 
 #[cfg(test)]
 mod update_window_tests {
-    use super::{StoredCapacity, changes_capacity, enters_updating};
+    use super::{
+        StoredCapacity, TableDescription, TableStatus, answer_status, changes_capacity,
+        enters_updating,
+    };
     use serde_json::{Value, json};
 
     fn member(name: &str, value: Value) -> Value {
@@ -286,6 +301,32 @@ mod update_window_tests {
                 window,
                 "{members}: STANDARD stored"
             );
+        }
+    }
+
+    /// The request's members, whether it opened the window, the status the
+    /// description read, and the status the response reports.
+    #[test]
+    fn a_table_class_that_opens_no_window_answers_updating() {
+        use TableStatus::{Active, Updating};
+        let class = || member("TableClass", json!("STANDARD"));
+        let protection = || member("DeletionProtectionEnabled", json!(true));
+        for (members, opened, read, answer) in [
+            (class(), false, Active, Updating),
+            (class(), false, Updating, Active),
+            (protection(), false, Active, Active),
+            (protection(), false, Updating, Active),
+            (units(6, 6), true, Updating, Updating),
+        ] {
+            let mut body = members.clone();
+            body["TableName"] = json!("t");
+            let input = serde_json::from_value(body).expect("input");
+            let mut desc = TableDescription {
+                table_status: read,
+                ..Default::default()
+            };
+            answer_status(&mut desc, &input, opened);
+            assert_eq!(desc.table_status, answer, "{members} {opened} {read:?}");
         }
     }
 }

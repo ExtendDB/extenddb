@@ -1333,7 +1333,7 @@ impl PostgresEngine {
         let mut desc = self
             .build_table_description(account_id, &input.table_name)
             .await?;
-        answer_status(&mut desc, opens_window);
+        answer_status(&mut desc, &input, opens_window);
         Ok(desc)
     }
 

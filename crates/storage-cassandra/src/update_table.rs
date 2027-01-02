@@ -574,7 +574,7 @@ impl CassandraEngine {
                     TableStatus::Active
                 };
             }
-            answer_status(&mut desc, opens_window);
+            answer_status(&mut desc, &input, opens_window);
             desc
         })
     }
