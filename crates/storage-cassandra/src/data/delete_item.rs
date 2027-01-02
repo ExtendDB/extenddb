@@ -254,6 +254,7 @@ impl HeldClaim {
     {
         tokio::spawn(async move {
             let written = writes.await;
+            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
             // A batch that timed out can still land, so it waits too.
             times.wait_for_coordinator(pinned_at).await;
             self.release().await;

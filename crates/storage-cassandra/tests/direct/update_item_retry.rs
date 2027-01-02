@@ -816,13 +816,13 @@ mod a_write_that_stalls_past_its_claim_meets_a_delete {
 }
 
 /// A DeleteItem on a TTL table whose caller gives up still releases its
-/// claim (#1632). The caller gives up while the delete waits out its
-/// tombstones, or at the pause right after the delete's claim, before its
-/// batch. The hook leads the UpdateItem that writes the item and the delete
-/// 200 ms, so the delete waits about 200 ms after its batch, and the caller
-/// in the wait gives up after 100 ms. The key must then accept a claim
-/// within 300 ms, and hold the item only when the caller gave up before the
-/// batch.
+/// claim (#1632). The caller gives up at the pause between the delete's
+/// batch and its wait, or at the pause right after the delete's claim,
+/// before its batch. The hook leads the UpdateItem that writes the item and
+/// the delete 200 ms, so the delete then waits about 200 ms with no caller
+/// and releases its claim. The key must accept a claim within 600 ms, and
+/// hold the item only when the caller gave up before the batch. A wait that
+/// runs to its 1 s cap (`AHEAD_WARNING_MICROS`) holds the key past 600 ms.
 async fn a_delete_whose_caller_gives_up_releases_its_claim(
     tag: &str,
     sort_key: bool,
@@ -844,24 +844,21 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(
             .await
             .unwrap_or_else(|e| panic!("{label}: UpdateItem: {e:?}"));
         let delete = engine.delete_item(key_info, &key, false, None, &maps, None);
-        let gave_up = if after_claim {
-            let pause = test_hooks::pause_after_ttl_claim(&key_info.account_id);
-            let gave_up = tokio::select! {
-                _ = delete => false,
-                () = pause.reached() => true,
-            };
-            pause.release();
-            gave_up
+        let pause = if after_claim {
+            test_hooks::pause_after_ttl_claim(&key_info.account_id)
         } else {
-            tokio::time::timeout(std::time::Duration::from_millis(100), delete)
-                .await
-                .is_err()
+            test_hooks::pause_before_ttl_release(&key_info.account_id)
         };
+        let gave_up = tokio::select! {
+            _ = delete => false,
+            () = pause.reached() => true,
+        };
+        pause.release();
         assert!(
             gave_up,
             "{label}: the delete answered before its caller gave up"
         );
-        let stored = claim_within(&isolated, &account, &key, 300, &label).await;
+        let stored = claim_within(&isolated, &account, &key, 600, &label).await;
         assert_eq!(stored.is_some(), after_claim, "{label}: the item is stored");
     }
     test_hooks::clear_update_item_losses(&key_info.account_id);
@@ -869,10 +866,10 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(
 
 mod a_delete_whose_caller_gives_up_releases_its_claim {
     // (tag, the table has a sort key, the caller gives up at the pause after
-    // the claim instead of in the wait)
+    // the claim instead of at the pause before the wait)
     cases!(super::a_delete_whose_caller_gives_up_releases_its_claim {
-        no_sort_key_in_the_wait("uir70", false, false);
-        sort_key_in_the_wait("uir71", true, false);
+        no_sort_key_before_the_wait("uir70", false, false);
+        sort_key_before_the_wait("uir71", true, false);
         no_sort_key_after_the_claim("uir72", false, true);
         sort_key_after_the_claim("uir73", true, true);
     });
