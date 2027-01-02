@@ -34,7 +34,9 @@ use extenddb_core::types::{
     StreamSpecification, StreamViewType, TableKeyInfo,
 };
 use extenddb_storage::util::stream_arn;
-use extenddb_storage::{DataEngine, StreamCapture, StreamEngine, TableEngine, TransactWriteOp};
+use extenddb_storage::{
+    DataEngine, ReadOptions, StreamCapture, StreamEngine, TableEngine, TransactWriteOp,
+};
 use extenddb_storage_postgres::{PostgresConfig, PostgresEngine};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -874,9 +876,16 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
 
 /// Readers of a shard that another transaction numbers wait for it with no
 /// pool connection held. Twice as many readers as the pool has connections
-/// wait on a held shard, and a write must still get a connection at once.
-/// When each waiting reader held a connection, the write waited until the
-/// shard was released.
+/// wait on a held shard, and a request must still get a connection at once.
+/// When each waiting reader waited on the shard's row with a connection
+/// held, the request got no connection until the shard was released. When
+/// each held a connection across its pauses, the request waited until the
+/// readers gave up, and the readers then missed the record.
+///
+/// The request is a GetItem. A write's time would also count its commit,
+/// which waits for the WAL flush, and the writes and database drops of the
+/// other tests on the same server can delay that flush past the bound
+/// (#3257).
 #[tokio::test]
 async fn readers_waiting_for_a_numbering_leave_the_pool_to_writes() {
     let test = "readers_waiting_for_a_numbering_leave_the_pool_to_writes";
@@ -898,29 +907,33 @@ async fn readers_waiting_for_a_numbering_leave_the_pool_to_writes() {
         .await
         .expect("hold the shard");
     let readers = futures::future::join_all((0..2 * POOL).map(|_| s.read(&arn, &shard, None)));
-    let write = async {
+    let pending = item("p", "1", "pending");
+    let request = async {
         // The readers reach the held shard first.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let started = std::time::Instant::now();
-        let put = tokio::time::timeout(
+        let got = tokio::time::timeout(
             Duration::from_secs(5),
-            s.put(&key_info, "q", "1", "unrelated"),
+            s.engine
+                .get_item(&key_info, &pending, ReadOptions::default()),
         )
         .await;
         let took = started.elapsed();
         holder.rollback().await.expect("release the shard");
-        (put.is_ok(), took)
+        (got, took)
     };
-    let (reads, (put_done, took)) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(readers, write)
+    let (reads, (got, took)) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(readers, request)
     })
     .await
-    .expect("the readers and the write finished");
+    .expect("the readers and the request finished");
     assert!(
-        put_done && took < Duration::from_secs(1),
-        "the write took {took:?} while {} readers waited on the held shard",
+        got.is_ok() && took < Duration::from_secs(1),
+        "the GetItem took {took:?} while {} readers waited on the held shard",
         2 * POOL
     );
+    let got = got.expect("checked above").expect("read the item");
+    assert_eq!(got, Some(pending));
     for (records, _) in &reads {
         assert_eq!(values(records), ["pending"], "each reader gets the record");
     }
