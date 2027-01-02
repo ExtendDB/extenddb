@@ -21,6 +21,9 @@ pub(crate) struct Statement {
     /// A `CREATE`, `ALTER` or `DROP`: the runner waits for every live node
     /// to agree on the schema after it.
     pub(crate) ddl: bool,
+    /// A `TRUNCATE`, which Cassandra runs only while every node of the
+    /// cluster is up.
+    pub(crate) truncate: bool,
 }
 
 /// The statements of body `file` with comments removed, split on the
@@ -168,7 +171,7 @@ fn qualify(keyspace: &str, file: &str, statement: &str) -> Result<Statement, Mig
              unquoted table without a keyspace."
         ))
     };
-    let (at, ddl) = table_offset(statement).ok_or_else(refuse)?;
+    let (at, ddl, truncate) = table_offset(statement).ok_or_else(refuse)?;
     let table: String = statement[at..]
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -184,12 +187,13 @@ fn qualify(keyspace: &str, file: &str, statement: &str) -> Result<Statement, Mig
     Ok(Statement {
         text: format!("{}{keyspace}.{}", &statement[..at], &statement[at..]),
         ddl,
+        truncate,
     })
 }
 
-/// The byte offset of the table name in `statement`, and whether the
-/// statement changes the schema.
-fn table_offset(statement: &str) -> Option<(usize, bool)> {
+/// The byte offset of the table name in `statement`, whether the statement
+/// changes the schema, and whether it is a `TRUNCATE`.
+fn table_offset(statement: &str) -> Option<(usize, bool, bool)> {
     let words: Vec<(usize, &str)> = words(statement).collect();
     let is = |i: usize, keyword: &str| {
         words
@@ -202,7 +206,7 @@ fn table_offset(statement: &str) -> Option<(usize, bool)> {
         if i == 5 && !(is(3, "NOT") && is(4, "EXISTS")) {
             return None;
         }
-        return at(i).map(|o| (o, true));
+        return at(i).map(|o| (o, true, false));
     }
     if is(0, "CREATE") && is(1, "INDEX") {
         let i = if is(2, "IF") {
@@ -218,7 +222,7 @@ fn table_offset(statement: &str) -> Option<(usize, bool)> {
         if !is(on, "ON") {
             return None;
         }
-        return at(on + 1).map(|o| (o, true));
+        return at(on + 1).map(|o| (o, true, false));
     }
     if is(0, "ALTER") && is(1, "TABLE") {
         // `IF EXISTS` comes before the table. `IF NOT EXISTS` is not a form
@@ -231,7 +235,7 @@ fn table_offset(statement: &str) -> Option<(usize, bool)> {
         } else {
             2
         };
-        return at(i).map(|o| (o, true));
+        return at(i).map(|o| (o, true, false));
     }
     if is(0, "DROP") && is(1, "TABLE") {
         // Only `DROP TABLE IF EXISTS`: a body runs again on a store that
@@ -239,15 +243,15 @@ fn table_offset(statement: &str) -> Option<(usize, bool)> {
         if !(is(2, "IF") && is(3, "EXISTS")) {
             return None;
         }
-        return at(4).map(|o| (o, true));
+        return at(4).map(|o| (o, true, false));
     }
     if is(0, "TRUNCATE") {
         // `TABLE` is optional. A TRUNCATE removes rows and changes no schema.
         let i = if is(1, "TABLE") { 2 } else { 1 };
-        return at(i).map(|o| (o, false));
+        return at(i).map(|o| (o, false, true));
     }
     if (is(0, "INSERT") && is(1, "INTO")) || (is(0, "DELETE") && is(1, "FROM")) {
-        return at(2).map(|o| (o, false));
+        return at(2).map(|o| (o, false, false));
     }
     None
 }
@@ -350,14 +354,18 @@ mod tests {
         ];
         for (input, want, ddl) in cases {
             assert_eq!(
-                one(input),
-                Ok(Statement {
-                    text: want.to_owned(),
-                    ddl
-                }),
+                one(input).map(|s| (s.text, s.ddl)),
+                Ok((want.to_owned(), ddl)),
                 "{input}"
             );
         }
+        // Only the TRUNCATE forms are marked, so `init` leaves them out.
+        let marked: Vec<&str> = cases
+            .iter()
+            .filter(|(input, ..)| one(input).is_ok_and(|s| s.truncate))
+            .map(|(input, ..)| *input)
+            .collect();
+        assert_eq!(marked, ["TRUNCATE login_attempts", "truncate table t"]);
     }
 
     #[test]

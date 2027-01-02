@@ -377,7 +377,8 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
         // Breaking: a binary without it records and counts failed logins in
         // login_attempts, which it empties and this release no longer reads.
         // Convergent: run again, the creates find their tables, and the
-        // TRUNCATE empties login_attempts again.
+        // TRUNCATE empties login_attempts again. `init` sends no TRUNCATE:
+        // the table it creates is empty (`CassandraStores::run_file`).
         MigrationId::LoginAttemptsBySource => Migration::Applies {
             kind: Kind::Breaking,
             convergent: true,

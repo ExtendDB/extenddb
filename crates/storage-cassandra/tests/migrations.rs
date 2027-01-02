@@ -1157,6 +1157,85 @@ async fn the_application_role_applies_migration_17_to_a_catalog_the_admin_role_m
     );
 }
 
+/// Whether the node that answers has run a TRUNCATE of `keyspace.table`.
+/// Each node records the TRUNCATEs it runs in `system.local`'s
+/// `truncated_at`, keyed by the table's id.
+async fn truncated(session: &CassandraSession, keyspace: &str, table: &str) -> bool {
+    use cdrs_tokio::types::IntoRustByName;
+    use cdrs_tokio::types::blob::Blob;
+
+    let id: uuid::Uuid = session
+        .query(format!(
+            "SELECT id FROM system_schema.tables WHERE keyspace_name = '{keyspace}' AND \
+             table_name = '{table}'"
+        ))
+        .await
+        .expect("read system_schema.tables")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| rows.first()?.get_r_by_name("id").ok())
+        .expect("the table's id");
+    session
+        .query(format!("SELECT truncated_at[{id}] AS at FROM system.local"))
+        .await
+        .expect("read system.local")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .and_then(|rows| IntoRustByName::<Blob>::get_by_name(rows.first()?, "at").ok())
+        .flatten()
+        .is_some()
+}
+
+/// `init` applies migration 17 without its TRUNCATE, which Cassandra runs
+/// only while every node of the cluster is up: the `login_attempts` that
+/// migration 1 creates in the same run is empty. A `--reconverge` of that
+/// catalog sends the TRUNCATE.
+#[tokio::test]
+async fn init_sends_no_truncate_and_a_reconverge_does() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+    use extenddb_storage::migrations::run_with_status;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("inittrunc");
+    let catalog = format!("{prefix}_catalog");
+    let migrations = CassandraCatalogMigrations;
+    let init = bootstrapper(&prefix).await;
+    let target = init.init_target();
+    init.create_catalog_db()
+        .await
+        .expect("the catalog keyspace");
+    let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
+    let status = migrations
+        .status_under_lock(&lock, &target)
+        .await
+        .expect("status");
+    let created = run_with_status(&migrations, &status, &lock, "test", RunKind::Create).await;
+    migrations.release(lock).await;
+    let after_init = truncated(&session, &catalog, "login_attempts").await;
+    let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
+    let reconverged = run_locked(&migrations, &target, &lock, "test", RunKind::Reconverge).await;
+    migrations.release(lock).await;
+    let after_reconverge = truncated(&session, &catalog, "login_attempts").await;
+
+    let report = created.expect("init's run");
+    assert!(
+        report
+            .applied
+            .iter()
+            .any(|step| step.id == MigrationId::LoginAttemptsBySource.number()),
+        "{:?}",
+        report.applied
+    );
+    assert!(!after_init, "init truncated login_attempts");
+    reconverged.expect("the reconverge");
+    assert!(after_reconverge, "the reconverge truncated login_attempts");
+}
+
 /// `init`'s bootstrapper for the deployment of `prefix`, connected as the
 /// test node's superuser, which is also the application role here, so the
 /// grants `init` sends name a role that exists.
