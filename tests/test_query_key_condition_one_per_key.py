@@ -11,8 +11,8 @@ are:
     must only contain one condition per key
 
 Every row below is a request and the answer the service gave it in us-east-1,
-on the date in its class's docstring. The 2026-10-24 and 2026-10-31 rows ran on
-a table with pk (S) HASH and sk (S) RANGE, and the 2026-11-11 rows from 09:43Z
+on the date in its class's docstring. The 2026-10-24, 2026-10-31 and 2027-01-02
+rows ran on a table with pk (S) HASH and sk (S) RANGE, and the 2026-11-11 rows from 09:43Z
 to 12:44Z on such a table with a KEYS_ONLY global secondary index on g (S). The
 2026-11-10 rows and J2 ran on a table keyed on pk (S) alone. Where the
 service's text differs from extenddb's by wording alone (syntax errors), the
@@ -37,6 +37,10 @@ NESTED = (
     "KeyConditionExpressions cannot have conditions on nested attributes"
 )
 REDUNDANT_PARENS = "Invalid KeyConditionExpression: The expression has redundant parentheses;"
+THREE_CONDITIONS = (
+    "The number of query conditions (3) exceeds the number of key attributes defined in the "
+    "schema (2)"
+)
 BEGINS_WITH_N = (
     "Invalid KeyConditionExpression: Incorrect operand type for operator or "
     "function; operator or function: begins_with, operand type: N"
@@ -181,8 +185,8 @@ def hash_table(dynamodb_client):
 
 class TestOneConditionPerKey:
     """The duplicate shapes of 2026-10-24 except the reserved word row, J1 and
-    J2 (2026-11-11), the shapes that keep their own error, and the distinct
-    conditions that are served."""
+    J2 (2026-11-11), the parenthesized groups (2027-01-02), the shapes that
+    keep their own error, and the distinct conditions that are served."""
 
     ROWS = [
         ("pk = :a AND pk = :b", _q("pk = :a AND pk = :b", "a b"), ONE_PER_KEY),
@@ -223,6 +227,23 @@ class TestOneConditionPerKey:
         ("#s and sk", _q("pk = :a AND #s = :b AND sk = :c", "a b c", {"#s": "sk"}), ONE_PER_KEY),
         ("J1 non-key attribute twice", _q("pk = :a AND zz = :b AND zz = :c", "a b c"), ONE_PER_KEY),
         ("J2 hash-only table", _q("pk = :a AND pk = :b", "a b", TableName=HASH), ONE_PER_KEY),
+        # The clauses of a parenthesized group, and of a group inside one.
+        ("group after pk", _q("pk = :a AND (sk = :b AND sk = :c)", "a b c"), ONE_PER_KEY),
+        ("group first", _q("(sk = :b AND sk = :c) AND pk = :a", "a b c"), ONE_PER_KEY),
+        ("group in a group", _q("pk = :a AND (sk = :b AND (sk = :c))", "a b c"), ONE_PER_KEY),
+        ("pk and sk group, sk", _q("(pk = :a AND sk = :b) AND sk = :c", "a b c"), ONE_PER_KEY),
+        ("pk, pk and sk group", _q("pk = :a AND (pk = :b AND sk = :c)", "a b c"), ONE_PER_KEY),
+        (
+            "BETWEEN and = in a group",
+            _q("pk = :a AND (sk BETWEEN :b AND :c AND sk = :b)", "a b c"),
+            ONE_PER_KEY,
+        ),
+        (
+            "begins_with and = in a group",
+            _q("pk = :a AND (begins_with(sk, :b) AND sk = :c)", "a b c"),
+            ONE_PER_KEY,
+        ),
+        ("sk and zz group", _q("pk = :a AND (sk = :b AND zz = :c)", "a b c"), THREE_CONDITIONS),
         ("nested path first", _q("pk = :a AND pk.foo = :b", "a b"), NESTED),
         ("redundant parentheses first", _q("((pk = :a)) AND (pk = :b)", "a b"), REDUNDANT_PARENS),
         ("undefined #u first", _q("#u = :a AND #u = :b", "a b"), _undefined("#u")),

@@ -10,7 +10,8 @@
 //! - Partition key: `pk = :val` (equality only, required)
 //! - Sort key (optional): `sk op :val`, `:val op sk`, `sk BETWEEN :lo AND :hi`,
 //!   `begins_with(sk, :prefix)`
-//! - Only AND is allowed to combine PK and SK conditions
+//! - Only AND is allowed to combine PK and SK conditions, inside parentheses
+//!   or outside them
 //! - No OR, NOT, nested conditions, or other functions
 
 use super::ast::{CompareOp, Expr, PathElement};
@@ -402,9 +403,7 @@ fn parse_clauses(
     };
 
     let mut pos = 0;
-    let mut clauses = Vec::new();
-
-    clauses.push(parse_key_clause(tokens, &src, &mut pos)?);
+    let mut clauses = parse_key_clause(tokens, &src, &mut pos)?;
 
     while pos < tokens.len() {
         match tokens[pos] {
@@ -418,7 +417,7 @@ fn parse_clauses(
             }
         }
         pos += 1;
-        clauses.push(parse_key_clause(tokens, &src, &mut pos)?);
+        clauses.extend(parse_key_clause(tokens, &src, &mut pos)?);
     }
 
     if pos < tokens.len() {
@@ -648,11 +647,17 @@ fn raw_to_sk(clause: RawClause) -> SortKeyCondition {
     }
 }
 
+/// One clause, or a parenthesized group of clauses joined by `AND`, which can
+/// hold groups of its own. The service reads the clauses of a group as it
+/// reads clauses outside one (measured 2027-01-02: `pk = :p AND (sk = :s AND
+/// sk = :t)` and `pk = :p AND (sk = :s AND (sk = :t))` answer the
+/// one-condition-per-key message, and `pk = :p AND (sk = :s AND zz = :t)` the
+/// count of three conditions on a key schema of two attributes).
 fn parse_key_clause(
     tokens: &[Token],
     src: &Source<'_>,
     pos: &mut usize,
-) -> Result<Clause, DynamoDbError> {
+) -> Result<Vec<Clause>, DynamoDbError> {
     if *pos >= tokens.len() {
         if tokens.is_empty() {
             return Err(validation_err(
@@ -663,20 +668,28 @@ fn parse_key_clause(
         return Err(src.syntax_error(*pos));
     }
 
-    // Allow one level of parentheses around a single clause
-    if tokens[*pos] == Token::LParen {
-        *pos += 1;
-        let clause = parse_key_clause_inner(tokens, src, pos)?;
-        if *pos < tokens.len() && tokens[*pos] == Token::RParen {
+    let mut clauses = Vec::new();
+    let mut depth = 0_usize;
+    loop {
+        while tokens.get(*pos) == Some(&Token::LParen) {
             *pos += 1;
-            return Ok(clause);
+            depth += 1;
         }
-        return Err(validation_err(
-            "Invalid KeyConditionExpression: expected ')'",
-        ));
+        clauses.push(parse_key_clause_inner(tokens, src, pos)?);
+        while depth > 0 && tokens.get(*pos) == Some(&Token::RParen) {
+            *pos += 1;
+            depth -= 1;
+        }
+        if depth == 0 {
+            return Ok(clauses);
+        }
+        if tokens.get(*pos) != Some(&Token::And) {
+            return Err(validation_err(
+                "Invalid KeyConditionExpression: expected ')'",
+            ));
+        }
+        *pos += 1;
     }
-
-    parse_key_clause_inner(tokens, src, pos)
 }
 
 fn parse_key_clause_inner(

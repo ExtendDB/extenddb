@@ -439,7 +439,8 @@ fn assert_refused<T: std::fmt::Debug>(result: Result<T, DynamoDbError>, want: &s
 /// sort key, written with plain names or through `#name` references and
 /// whatever the operators, answers the one-condition-per-key message; a
 /// nested path and redundant parentheses keep their own (measured
-/// 2026-10-24, us-east-1). The multi-attribute shapes are not measured.
+/// 2026-10-24, us-east-1, and 2027-01-02 for the parenthesized groups).
+/// The multi-attribute shapes are not measured.
 #[test]
 fn duplicate_condition_on_one_key_attribute_rejected() {
     const REDUNDANT_PARENS: &str =
@@ -472,6 +473,14 @@ fn duplicate_condition_on_one_key_attribute_rejected() {
         ),
         ("pk = :a AND pk = :b AND sk = :b AND sk = :c", &[], dup),
         ("sk = :b AND sk = :c", &[], dup),
+        // The clauses of a parenthesized group, and of a group inside one.
+        ("pk = :a AND (sk = :b AND sk = :c)", &[], dup),
+        ("(sk = :b AND sk = :c) AND pk = :a", &[], dup),
+        ("pk = :a AND (sk = :b AND (sk = :c))", &[], dup),
+        ("(pk = :a AND sk = :b) AND sk = :c", &[], dup),
+        ("pk = :a AND (pk = :b AND sk = :c)", &[], dup),
+        ("pk = :a AND (sk BETWEEN :b AND :c AND sk = :b)", &[], dup),
+        ("pk = :a AND (begins_with(sk, :b) AND sk = :c)", &[], dup),
         // `#p` and `pk` name one attribute once `#p` is resolved, on a
         // single-attribute key schema and a multi-attribute one alike.
         ("#p = :a AND pk = :b", &[("p", "pk")], dup),
