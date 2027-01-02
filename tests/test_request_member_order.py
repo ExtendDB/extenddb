@@ -37,20 +37,9 @@ from typing import Any
 import boto3
 import pytest
 
-from conftest import _is_real_dynamodb, scoped_table
+from conftest import scoped_table
 from raw_signed_request import answer, signed_post
 from test_partiql_numbers import NESTED, UNCONVERTIBLE, deep
-
-ON_EXTENDDB = not _is_real_dynamodb()
-
-
-def _differs(reason: str):
-    """ExtendDB answers the row otherwise, in every build."""
-    return pytest.mark.xfail(ON_EXTENDDB, reason=reason, raises=AssertionError, strict=True)
-
-
-# 778: a Limit fault after an ExpressionAttributeValues fault answers the value fault.
-LIMIT_AFTER_VALUE = _differs("#778: the value fault written first is answered")
 
 SERDE = "Start of structure or map found where not expected: "
 
@@ -97,7 +86,6 @@ NESTING = (400, "ValidationException", NESTED)
 
 # serde_json's description of each faulty member, or ExtendDB's own, as
 # ExtendDB reports it.
-LIMIT = 'invalid type: string "0", expected i64'
 CONSISTENT_READ = 'invalid type: string "x", expected a boolean'
 NUMBER_FOR_STRING = "invalid type: integer `{}`, expected a string"
 STRING_FOR_MAP = 'invalid type: string "x", expected a map'
@@ -195,7 +183,7 @@ ROWS = [
         "Query",
         lambda t: _query(t, EAV_P, {"Limit": "0"}, {"ConsistentRead": "x"}),
         STRING_TO_INTEGER,
-        LIMIT,
+        None,
         id="query_limit_then_consistent_read",
     ),
     pytest.param(
@@ -216,7 +204,7 @@ ROWS = [
         "Query",
         lambda t: _query(t, EAV_P, {"Limit": "0"}, {"Select": 7}),
         STRING_TO_INTEGER,
-        LIMIT,
+        None,
         id="query_limit_then_select",
     ),
     pytest.param(
@@ -280,7 +268,7 @@ ROWS = [
         "Query",
         lambda t: _query(t, {"Limit": "0"}, EAV_EMPTY),
         STRING_TO_INTEGER,
-        LIMIT,
+        None,
         id="query_string_limit_then_empty_value",
     ),
     pytest.param(
@@ -289,7 +277,6 @@ ROWS = [
         STRING_TO_INTEGER,
         None,
         id="query_empty_value_then_string_limit",
-        marks=LIMIT_AFTER_VALUE,
     ),
     # Two validation faults in two members: one answer in both orders. The
     # service reads a Limit of 0.0 as 0.

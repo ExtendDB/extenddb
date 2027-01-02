@@ -327,3 +327,60 @@ fn only_a_decimal_query_or_scan_member_is_rewritten() {
     });
     assert_eq!(value, json!({"Limit": 5, "TotalSegments": 3}));
 }
+
+/// The service reports the member of another JSON type written first (rows
+/// of `tests/test_request_member_order.py`, measured on `Query`). The handlers
+/// read `Limit` ahead of the typed read, so a member written ahead of a
+/// `Limit` of another JSON type is reported first, with the deserializer's
+/// text, and a `Limit` written first gets the text of `read`.
+#[cfg(feature = "partiql")]
+#[tokio::test]
+async fn the_handlers_report_the_member_of_another_json_type_written_first() {
+    let ctx = crate::partiql::test_context::context(None).await;
+    let string = "STRING_VALUE cannot be converted to Integer";
+    let boolean = "invalid type: string \"x\", expected a boolean";
+    let key = json!({"KeyConditionExpression": "pk = :p",
+                     "ExpressionAttributeValues": {":p": {"S": "p0"}}});
+    let rows = [
+        (
+            "Query",
+            json!({"ConsistentRead": "x", "Limit": "0"}),
+            boolean,
+        ),
+        (
+            "Query",
+            json!({"Limit": "0", "ConsistentRead": "x"}),
+            string,
+        ),
+        (
+            "Scan",
+            json!({"ConsistentRead": "x", "Limit": "0"}),
+            boolean,
+        ),
+        ("Scan", json!({"Limit": "0", "ConsistentRead": "x"}), string),
+    ];
+    for (operation, members, expected) in rows {
+        let mut body = json!({"TableName": "t"});
+        let extra = if operation == "Query" {
+            key.as_object()
+        } else {
+            None
+        };
+        for (name, value) in extra
+            .into_iter()
+            .flatten()
+            .chain(members.as_object().into_iter().flatten())
+        {
+            body[name] = value.clone();
+        }
+        let result = if operation == "Query" {
+            crate::query::handle_query(body.clone(), &ctx).await
+        } else {
+            crate::scan::handle_scan(body.clone(), &ctx).await
+        };
+        let Err(DynamoDbError::SerializationException(msg)) = result else {
+            panic!("{operation} {body}: expected a SerializationException");
+        };
+        assert!(msg.contains(expected), "{operation} {body}: {msg}");
+    }
+}

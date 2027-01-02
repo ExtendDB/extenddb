@@ -52,7 +52,18 @@ pub async fn handle_scan(
     // service reads them, from any JSON number the body parser reads; see
     // `int32_member`.
     crate::scan_request::validate_scan_request_body(&body)?;
-    crate::int32_member::saturate(&mut body, &crate::int32_member::SCAN_RANGES)?;
+    // A range member of another JSON type is reported there, unless a member
+    // written ahead of it has a shape fault.
+    if let Err(fault) = crate::int32_member::saturate(&mut body, &crate::int32_member::SCAN_RANGES)
+    {
+        return Err(crate::query_key_values::shape_fault_first::<ScanInput>(
+            &crate::query_key_values::readable_for_shape_check(
+                &body,
+                crate::query_key_values::SCAN_CONDITIONS,
+            ),
+            fault,
+        ));
+    }
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 

@@ -46,8 +46,18 @@ pub(super) fn check_request(
 ) -> Result<CheckedRequest, DynamoDbError> {
     crate::query_key_values::validate_query_request_body(&body)?;
     // Limit is then read as the service reads it, from any JSON number the
-    // body parser reads; see `int32_member`.
-    crate::int32_member::saturate(&mut body, &crate::int32_member::QUERY_RANGES)?;
+    // body parser reads; see `int32_member`. A Limit of another JSON type is
+    // reported there, unless a member written ahead of it has a shape fault.
+    if let Err(fault) = crate::int32_member::saturate(&mut body, &crate::int32_member::QUERY_RANGES)
+    {
+        return Err(crate::query_key_values::shape_fault_first::<QueryInput>(
+            &crate::query_key_values::readable_for_shape_check(
+                &body,
+                crate::query_key_values::QUERY_CONDITIONS,
+            ),
+            fault,
+        ));
+    }
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
