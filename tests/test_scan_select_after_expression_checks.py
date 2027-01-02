@@ -13,6 +13,7 @@ fault first. The ``Select`` combination checks come
 after the unused name and value checks. Every expected text was measured on
 Amazon DynamoDB on 2026-12-29 and 2026-12-30 (us-east-1, a table that does
 not exist, each request sent twice with the same answer both times).
+The one exception pins the ExtendDB answer and skips on DynamoDB (#3107).
 
 The service answers these faults ahead of the IAM decision: a table ARN in
 another account gets the same answers. The denied caller of the last test is
@@ -127,10 +128,6 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
                   "ExpressionAttributeValues": {":v": {"S": "x", "N": "1"}}}, id="unreadable-value"),
     pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}},
                  id="two-types-start-key"),
-    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": [1]}}},
-                 id="number-set-json-number-start-key"),
-    pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"SS": [1]}}},
-                 id="string-set-json-number-start-key"),
     pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"S": "x", "N": "1"}]}}},
                  id="nested-two-types-start-key"),
     pytest.param({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": None}}},
@@ -139,6 +136,22 @@ def test_scan_filter_operator_enum_ahead_of_select(dynamodb_client_no_validation
 def test_select_enum_is_reported(dynamodb_client_no_validation, extra):
     assert _scan_error(
         dynamodb_client_no_validation, TableName=TABLE, Select="bad", **extra,
+    ) == ("ValidationException", SELECT_ENUM)
+
+
+@pytest.mark.parametrize("member", ["NS", "SS"])
+def test_select_enum_is_reported_for_a_json_number_set_member(
+    dynamodb_client_no_validation, endpoint_url, member,
+):
+    """ExtendDB only: DynamoDB answers SerializationException here (#3107).
+
+    This pins the current ExtendDB answer, which the last release also gave.
+    """
+    if endpoint_url is None:
+        pytest.skip("pins the ExtendDB answer; DynamoDB answers SerializationException (#3107)")
+    assert _scan_error(
+        dynamodb_client_no_validation, TableName=TABLE, Select="bad",
+        FilterExpression="a = :undef", ExclusiveStartKey={"pk": {member: [1]}},
     ) == ("ValidationException", SELECT_ENUM)
 
 

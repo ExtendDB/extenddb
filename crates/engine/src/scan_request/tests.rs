@@ -677,7 +677,7 @@ fn unicode_decimal_digits_pass_the_number_check() {
 }
 
 /// Measured 2026-12-29 and 2026-12-30 (us-east-1, each request twice), except
-/// the last row: beside an invalid
+/// the rows after the comment at the end: beside an invalid
 /// `Select`, a fault of the expression members answers first, and a body
 /// whose expression members pass, or that does not deserialize without its
 /// `Select`, answers the `Select` enum.
@@ -728,10 +728,6 @@ fn an_invalid_select_answers_after_the_expression_checks() {
         json!({"ProjectionExpression": "a", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
         json!({"ScanFilter": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}, "ConditionalOperator": "XOR"}),
         json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": "x", "N": "1"}}}),
-        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"NS": [1]}}}),
-        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"SS": [1]}}}),
-        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"NS": [1]}]}}}),
-        json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"M": {"k": {"SS": [1]}}}}}),
         json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"L": [{"S": "x", "N": "1"}]}}}),
         json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"S": null}}}),
         json!({"FilterExpression": "a = :undef", "ExclusiveStartKey": {"pk": {"Z": "x"}}}),
@@ -742,9 +738,21 @@ fn an_invalid_select_answers_after_the_expression_checks() {
             .extend(member.as_object().unwrap().clone());
         assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
     }
-    // Not a measured answer: the service answers the `AttributesToGet` length
-    // text here (#3046). This row pins the current answer.
+    // Not measured answers: the service answers the `AttributesToGet` length
+    // text here (#3046), and `SerializationException: NUMBER_VALUE cannot be
+    // converted to String` for a JSON number in a set of a start key (#3107).
+    // These rows pin the current answer.
     let body = json!({"TableName": "t", "Select": "NOPE", "FilterExpression": "a = :v",
         "ExpressionAttributeValues": {":v": {"S": "x"}}, "AttributesToGet": []});
     assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
+    for key in [
+        json!({"pk": {"NS": [1]}}),
+        json!({"pk": {"SS": [1]}}),
+        json!({"pk": {"L": [{"NS": [1]}]}}),
+        json!({"pk": {"M": {"k": {"SS": [1]}}}}),
+    ] {
+        let body = json!({"TableName": "t", "Select": "NOPE",
+            "FilterExpression": "a = :undef", "ExclusiveStartKey": key});
+        assert_eq!(check(&body).as_deref(), Some(SELECT_ENUM), "{body}");
+    }
 }
