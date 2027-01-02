@@ -6,11 +6,12 @@
 //!
 //! With `control_plane_delay_seconds` at 3600:
 //!
-//! - A `ProvisionedThroughput` equal to the stored units, a `TableClass` of
-//!   `STANDARD` on a `STANDARD` table and a `BillingMode` of
-//!   `PAY_PER_REQUEST` on an on-demand table each answer `ACTIVE` and open no
-//!   window, as before windows existed. A switch of that on-demand table to
-//!   `PROVISIONED` is then accepted.
+//! - A `ProvisionedThroughput` equal to the stored units and a `BillingMode`
+//!   of `PAY_PER_REQUEST` on an on-demand table each answer `ACTIVE` and open
+//!   no window, as before windows existed. A `TableClass` of `STANDARD` on
+//!   that table, created with no class, answers `UPDATING` and opens no
+//!   window. A switch of that on-demand table to `PROVISIONED` is then
+//!   accepted.
 //! - Of [`CONCURRENT`] capacity changes sent at the same moment, one applies
 //!   and answers `UPDATING`. Each other one gets the service's
 //!   `ResourceInUseException` text, as
@@ -93,22 +94,27 @@ pub async fn run(
     .await;
     set_delay("3600").await;
 
-    for (table, members) in [
+    for (table, members, answer) in [
         (
             &provisioned,
             json!({"ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+            TableStatus::Active,
         ),
-        (&provisioned, json!({"TableClass": "STANDARD"})),
-        (&on_demand, json!({"BillingMode": "PAY_PER_REQUEST"})),
+        (
+            &on_demand,
+            json!({"TableClass": "STANDARD"}),
+            TableStatus::Updating,
+        ),
+        (
+            &on_demand,
+            json!({"BillingMode": "PAY_PER_REQUEST"}),
+            TableStatus::Active,
+        ),
     ] {
         let desc = update(engine, account_id, table, &members)
             .await
             .unwrap_or_else(|e| panic!("{members}: {e:?}"));
-        assert_eq!(
-            desc.table_status,
-            TableStatus::Active,
-            "{members}: the response"
-        );
+        assert_eq!(desc.table_status, answer, "{members}: the response");
         assert_eq!(
             status(engine, account_id, table).await,
             TableStatus::Active,
