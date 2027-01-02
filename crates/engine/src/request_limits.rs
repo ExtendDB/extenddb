@@ -22,9 +22,10 @@
 //! on the raw body ([`raw_checks`]) and [`check_transact_count`], so they
 //! apply the checks in one order and return the same text. So a
 //! `BatchGetItem` table value with no `Keys` is refused before authorization
-//! too, and the service names it in the same refusal as the count faults of
-//! the request, and does not count the keys of all tables then (measured
-//! 2026-12-07).
+//! too, because the service names it in the same refusal as the count faults
+//! of the request and does not count the keys of all tables then (measured
+//! 2026-12-07). The service's answer to a principal with no policy is not
+//! measured.
 //!
 //! The total count of a batch comes after every check of the body and ahead
 //! of every check that reads a table: the service answers a type or enum
