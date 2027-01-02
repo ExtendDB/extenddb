@@ -34,8 +34,8 @@ pub struct ParsedAuthorization {
 
 /// Parse a `SigV4` `Authorization` header value.
 ///
-/// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
-/// header. With `by_position`, a value that starts with `AWS4-` and a key ID
+/// `has_date` says whether `request_date` in `verify.rs` finds a date in the
+/// request. With `by_position`, a value that starts with `AWS4-` and a key ID
 /// that [`names_key_for_position`] finds, the first part is read as `Credential`, the second as
 /// `SignedHeaders` and the rest of the value, commas included, as
 /// `Signature`, as DynamoDB reads the header of an item operation whose body

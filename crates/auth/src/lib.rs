@@ -180,8 +180,9 @@ impl AuthProvider for BuiltinAuthProvider {
         // The parse runs the timestamp check (within 15 minutes) after the
         // missing parameters and before the algorithm and the credential,
         // as the service does (measured 2026-11-21). A read by position
-        // checks the algorithm before the parts (measured 2027-01-02). The
-        // request date it returns is what the scope date is compared against.
+        // checks the algorithm before the parts, so before the date
+        // (measured 2027-01-02). The request date it returns is what the
+        // scope date is compared against.
         let (parsed, timestamp) = sigv4::parse::parse_authorization_with_date_check(
             auth_header,
             has_date,
