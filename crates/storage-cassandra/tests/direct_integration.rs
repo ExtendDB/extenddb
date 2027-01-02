@@ -94,6 +94,9 @@ mod large_item_writes;
 mod metadata_engine;
 #[path = "direct/metrics_store.rs"]
 mod metrics_store;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/occ_write_lost_answer.rs"]
+mod occ_write_lost_answer;
 #[path = "direct/policies.rs"]
 mod policies;
 #[path = "direct/pool_size.rs"]

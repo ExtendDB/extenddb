@@ -641,6 +641,34 @@ pub fn is_fk_violation(_err: &cdrs_tokio::error::Error) -> bool {
     false
 }
 
+/// The driver's error for a request whose connection closed before the
+/// answer came. cdrs-tokio 9.1.0 closes a connection that does not answer a
+/// heartbeat within the session's timeout (`HEARTBEAT_TIMEOUT` in session.rs,
+/// 120 s). It then fails each request on it with this text, also a request
+/// the node has already received.
+const CONNECTION_CLOSED: &str = "Connection closed while waiting for response!";
+
+/// Whether a write's outcome cannot be told from its error: the statement may
+/// have reached a replica before the answer was lost. A write timeout or
+/// failure on a lightweight transaction is the Paxos round not completing
+/// within the coordinator's view; the proposal may still commit. `occ_write`
+/// settles it by sending the statement again or reading the row at
+/// `Stmt::SerialRead`. The backup catalog's `conditional_write` reports
+/// `WriteOutcome::Unknown` and does not read; its callers settle it.
+#[must_use]
+pub(crate) fn lwt_outcome_unknown(error: &cdrs_tokio::error::Error) -> bool {
+    use cdrs_tokio::frame::message_error::ErrorType;
+    match error {
+        cdrs_tokio::error::Error::Io(_) | cdrs_tokio::error::Error::Timeout(_) => true,
+        cdrs_tokio::error::Error::General(text) => text == CONNECTION_CLOSED,
+        cdrs_tokio::error::Error::Server { body, .. } => matches!(
+            body.ty,
+            ErrorType::WriteTimeout(_) | ErrorType::WriteFailure(_)
+        ),
+        _ => false,
+    }
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // Phase 1: Core Query Helpers
 // ══════════════════════════════════════════════════════════════════════════════
