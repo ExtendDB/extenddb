@@ -1195,7 +1195,6 @@ async fn truncated(session: &CassandraSession, keyspace: &str, table: &str) -> b
 #[tokio::test]
 async fn init_sends_no_truncate_and_a_reconverge_does() {
     use extenddb_storage::bootstrapper::Bootstrapper;
-    use extenddb_storage::migrations::run_with_status;
 
     if helpers::skip_without_cassandra() {
         return;
@@ -1210,11 +1209,7 @@ async fn init_sends_no_truncate_and_a_reconverge_does() {
         .await
         .expect("the catalog keyspace");
     let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
-    let status = migrations
-        .status_under_lock(&lock, &target)
-        .await
-        .expect("status");
-    let created = run_with_status(&migrations, &status, &lock, "test", RunKind::Create).await;
+    let created = run_locked(&migrations, &target, &lock, "test", RunKind::Create).await;
     migrations.release(lock).await;
     let after_init = truncated(&session, &catalog, "login_attempts").await;
     let lock = migrations.lock(&target, TIMEOUT).await.expect("lock");
