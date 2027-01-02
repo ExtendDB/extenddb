@@ -6141,8 +6141,8 @@ fn on_demand(read: Option<i64>, write: Option<i64>) -> OnDemandThroughput {
 /// on-demand restore, changed or with one member, including on a PROVISIONED
 /// backup restored as on-demand, merged member by member with the backup's
 /// (the 7 and 8 rows, measured on 13 and 14 Nov 2026 and on 2 Jan 2027); a
-/// GSI entry's `OnDemandThroughput` is accepted (and, ExtendDB's choice, not
-/// recorded).
+/// GSI entry's `OnDemandThroughput` is accepted (and, `ExtendDB`'s choice,
+/// not recorded).
 #[tokio::test]
 async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     let with = |recorded: Option<OnDemandThroughput>| {

@@ -186,7 +186,7 @@ async fn a_store_backed_restore_reports_the_targets_mode() {
 /// The table's `OnDemandThroughput` in the answer of an on-demand restore of
 /// a backup with the maximum 7 and 8, on the legacy path and on the
 /// store-backed path: the members the override names, or the backup's pair
-/// when it names none (measured on DynamoDB on 13 and 14 Nov 2026 and on
+/// when it names none (measured on `DynamoDB` on 13 and 14 Nov 2026 and on
 /// 2 Jan 2027).
 #[tokio::test]
 async fn the_answer_lists_the_on_demand_members_the_override_names() {

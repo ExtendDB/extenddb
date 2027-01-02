@@ -18,9 +18,10 @@
 //! restore, including a PROVISIONED backup restored as on-demand,
 //! `OnDemandThroughputOverride` is merged member by member with the backup's
 //! on-demand throughput: a member it names replaces the backup's, and a member
-//! it leaves out keeps the backup's, so `{}` keeps both (measured on DynamoDB
-//! on 13 and 14 Nov 2026 and on 2 Jan 2027). The restore answer lists only the
-//! members it names, or the merged pair when it names none (`answer_on_demand`).
+//! it leaves out keeps the backup's, so `{}` keeps both (measured on
+//! `DynamoDB` on 13 and 14 Nov 2026 and on 2 Jan 2027). The restore answer
+//! lists only the members it names, or the merged pair when it names none
+//! (`answer_on_demand`).
 //!
 //! Refused with `ValidationException`, with the service's texts (measured on
 //! DynamoDB on 13, 14 and 17 Nov 2026). The table's throughput is checked
@@ -424,7 +425,7 @@ impl IndexOverrides {
     /// The table's `OnDemandThroughput` in the restore answer, `desc` being
     /// the target as the backend describes it: when the override names a
     /// member, only the members it names are listed; with `{}` or no
-    /// override, the target's maximum is (measured on DynamoDB on 13 and
+    /// override, the target's maximum is (measured on `DynamoDB` on 13 and
     /// 14 Nov 2026 and on 2 Jan 2027).
     pub(super) fn answer_on_demand(&self, desc: &mut TableDescription) {
         let Some((named, _)) = &self.on_demand else {
