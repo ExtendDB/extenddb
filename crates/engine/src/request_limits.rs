@@ -400,6 +400,114 @@ pub fn check_request_item_counts(
     Ok(())
 }
 
+/// [`check_request_item_counts`] for a request whose tables are in more than
+/// one account, which the server then refuses with the single account text.
+///
+/// A batch within the counts of [`check_batch_counts`] and over its total
+/// gets that text where it would get the total, "Too many items requested for
+/// the <operation> call". The service walks the tables in a random order on
+/// each request and stops at the total or at the first table of another
+/// account, whichever comes first, so a batch where the tables of one account
+/// pass the total gets the total in some requests and the single account text
+/// in others. ExtendDB keeps the total when the walk reaches it first in more
+/// than half of the orders ([`total_first_share`], a bare name counting for
+/// `account_id`). A value with no type descriptor, inside an `M`, an `L` or a
+/// set too, an empty key value, an item without its key, two type descriptors
+/// and a `B` value without its padding get the single account text in every
+/// order, in both batch operations. For other faults of the body, such as an
+/// empty set or a number it cannot read, the service answers the fault in some
+/// requests and the single account text in others, and ExtendDB keeps the
+/// fault (measured 2026-12-25 and 2026-12-31).
+///
+/// # Errors
+///
+/// Returns the error of [`check_request_item_counts`], except as above.
+pub fn check_mixed_account_item_counts(
+    operation: &str,
+    body: &Value,
+    limits: &LimitsConfig,
+    account_id: &str,
+) -> Result<(), DynamoDbError> {
+    let checked = check_request_item_counts(operation, body, limits);
+    let Err(DynamoDbError::ValidationException(fault)) = &checked else {
+        return checked;
+    };
+    let (_, total) = raw_checks(operation, body);
+    let Err(DynamoDbError::ValidationException(count)) = total else {
+        return checked;
+    };
+    let known = |text: &str| text == EMPTY_ATTRIBUTE_VALUE || text == MULTI_ATTRIBUTE_VALUE;
+    if known(fault) {
+        return Ok(());
+    }
+    if fault != &count {
+        return checked;
+    }
+    // Two type descriptors in a `BatchWriteItem` answer the total above.
+    let hidden = operation == "BatchWriteItem"
+        && matches!(
+            read::<extenddb_core::types::BatchWriteItemInput>(Cow::Borrowed(body)),
+            Err(DynamoDbError::ValidationException(text)) if known(&text)
+        );
+    if hidden || total_first_share(operation, body, account_id) <= 0.5 {
+        Ok(())
+    } else {
+        checked
+    }
+}
+
+/// The share of the orders of the tables of a batch `body` in which a walk
+/// that stops at the first table of another account than the first table's
+/// passes the total, a bare table name counting for `account_id`.
+fn total_first_share(operation: &str, body: &Value, account_id: &str) -> f64 {
+    let Some(map) = body.get("RequestItems").and_then(Value::as_object) else {
+        return 0.0;
+    };
+    let mut accounts: HashMap<String, Vec<usize>> = HashMap::new();
+    for (table, entry) in map {
+        let items = if operation == "BatchGetItem" {
+            entry.get("Keys")
+        } else {
+            Some(entry)
+        };
+        let account =
+            extenddb_core::arn::parse(table).map_or_else(|| account_id.to_owned(), |r| r.account);
+        let count = items.and_then(Value::as_array).map_or(0, Vec::len);
+        accounts.entry(account).or_default().push(count);
+    }
+    let (tables, limit) = (map.len() as f64, batch_limit(operation));
+    accounts
+        .values()
+        .map(|counts| {
+            // within[c][s]: the sets of c tables of this account whose counts
+            // add up to s, at most the total.
+            let k = counts.len();
+            let mut within = vec![vec![0.0_f64; limit + 1]; k + 1];
+            within[0][0] = 1.0;
+            for &n in counts.iter().filter(|&&n| n <= limit) {
+                for c in (0..k).rev() {
+                    for s in (0..=limit - n).rev() {
+                        within[c + 1][s + n] += within[c][s];
+                    }
+                }
+            }
+            // The walk passes the total at its c-th table when the first c
+            // tables of this account pass it and the first c - 1 do not, and
+            // the first c tables of the order are all of this account.
+            let (mut share, mut passed, mut sets, mut first) = (0.0, 0.0, 1.0, 1.0);
+            for (c, sums) in within.iter().enumerate().skip(1) {
+                let left = (k - c + 1) as f64;
+                sets *= left / c as f64;
+                first *= left / (tables - c as f64 + 1.0);
+                let over = 1.0 - sums.iter().sum::<f64>() / sets;
+                share += (over - passed) * first;
+                passed = over;
+            }
+            share
+        })
+        .sum()
+}
+
 /// [`check_batch_counts`] and [`check_batch_total`] of a raw batch `body`,
 /// each on its own: the count of an entry of `RequestItems` is the length of
 /// its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
@@ -731,6 +839,10 @@ fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     (seen.empty_request && seen.refused)
         .then_some(DynamoDbError::SerializationException(String::new()))
 }
+
+#[cfg(test)]
+#[path = "request_limits_mixed_tests.rs"]
+mod mixed_tests;
 
 #[cfg(test)]
 #[path = "request_limits_binary_tests.rs"]
