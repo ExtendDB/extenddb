@@ -10,8 +10,8 @@
 //! delete every record older than the rate limiter's window. The check records two
 //! failures, waits [`WAIT`], records three more, and then sweeps twice: at
 //! [`SERVER_AGE_SECONDS`], the age the server passes, which keeps all five.
-//! The second sweep, at an age that puts the cutoff in the middle of the wait,
-//! deletes the first two. The counts the limiter reads, in the window and over
+//! The second sweep's age puts its cutoff in the second after the middle of
+//! the wait, so it deletes the first two. The counts the limiter reads, in the window and over
 //! a day, report the records that are left, so a swept record is gone from the
 //! store and a kept one still counts.
 //!
@@ -28,8 +28,9 @@ use crate::management_store::RateLimitStore;
 /// sweep's cutoff falls in the second after the middle of the wait, as the
 /// sweep's age is whole seconds. A store that rounds its cutoff down to the
 /// second moves it less than a second earlier. So the cutoff stays after the
-/// first two records and before the last three.
-pub const WAIT: Duration = Duration::from_millis(3500);
+/// first two records and before the last three, when the store reads its
+/// clock for the sweep less than 1.75 s after the check computes the age.
+pub const WAIT: Duration = Duration::from_millis(5500);
 
 /// The age the server's cleanup worker passes: the limiter's window and a
 /// minute (`LOGIN_ATTEMPT_MAX_AGE_SECONDS` in the server). A store that read
@@ -64,14 +65,10 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     let principal = format!("conformance-secret-{unique}");
     let source = format!("conformance-source-{unique}");
 
-    for _ in 0..2 {
-        record(store, &principal, &source).await;
-    }
+    record(store, &principal, &source, 2).await;
     let wait_start = Instant::now();
     tokio::time::sleep(WAIT).await;
-    for _ in 0..3 {
-        record(store, &principal, &source).await;
-    }
+    record(store, &principal, &source, 3).await;
     assert_counts(store, &principal, &source, 5, "after five failures").await;
 
     store.cleanup_old_attempts(SERVER_AGE_SECONDS).await;
@@ -85,7 +82,9 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     .await;
 
     // Whole seconds since the wait started, less half of the wait (#3206).
-    // The wait is 3.5 s, so the age is at least 1.
+    // The wait is 5.5 s, so the age is at least 2. The Cassandra sweep deletes
+    // old rows of every principal in the shared test catalog (#3237), and an
+    // age of 1 deleted a record of another test.
     let age = wait_start.elapsed().saturating_sub(WAIT / 2).as_secs();
     store
         .cleanup_old_attempts(i64::try_from(age).expect("an age in seconds"))
@@ -101,13 +100,13 @@ pub async fn run(store: &dyn RateLimitStore) -> Ran {
     Ran { principal, source }
 }
 
-/// Records one failure, then waits a few milliseconds. The Cassandra store
-/// keys a record by its principal and its time in milliseconds, so two
-/// failures of one principal in the same millisecond are one record there
-/// (#2089). The wait keeps this check about the sweep.
-async fn record(store: &dyn RateLimitStore, principal: &str, source: &str) {
-    store.record_failed_login(principal, Some(source)).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+/// Records `count` failures at once, so two of them can fall in one
+/// millisecond. The store must count each of them (#2089).
+async fn record(store: &dyn RateLimitStore, principal: &str, source: &str, count: usize) {
+    futures::future::join_all(
+        (0..count).map(|_| store.record_failed_login(principal, Some(source))),
+    )
+    .await;
 }
 
 async fn assert_counts(

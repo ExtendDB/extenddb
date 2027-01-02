@@ -461,7 +461,9 @@ pub async fn handle_update_table(
 /// `DELETING`, the other GSIs unchanged. The entry has only `IndexArn`,
 /// `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and a
 /// `ProvisionedThroughput` with the index's `ReadCapacityUnits` and
-/// `WriteCapacityUnits`, `NumberOfDecreasesToday` 0 and no change times. It
+/// `WriteCapacityUnits` (0 and 0 when the answer's table is
+/// PAY_PER_REQUEST, measured in us-east-1 on 2026-12-28 on a table switched
+/// from PROVISIONED), `NumberOfDecreasesToday` 0 and no change times. It
 /// has no `OnDemandThroughput`, `WarmThroughput` or `Backfilling` member,
 /// also when the index had one (measured in us-east-1 on 2026-12-18).
 /// `DescribeTable` lists the index `DELETING` too until it is gone, less than
@@ -472,11 +474,13 @@ fn list_deleting_indexes(
     before: &[extenddb_core::types::GsiDescription],
     deleted: &[String],
 ) {
+    let on_demand = out.pointer("/TableDescription/BillingModeSummary/BillingMode")
+        == Some(&Value::from("PAY_PER_REQUEST"));
     for (place, gsi) in before.iter().enumerate() {
         if !deleted.contains(&gsi.index_name) {
             continue;
         }
-        let pt = gsi.provisioned_throughput.as_ref();
+        let pt = gsi.provisioned_throughput.as_ref().filter(|_| !on_demand);
         let entry = serde_json::json!({
             "IndexName": gsi.index_name,
             "IndexArn": gsi.index_arn,

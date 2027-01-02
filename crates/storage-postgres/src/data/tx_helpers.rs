@@ -272,7 +272,9 @@ pub(super) async fn delete_item_in_tx(
 /// - old=Some, new=Some → Modify
 /// - old=Some, new=None → Remove
 ///
-/// For Delete operations where the item didn't exist, no stream record is written.
+/// No stream record is written for a Delete of an item that did not exist,
+/// or for a write that left the item as it was
+/// ([`StreamEventName::of_write`]).
 pub(super) async fn write_stream_record_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key_info: &TableKeyInfo,
@@ -287,8 +289,10 @@ pub(super) async fn write_stream_record_in_tx(
 }
 
 /// The open shard that receives the stream record of a write. `None` when
-/// the write records nothing: no item changed (a delete of an item that did
-/// not exist), or the table has no open shard. This reads the shard rows in
+/// no item exists before or after the write (a delete of an item that did
+/// not exist), or the table has no open shard. A write that leaves the item
+/// as it was still gets a shard here; [`write_stream_record_to_shard_in_tx`]
+/// records nothing for it. This reads the shard rows in
 /// the caller's transaction without a lock.
 /// [`write_stream_record_to_shard_in_tx`] locks the chosen shard and checks
 /// that it is still open.
@@ -347,7 +351,8 @@ pub(super) async fn stream_record_shard_in_tx(
 
 /// Store the stream record of a write in `stream_pending`, in shard
 /// `shard_id` ([`stream_record_shard_in_tx`]), within the caller's
-/// transaction. Records nothing when no item changed, or when a disable
+/// transaction. Records nothing when the write left the item as it was
+/// ([`StreamEventName::of_write`]), or when a disable
 /// closed the shard after [`stream_record_shard_in_tx`] chose it.
 ///
 /// This locks the shard's row FOR KEY SHARE and checks again that the shard
@@ -372,13 +377,9 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         return Ok(());
     };
 
-    // Determine the correct event type from old/new state.
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        // Unreachable: early return above handles (None, None).
-        (None, None) => return Ok(()),
+    // Before the shard lock, so a write that left the item as it was takes none.
+    let Some(event) = StreamEventName::of_write(old_item, new_item) else {
+        return Ok(());
     };
 
     // Extract key attributes.

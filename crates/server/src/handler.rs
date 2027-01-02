@@ -218,8 +218,9 @@ pub(crate) async fn handle_request(
         Ok(served) => served,
         Err(refused) => {
             // A refusal before dispatch (authentication, the parse of the
-            // body, the point-in-time recovery refusal, the older-form member
-            // checks, authorization or the throttle) is observed too: the
+            // body, the UpdateContinuousBackups member types, the
+            // point-in-time recovery refusal, the older-form member checks,
+            // authorization or the throttle) is observed too: the
             // operation is known, the table is known once the body is parsed,
             // the error names the cause, and a
             // throttle report that could not see throttled requests would be
@@ -524,6 +525,20 @@ async fn serve_request(
     crate::request_parse::mark_integer_members(operation, body, &mut input);
     crate::int32_text::truncate_int32_members(operation, body, &mut input);
     crate::request_figures::mark_capacity_figures(operation, body, &mut input);
+    // The service reads an UpdateContinuousBackups body in written order and
+    // answers its first member of another JSON type, or a repeated member,
+    // ahead of every check after the body parse (see
+    // `continuous_backups_members`).
+    if operation == "UpdateContinuousBackups"
+        && let Err(error) = crate::continuous_backups_members::check(body)
+    {
+        record_refused_request(&state.metrics, &error, &account_id, operation);
+        return Err(Refused {
+            error,
+            account_id: Some(account_id.to_string()),
+            table_name: metric_table_name(operation, &input, &state.limits),
+        });
+    }
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
     // here, for every caller and before any table is read, where the service
@@ -1000,6 +1015,8 @@ mod number_range_wire_tests;
 mod observer_tests;
 #[cfg(test)]
 mod request_scope_tests;
+#[cfg(test)]
+mod scan_select_limits_tests;
 #[cfg(test)]
 mod start_server_tests;
 #[cfg(test)]

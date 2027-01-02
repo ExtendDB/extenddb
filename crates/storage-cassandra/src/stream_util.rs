@@ -308,8 +308,9 @@ pub struct StreamRecordIdentity {
 
 /// Build a CQL INSERT statement for a stream record to be included in a LOGGED BATCH.
 ///
-/// Returns `None` if no record should be written (both old and new items are absent,
-/// i.e. a delete of a non-existent item).
+/// Returns `None` if no record should be written: [`StreamEventName::of_write`]
+/// chooses no event, because both items are absent (a delete of a non-existent
+/// item) or the write left the item as it was.
 ///
 /// The statement comes with its [`UnstoredSequence`]. The caller keeps it until
 /// the batch that runs the statement returns.
@@ -339,6 +340,7 @@ pub fn stream_record_statement(
     hlc: &SharedHlc,
     retention_seconds: u32,
 ) -> Option<(String, UnstoredSequence)> {
+    StreamEventName::of_write(old_item, new_item)?;
     let source = new_item.or(old_item)?;
     let (identity, unstored) = take_sequence(hlc, &record_shard_id(table_id, key_info, source));
     let statement = stream_record_statement_with_identity(
@@ -388,12 +390,7 @@ pub fn stream_record_statement_with_identity(
 ) -> Option<String> {
     let source = new_item.or(old_item)?;
 
-    let event = match (old_item, new_item) {
-        (None, Some(_)) => StreamEventName::Insert,
-        (Some(_), Some(_)) => StreamEventName::Modify,
-        (Some(_), None) => StreamEventName::Remove,
-        (None, None) => return None,
-    };
+    let event = StreamEventName::of_write(old_item, new_item)?;
 
     let keys: std::collections::BTreeMap<String, AttributeValue> = key_info
         .key_schema
@@ -879,5 +876,50 @@ mod tests {
         let next = clock.generate();
         assert!(next > after, "{after} < {next}");
         assert_eq!(&next[..13], &after[..13]);
+    }
+
+    /// A write that left the item as it was gets no record and takes no
+    /// sequence number from the clock.
+    #[test]
+    fn an_unchanged_item_takes_no_sequence_number() {
+        use extenddb_core::types::{KeySchemaElement, KeyType};
+        let key_info = TableKeyInfo {
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "pk".to_owned(),
+                key_type: KeyType::Hash,
+            }],
+            ..TableKeyInfo::default()
+        };
+        let item = |v: &str| -> Item {
+            [
+                ("pk".to_owned(), AttributeValue::S("a".into())),
+                ("v".to_owned(), AttributeValue::N(v.into())),
+            ]
+            .into()
+        };
+        let capture = StreamCapture {
+            view_type: StreamViewType::NewAndOldImages,
+            user_identity: None,
+            region: "us-east-1".into(),
+        };
+        let hlc: SharedHlc = Arc::new(Mutex::new(HybridClock::new(1)));
+        let statement = |new: &str| {
+            stream_record_statement(
+                "ks",
+                "tid",
+                &key_info,
+                Some(&item("1")),
+                Some(&item(new)),
+                &capture,
+                &hlc,
+                60,
+            )
+        };
+        let taken = |hlc: &SharedHlc| hlc.lock().unwrap().last_timestamp_ms;
+
+        assert!(statement("1").is_none());
+        assert_eq!(taken(&hlc), 0, "no number taken");
+        assert!(statement("2").is_some());
+        assert_ne!(taken(&hlc), 0, "a changed item takes a number");
     }
 }

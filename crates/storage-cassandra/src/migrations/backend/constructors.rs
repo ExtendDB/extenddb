@@ -107,6 +107,14 @@ impl<'l> CassandraMigrations<'l> {
         self
     }
 
+    /// A run that creates the catalog (`init`), which sends no `TRUNCATE`
+    /// (`CassandraStores::run_file`).
+    #[must_use]
+    pub(crate) fn creating(mut self, creating: bool) -> Self {
+        self.stores.creating = creating;
+        self
+    }
+
     /// Stop this run before its `requests`-th write, as a migrator killed
     /// there stops: for the crash-and-rerun tests. Every write the backend
     /// sends counts (a file's statements, the ledger table and its rows, the

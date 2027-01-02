@@ -92,8 +92,13 @@ pub struct JobSettings {
     /// bytes reach this.
     pub data_file_target_bytes: u64,
     /// The job's heartbeat period: `max(heartbeat_interval_secs,
-    /// JOB_HEARTBEAT_INTERVAL)`, which the server computes; a heartbeat that
-    /// has not confirmed the claim within one period aborts the job.
+    /// JOB_HEARTBEAT_INTERVAL)`, which the server computes. The job stops as
+    /// a lost claim when a beat does not confirm the claim within one
+    /// period, or when a check finds the last confirmed beat more than two
+    /// periods old. On SQLite the one-period bound starts once the beat
+    /// holds the engine write lock. There a beat in flight confirms the
+    /// claim, however old the last confirmed beat is (the module doc of
+    /// `job::heartbeat`).
     pub heartbeat_interval: Duration,
     /// `stale_job_after_secs`: the window the maintenance-claim check reads
     /// with, and the heartbeat age after which a job's owner is dead.

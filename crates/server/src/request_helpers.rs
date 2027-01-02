@@ -300,7 +300,9 @@ pub(crate) async fn authorize_request(
     // only the request body.
     match operation {
         "Query" => extenddb_engine::query_key_values::validate_query_request_body(input)?,
-        "Scan" => extenddb_engine::scan_request::validate_scan_request_body(input)?,
+        "Scan" => {
+            extenddb_engine::scan_request::validate_scan_request_body(input, &state.limits)?;
+        }
         _ => {}
     }
 

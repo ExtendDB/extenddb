@@ -739,11 +739,15 @@ async fn a_signal_or_a_lost_claim_stops_the_run_before_the_next_backup() {
         Duration::from_millis(10),
     );
     *command.holder.lost.lock().unwrap() = true;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while lost.lost().is_none() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // The heartbeat's own record of the loss: `lost()` reads it before the
+    // two-period clause, whose reason a late beat would give instead.
+    tokio::time::timeout(Duration::from_secs(10), lost.lost_signal().cancelled())
+        .await
+        .expect("a heartbeat recorded the loss");
+    assert_eq!(
+        lost.lost().as_deref(),
+        Some("the maintenance claim was lost (another holder took it over)")
+    );
     let command = Command {
         claim: lost,
         ..command
@@ -764,8 +768,10 @@ async fn a_signal_or_a_lost_claim_stops_the_run_before_the_next_backup() {
 /// The maintenance claim as the writer reads it: once a heartbeat finds it
 /// lost, the pre-put check fails, the loss token the writer selects on is
 /// cancelled (so a copy stops at its next await, not at the next backup),
-/// and the reason is the heartbeat's.
-#[tokio::test]
+/// and the reason is the heartbeat's. On tokio's paused clock, so a hold of
+/// the test process does not age the claim past two periods before the
+/// first check.
+#[tokio::test(start_paused = true)]
 async fn a_lost_maintenance_claim_cancels_the_writers_token() {
     use super::super::job::writer::ClaimWatch;
     let holder = Arc::new(FakeHolder::default());
@@ -2029,7 +2035,12 @@ async fn a_lost_claim_is_read_before_each_backup() {
         Duration::from_millis(20),
     );
     *command.holder.lost.lock().unwrap() = true;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        command.claim.lost_signal().cancelled(),
+    )
+    .await
+    .expect("a heartbeat recorded the loss");
     let (report, _) = run(&fake, &command, Selection::All).await;
     assert_eq!(
         report.stopped.as_deref(),
