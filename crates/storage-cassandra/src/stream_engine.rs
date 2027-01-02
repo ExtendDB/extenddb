@@ -66,6 +66,10 @@ impl CassandraEngine {
 }
 
 impl StreamEngine for CassandraEngine {
+    fn closed_shard_stops_growing(&self) -> bool {
+        false
+    }
+
     /// Not used for atomic writes — see ADR-0008. Stream records are injected
     /// directly into LOGGED `BATCHes` via `stream_record_statement` in each write path.
     fn write_stream_record(
