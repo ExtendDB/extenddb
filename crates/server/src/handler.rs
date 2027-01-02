@@ -522,6 +522,15 @@ async fn serve_request(
             }
         };
     crate::request_parse::mark_integer_members(operation, body, &mut input);
+    if matches!(operation, "Query" | "ExecuteStatement")
+        && let Err(error) = crate::request_limit::truncate_limit(body, &mut input)
+    {
+        return Err(Refused {
+            error,
+            account_id: Some(account_id.to_string()),
+            table_name: None,
+        });
+    }
     crate::int32_text::truncate_int32_members(operation, body, &mut input);
     crate::request_figures::mark_capacity_figures(operation, body, &mut input);
 

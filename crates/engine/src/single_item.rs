@@ -105,9 +105,27 @@ pub fn single_item_refusal(
     if let Some(fault) = single_item_type_fault(operation, body) {
         return fault;
     }
-    if !matches!(refused, DynamoDbError::ValidationException(_))
-        || !reads_in_older_form(operation, body)
-    {
+    if !matches!(refused, DynamoDbError::ValidationException(_)) {
+        return refused;
+    }
+    if !reads_in_older_form(operation, body) {
+        // An empty `AttributesToGet` is answered alone ahead of a refused
+        // `GetItem` name that is not empty (measured in us-east-1 on
+        // 2026-12-31, each request twice: `a`, `ab`, `a b c` and 256
+        // characters). An empty name lists both faults.
+        let named = body
+            .get("TableName")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty() && !name.starts_with("arn:"));
+        let empty_attributes_to_get = matches!(
+            body.get("AttributesToGet"),
+            Some(Value::Array(attrs)) if attrs.is_empty()
+        );
+        if operation == "GetItem" && named && empty_attributes_to_get {
+            return crate::query_key_values::input_faults::empty_attributes_to_get(
+                "AttributesToGet",
+            );
+        }
         return refused;
     }
     let answer = match operation {

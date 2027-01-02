@@ -112,7 +112,7 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     validate_names(body)?;
 
     if let Some(values) = values {
-        validate_expression_attribute_value_numbers(values)?;
+        validate_expression_attribute_value_numbers(values, false)?;
         validate_sets(values)?;
     }
 

@@ -510,3 +510,18 @@ async fn a_body_of_the_older_form_lists_its_enum_faults_with_the_name() {
         "GetItem: {e:?}"
     );
 }
+
+#[tokio::test]
+async fn an_empty_attributes_to_get_comes_before_a_refused_get_item_name() {
+    let ctx = context_on(memory_engine().await, "123456789012");
+    const ATG: &str = "1 validation error detected: Value at 'AttributesToGet' failed to \
+                       satisfy constraint: Member must have length greater than or equal to 1";
+    let body = json!({"Key": {"pk": {"S": "a"}}, "AttributesToGet": []});
+    for name in ["a", "ab", "a b c", &"a".repeat(256)] {
+        let e = answer(&ctx, "GetItem", body.clone(), Some(json!(name))).await;
+        assert!(
+            matches!(&e, DynamoDbError::ValidationException(m) if m == ATG),
+            "{name}: {e:?}"
+        );
+    }
+}
