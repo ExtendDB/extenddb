@@ -157,7 +157,8 @@ fn gated_loader() -> (
                     tokio::time::timeout(Duration::from_secs(5), release.notified())
                         .await
                         .is_ok(),
-                    "call 2 (the refresh) was not released within 5s"
+                    "call 2 was not released within 5s: a stale hit waited for \
+                     the refresh, or a read hard-missed before the refresh ran"
                 );
             }
             Ok::<_, &'static str>(Some(format!("n={n}")))
@@ -253,6 +254,10 @@ async fn stale_hit_serves_cached_and_spawns_refresh() {
     // the refresh wrote, so this run cannot check it.
     if v3_age_bound < long_ttl_config().soft_ttl {
         assert_eq!(m.stale_hits, 1, "exactly one stale hit; got {m:?}");
+    } else {
+        eprintln!(
+            "v3 came {v3_age_bound:?} after the refresh started; stale-hit count not checked"
+        );
     }
 }
 
@@ -656,10 +661,11 @@ async fn refresh_dropped_when_invalidate_races() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_dropped_when_hard_miss_races() {
     // A zero soft_ttl makes every read of a positive entry a stale hit, so
-    // step 2 follows the prime with no sleep, within Entry-A's 200ms hard
-    // TTL.
+    // step 2 follows the prime with no sleep. The 1s hard TTL gives step 2
+    // that long to come before Entry-A expires.
     let cfg = SwrCacheConfig {
         soft_ttl: Duration::ZERO,
+        ttl: Duration::from_secs(1),
         ..fast_config()
     };
     let hard_ttl = cfg.ttl;
@@ -706,7 +712,7 @@ async fn refresh_dropped_when_hard_miss_races() {
     );
 
     // 7. Subsequent reads still see n=3. If the refresh had clobbered, we'd
-    // see n=2 here. Within Entry-B's 200ms hard TTL this read is a stale hit;
+    // see n=2 here. Within Entry-B's 1s hard TTL this read is a stale hit;
     // if the refresh had evicted the entry, it would load n=4. When a busy
     // runner makes the read after that TTL, it loads n=4 whatever the
     // refresh did, so only the n=2 check applies.
@@ -721,6 +727,8 @@ async fn refresh_dropped_when_hard_miss_races() {
             v4, "n=3",
             "stale refresh must not evict the post-hard-miss value"
         );
+    } else {
+        eprintln!("v4 came {b_age_bound:?} after Entry-B loaded; eviction not checked");
     }
 }
 
