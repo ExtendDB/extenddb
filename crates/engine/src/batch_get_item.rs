@@ -11,10 +11,13 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::map_order::hash_map_order;
 use extenddb_core::types::{
-    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
+    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, decode_base64, item_size_bytes,
+    reads_unpadded,
 };
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
+use extenddb_core::value_faults::{NULL_VALUE, fault, holds_unreadable_value};
 use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
@@ -22,6 +25,8 @@ use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
+use crate::query_key_values::unreadable::{make_readable, null_value};
+use crate::query_key_values::{is_set_fault, reads_as_boolean};
 use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
@@ -103,6 +108,7 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
+    let (body, later_pass) = null_false_keys_as_null(body);
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
         Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
         Ok(()) => fault,
@@ -120,6 +126,14 @@ pub(crate) fn check_request(
             )
         }),
         limits.max_table_name_length,
+    )?;
+    // A table name of a bad length comes ahead of the parameter, projection,
+    // duplicate key, NULL key and number checks of every table (measured
+    // 2026-12-15).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchGetItem",
+        input.request_items.keys(),
+        limits,
     )?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
@@ -205,6 +219,20 @@ pub(crate) fn check_request(
                     "Provided list of item keys contains duplicates".to_owned(),
                 ));
             }
+            // A key value of type NULL is refused as the keys are compared:
+            // after a duplicate earlier in the list, and ahead of the key
+            // numbers, the total key count and the table lookup (measured
+            // 2026-12-13 and 2026-12-18). A key that repeats an earlier one
+            // was checked as that one, so this check can follow the
+            // duplicate check. In a body the service reads in its later
+            // pass, it is not refused (measured 2027-01-01).
+            if !later_pass
+                && key
+                    .values()
+                    .any(|value| matches!(value, extenddb_core::types::AttributeValue::Null))
+            {
+                return Err(DynamoDbError::ValidationException(NULL_VALUE.to_owned()));
+            }
         }
 
         let roots = match parsed_projection {
@@ -228,12 +256,6 @@ pub(crate) fn check_request(
         let keys = &input.request_items[*table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
-
-    extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchGetItem",
-        input.request_items.keys(),
-        limits,
-    )?;
 
     total?;
     Ok((input, table_projections))
@@ -469,6 +491,162 @@ pub(crate) async fn batch_get_item(
             ..Default::default()
         },
     })
+}
+
+/// `body` with each key value `{"NULL": false}` made `{"NULL": true}`, so the
+/// duplicate key loop refuses it as a key value of type NULL. The service
+/// answers the two values with the same text, at the same step (measured
+/// 2026-12-13), ahead of its refusal of an empty set or a set member given
+/// twice (measured 2026-12-17). So beside a key value of type NULL, each such
+/// set, also in an `L` or `M`, becomes an `S` of its JSON text. For a set in
+/// another table the service gives either text, and this gives the NULL text.
+/// shortcut: the `S` equals a string key value with the same text, so
+/// `[{"pk": {"SS": []}}, {"pk": {"S": "{\"SS\":[]}"}}, {"pk": {"NULL": true}}]`
+/// answers the duplicate key text where the service answers the NULL text
+/// (measured 2026-12-17). An exact answer needs the duplicate key loop to know
+/// which values this rewrote.
+/// The faults are the values that hold `"NULL": false`, the refused sets,
+/// and the values the service reads in its later pass
+/// ([`holds_unreadable_value`]) that have a fault there ([`fault`]). A type
+/// beside a member that is not a type descriptor has none (#980). The
+/// service reads the body in its later pass beside such a value, a null key,
+/// a `NULL` or `BOOL` string that it reads as a boolean, or a `B` text that
+/// only its second reading decodes ([`second_reading`]). Then the first fault
+/// in the order the service reads the key values ([`hash_map_order`] for
+/// tables and key members) stays, the others become readable, and the
+/// returned flag is set, as the service answers that fault and refuses no
+/// key value of type NULL (measured 2026-12-15, 2026-12-17 and 2027-01-01).
+/// A kept fault that holds `"NULL": false` beside another member, or whose
+/// [`fault`] is the one of `{"NULL": false}`, such as
+/// `{"L": [{"NULL": false, "S": "a"}]}`, becomes `{"NULL": false}`, whose
+/// text the service gives it beside `"S": "a"` or `"X": "1"` (measured
+/// 2027-01-01). shortcut: beside a member with a fault of its own, such as
+/// `"NS": []`, the service names that fault. The deserializer reads
+/// the body as written, so it refuses a value of the wrong JSON type, a null
+/// key and a string `NULL` or `BOOL` (#984) where the body writes them.
+/// Inside an `L` or `M`, `{"NULL": false}` stays (#2143).
+fn null_false_keys_as_null(body: Cow<'_, Value>) -> (Cow<'_, Value>, bool) {
+    let null_false = |value: &Value| value.get("NULL") == Some(&Value::Bool(false));
+    // A shallow scan, which reads no `L` or `M`, finds a body with no top-level
+    // key value of type NULL. That body stays as it is, and a borrowed body
+    // is not copied.
+    if !key_values(&body["RequestItems"])
+        .any(|value| value.get("NULL").is_some_and(Value::is_boolean))
+    {
+        return (body, false);
+    }
+    let mut body = body.into_owned();
+    // One walk classifies each key value once. `values` holds the faults and
+    // the other values of the later pass in the order the service reads them,
+    // each with whether it is a fault and whether a refused set is its only
+    // fault.
+    let mut values = Vec::new();
+    let mut keep_first = false;
+    if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
+        for (_, table) in hash_map_order(tables.iter_mut()) {
+            let keys = table.get_mut("Keys").and_then(Value::as_array_mut);
+            for key in keys.into_iter().flatten() {
+                keep_first |= key.is_null();
+                let Some(key) = key.as_object_mut() else {
+                    continue;
+                };
+                let mut members = Vec::with_capacity(key.len());
+                let mut rewrite = false;
+                for (name, value) in key.iter_mut() {
+                    let later = holds_unreadable_value(value);
+                    keep_first = keep_first
+                        || later
+                        || holds(value, boolean_string)
+                        || holds(value, second_reading);
+                    let set = !later && holds(value, refused_set);
+                    let is_fault = null_false(value) || set || (later && fault(value).is_some());
+                    rewrite |= is_fault || later;
+                    members.push((name, (is_fault || later, is_fault, set, value)));
+                }
+                // Only the members of a key that holds one of these values
+                // need the service's order.
+                if rewrite {
+                    values.extend(
+                        hash_map_order(members)
+                            .into_iter()
+                            .filter(|(_, (rewrite, ..))| *rewrite)
+                            .map(|(_, (_, is_fault, set, value))| (is_fault, set, value)),
+                    );
+                }
+            }
+        }
+    }
+    let mut keep = keep_first;
+    for (is_fault, set, value) in values {
+        if is_fault && keep {
+            keep = false;
+            let null_false_form = serde_json::json!({ "NULL": false });
+            if null_false(value) || fault(value) == fault(&null_false_form) {
+                *value = null_false_form;
+            }
+        } else if set {
+            make_sets_readable(value);
+        } else if is_fault {
+            *value = null_value();
+        } else {
+            make_readable(value);
+        }
+    }
+    (Cow::Owned(body), keep_first)
+}
+
+/// Whether `leaf` holds for a type descriptor and its payload in `value`, or
+/// in a value an `L` or `M` in it holds.
+fn holds(value: &Value, leaf: fn(&str, &Value) -> bool) -> bool {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(tag, payload)| match (tag.as_str(), payload) {
+            ("L", Value::Array(items)) => items.iter().any(|item| holds(item, leaf)),
+            ("M", Value::Object(members)) => members.values().any(|member| holds(member, leaf)),
+            _ => leaf(tag, payload),
+        })
+}
+
+/// An empty `SS`, `NS` or `BS`, or one that holds a member twice.
+fn refused_set(tag: &str, payload: &Value) -> bool {
+    matches!(tag, "SS" | "NS" | "BS")
+        && payload.as_array().is_some_and(|set| is_set_fault(tag, set))
+}
+
+/// A `NULL` or `BOOL` given as a JSON string that the service reads as a
+/// boolean ([`reads_as_boolean`]). The service refuses any other string with
+/// `SerializationException` ahead of the other faults, as the deserializer
+/// does (measured 2027-01-01).
+fn boolean_string(tag: &str, payload: &Value) -> bool {
+    matches!(tag, "NULL" | "BOOL") && payload.as_str().is_some_and(reads_as_boolean)
+}
+
+/// A `B` text or `BS` member that the standard decoder refuses and the
+/// service's second reading decodes, such as `_w==` (see [`decode_base64`]).
+fn second_reading(tag: &str, payload: &Value) -> bool {
+    let second = |text: &str| !reads_unpadded(text) && decode_base64(text).is_ok();
+    match (tag, payload) {
+        ("B", Value::String(text)) => second(text),
+        ("BS", Value::Array(set)) => set.iter().filter_map(Value::as_str).any(second),
+        _ => false,
+    }
+}
+
+/// `value` with each set that [`refused_set`] marks made an `S` of the set's
+/// JSON text. A value of the wrong JSON type beside the set stays as it is.
+fn make_sets_readable(value: &mut Value) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(items)) = map.get_mut("L") {
+        items.iter_mut().for_each(make_sets_readable);
+    } else if let Some(Value::Object(members)) = map.get_mut("M") {
+        members.values_mut().for_each(make_sets_readable);
+    } else if holds(value, refused_set) {
+        *value = serde_json::json!({ "S": value.to_string() });
+    }
 }
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
