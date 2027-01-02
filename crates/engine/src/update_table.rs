@@ -811,8 +811,8 @@ fn refuse_past_the_gsi_limit(
 /// ACTIVE, is left to the stores, as in `refuse_past_the_gsi_limit`: while a
 /// GSI builds, the service answers the one online index limit first (measured
 /// 2027-01-02). So is a vector index `Create` on a table that stays
-/// PROVISIONED, which the service answers with the PAY_PER_REQUEST rule first
-/// (measured 2027-01-02).
+/// PROVISIONED, which the service answers with the `PAY_PER_REQUEST` rule
+/// first (measured 2027-01-02).
 fn refuse_redefined_key_attributes(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,

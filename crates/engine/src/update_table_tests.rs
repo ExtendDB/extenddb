@@ -583,7 +583,7 @@ fn a_vector_index_create_on_a_key_attribute_is_refused() {
 /// vector index that is not ACTIVE, where the service answers the one online
 /// index limit first while a GSI builds. And it leaves a vector index
 /// `Create` on a table that stays PROVISIONED, which the service answers
-/// with the PAY_PER_REQUEST rule first. A GSI `Create` on a PROVISIONED
+/// with the `PAY_PER_REQUEST` rule first. A GSI `Create` on a PROVISIONED
 /// table is still refused. The service's answers were measured in us-east-1
 /// on 2027-01-02.
 #[test]
