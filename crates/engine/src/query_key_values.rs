@@ -164,7 +164,7 @@ pub fn validate_query_select(body: &Value) -> Result<(), DynamoDbError> {
 
 /// `checked`, with a failed check replaced by the shape fault `body` holds, if
 /// any; see [`shape_fault_first`].
-fn shape_fault_ahead_of(
+pub(crate) fn shape_fault_ahead_of(
     body: &Value,
     checked: Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {

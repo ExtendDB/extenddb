@@ -73,8 +73,7 @@ use crate::int32_member::{SCAN_RANGES, newer_form, ranges};
 use crate::query_key_values::{
     RETURN_CONSUMED_CAPACITY, SCAN_CONDITIONS, SCAN_VALUE_EXPRESSIONS, SELECT, deserializer_fault,
     has_unreadable, non_empty, older_form_checks, present, readable_for_shape_check,
-    shape_fault_first, sorted_entries, unreadable::unreadable,
-    validate_expression_attribute_value_numbers, validate_names,
+    shape_fault_first, sorted_entries, validate_expression_attribute_value_numbers, validate_names,
 };
 
 /// The `Scan` checks that run on the raw request body, in the order the
@@ -161,9 +160,11 @@ fn scan_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), Dynamo
 /// the `Select` answer, as the service gives it ahead of those faults.
 ///
 /// The expression checks do not read `ExclusiveStartKey`, so it is left out
-/// when the service can read each of its values as one type. Beside an empty
-/// set, a repeated set member or a NULL of false there, the service answers
-/// the expression fault, and beside a value with two type descriptors, the
+/// unless a value in it has a set member that is not a string. A value there
+/// that the service cannot read as one type puts the body on the older path,
+/// which `scan_request_checks` takes ahead of this. Beside an empty set, a
+/// repeated set member or a NULL of false there, the service answers the
+/// expression fault, and beside a value with two type descriptors, the
 /// `Select` text (measured 2026-12-30, each request twice).
 fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError> {
     let mut rest = body.clone();
@@ -172,10 +173,7 @@ fn expression_fault(body: &Value, limits: &LimitsConfig) -> Option<DynamoDbError
     if members
         .get("ExclusiveStartKey")
         .and_then(Value::as_object)
-        .is_some_and(|key| {
-            !key.values()
-                .any(|v| unreadable(v) || has_non_string_set_member(v))
-        })
+        .is_some_and(|key| !key.values().any(has_non_string_set_member))
     {
         members.remove("ExclusiveStartKey");
     }
