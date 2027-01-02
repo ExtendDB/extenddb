@@ -31,6 +31,8 @@
 //!   `"10" > "9"` is false string-wise, true numerically)
 //! - `size(...)` (MongoDB's `$strLenBytes` and `$strLenCP` don't match
 //!   DDB's UTF-16 code unit count for strings)
+//! - A function whose first operand is a `:value` or a call, as in
+//!   `begins_with(:a, :b)` or `contains(size(a), :b)`
 //! - `NOT` around anything except `attribute_exists` /
 //!   `attribute_not_exists` (three-valued logic on missing paths
 //!   diverges from MongoDB's `$nor` semantics)

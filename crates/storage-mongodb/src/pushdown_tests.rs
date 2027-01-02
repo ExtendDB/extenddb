@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use extenddb_core::expression::PathElement;
+use extenddb_core::expression::{PathElement, parse_condition, tokenize};
 use std::collections::HashMap;
 
 fn maps_with(values: &[(&str, AttributeValue)]) -> ExpressionMaps {
@@ -406,6 +406,29 @@ fn attribute_type_valid_tag_is_pushable() {
     };
     let maps = maps_with(&[(":t", AttributeValue::S("S".into()))]);
     assert!(is_pushable(&expr, &maps).is_yes());
+}
+
+#[test]
+fn function_on_a_value_inside_a_condition_is_not_pushable() {
+    // The parser names a placeholder without its colon.
+    let maps = maps_with(&[
+        ("a", AttributeValue::S("ab".into())),
+        ("b", AttributeValue::S("a".into())),
+        ("c", AttributeValue::S("c".into())),
+    ]);
+    for condition in [
+        "attribute_exists(pk) AND begins_with(:a, :b)",
+        "begins_with(:a, :c) OR attribute_exists(pk)",
+        "(begins_with(:a, :b))",
+        "s = :a OR contains(:a, :b)",
+    ] {
+        let expr = parse_condition(&tokenize(condition).unwrap()).unwrap();
+        assert_eq!(
+            is_pushable(&expr, &maps),
+            Pushable::No("first operand not a document path"),
+            "{condition}"
+        );
+    }
 }
 
 #[test]
