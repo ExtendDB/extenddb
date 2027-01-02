@@ -320,10 +320,12 @@ impl PostgresEngine {
 
             // Lost the create race. Loop round: the locking read at the top waits for
             // the winner, then this item's update expression is applied on top of it.
+            // Giving up writes nothing (the transaction is not committed), so the
+            // error is `Transient`: HTTP 503, and UnprocessedItems in a batch.
             if attempt >= MAX_CREATE_RACE_ATTEMPTS {
-                return Err(StorageError::Internal(format!(
+                return Err(StorageError::Transient(format!(
                     "UpdateItem could not create the item after {attempt} attempts: a \
-                     concurrent writer repeatedly created and rolled back the row"
+                     concurrent writer repeatedly created and deleted the row"
                 )));
             }
         };

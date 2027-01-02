@@ -106,7 +106,17 @@ pub enum StorageError {
     /// message names the operation, the bound that ended the retries (the
     /// attempts or the seconds) and the last error that ended an attempt. The
     /// engine logs the message and answers HTTP 503 `ServiceUnavailable`, which
-    /// the SDKs retry.
+    /// the SDKs retry. It is also the error of a write of a missing item that
+    /// gives up on the create race, which writes nothing: PutItem on MongoDB
+    /// and PostgreSQL, UpdateItem on PostgreSQL, and UpdateItem on MongoDB on
+    /// its path without a transaction. That path needs no `ConditionExpression`,
+    /// no `ReturnValues` that needs the old image, no `ReturnConsumedCapacity`
+    /// other than `NONE`, no stream, a fresh "no GSI"
+    /// in the GSI cache (recorded only by a write that ran in a transaction),
+    /// plain key attribute names and an update that builds as a native
+    /// document (`update_item_impl` in the MongoDB backend); the transaction
+    /// path is #2847. On MongoDB a document that holds the item's `_id` under
+    /// another key is `Internal`, because no retry clears it.
     #[error("{0}")]
     Transient(String),
     /// The backend discarded a consistent snapshot before the reader drained
