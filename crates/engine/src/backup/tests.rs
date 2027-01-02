@@ -12769,24 +12769,36 @@ async fn create_music_backup(
     .await
 }
 
-/// Wait until no job task of `runtime` runs, failing after 30 s: a hang
-/// guard for jobs that take well under a second alone. A test whose job
-/// takes seconds calls [`wait_for_jobs_within`] with a bound at least ten
-/// times its time alone on an idle core, so a loaded host cannot reach it.
+/// Wait until no job task of `runtime` runs, failing after 30 s of wall
+/// time: a hang guard for jobs that take well under a second alone. A test
+/// whose job takes seconds calls [`wait_for_jobs_within`] with a bound at
+/// least ten times its time alone on an idle core, so a loaded host cannot
+/// reach it.
 async fn wait_for_jobs(runtime: &BackupRuntime) {
     wait_for_jobs_within(runtime, Duration::from_secs(30)).await;
 }
 
-/// Wait until no job task of `runtime` runs, failing after `bound`.
+/// Wait until no job task of `runtime` runs, failing after `bound` of wall
+/// time. A thread of its own keeps the bound: on tokio's paused clock a
+/// blocking task that waits (the backup's encoder, the restore's decoder)
+/// stops auto-advance, and then no tokio timer fires, this loop's sleep
+/// included.
 async fn wait_for_jobs_within(runtime: &BackupRuntime, bound: Duration) {
-    let deadline = tokio::time::Instant::now() + bound;
+    let (expired, mut expiry) = tokio::sync::oneshot::channel::<()>();
+    // Dropped when the wait ends, which ends the thread before the bound.
+    let (ended, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(bound) {
+            let _ = expired.send(());
+        }
+    });
     while runtime.running_jobs() > 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a job did not end within {bound:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            _ = &mut expiry => panic!("a job did not end within {bound:?}"),
+        }
     }
+    drop(ended);
 }
 
 /// The objects under the backup's prefix, by key.
